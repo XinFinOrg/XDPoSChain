@@ -430,7 +430,7 @@ func TestKnownHeaderReplayRestoresCanonicalAssignments(t *testing.T) {
 	for i := range receipts {
 		receipts[i] = reopened.GetReceiptsByHash(blocks[3+i].Hash())
 	}
-	if _, err := reopened.InsertReceiptChain(blocks[3:6], receipts, 0); err != nil {
+	if _, err := reopened.InsertReceiptChain(blocks[3:6], receipts, 0, 0); err != nil {
 		t.Fatalf("failed to re-deliver the retained range: %v", err)
 	}
 	if err := reopened.FastSyncCommitHead(blocks[5].Hash()); err != nil {

@@ -247,8 +247,17 @@ func TestSyncBatchLocalInsertErrKeepPeer(t *testing.T) {
 			if err := tester.newPeer("peer", xdc164, chain); err != nil {
 				t.Fatalf("failed to register peer: %v", err)
 			}
-			tester.insertHeaderChainHook = func([]*types.Header) error {
-				return consensus.ErrMissingPenaltyBlock
+			// Fast sync stores and verifies its headers in InsertReceiptChain
+			// together with the bodies and receipts; only light sync still
+			// inserts headers on their own.
+			if mode == FastSync {
+				tester.insertReceiptChainHook = func(types.Blocks, []types.Receipts) error {
+					return consensus.ErrMissingPenaltyBlock
+				}
+			} else {
+				tester.insertHeaderChainHook = func([]*types.Header) error {
+					return consensus.ErrMissingPenaltyBlock
+				}
 			}
 
 			head := chain.headBlock()
