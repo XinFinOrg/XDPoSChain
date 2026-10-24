@@ -884,6 +884,13 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64) error {
 	}
 	defer bc.chainmu.Unlock()
 
+	// Minimal history mode deletes the bodies and receipts below the block data
+	// tail, and the ancient store cannot be truncated below it. Refuse up front
+	// rather than fail halfway through the rewind.
+	if tail, err := bc.db.Tail(rawdb.ChainFreezerBlockDataGroup); err == nil && head+1 < tail {
+		return fmt.Errorf("cannot rewind to block %d: bodies and receipts below block %d are pruned (minimal history mode)", head, tail)
+	}
+
 	// delFn below reuses isGapBlockNumber to pick the snapshots a rewind deletes. The
 	// predicate matches nothing for an unset epoch, a zero gap, a gap at or above the epoch
 	// (Gap == Epoch included, which used to match every epoch switch); all four shapes are
