@@ -137,6 +137,9 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 	if err != nil {
 		return nil, err
 	}
+	if err := setupHistoryMode(chainDb, config); err != nil {
+		return nil, err
+	}
 	// Resolve the effective chain config before constructing the consensus engine.
 	// NewBlockChainResolved reuses the chain config resolved above and applies any
 	// required rewind while opening the chain. The mismatch policy is resolved
