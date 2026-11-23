@@ -17,6 +17,7 @@
 package filtermaps
 
 import (
+	"bytes"
 	"context"
 	crand "crypto/rand"
 	"crypto/sha256"
@@ -46,6 +47,132 @@ var testParams = Params{
 	baseRowGroupSize:   4,
 	baseRowLengthRatio: 2,
 	logLayerDiff:       2,
+}
+
+func TestNewFilterMapsDisabledSkipsSavedRange(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+	rawdb.WriteFilterMapsRange(db, rawdb.FilterMapsRange{
+		Version:         databaseVersion,
+		HeadIndexed:     true,
+		HeadDelimiter:   100,
+		BlocksAfterLast: 101,
+		MapsAfterLast:   2,
+	})
+	rawdb.WriteFilterMapLastBlock(db, 0, 100, common.HexToHash("0x100"))
+
+	view := &ChainView{headNumber: 101}
+	f, err := NewFilterMaps(db, view, 0, 0, testParams, Config{Disabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.indexedRange.hasIndexedBlocks() {
+		t.Fatal("disabled indexer loaded the saved index range")
+	}
+	if _, initialized, err := rawdb.ReadFilterMapsRange(db); err != nil || !initialized {
+		t.Fatalf("saved range changed before background cleanup: initialized=%v err=%v", initialized, err)
+	}
+	f.Start()
+	f.Stop()
+	if _, initialized, err := rawdb.ReadFilterMapsRange(db); err != nil || initialized {
+		t.Fatalf("saved range not cleaned up after Start/Stop: initialized=%v err=%v", initialized, err)
+	}
+}
+
+func TestFilterMapsResumesAfterEnabledRestart(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(100, 2, 1, 1, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	before := ts.fm.indexedRange
+	if !before.hasIndexedBlocks() || !before.headIndexed {
+		t.Fatalf("initial indexing did not finish: %+v", before)
+	}
+	ts.fm.Stop()
+	dbHash := ts.fmDbHash()
+	ts.fm = nil
+
+	head := ts.chain.CurrentBlock()
+	view := NewChainView(ts.chain, head.Number.Uint64(), head.Hash())
+	fm, err := NewFilterMaps(ts.db, view, 0, 0, ts.params, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.fm = fm
+	if fm.indexedRange != before {
+		t.Fatalf("enabled restart did not load the saved range: got %+v, want %+v", fm.indexedRange, before)
+	}
+	fm.Start()
+	fm.WaitIdle()
+	if got := ts.fmDbHash(); got != dbHash {
+		t.Fatal("enabled restart rebuilt or modified the saved index")
+	}
+}
+
+// TestNewMatcherBackendWithContextHonorsCancel checks that a query waiting for
+// the index lock can stop when its context expires.
+func TestNewMatcherBackendWithContextHonorsCancel(t *testing.T) {
+	f := &FilterMaps{matchers: make(map[*FilterMapsMatcherBackend]struct{})}
+	f.indexLock.Lock()
+	defer f.indexLock.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	errc := make(chan error, 1)
+	go func() {
+		_, err := f.NewMatcherBackendWithContext(ctx)
+		errc <- err
+	}()
+	select {
+	case err := <-errc:
+		if err != context.DeadlineExceeded {
+			t.Fatalf("NewMatcherBackendWithContext error = %v, want %v", err, context.DeadlineExceeded)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("NewMatcherBackendWithContext did not return after context expiry")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("matcher registration waited %v after context expiry", elapsed)
+	}
+}
+
+// TestSyncLogIndexAtGenesisAfterResetRestart checks that a query can proceed
+// unindexed after a saved index is reset by a rewind to genesis and restart.
+func TestSyncLogIndexAtGenesisAfterResetRestart(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(10, 1, 1, 1, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	ts.fm.Stop()
+	ts.fm = nil
+
+	ts.chain.setHead(0)
+	head := ts.chain.CurrentBlock()
+	view := NewChainView(ts.chain, head.Number.Uint64(), head.Hash())
+	fm, err := NewFilterMaps(ts.db, view, 0, 0, ts.params, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.fm = fm
+	if fm.indexedRange.initialized || fm.indexedView != nil {
+		t.Fatalf("saved index survived genesis rewind: initialized=%v view=%v", fm.indexedRange.initialized, fm.indexedView)
+	}
+	fm.Start()
+
+	mb := fm.NewMatcherBackend()
+	defer mb.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	syncRange, err := mb.SyncLogIndex(ctx)
+	if err != nil {
+		t.Fatalf("SyncLogIndex at genesis failed: %v", err)
+	}
+	if !syncRange.IndexedBlocks.IsEmpty() || syncRange.IndexedView != nil {
+		t.Fatalf("uninitialized genesis reported indexed coverage: %+v", syncRange)
+	}
 }
 
 // TestWaitIdleReplyDuringTailMaintenance checks that WaitIdle does not report
@@ -517,6 +644,64 @@ func TestIndexerCompareDb(t *testing.T) {
 	ts.setHistory(0, true)
 	ts.fm.WaitIdle()
 	ts.checkDbHash("no index")
+}
+
+type blockingDeleteDB struct {
+	ethdb.KeyValueStore
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (db *blockingDeleteDB) NewIterator(prefix, start []byte) ethdb.Iterator {
+	if bytes.HasPrefix(start, []byte("fm-")) {
+		db.once.Do(func() { close(db.started) })
+		<-db.release
+	}
+	return db.KeyValueStore.NewIterator(prefix, start)
+}
+
+func TestDisabledIndexDoesNotBlockSearchDuringCleanup(t *testing.T) {
+	ts := newTestSetup(t)
+	ts.chain.addBlocks(1, 4, 2, 3, false)
+	defer ts.close()
+
+	db := &blockingDeleteDB{
+		KeyValueStore: ts.db,
+		started:       make(chan struct{}),
+		release:       make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(db.release) }) }
+
+	head := ts.chain.CurrentBlock()
+	view := NewChainView(ts.chain, head.Number.Uint64(), head.Hash())
+	fm, err := NewFilterMaps(db, view, 0, 0, ts.params, Config{Disabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fm.Start()
+	defer func() {
+		release()
+		fm.Stop()
+	}()
+	select {
+	case <-db.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("disabled index cleanup did not start")
+	}
+
+	mb := fm.NewMatcherBackend()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	syncRange, err := mb.SyncLogIndex(ctx)
+	cancel()
+	mb.Close()
+	if err != nil {
+		t.Fatalf("disabled index waited for cleanup: %v", err)
+	}
+	if !syncRange.IndexedBlocks.IsEmpty() {
+		t.Fatalf("disabled index reported indexed blocks: %v", syncRange.IndexedBlocks)
+	}
 }
 
 type testSetup struct {

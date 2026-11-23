@@ -690,8 +690,8 @@ Parameters:
 - crit: ojbect FilterCriteria, a filter object containing the following:
 
 - address: optional, contract address (20 bytes) or a list of addresses from which logs should originate.
-- fromBlock: optional, default is "latest", a hexadecimal block number, or one of the string tags latest, earliest, pending, safe, or finalized. See the default block parameter.
-- toBlock: optional, default is "latest", a hexadecimal block number, or one of the string tags latest, earliest, pending, safe, or finalized. See the default block parameter.
+- fromBlock: optional, default is "latest", a hexadecimal block number, or one of the string tags latest, earliest, or finalized (committed is accepted as an alias for finalized; finalized and committed resolve only when XDPoS v2 has a committed block). The pending tag is not supported and returns -32602; safe is not supported. See the default block parameter.
+- toBlock: optional, default is "latest", a hexadecimal block number, or one of the string tags latest, earliest, or finalized (committed is accepted as an alias for finalized; finalized and committed resolve only when XDPoS v2 has a committed block). The pending tag is not supported and returns -32602; safe is not supported. See the default block parameter.
 - topics: optional, array of 32 bytes DATA topics. Topics are order-dependent.
 - blockhash: optional, restricts the logs returned to the single block referenced in the 32-byte hash blockHash. Using blockHash is equivalent to setting fromBlock and toBlock to the block number referenced in the blockHash. If blockHash is present in the filter criteria, then neither fromBlock nor toBlock are allowed.
 
@@ -1972,8 +1972,8 @@ Parameters:
 - crit: ojbect FilterCriteria, a filter object with the following keys and their values:
 
 - address: optional, a contract address or a list of addresses from which logs should originate.
-- fromBlock: optional, default is latest, a hexadecimal block number, or one of the string tags latest, earliest, pending, safe, or finalized. See the default block parameter.
-- toBlock: optional, default is latest, a hexadecimal block number, or one of the string tags latest, earliest, pending, safe, or finalized. See the default block parameter.
+- fromBlock: optional, default is latest. Supported values are latest only when toBlock is also latest, or a non-negative block number (earliest or a hexadecimal number) when toBlock is latest or a non-negative block number at least as high. The safe, finalized, committed, and pending tags are not supported and return -32602. See the default block parameter.
+- toBlock: optional, default is latest. Supported values are latest, or a non-negative block number (earliest or a hexadecimal number) at least as high as fromBlock. The safe, finalized, committed, and pending tags are not supported and return -32602. See the default block parameter.
 - topics: aoptional, an array of 32 bytes DATA topics. Topics are order-dependent.
 
 Returns:

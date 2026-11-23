@@ -76,7 +76,7 @@ type FilterMaps struct {
 	// We chose to implement disabling this way because it requires less special
 	// case logic in eth/filters.
 	disabled   bool
-	disabledCh chan struct{} // closed by indexer if disabled
+	disabledCh chan struct{} // closed when indexing is disabled so searches can fall back
 
 	closeCh        chan struct{}
 	closeWg        sync.WaitGroup
@@ -236,10 +236,17 @@ type Config struct {
 
 // NewFilterMaps creates a new FilterMaps. Call Start to start the indexer.
 func NewFilterMaps(db ethdb.KeyValueStore, initView *ChainView, historyCutoff, finalBlock uint64, params Params, config Config) (*FilterMaps, error) {
-	rs, initialized, err := rawdb.ReadFilterMapsRange(db)
-	if err != nil || (initialized && rs.Version != databaseVersion) {
-		rs, initialized = rawdb.FilterMapsRange{}, false
-		log.Warn("Invalid log index database version; resetting log index")
+	var (
+		rs          rawdb.FilterMapsRange
+		initialized bool
+		err         error
+	)
+	if !config.Disabled {
+		rs, initialized, err = rawdb.ReadFilterMapsRange(db)
+		if err != nil || (initialized && rs.Version != databaseVersion) {
+			rs, initialized = rawdb.FilterMapsRange{}, false
+			log.Warn("Invalid log index database version; resetting log index")
+		}
 	}
 	if err := params.sanitize(); err != nil {
 		return nil, err

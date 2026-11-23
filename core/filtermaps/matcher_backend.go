@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
@@ -48,19 +49,37 @@ type matcherSyncRequest struct {
 // the active matcher set.
 // Note that Close should always be called when the matcher is no longer used.
 func (f *FilterMaps) NewMatcherBackend() *FilterMapsMatcherBackend {
-	f.indexLock.RLock()
-	f.matchersLock.Lock()
-	defer func() {
+	mb, _ := f.NewMatcherBackendWithContext(context.Background())
+	return mb
+}
+
+// NewMatcherBackendWithContext is like NewMatcherBackend but stops waiting for
+// the index lock when ctx is done.
+func (f *FilterMaps) NewMatcherBackendWithContext(ctx context.Context) (*FilterMapsMatcherBackend, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !f.indexLock.TryRLock() {
+			timer := time.NewTimer(time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		f.matchersLock.Lock()
+		fm := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
+		if f.indexedRange.initialized {
+			fm.validBlocks = f.indexedRange.blocks
+		}
+		f.matchers[fm] = struct{}{}
 		f.matchersLock.Unlock()
 		f.indexLock.RUnlock()
-	}()
-
-	fm := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
-	if f.indexedRange.initialized {
-		fm.validBlocks = f.indexedRange.blocks
+		return fm, nil
 	}
-	f.matchers[fm] = struct{}{}
-	return fm
 }
 
 // GetParams returns the filtermaps parameters.
@@ -303,9 +322,9 @@ func (fm *FilterMapsMatcherBackend) SyncLogIndex(ctx context.Context) (SyncRange
 	case <-fm.closedCh:
 		return SyncRange{}, errMatcherClosed
 	case <-fm.f.disabledCh:
-		// Note: acquiring the indexLock read lock is unnecessary here,
-		// as the indexer has already been terminated.
-		return SyncRange{IndexedView: fm.f.indexedView}, nil
+		// The index is disabled; use unindexed search without waiting for
+		// database cleanup.
+		return SyncRange{}, nil
 	case <-fm.f.closeCh:
 		fm.f.indexLock.RLock()
 		view := fm.f.indexedView
@@ -320,9 +339,9 @@ func (fm *FilterMapsMatcherBackend) SyncLogIndex(ctx context.Context) (SyncRange
 	case <-fm.closedCh:
 		return SyncRange{}, errMatcherClosed
 	case <-fm.f.disabledCh:
-		// Note: acquiring the indexLock read lock is unnecessary here,
-		// as the indexer has already been terminated.
-		return SyncRange{IndexedView: fm.f.indexedView}, nil
+		// The index is disabled; use unindexed search without waiting for
+		// database cleanup.
+		return SyncRange{}, nil
 	case <-fm.f.closeCh:
 		fm.f.indexLock.RLock()
 		view := fm.f.indexedView

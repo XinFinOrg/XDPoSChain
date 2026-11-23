@@ -17,10 +17,13 @@
 package eth
 
 import (
+	"context"
+	"errors"
 	"math/big"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/XDCx"
 	"github.com/XinFinOrg/XDPoSChain/XDCxlending"
@@ -33,6 +36,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/eth/ethconfig"
 	"github.com/XinFinOrg/XDPoSChain/node"
 	"github.com/XinFinOrg/XDPoSChain/params"
+	"github.com/XinFinOrg/XDPoSChain/rpc"
 )
 
 // newSetHeadGenesis returns a genesis whose startup repair is decided by state
@@ -49,7 +53,7 @@ func newSetHeadGenesis() *core.Genesis {
 
 // bootSetHeadNode starts a node carrying an eth service on dataDir. The caller
 // closes the returned node to release the chaindata lock.
-func bootSetHeadNode(t *testing.T, dataDir string, gspec *core.Genesis) (*node.Node, *Ethereum, error) {
+func bootSetHeadNode(t *testing.T, dataDir string, gspec *core.Genesis, opts ...func(*ethconfig.Config)) (*node.Node, *Ethereum, error) {
 	t.Helper()
 
 	n, err := node.New(&node.Config{Name: "geth", DataDir: dataDir})
@@ -62,8 +66,11 @@ func bootSetHeadNode(t *testing.T, dataDir string, gspec *core.Genesis) (*node.N
 		return nil, nil, err
 	}
 	lending := XDCxlending.New(n, xdcx)
-
-	ethservice, err := New(n, &ethconfig.Config{Genesis: gspec}, xdcx, lending)
+	cfg := &ethconfig.Config{Genesis: gspec}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+	ethservice, err := New(n, cfg, xdcx, lending)
 	if err != nil {
 		n.Close()
 		return nil, nil, err
@@ -73,6 +80,59 @@ func bootSetHeadNode(t *testing.T, dataDir string, gspec *core.Genesis) (*node.N
 		return nil, nil, err
 	}
 	return n, ethservice, nil
+}
+
+func TestNewRejectsNegativeLogQueryLimit(t *testing.T) {
+	n, err := node.New(&node.Config{Name: "geth", DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("can't create node: %v", err)
+	}
+	defer n.Close()
+	_, err = New(n, &ethconfig.Config{LogQueryLimit: -1}, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "use 0 for unlimited") {
+		t.Fatalf("New with negative LogQueryLimit returned %v, want unlimited-usage error", err)
+	}
+}
+
+func TestGetLogsRPCEnforcesFilterLimits(t *testing.T) {
+	n, _, err := bootSetHeadNode(t, t.TempDir(), newSetHeadGenesis(), func(cfg *ethconfig.Config) {
+		cfg.LogQueryLimit = 1
+		cfg.RangeLimit = 1
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	client := n.Attach()
+	defer client.Close()
+
+	checkErr := func(err error, want string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("eth_getLogs returned no error, want %q", want)
+		}
+		var rpcErr rpc.Error
+		if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != -32602 {
+			t.Fatalf("eth_getLogs error %v does not carry -32602", err)
+		}
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("eth_getLogs error %q does not contain %q", err.Error(), want)
+		}
+	}
+
+	var result []*types.Log
+	err = client.Call(&result, "eth_getLogs", map[string]any{
+		"fromBlock": "0x0",
+		"toBlock":   "0x0",
+		"address":   []string{"0x0000000000000000000000000000000000000001", "0x0000000000000000000000000000000000000002"},
+	})
+	checkErr(err, "exceed max addresses or topics per search position")
+
+	err = client.Call(&result, "eth_getLogs", map[string]any{
+		"fromBlock": "0x0",
+		"toBlock":   "0x2",
+	})
+	checkErr(err, "exceed maximum block range 1")
 }
 
 // TestNewResolvesSetHeadAgainstTheHeadRecordedOnDisk pins the startup ordering
@@ -168,4 +228,68 @@ func TestNewResolvesSetHeadAgainstTheHeadRecordedOnDisk(t *testing.T) {
 			}
 		})
 	}
+}
+
+func waitFilterMapsHead(t *testing.T, ethservice *Ethereum, head uint64, hash common.Hash) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	mb := ethservice.filterMaps.NewMatcherBackend()
+	defer mb.Close()
+	for {
+		syncRange, err := mb.SyncLogIndex(ctx)
+		if err == nil && syncRange.IndexedView != nil &&
+			syncRange.IndexedView.HeadNumber() == head &&
+			syncRange.IndexedView.BlockId(head) == hash &&
+			!syncRange.IndexedBlocks.IsEmpty() && syncRange.IndexedBlocks.Last() == head {
+			return
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("log index did not cover head #%d %s: err=%v range=%+v", head, hash, err, syncRange)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("log index did not cover head #%d %s: %v", head, hash, ctx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// TestFilterMapsFollowsExecutedHead checks that the node wiring keeps matcher
+// coverage on the canonical executed head across imports and a rewind.
+func TestFilterMapsFollowsExecutedHead(t *testing.T) {
+	gspec := newSetHeadGenesis()
+	_, chainA, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 4, func(i int, gen *core.BlockGen) {
+		gen.SetCoinbase(common.Address{byte(i + 1)})
+	})
+	_, chainB, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 5, func(i int, gen *core.BlockGen) {
+		gen.SetCoinbase(common.Address{byte(0x80 + i + 1)})
+	})
+	n, ethservice, err := bootSetHeadNode(t, t.TempDir(), gspec, func(cfg *ethconfig.Config) {
+		cfg.LogHistory = 100
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+
+	if _, err := ethservice.BlockChain().InsertChain(chainA[:2]); err != nil {
+		t.Fatal(err)
+	}
+	waitFilterMapsHead(t, ethservice, 2, chainA[1].Hash())
+
+	if _, err := ethservice.BlockChain().InsertChain(chainA[2:]); err != nil {
+		t.Fatal(err)
+	}
+	waitFilterMapsHead(t, ethservice, 4, chainA[3].Hash())
+
+	if err := ethservice.BlockChain().SetHead(2); err != nil {
+		t.Fatal(err)
+	}
+	waitFilterMapsHead(t, ethservice, 2, chainA[1].Hash())
+
+	if _, err := ethservice.BlockChain().InsertChain(chainB); err != nil {
+		t.Fatal(err)
+	}
+	waitFilterMapsHead(t, ethservice, 5, chainB[4].Hash())
 }
