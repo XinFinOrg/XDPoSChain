@@ -72,7 +72,7 @@ type FilterMaps struct {
 	// We chose to implement disabling this way because it requires less special
 	// case logic in eth/filters.
 	disabled   bool
-	disabledCh chan struct{} // closed by indexer if disabled
+	disabledCh chan struct{} // closed when indexing is disabled so searches can fall back
 
 	closeCh        chan struct{}
 	closeWg        sync.WaitGroup

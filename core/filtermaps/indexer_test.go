@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/ethash"
@@ -345,6 +346,62 @@ func TestIndexerCompareDb(t *testing.T) {
 	ts.setHistory(0, true)
 	ts.fm.WaitIdle()
 	ts.checkDbHash("no index")
+}
+
+type blockingDeleteDB struct {
+	ethdb.KeyValueStore
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (db *blockingDeleteDB) DeleteRange(start, end []byte) error {
+	db.once.Do(func() { close(db.started) })
+	<-db.release
+	return db.KeyValueStore.DeleteRange(start, end)
+}
+
+func TestDisabledIndexDoesNotBlockSearchDuringCleanup(t *testing.T) {
+	ts := newTestSetup(t)
+	ts.chain.addBlocks(1, 4, 2, 3, false)
+	defer ts.close()
+
+	db := &blockingDeleteDB{
+		KeyValueStore: ts.db,
+		started:       make(chan struct{}),
+		release:       make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(db.release) }) }
+
+	head := ts.chain.CurrentBlock()
+	view := NewChainView(ts.chain, head.Number.Uint64(), head.Hash())
+	fm, err := NewFilterMaps(db, view, 0, 0, ts.params, Config{Disabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fm.Start()
+	defer func() {
+		release()
+		fm.Stop()
+	}()
+	select {
+	case <-db.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("disabled index cleanup did not start")
+	}
+
+	mb := fm.NewMatcherBackend()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	syncRange, err := mb.SyncLogIndex(ctx)
+	cancel()
+	mb.Close()
+	if err != nil {
+		t.Fatalf("disabled index waited for cleanup: %v", err)
+	}
+	if !syncRange.IndexedBlocks.IsEmpty() {
+		t.Fatalf("disabled index reported indexed blocks: %v", syncRange.IndexedBlocks)
+	}
 }
 
 type testSetup struct {

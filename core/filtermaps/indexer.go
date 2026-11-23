@@ -36,8 +36,9 @@ func (f *FilterMaps) indexerLoop() {
 	defer f.closeWg.Done()
 
 	if f.disabled {
-		f.reset()
+		// Let searches fall back to unindexed mode before database cleanup.
 		close(f.disabledCh)
+		f.reset()
 		return
 	}
 	log.Info("Started log indexer")

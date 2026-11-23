@@ -42,6 +42,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/ethash"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/bloombits"
+	"github.com/XinFinOrg/XDPoSChain/core/filtermaps"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
@@ -95,6 +96,7 @@ type Backend struct {
 
 	events       *filters.EventSystem  // for filtering log events live
 	filterSystem *filters.FilterSystem // for filtering database logs
+	filterMaps   *filtermaps.FilterMaps
 
 	config *params.ChainConfig
 
@@ -212,9 +214,11 @@ func newXDCSimulatedBackend(alloc types.GenesisAlloc, gasLimit uint64, chainConf
 		config:     genesis.Config,
 	}
 
+	backend.filterMaps = newSimulatedFilterMaps(database, blockchain)
+
 	filterBackend := &filterBackend{database, blockchain, backend}
 	backend.filterSystem = filters.NewFilterSystem(filterBackend, filters.Config{})
-	backend.events = filters.NewEventSystem(backend.filterSystem, false)
+	backend.events = filters.NewEventSystem(backend.filterSystem)
 
 	header := backend.blockchain.CurrentBlock()
 	block := backend.blockchain.GetBlock(header.Hash(), header.Number.Uint64())
@@ -223,6 +227,18 @@ func newXDCSimulatedBackend(alloc types.GenesisAlloc, gasLimit uint64, chainConf
 		panic(err)
 	}
 	return backend
+}
+
+func newSimulatedFilterMaps(database ethdb.Database, blockchain *core.BlockChain) *filtermaps.FilterMaps {
+	head := blockchain.CurrentBlock()
+	chainView := filtermaps.NewChainView(blockchain, head.Number.Uint64(), head.Hash())
+	fm, err := filtermaps.NewFilterMaps(database, chainView, 0, 0, filtermaps.DefaultParams, filtermaps.Config{Disabled: true, HashScheme: true})
+	if err != nil {
+		panic(err)
+	}
+	fm.Start()
+	fm.WaitIdle()
+	return fm
 }
 
 // newEthashSimulatedBackend creates a new binding backend based on the given database
@@ -249,9 +265,11 @@ func newEthashSimulatedBackendWithConfig(alloc types.GenesisAlloc, gasLimit uint
 		config:     genesis.Config,
 	}
 
+	backend.filterMaps = newSimulatedFilterMaps(database, blockchain)
+
 	filterBackend := &filterBackend{database, blockchain, backend}
 	backend.filterSystem = filters.NewFilterSystem(filterBackend, filters.Config{})
-	backend.events = filters.NewEventSystem(backend.filterSystem, false)
+	backend.events = filters.NewEventSystem(backend.filterSystem)
 
 	header := backend.blockchain.CurrentBlock()
 	block := backend.blockchain.GetBlock(header.Hash(), header.Number.Uint64())
@@ -273,6 +291,9 @@ func (b *Backend) Close() error {
 		// get the same treatment as node-hosted ones.
 		if err := b.blockchain.Engine().Close(); err != nil {
 			b.closeErr = errors.Join(b.closeErr, err)
+		}
+		if b.filterMaps != nil {
+			b.filterMaps.Stop()
 		}
 		if b.stack == nil {
 			return
@@ -1378,6 +1399,10 @@ func (fb *filterBackend) BloomStatus() (uint64, uint64) { return 4096, 0 }
 
 func (fb *filterBackend) ServiceFilter(ctx context.Context, ms *bloombits.MatcherSession) {
 	panic("not supported")
+}
+
+func (fb *filterBackend) NewMatcherBackend() filtermaps.MatcherBackend {
+	return fb.backend.filterMaps.NewMatcherBackend()
 }
 
 func (fb *filterBackend) ChainConfig() *params.ChainConfig {

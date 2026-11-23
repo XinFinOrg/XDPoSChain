@@ -188,9 +188,9 @@ func (fm *FilterMapsMatcherBackend) SyncLogIndex(ctx context.Context) (SyncRange
 	case <-ctx.Done():
 		return SyncRange{}, ctx.Err()
 	case <-fm.f.disabledCh:
-		// Note: acquiring the indexLock read lock is unnecessary here,
-		// as the indexer has already been terminated.
-		return SyncRange{IndexedView: fm.f.indexedView}, nil
+		// The index is disabled; use unindexed search without waiting for
+		// database cleanup.
+		return SyncRange{}, nil
 	}
 	select {
 	case vr := <-syncCh:
@@ -198,9 +198,9 @@ func (fm *FilterMapsMatcherBackend) SyncLogIndex(ctx context.Context) (SyncRange
 	case <-ctx.Done():
 		return SyncRange{}, ctx.Err()
 	case <-fm.f.disabledCh:
-		// Note: acquiring the indexLock read lock is unnecessary here,
-		// as the indexer has already been terminated.
-		return SyncRange{IndexedView: fm.f.indexedView}, nil
+		// The index is disabled; use unindexed search without waiting for
+		// database cleanup.
+		return SyncRange{}, nil
 	}
 }
 
