@@ -56,6 +56,32 @@ type testBackend struct {
 	chainFeed       event.Feed
 	pendingBlock    *types.Block
 	pendingReceipts types.Receipts
+
+	// numberedHeaderCalls counts HeaderByNumber calls with a concrete block
+	// number, which lets tests observe how far a block scan has progressed.
+	numberedHeaderCalls atomic.Int64
+	matcherLookupHook   func()
+	matcherLookupAfter  int
+}
+
+// advancingHeadBackend advances the executed head once after the first latest
+// lookup, letting a test move the head between range validation and the search.
+type advancingHeadBackend struct {
+	*testBackend
+	latest      int
+	advancedTop *types.Header
+}
+
+func (b *advancingHeadBackend) HeaderByNumber(ctx context.Context, blockNr rpc.BlockNumber) (*types.Header, error) {
+	if blockNr == rpc.LatestBlockNumber {
+		b.latest++
+		if b.latest == 1 {
+			return b.testBackend.HeaderByNumber(ctx, blockNr)
+		}
+		rawdb.WriteHeadBlockHash(b.db, b.advancedTop.Hash())
+		return b.testBackend.HeaderByHash(ctx, b.advancedTop.Hash())
+	}
+	return b.testBackend.HeaderByNumber(ctx, blockNr)
 }
 
 func (b *testBackend) ChainConfig() *params.ChainConfig {
@@ -103,6 +129,9 @@ func (b *testBackend) HeaderByNumber(ctx context.Context, blockNr rpc.BlockNumbe
 		}
 		num = *number
 	default:
+		if blockNr >= 0 {
+			b.numberedHeaderCalls.Add(1)
+		}
 		num = uint64(blockNr)
 		hash = rawdb.ReadCanonicalHash(b.db, num)
 	}
@@ -159,7 +188,33 @@ func (b *testBackend) SubscribeChainEvent(ch chan<- core.ChainEvent) event.Subsc
 }
 
 func (b *testBackend) NewMatcherBackend() filtermaps.MatcherBackend {
-	return b.fm.NewMatcherBackend()
+	mb := b.fm.NewMatcherBackend()
+	if b.matcherLookupHook == nil {
+		return mb
+	}
+	after := b.matcherLookupAfter
+	if after == 0 {
+		after = 1
+	}
+	return &hookedMatcherBackend{MatcherBackend: mb, hook: b.matcherLookupHook, after: after}
+}
+
+// hookedMatcherBackend invokes hook after the configured block pointer lookup
+// so a test can coordinate an index change with the search.
+type hookedMatcherBackend struct {
+	filtermaps.MatcherBackend
+	hook  func()
+	after int
+	calls int
+}
+
+func (b *hookedMatcherBackend) GetBlockLvPointer(ctx context.Context, blockNumber uint64) (uint64, error) {
+	ptr, err := b.MatcherBackend.GetBlockLvPointer(ctx, blockNumber)
+	b.calls++
+	if b.calls == b.after {
+		b.hook()
+	}
+	return ptr, err
 }
 
 func (b *testBackend) startFilterMaps(history uint64, disabled bool, params filtermaps.Params) {
@@ -374,36 +429,35 @@ func TestLogFilterCreation(t *testing.T) {
 		testCases = []struct {
 			crit    FilterCriteria
 			success bool
+			wantErr error
 		}{
 			// defaults
-			{FilterCriteria{}, true},
+			{FilterCriteria{}, true, nil},
 			// valid block number range
-			{FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(2)}, true},
+			{FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(2)}, true, nil},
 			// "mined" block range to pending
-			{FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(rpc.LatestBlockNumber.Int64())}, true},
+			{FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(rpc.LatestBlockNumber.Int64())}, true, nil},
 			// from block "higher" than to block
-			{FilterCriteria{FromBlock: big.NewInt(2), ToBlock: big.NewInt(1)}, false},
+			{FilterCriteria{FromBlock: big.NewInt(2), ToBlock: big.NewInt(1)}, false, errInvalidBlockRange},
+			// pending end with a valid numeric start
+			{FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(rpc.PendingBlockNumber.Int64())}, false, errPendingLogsUnsupported},
 			// from block "higher" than to block
-			{FilterCriteria{FromBlock: big.NewInt(rpc.LatestBlockNumber.Int64()), ToBlock: big.NewInt(100)}, false},
-			// from block "higher" than to block
-			{FilterCriteria{FromBlock: big.NewInt(rpc.PendingBlockNumber.Int64()), ToBlock: big.NewInt(100)}, false},
-			// from block "higher" than to block
-			{FilterCriteria{FromBlock: big.NewInt(rpc.PendingBlockNumber.Int64()), ToBlock: big.NewInt(rpc.LatestBlockNumber.Int64())}, false},
+			{FilterCriteria{FromBlock: big.NewInt(rpc.LatestBlockNumber.Int64()), ToBlock: big.NewInt(100)}, false, errInvalidBlockRange},
+			// pending start
+			{FilterCriteria{FromBlock: big.NewInt(rpc.PendingBlockNumber.Int64()), ToBlock: big.NewInt(100)}, false, errPendingLogsUnsupported},
+			{FilterCriteria{FromBlock: big.NewInt(rpc.PendingBlockNumber.Int64()), ToBlock: big.NewInt(rpc.LatestBlockNumber.Int64())}, false, errPendingLogsUnsupported},
 			// topics more than 4
-			{FilterCriteria{Topics: [][]common.Hash{{}, {}, {}, {}, {}}}, false},
+			{FilterCriteria{Topics: [][]common.Hash{{}, {}, {}, {}, {}}}, false, errExceedMaxTopics},
 		}
 	)
 
 	for i, test := range testCases {
 		id, err := api.NewFilter(test.crit)
-		if err != nil && test.success {
-			t.Errorf("expected filter creation for case %d to success, got %v", i, err)
+		if err != test.wantErr {
+			t.Errorf("case %d: error = %v, want %v", i, err, test.wantErr)
 		}
 		if err == nil {
 			api.UninstallFilter(id)
-			if !test.success {
-				t.Errorf("expected testcase %d to fail with an error", i)
-			}
 		}
 	}
 }
@@ -446,18 +500,69 @@ func TestInvalidGetLogsRequest(t *testing.T) {
 		blockHash = common.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111")
 	)
 
-	// Reason: Cannot specify both BlockHash and FromBlock/ToBlock)
-	testCases := []FilterCriteria{
-		0: {BlockHash: &blockHash, FromBlock: big.NewInt(100)},
-		1: {BlockHash: &blockHash, ToBlock: big.NewInt(500)},
-		2: {BlockHash: &blockHash, FromBlock: big.NewInt(rpc.LatestBlockNumber.Int64())},
-		3: {BlockHash: &blockHash, Topics: [][]common.Hash{{}, {}, {}, {}, {}}},
+	// Reason: Cannot specify both BlockHash and FromBlock/ToBlock
+	testCases := []struct {
+		crit FilterCriteria
+		err  error
+	}{
+		0: {FilterCriteria{BlockHash: &blockHash, FromBlock: big.NewInt(100)}, errBlockHashWithRange},
+		1: {FilterCriteria{BlockHash: &blockHash, ToBlock: big.NewInt(500)}, errBlockHashWithRange},
+		2: {FilterCriteria{BlockHash: &blockHash, FromBlock: big.NewInt(rpc.LatestBlockNumber.Int64())}, errBlockHashWithRange},
+		3: {FilterCriteria{BlockHash: &blockHash, Topics: [][]common.Hash{{}, {}, {}, {}, {}}}, errExceedMaxTopics},
 	}
 
 	for i, test := range testCases {
-		if _, err := api.GetLogs(context.Background(), test); err == nil {
-			t.Errorf("Expected Logs for case #%d to fail", i)
+		if _, err := api.GetLogs(context.Background(), test.crit); err != test.err {
+			t.Errorf("case %d: wrong error %v, want %v", i, err, test.err)
 		}
+	}
+}
+
+// TestTopicAlternativesQueryLimit tests that topic alternatives are limited by
+// the configured log query limit rather than the JSON decoder.
+func TestTopicAlternativesQueryLimit(t *testing.T) {
+	t.Parallel()
+
+	alternatives := make([]string, 1001)
+	for i := range alternatives {
+		alternatives[i] = common.BigToHash(big.NewInt(int64(i + 1))).Hex()
+	}
+	data, err := json.Marshal(map[string]any{"topics": [][]string{alternatives}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var crit FilterCriteria
+	if err := json.Unmarshal(data, &crit); err != nil {
+		t.Fatalf("decoder rejected %d topic alternatives: %v", len(alternatives), err)
+	}
+	if len(crit.Topics) != 1 || len(crit.Topics[0]) != len(alternatives) {
+		t.Fatalf("decoded topics = %d x %d, want 1 x %d", len(crit.Topics), len(crit.Topics[0]), len(alternatives))
+	}
+
+	db := rawdb.NewMemoryDatabase()
+	_, sys := newTestFilterSystem(db, Config{})
+	defer db.Close()
+	if err := NewFilterAPI(sys).checkLogQueryLimit(crit); err != nil {
+		t.Fatalf("unlimited log query limit rejected alternatives: %v", err)
+	}
+
+	db2 := rawdb.NewMemoryDatabase()
+	_, sys2 := newTestFilterSystem(db2, Config{LogQueryLimit: 1000})
+	defer db2.Close()
+	api2 := NewFilterAPI(sys2)
+	err = api2.checkLogQueryLimit(crit)
+	if err != errExceedLogQueryLimit {
+		t.Fatalf("limited log query returned %v, want %v", err, errExceedLogQueryLimit)
+	}
+	var rpcErr rpc.Error
+	if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != -32602 {
+		t.Fatalf("limited log query error %v does not carry -32602", err)
+	}
+	if _, err := api2.GetLogs(context.Background(), crit); err != errExceedLogQueryLimit {
+		t.Fatalf("GetLogs returned %v, want %v", err, errExceedLogQueryLimit)
+	}
+	if _, err := api2.NewFilter(crit); err != errExceedLogQueryLimit {
+		t.Fatalf("NewFilter returned %v, want %v", err, errExceedLogQueryLimit)
 	}
 }
 
@@ -473,6 +578,50 @@ func TestInvalidGetRangeLogsRequest(t *testing.T) {
 
 	if _, err := api.GetLogs(context.Background(), FilterCriteria{FromBlock: big.NewInt(2), ToBlock: big.NewInt(1)}); err != errInvalidBlockRange {
 		t.Errorf("Expected Logs for invalid range return error, but got: %v", err)
+	}
+	// A range that starts after genesis but ends at block 0 must be rejected as well.
+	if _, err := api.GetLogs(context.Background(), FilterCriteria{FromBlock: big.NewInt(5), ToBlock: big.NewInt(0)}); err != errInvalidBlockRange {
+		t.Errorf("Expected Logs for range ending at genesis return error, but got: %v", err)
+	}
+}
+
+// TestRangeLimit tests that a range query wider than the configured limit is
+// rejected with the invalid params error code.
+func TestRangeLimit(t *testing.T) {
+	t.Parallel()
+
+	var (
+		db     = rawdb.NewMemoryDatabase()
+		_, sys = newTestFilterSystem(db, Config{RangeLimit: 5})
+		api    = NewFilterAPI(sys)
+	)
+	defer db.Close()
+
+	_, err := api.GetLogs(context.Background(), FilterCriteria{FromBlock: big.NewInt(0), ToBlock: big.NewInt(9)})
+	if err == nil {
+		t.Fatal("expected range limit error, got nil")
+	}
+	var rpcErr rpc.Error
+	if !errors.As(err, &rpcErr) {
+		t.Fatalf("expected rpc.Error, got %T", err)
+	}
+	if rpcErr.ErrorCode() != -32602 {
+		t.Fatalf("expected error code -32602, got %d", rpcErr.ErrorCode())
+	}
+
+	// A "latest" end must not bypass the limit: with the head above the limit,
+	// the effective range [0, head] exceeds it.
+	header := &types.Header{Number: big.NewInt(10)}
+	rawdb.WriteHeader(db, header)
+	rawdb.WriteCanonicalHash(db, header.Hash(), 10)
+	rawdb.WriteHeadBlockHash(db, header.Hash())
+
+	_, err = api.GetLogs(context.Background(), FilterCriteria{FromBlock: big.NewInt(0), ToBlock: big.NewInt(int64(rpc.LatestBlockNumber))})
+	if err == nil {
+		t.Fatal("expected range limit error for latest end, got nil")
+	}
+	if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != -32602 {
+		t.Fatalf("expected error code -32602 for latest end, got %v", err)
 	}
 }
 
@@ -602,6 +751,11 @@ func TestSubscribeLogsQueryLimit(t *testing.T) {
 
 	if _, err := api.events.SubscribeLogs(ethereum.FilterQuery{Addresses: []common.Address{addr1, addr2, addr3}}, logs); err != errExceedLogQueryLimit {
 		t.Fatalf("subscription with 3 addresses returned error %v, want %v", err, errExceedLogQueryLimit)
+	} else {
+		var rpcErr rpc.Error
+		if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != -32602 {
+			t.Fatalf("subscription query limit error %v does not carry -32602", err)
+		}
 	}
 }
 
@@ -646,6 +800,80 @@ func TestGetLogsStartBeyondHead(t *testing.T) {
 	if len(logs) != 0 {
 		t.Fatalf("expected no logs for range beyond head, got %d", len(logs))
 	}
+
+	// A "latest" start must be resolved to the head before the range is checked
+	// for inversion, not compared as the MaxUint64 sentinel.
+	logs, err = api.GetLogs(context.Background(), FilterCriteria{FromBlock: big.NewInt(int64(rpc.LatestBlockNumber)), ToBlock: big.NewInt(3)})
+	if err != nil {
+		t.Fatalf("GetLogs [latest, 3] returned error: %v", err)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 log for [latest, 3], got %d", len(logs))
+	}
+	// An explicit end above the head must still fail while the start is within
+	// the chain, whereas a purely out-of-range start keeps returning no logs.
+	if _, err := api.GetLogs(context.Background(), FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(5)}); err == nil || err.Error() != "header for number not found" {
+		t.Fatalf("GetLogs ending above head returned %v, want header for number not found", err)
+	}
+	if _, err := api.GetLogs(context.Background(), FilterCriteria{FromBlock: big.NewInt(int64(rpc.LatestBlockNumber)), ToBlock: big.NewInt(5)}); err == nil || err.Error() != "header for number not found" {
+		t.Fatalf("GetLogs [latest, 5] returned %v, want header for number not found", err)
+	}
+	if _, err := api.GetLogs(context.Background(), FilterCriteria{FromBlock: big.NewInt(int64(rpc.LatestBlockNumber)), ToBlock: big.NewInt(2)}); err != errInvalidBlockRange {
+		t.Fatalf("expected invalid block range for [latest, 2], got %v", err)
+	}
+}
+
+// TestGetLogsLatestStartStableHead tests that a "latest" start resolved during
+// validation is kept for the search even if the head advances in between.
+func TestGetLogsLatestStartStableHead(t *testing.T) {
+	t.Parallel()
+
+	var (
+		db    = rawdb.NewMemoryDatabase()
+		addr  = common.HexToAddress("0x1111111111111111111111111111111111111111")
+		gspec = &core.Genesis{
+			BaseFee: big.NewInt(params.InitialBaseFee),
+			Config:  params.TestChainConfig,
+		}
+	)
+	defer db.Close()
+
+	_, chain, receipts := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 4, func(i int, gen *core.BlockGen) {
+		if i == 2 {
+			receipt := makeReceipt(addr)
+			gen.AddUncheckedReceipt(receipt)
+			gen.AddUncheckedTx(types.NewTransaction(999, common.HexToAddress("0x999"), big.NewInt(999), 999, gen.BaseFee(), nil))
+		}
+	})
+	gspec.MustCommit(db)
+	for i, block := range chain {
+		rawdb.WriteBlock(db, block)
+		rawdb.WriteCanonicalHash(db, block.Hash(), block.NumberU64())
+		rawdb.WriteHeadBlockHash(db, block.Hash())
+		rawdb.WriteReceipts(db, block.Hash(), block.NumberU64(), receipts[i])
+	}
+	// Start at block 3; the backend advances the head to block 4 after the
+	// range validation resolves "latest".
+	rawdb.WriteHeadBlockHash(db, chain[2].Hash())
+	backend := &advancingHeadBackend{
+		testBackend: &testBackend{db: db},
+		advancedTop: chain[3].Header(),
+	}
+	sys := NewFilterSystem(backend, Config{})
+	backend.startFilterMaps(0, true, filtermaps.DefaultParams)
+	defer backend.stopFilterMaps()
+
+	api := NewFilterAPI(sys)
+	logs, err := api.GetLogs(context.Background(), FilterCriteria{
+		FromBlock: big.NewInt(int64(rpc.LatestBlockNumber)),
+		ToBlock:   big.NewInt(3),
+	})
+	if err != nil {
+		t.Fatalf("GetLogs [latest, 3] returned error: %v", err)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 log for [latest, 3], got %d", len(logs))
+	}
 }
 
 // TestSearchSessionRewindClearsMatches tests that a head rewind which discards
@@ -656,35 +884,50 @@ func TestSearchSessionRewindClearsMatches(t *testing.T) {
 	var (
 		db           = rawdb.NewMemoryDatabase()
 		backend, sys = newTestFilterSystem(db, Config{})
+		header99     = &types.Header{Number: big.NewInt(99)}
+		header100    = &types.Header{Number: big.NewInt(100), ParentHash: header99.Hash()}
 	)
 	defer db.Close()
 
-	header := &types.Header{Number: big.NewInt(99)}
-	rawdb.WriteHeader(db, header)
-	rawdb.WriteCanonicalHash(db, header.Hash(), 99)
-	rawdb.WriteHeadBlockHash(db, header.Hash())
+	rawdb.WriteHeader(db, header99)
+	rawdb.WriteHeader(db, header100)
+	rawdb.WriteCanonicalHash(db, header99.Hash(), 99)
+	rawdb.WriteCanonicalHash(db, header100.Hash(), 100)
+	rawdb.WriteHeadBlockHash(db, header100.Hash())
 
-	backend.startFilterMaps(0, true, filtermaps.DefaultParams)
-	defer backend.stopFilterMaps()
-
-	mb := backend.NewMatcherBackend()
-	defer mb.Close()
-
+	view := filtermaps.NewChainView(backend, 100, header100.Hash())
+	if view == nil {
+		t.Fatal("could not create the chain view")
+	}
 	s := &searchSession{
-		ctx:        context.Background(),
-		filter:     sys.NewRangeFilter(100, 100, nil, nil, 0),
-		mb:         mb,
+		ctx:    context.Background(),
+		filter: sys.NewRangeFilter(100, 100, nil, nil, 0),
+		mb: &staleViewMatcherBackend{syncRange: filtermaps.SyncRange{
+			IndexedView:   view,
+			IndexedBlocks: common.NewRange[uint64](0, 101),
+			ValidBlocks:   common.NewRange[uint64](100, 1),
+		}},
 		firstBlock: 100,
 		lastBlock:  100,
 	}
 	s.matchRange = common.NewRange[uint64](100, 1)
 	s.matches = []*types.Log{{BlockNumber: 100}}
+	s.validRanges = []validatedRange{{blocks: common.NewRange[uint64](100, 1), endHash: header100.Hash()}}
 
-	if err := s.syncMatcher(0); err != nil {
+	if err := s.syncMatcher(); err != nil {
 		t.Fatalf("syncMatcher returned error: %v", err)
 	}
-	if len(s.matches) != 0 {
-		t.Fatalf("expected matches to be discarded after rewind, got %d", len(s.matches))
+	if s.matchRange.IsEmpty() || len(s.matches) != 1 {
+		t.Fatalf("match was discarded before the rewind: range=%v logs=%d", s.matchRange, len(s.matches))
+	}
+
+	// Rewind the executed head below the seeded match.
+	rawdb.WriteHeadBlockHash(db, header99.Hash())
+	if err := s.syncMatcher(); err != nil {
+		t.Fatalf("syncMatcher returned error: %v", err)
+	}
+	if !s.matchRange.IsEmpty() || len(s.matches) != 0 {
+		t.Fatalf("match survived the rewind: range=%v logs=%d", s.matchRange, len(s.matches))
 	}
 }
 
