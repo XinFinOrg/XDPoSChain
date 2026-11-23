@@ -273,6 +273,7 @@ type BlockChain struct {
 
 	currentBlock     atomic.Pointer[types.Header] // Current head of the chain
 	currentSnapBlock atomic.Pointer[types.Header] // Current head of snap-sync
+	fastSyncPivot    atomic.Pointer[types.Header] // Head committed by FastSyncCommitHead
 
 	bodyCache     *lru.Cache[common.Hash, *types.Body]         // Cache for the most recent block bodies
 	bodyRLPCache  *lru.Cache[common.Hash, rlp.RawValue]        // Cache for the most recent block bodies in RLP encoded format
@@ -1246,11 +1247,18 @@ func (bc *BlockChain) FastSyncCommitHead(hash common.Hash) error {
 		return ErrChainStopped
 	}
 	bc.currentBlock.Store(block.Header())
+	bc.fastSyncPivot.Store(block.Header())
 	headBlockGauge.Update(int64(block.NumberU64()))
 	bc.chainmu.Unlock()
 
 	log.Info("Committed new head block", "number", block.Number(), "hash", hash)
 	return nil
+}
+
+// FastSyncPivot returns the head committed by FastSyncCommitHead, or nil if no
+// pivot was committed since startup.
+func (bc *BlockChain) FastSyncPivot() *types.Header {
+	return bc.fastSyncPivot.Load()
 }
 
 // OrderStateAt returns a new mutable state based on a particular point in time.

@@ -50,15 +50,23 @@ type ChainView struct {
 
 // NewChainView creates a new ChainView.
 func NewChainView(chain blockchain, number uint64, hash common.Hash) *ChainView {
+	cv, _ := NewChainViewWithStop(chain, number, hash, nil)
+	return cv
+}
+
+// NewChainViewWithStop creates a new ChainView, stopping the initial walk when
+// stop reports true. The second return value reports whether the walk stopped.
+func NewChainViewWithStop(chain blockchain, number uint64, hash common.Hash, stop func() bool) (*ChainView, bool) {
 	cv := &ChainView{
 		chain:      chain,
 		headNumber: number,
 		hashes:     []common.Hash{hash},
 	}
-	if ok, _ := cv.extendNonCanonical(nil); !ok {
-		return nil
+	ok, stopped := cv.extendNonCanonical(stop)
+	if stopped || !ok {
+		return nil, stopped
 	}
-	return cv
+	return cv, false
 }
 
 // HeadNumber returns the head block number of the chain view.
@@ -88,9 +96,17 @@ func (cv *ChainView) BlockId(number uint64) common.Hash {
 	return cv.blockHash(number)
 }
 
-// Header returns the block header at the given block number.
-func (cv *ChainView) Header(number uint64) *types.Header {
-	return cv.chain.GetHeader(cv.BlockHash(number), number)
+// Header returns the block header and hash at the given block number. The last
+// return value is false if stop returned true during the walk.
+func (cv *ChainView) Header(number uint64, stop func() bool) (*types.Header, common.Hash, bool) {
+	if number > cv.headNumber {
+		panic("invalid block number")
+	}
+	hash, ok := cv.blockHashWhile(number, stop)
+	if !ok {
+		return nil, common.Hash{}, false
+	}
+	return cv.chain.GetHeader(hash, number), hash, true
 }
 
 // Receipts returns the set of receipts belonging to the block at the given
@@ -118,14 +134,44 @@ func (cv *ChainView) RawReceipts(number uint64) types.Receipts {
 
 // SharedRange returns the block range shared by two chain views.
 func (cv *ChainView) SharedRange(cv2 *ChainView) common.Range[uint64] {
+	shared, _ := cv.sharedRangeWhile(cv2, ^uint64(0), nil)
+	return shared
+}
+
+// SharedRangeWhile returns the block range shared by two chain views, comparing
+// heights only up to maxNumber and stopping the walk if stop reports true. The
+// second return value is false if the walk was stopped.
+func (cv *ChainView) SharedRangeWhile(cv2 *ChainView, maxNumber uint64, stop func() bool) (common.Range[uint64], bool) {
+	return cv.sharedRangeWhile(cv2, maxNumber, stop)
+}
+
+func (cv *ChainView) sharedRangeWhile(cv2 *ChainView, maxNumber uint64, stop func() bool) (common.Range[uint64], bool) {
 	if cv == nil || cv2 == nil {
-		return common.Range[uint64]{}
+		return common.Range[uint64]{}, true
 	}
-	sharedLen := min(cv.headNumber, cv2.headNumber) + 1
-	for sharedLen > 0 && cv.BlockId(sharedLen-1) != cv2.BlockId(sharedLen-1) {
+	head := min(cv.headNumber, cv2.headNumber)
+	if maxNumber < head {
+		head = maxNumber
+	}
+	sharedLen := head + 1
+	for sharedLen > 0 {
+		if stop != nil && stop() {
+			return common.Range[uint64]{}, false
+		}
+		h1, ok := cv.blockHashWhile(sharedLen-1, stop)
+		if !ok {
+			return common.Range[uint64]{}, false
+		}
+		h2, ok := cv2.blockHashWhile(sharedLen-1, stop)
+		if !ok {
+			return common.Range[uint64]{}, false
+		}
+		if h1 == h2 {
+			break
+		}
 		sharedLen--
 	}
-	return common.NewRange(0, sharedLen)
+	return common.NewRange(0, sharedLen), true
 }
 
 // equalViews returns true if the two chain views are equivalent.

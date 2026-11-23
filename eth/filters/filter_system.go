@@ -60,6 +60,7 @@ type Backend interface {
 	ChainDb() ethdb.Database
 	HeaderByNumber(ctx context.Context, blockNr rpc.BlockNumber) (*types.Header, error)
 	HeaderByHash(ctx context.Context, blockHash common.Hash) (*types.Header, error)
+	HeaderByHashAndNumber(hash common.Hash, number uint64) *types.Header
 	GetBody(ctx context.Context, hash common.Hash, number rpc.BlockNumber) (*types.Body, error)
 	GetReceipts(ctx context.Context, blockHash common.Hash) (types.Receipts, error)
 	GetLogs(ctx context.Context, blockHash common.Hash, number uint64) ([][]*types.Log, error)
@@ -78,6 +79,12 @@ type Backend interface {
 // index resources when the query context is done.
 type contextMatcherBackend interface {
 	NewMatcherBackendWithContext(context.Context) (filtermaps.MatcherBackend, error)
+}
+
+// fastSyncPivotSource is implemented by backends that report the head
+// committed by fast sync.
+type fastSyncPivotSource interface {
+	FastSyncPivot() *types.Header
 }
 
 // FilterSystem holds resources shared by all filters.

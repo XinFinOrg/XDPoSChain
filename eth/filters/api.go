@@ -36,26 +36,35 @@ import (
 )
 
 var (
-	errInvalidTopic           = errors.New("invalid topic(s)")
+	errInvalidTopic           = invalidParamsErr("invalid topic(s)")
+	errInvalidBlockRange      = invalidParamsErr("invalid block range params")
+	errBlockRangeIntoFuture   = invalidParamsErr("block range extends beyond current head block")
+	errBlockHashWithRange     = invalidParamsErr("can't specify fromBlock/toBlock with blockHash")
 	errFilterNotFound         = errors.New("filter not found")
-	errInvalidBlockRange      = errors.New("invalid block range params")
-	errBlockRangeIntoFuture   = errors.New("block range extends beyond current head block")
-	errPendingLogsUnsupported = errors.New("pending logs are not supported")
+	errPendingLogsUnsupported = invalidParamsErr("pending logs are not supported")
 	errExceedMaxTopics        = errors.New("exceed max topics")
-	errExceedLogQueryLimit    = errors.New("exceed max addresses or topics per search position")
+	errExceedLogQueryLimit    = invalidParamsErr("exceed max addresses or topics per search position")
 
 	// pendingTxsDroppedCounter counts the pending transactions dropped for
 	// newPendingTransactions subscribers whose queue was full.
 	pendingTxsDroppedCounter = metrics.NewRegisteredCounter("eth/filters/pendingtxs/dropped", nil)
 )
 
-// The maximum number of topic criteria allowed, vm.LOG4 - vm.LOG0
-const maxTopics = 4
+type invalidParamsError struct {
+	err error
+}
 
-// The maximum number of allowed topics within a topic criteria
-const maxSubTopics = 1000
+func (e invalidParamsError) Error() string  { return e.err.Error() }
+func (e invalidParamsError) ErrorCode() int { return -32602 }
+
+func invalidParamsErr(format string, args ...any) error {
+	return invalidParamsError{fmt.Errorf(format, args...)}
+}
 
 const (
+	// The maximum number of topic criteria allowed, vm.LOG4 - vm.LOG0
+	maxTopics = 4
+
 	// pendingTxsChanSize is the number of pending transaction batches buffered
 	// for the receiver goroutine of a newPendingTransactions subscription. The
 	// event system waits when the buffer is full, so that goroutine must never
@@ -92,7 +101,7 @@ type filter struct {
 }
 
 // FilterAPI offers support to create and manage filters. This will allow external clients to retrieve various
-// information related to the Ethereum protocol such as blocks, transactions and logs.
+// information related to the Ethereum protocol such als blocks, transactions and logs.
 type FilterAPI struct {
 	sys           *FilterSystem
 	events        *EventSystem
@@ -161,6 +170,8 @@ func (api *FilterAPI) timeoutLoop(timeout time.Duration) {
 //
 // It is part of the filter package because this filter can be used through the
 // `eth_getFilterChanges` polling method that is also used for log filters.
+//
+// https://github.com/ethereum/wiki/wiki/JSON-RPC#eth_newpendingtransactionfilter
 func (api *FilterAPI) NewPendingTransactionFilter(fullTx *bool) rpc.ID {
 	var (
 		pendingTxs   = make(chan []*types.Transaction)
@@ -175,6 +186,7 @@ func (api *FilterAPI) NewPendingTransactionFilter(fullTx *bool) rpc.ID {
 	// every transaction since the last poll. It only waits for filtersMu, whose
 	// holders never wait for the event system or a client.
 	go func() {
+		defer pendingTxSub.Unsubscribe()
 		for {
 			select {
 			case pTx := <-pendingTxs:
@@ -356,6 +368,8 @@ func (q *pendingTxQueue) pop() ([]*types.Transaction, bool) {
 
 // NewBlockFilter creates a filter that fetches blocks that are imported into the chain.
 // It is part of the filter package since polling goes with eth_getFilterChanges.
+//
+// https://github.com/ethereum/wiki/wiki/JSON-RPC#eth_newblockfilter
 func (api *FilterAPI) NewBlockFilter() rpc.ID {
 	var (
 		headers   = make(chan *types.Header)
@@ -367,6 +381,7 @@ func (api *FilterAPI) NewBlockFilter() rpc.ID {
 	api.filtersMu.Unlock()
 
 	go func() {
+		defer headerSub.Unsubscribe()
 		for {
 			select {
 			case h := <-headers:
@@ -394,11 +409,13 @@ func (api *FilterAPI) NewHeads(ctx context.Context) (*rpc.Subscription, error) {
 		return &rpc.Subscription{}, rpc.ErrNotificationsUnsupported
 	}
 
-	rpcSub := notifier.CreateSubscription()
+	var (
+		rpcSub     = notifier.CreateSubscription()
+		headers    = make(chan *types.Header)
+		headersSub = api.events.SubscribeNewHeads(headers)
+	)
 
 	go func() {
-		headers := make(chan *types.Header)
-		headersSub := api.events.SubscribeNewHeads(headers)
 		defer headersSub.Unsubscribe()
 
 		for {
@@ -424,7 +441,6 @@ func (api *FilterAPI) Logs(ctx context.Context, crit FilterCriteria) (*rpc.Subsc
 	}
 
 	var (
-		rpcSub      = notifier.CreateSubscription()
 		matchedLogs = make(chan []*types.Log)
 	)
 
@@ -432,6 +448,7 @@ func (api *FilterAPI) Logs(ctx context.Context, crit FilterCriteria) (*rpc.Subsc
 	if err != nil {
 		return nil, err
 	}
+	rpcSub := notifier.CreateSubscription()
 
 	go func() {
 		defer logsSub.Unsubscribe()
@@ -467,23 +484,8 @@ type FilterCriteria ethereum.FilterQuery
 // again but with the removed property set to true.
 //
 // In case "fromBlock" > "toBlock" an error is returned.
-// checkLogQueryLimit enforces the configured limit on the number of addresses
-// and topics allowed per search position.
-func (api *FilterAPI) checkLogQueryLimit(crit FilterCriteria) error {
-	if api.logQueryLimit == 0 {
-		return nil
-	}
-	if len(crit.Addresses) > api.logQueryLimit {
-		return errExceedLogQueryLimit
-	}
-	for _, topics := range crit.Topics {
-		if len(topics) > api.logQueryLimit {
-			return errExceedLogQueryLimit
-		}
-	}
-	return nil
-}
-
+//
+// https://github.com/ethereum/wiki/wiki/JSON-RPC#eth_newfilter
 func (api *FilterAPI) NewFilter(crit FilterCriteria) (rpc.ID, error) {
 	if err := api.checkLogQueryLimit(crit); err != nil {
 		return "", err
@@ -499,6 +501,7 @@ func (api *FilterAPI) NewFilter(crit FilterCriteria) (rpc.ID, error) {
 	api.filtersMu.Unlock()
 
 	go func() {
+		defer logsSub.Unsubscribe()
 		for {
 			select {
 			case l := <-logs:
@@ -519,7 +522,26 @@ func (api *FilterAPI) NewFilter(crit FilterCriteria) (rpc.ID, error) {
 	return logsSub.ID, nil
 }
 
+// checkLogQueryLimit enforces the configured limit on the number of addresses
+// and topics allowed per search position.
+func (api *FilterAPI) checkLogQueryLimit(crit FilterCriteria) error {
+	if api.logQueryLimit == 0 {
+		return nil
+	}
+	if len(crit.Addresses) > api.logQueryLimit {
+		return errExceedLogQueryLimit
+	}
+	for _, topics := range crit.Topics {
+		if len(topics) > api.logQueryLimit {
+			return errExceedLogQueryLimit
+		}
+	}
+	return nil
+}
+
 // GetLogs returns logs matching the given argument that are stored within the state.
+//
+// https://github.com/ethereum/wiki/wiki/JSON-RPC#eth_getlogs
 func (api *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([]*types.Log, error) {
 	if len(crit.Topics) > maxTopics {
 		return nil, errExceedMaxTopics
@@ -529,6 +551,9 @@ func (api *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([]*type
 	}
 	var filter *Filter
 	if crit.BlockHash != nil {
+		if crit.FromBlock != nil || crit.ToBlock != nil {
+			return nil, errBlockHashWithRange
+		}
 		// Block filter requested, construct a single-shot filter
 		filter = api.sys.NewBlockFilter(*crit.BlockHash, crit.Addresses, crit.Topics)
 	} else {
@@ -541,7 +566,7 @@ func (api *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([]*type
 		if crit.ToBlock != nil {
 			end = crit.ToBlock.Int64()
 		}
-		if begin > 0 && end > 0 && begin > end {
+		if begin >= 0 && end >= 0 && begin > end {
 			return nil, errInvalidBlockRange
 		}
 		// Construct the range filter
@@ -556,6 +581,8 @@ func (api *FilterAPI) GetLogs(ctx context.Context, crit FilterCriteria) ([]*type
 }
 
 // UninstallFilter removes the filter with the given filter id.
+//
+// https://github.com/ethereum/wiki/wiki/JSON-RPC#eth_uninstallfilter
 func (api *FilterAPI) UninstallFilter(id rpc.ID) bool {
 	api.filtersMu.Lock()
 	f, found := api.filters[id]
@@ -572,6 +599,8 @@ func (api *FilterAPI) UninstallFilter(id rpc.ID) bool {
 
 // GetFilterLogs returns the logs for the filter with the given id.
 // If the filter could not be found an empty array of logs is returned.
+//
+// https://github.com/ethereum/wiki/wiki/JSON-RPC#eth_getfilterlogs
 func (api *FilterAPI) GetFilterLogs(ctx context.Context, id rpc.ID) ([]*types.Log, error) {
 	api.filtersMu.Lock()
 	f, found := api.filters[id]
@@ -611,49 +640,65 @@ func (api *FilterAPI) GetFilterLogs(ctx context.Context, id rpc.ID) ([]*types.Lo
 //
 // For pending transaction and block filters the result is []common.Hash.
 // (pending)Log filters return []Log.
+//
+// https://github.com/ethereum/wiki/wiki/JSON-RPC#eth_getfilterchanges
 func (api *FilterAPI) GetFilterChanges(id rpc.ID) (interface{}, error) {
 	api.filtersMu.Lock()
-	defer api.filtersMu.Unlock()
-
-	chainConfig := api.sys.backend.ChainConfig()
-	latest := api.sys.backend.CurrentHeader()
-
-	if f, found := api.filters[id]; found {
-		if !f.deadline.Stop() {
-			// timer expired but filter is not yet removed in timeout loop
-			// receive timer value and reset timer
-			<-f.deadline.C
-		}
-		f.deadline.Reset(api.timeout)
-
-		switch f.typ {
-		case BlocksSubscription:
-			hashes := f.hashes
-			f.hashes = nil
-			return returnHashes(hashes), nil
-		case PendingTransactionsSubscription:
-			if f.fullTx {
-				txs := make([]*ethapi.RPCTransaction, 0, len(f.txs))
-				for _, tx := range f.txs {
-					txs = append(txs, ethapi.NewRPCPendingTransaction(tx, latest, chainConfig))
-				}
-				f.txs = nil
-				return txs, nil
-			} else {
-				hashes := make([]common.Hash, 0, len(f.txs))
-				for _, tx := range f.txs {
-					hashes = append(hashes, tx.Hash())
-				}
-				f.txs = nil
-				return hashes, nil
-			}
-		case LogsSubscription:
-			logs := f.logs
-			f.logs = nil
-			return returnLogs(logs), nil
-		}
+	f, found := api.filters[id]
+	if !found {
+		api.filtersMu.Unlock()
+		return []interface{}{}, errFilterNotFound
 	}
+	if !f.deadline.Stop() {
+		// timer expired but filter is not yet removed in timeout loop
+		// receive timer value and reset timer
+		<-f.deadline.C
+	}
+	f.deadline.Reset(api.timeout)
 
+	var (
+		typ    = f.typ
+		fullTx = f.fullTx
+		hashes []common.Hash
+		txs    []*types.Transaction
+		logs   []*types.Log
+	)
+	switch typ {
+	case BlocksSubscription:
+		hashes = f.hashes
+		f.hashes = nil
+	case PendingTransactionsSubscription:
+		txs = f.txs
+		f.txs = nil
+	case LogsSubscription:
+		logs = f.logs
+		f.logs = nil
+	}
+	api.filtersMu.Unlock()
+
+	switch typ {
+	case BlocksSubscription:
+		return returnHashes(hashes), nil
+	case PendingTransactionsSubscription:
+		if fullTx {
+			// Format after releasing filtersMu so a slow batch does not block
+			// other filters from receiving events.
+			chainConfig := api.sys.backend.ChainConfig()
+			latest := api.sys.backend.CurrentHeader()
+			rpcTxs := make([]*ethapi.RPCTransaction, 0, len(txs))
+			for _, tx := range txs {
+				rpcTxs = append(rpcTxs, ethapi.NewRPCPendingTransaction(tx, latest, chainConfig))
+			}
+			return rpcTxs, nil
+		}
+		rpcHashes := make([]common.Hash, 0, len(txs))
+		for _, tx := range txs {
+			rpcHashes = append(rpcHashes, tx.Hash())
+		}
+		return rpcHashes, nil
+	case LogsSubscription:
+		return returnLogs(logs), nil
+	}
 	return []interface{}{}, errFilterNotFound
 }
 
@@ -756,9 +801,6 @@ func (args *FilterCriteria) UnmarshalJSON(data []byte) error {
 
 			case []interface{}:
 				// or case e.g. [null, "topic0", "topic1"]
-				if len(topic) > maxSubTopics {
-					return errExceedMaxTopics
-				}
 				for _, rawTopic := range topic {
 					if rawTopic == nil {
 						// null component, match all

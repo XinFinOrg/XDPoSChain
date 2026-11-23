@@ -134,6 +134,10 @@ func (b *EthAPIBackend) HeaderByHash(ctx context.Context, hash common.Hash) (*ty
 	return b.eth.blockchain.GetHeaderByHash(hash), nil
 }
 
+func (b *EthAPIBackend) HeaderByHashAndNumber(hash common.Hash, number uint64) *types.Header {
+	return b.eth.blockchain.GetHeader(hash, number)
+}
+
 func (b *EthAPIBackend) BlockByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Block, error) {
 	// Pending block is only known by the miner
 	if number == rpc.PendingBlockNumber {
@@ -450,6 +454,11 @@ func (b *EthAPIBackend) NewMatcherBackend() filtermaps.MatcherBackend {
 // NewMatcherBackendWithContext returns a matcher backend bound to ctx.
 func (b *EthAPIBackend) NewMatcherBackendWithContext(ctx context.Context) (filtermaps.MatcherBackend, error) {
 	return b.eth.filterMaps.NewMatcherBackendWithContext(ctx)
+}
+
+// FastSyncPivot returns the head committed by fast sync.
+func (b *EthAPIBackend) FastSyncPivot() *types.Header {
+	return b.eth.blockchain.FastSyncPivot()
 }
 
 func (b *EthAPIBackend) Engine() consensus.Engine {
