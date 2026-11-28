@@ -17,12 +17,41 @@
 package downloader
 
 import (
+	"errors"
 	"fmt"
 	"sort"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/XinFinOrg/XDPoSChain/common"
+	eth "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
 	"github.com/XinFinOrg/XDPoSChain/log"
 )
+
+// TestWaitResponseAcknowledgesDeliveryError checks that a response taken from
+// the sink always gets a Done verdict, even when queueing it fails.
+func TestWaitResponseAcknowledgesDeliveryError(t *testing.T) {
+	deliverErr := errors.New("delivery failed")
+	resCh := make(chan *eth.Response, 1)
+	res := &eth.Response{
+		Res:  &eth.BlockHeadersPacket{},
+		Done: make(chan error, 1),
+	}
+	resCh <- res
+
+	p := &peerConnection{deliver: func(dataPack) error { return deliverErr }}
+	p.waitResponse(&eth.Request{}, resCh, func(*eth.Response) dataPack { return &headerPack{} })
+
+	select {
+	case err := <-res.Done:
+		if !errors.Is(err, deliverErr) {
+			t.Fatalf("Done verdict: have %v, want %v", err, deliverErr)
+		}
+	default:
+		t.Fatal("response was not acknowledged on Done")
+	}
+}
 
 // TestIdlePeersProtocolVersions verifies that peers running every supported
 // protocol version (xdc100, xdc164, xdc165, xdc166) are eligible for concurrent
@@ -36,7 +65,7 @@ func TestIdlePeersProtocolVersions(t *testing.T) {
 	ps := newPeerSet()
 	for i, version := range []uint{xdc100, xdc164, xdc165, xdc166, xdc167} {
 		id := fmt.Sprintf("peer-%d", i)
-		if err := ps.Register(newPeerConnection(id, version, nil, log.New("id", id))); err != nil {
+		if err := ps.Register(newPeerConnection(id, version, nil, log.New("id", id), nil, nil)); err != nil {
 			t.Fatalf("failed to register version %d peer: %v", version, err)
 		}
 	}
@@ -112,5 +141,67 @@ func TestShortPeerID(t *testing.T) {
 				t.Errorf("shortPeerID(%q) = %q, want %q", tt.id, got, tt.want)
 			}
 		})
+	}
+}
+
+// TestReleaseIdleSlotIgnoresStaleReservation checks that a failed request only
+// reopens the slot it reserved: a later sync may have reset the slot and
+// reserved it again, and that newer reservation must survive the stale worker.
+func TestReleaseIdleSlotIgnoresStaleReservation(t *testing.T) {
+	var idle int32
+	var epoch uint64
+
+	// The reservation that failed is still the current one: the slot is freed.
+	atomic.StoreInt32(&idle, 1)
+	atomic.StoreUint64(&epoch, 1)
+	releaseIdleSlot(&idle, &epoch, 1)
+	if got := atomic.LoadInt32(&idle); got != 0 {
+		t.Fatalf("current reservation: idle = %d, want 0", got)
+	}
+	// A newer reservation owns the slot: the stale worker must leave it busy.
+	atomic.StoreInt32(&idle, 1)
+	atomic.StoreUint64(&epoch, 2)
+	releaseIdleSlot(&idle, &epoch, 1)
+	if got := atomic.LoadInt32(&idle); got != 1 {
+		t.Fatalf("stale reservation: idle = %d, want 1", got)
+	}
+}
+
+// failingNodeDataPeer answers node-data requests with a send error, leaving the
+// rest of the Peer surface unused.
+type failingNodeDataPeer struct {
+	Peer
+	requested chan struct{}
+}
+
+func (p *failingNodeDataPeer) RequestNodeData([]common.Hash, chan *eth.Response) (*eth.Request, error) {
+	close(p.requested)
+	return nil, errors.New("send failed")
+}
+
+// TestFetchNodeDataKeepsSlotOnSendFailure checks that a failed node-data send
+// leaves the slot to the state scheduler's request timer. Releasing it here
+// would let the scheduler assign a second request while the first stateReq is
+// still tracked, and retiring the first would then clear the second's slot.
+func TestFetchNodeDataKeepsSlotOnSendFailure(t *testing.T) {
+	peer := &failingNodeDataPeer{requested: make(chan struct{})}
+	p := newPeerConnection("peer", xdc166, peer, log.Root(), nil, nil)
+
+	if err := p.FetchNodeData(nil); err != nil {
+		t.Fatalf("FetchNodeData: %v", err)
+	}
+	select {
+	case <-peer.requested:
+	case <-time.After(time.Second):
+		t.Fatal("node data request was not attempted")
+	}
+	// The worker fails asynchronously; give it a window to (wrongly) release
+	// the slot before asserting that it stays busy.
+	deadline := time.Now().Add(100 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if atomic.LoadInt32(&p.stateIdle) != 1 {
+			t.Fatal("failed send released the state slot")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

@@ -39,6 +39,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
+	eth "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
@@ -268,7 +269,7 @@ func (f *fetcherTester) makeHeaderFetcher(peer string, blocks map[common.Hash]*t
 		closure[hash] = block
 	}
 	// Create a function that return a header from the closure
-	return func(hash common.Hash) error {
+	return func(hash common.Hash, sink chan *eth.Response) (*eth.Request, error) {
 		// Gather the blocks to return
 		headers := make([]*types.Header, 0, 1)
 		if block, ok := closure[hash]; ok {
@@ -277,7 +278,75 @@ func (f *fetcherTester) makeHeaderFetcher(peer string, blocks map[common.Hash]*t
 		// Return on a new thread
 		go f.fetcher.FilterHeaders(peer, headers, time.Now().Add(drift))
 
-		return nil
+		return nil, eth.ErrLegacyRequest
+	}
+}
+
+// makeSinkHeaderFetcher retrieves a header fetcher that answers through the
+// xdc/166 request sink instead of calling FilterHeaders directly.
+func (f *fetcherTester) makeSinkHeaderFetcher(blocks map[common.Hash]*types.Block, done chan<- error) headerRequesterFn {
+	return func(hash common.Hash, sink chan *eth.Response) (*eth.Request, error) {
+		headers := make(eth.BlockHeadersPacket, 0, 1)
+		if block, ok := blocks[hash]; ok {
+			headers = append(headers, block.Header())
+		}
+		ack := make(chan error, 1)
+		go func() {
+			// The sink is unbuffered: pair the send with the fetcher's stop
+			// signal so the fixture cannot outlive its consumer.
+			select {
+			case sink <- &eth.Response{
+				Res:  &headers,
+				Done: ack,
+			}:
+			case <-f.fetcher.quit:
+				return
+			}
+			select {
+			case err := <-ack:
+				select {
+				case done <- err:
+				case <-f.fetcher.quit:
+				}
+			case <-f.fetcher.quit:
+			}
+		}()
+		return &eth.Request{}, nil
+	}
+}
+
+// makeSinkBodyFetcher retrieves a body fetcher that answers through the
+// xdc/166 request sink instead of calling FilterBodies directly.
+func (f *fetcherTester) makeSinkBodyFetcher(blocks map[common.Hash]*types.Block, done chan<- error) bodyRequesterFn {
+	return func(hashes []common.Hash, sink chan *eth.Response) (*eth.Request, error) {
+		bodies := make(eth.BlockBodiesPacket, 0, len(hashes))
+		for _, hash := range hashes {
+			if block, ok := blocks[hash]; ok {
+				bodies = append(bodies, &eth.BlockBody{Transactions: block.Transactions(), Uncles: block.Uncles()})
+			}
+		}
+		ack := make(chan error, 1)
+		go func() {
+			// The sink is unbuffered: pair the send with the fetcher's stop
+			// signal so the fixture cannot outlive its consumer.
+			select {
+			case sink <- &eth.Response{
+				Res:  &bodies,
+				Done: ack,
+			}:
+			case <-f.fetcher.quit:
+				return
+			}
+			select {
+			case err := <-ack:
+				select {
+				case done <- err:
+				case <-f.fetcher.quit:
+				}
+			case <-f.fetcher.quit:
+			}
+		}()
+		return &eth.Request{}, nil
 	}
 }
 
@@ -288,7 +357,7 @@ func (f *fetcherTester) makeBodyFetcher(peer string, blocks map[common.Hash]*typ
 		closure[hash] = block
 	}
 	// Create a function that returns blocks from the closure
-	return func(hashes []common.Hash) error {
+	return func(hashes []common.Hash, sink chan *eth.Response) (*eth.Request, error) {
 		// Gather the block bodies to return
 		transactions := make([][]*types.Transaction, 0, len(hashes))
 		uncles := make([][]*types.Header, 0, len(hashes))
@@ -302,7 +371,7 @@ func (f *fetcherTester) makeBodyFetcher(peer string, blocks map[common.Hash]*typ
 		// Return on a new thread
 		go f.fetcher.FilterBodies(peer, transactions, uncles, time.Now().Add(drift))
 
-		return nil
+		return nil, eth.ErrLegacyRequest
 	}
 }
 
@@ -943,6 +1012,43 @@ func testSequentialAnnouncements(t *testing.T, protocol int) {
 	verifyProposeBlockHandlerCalled(t, handleProposedBlockChan)
 }
 
+// TestAnnouncedBlockFetchedThroughSink checks the xdc/166 announcement path:
+// the header and body requests consume their own response sinks, acknowledge
+// Done, and feed the fetcher through FilterHeaders/FilterBodies.
+func TestAnnouncedBlockFetchedThroughSink(t *testing.T) {
+	hashes, blocks := makeChain(1, 0, genesis)
+
+	tester := newTester(t)
+	headerDone := make(chan error, 1)
+	bodyDone := make(chan error, 1)
+	headerFetcher := tester.makeSinkHeaderFetcher(blocks, headerDone)
+	bodyFetcher := tester.makeSinkBodyFetcher(blocks, bodyDone)
+
+	imported := make(chan *types.Block)
+	budget := tester.watchImports(imported)
+
+	tester.fetcher.Notify("valid", hashes[0], 1, time.Now().Add(-arriveTimeout), headerFetcher, bodyFetcher)
+	budget.verifyImportEvent(t, imported, true)
+	verifyImportDone(t, imported)
+
+	select {
+	case err := <-headerDone:
+		if err != nil {
+			t.Fatalf("header sink rejected: %v", err)
+		}
+	case <-time.After(fetchWait):
+		t.Fatal("header response was not acknowledged on Done")
+	}
+	select {
+	case err := <-bodyDone:
+		if err != nil {
+			t.Fatalf("body sink rejected: %v", err)
+		}
+	case <-time.After(fetchWait):
+		t.Fatal("body response was not acknowledged on Done")
+	}
+}
+
 // Tests that if blocks are announced by multiple peers (or even the same buggy
 // peer), they will only get downloaded at most once.
 func TestConcurrentAnnouncements62(t *testing.T) { testConcurrentAnnouncements(t, 62) }
@@ -962,13 +1068,13 @@ func testConcurrentAnnouncements(t *testing.T, protocol int) {
 	secondBodyFetcher := tester.makeBodyFetcher("second", blocks, 0)
 
 	counter := uint32(0)
-	firstHeaderWrapper := func(hash common.Hash) error {
+	firstHeaderWrapper := func(hash common.Hash, sink chan *eth.Response) (*eth.Request, error) {
 		atomic.AddUint32(&counter, 1)
-		return firstHeaderFetcher(hash)
+		return firstHeaderFetcher(hash, sink)
 	}
-	secondHeaderWrapper := func(hash common.Hash) error {
+	secondHeaderWrapper := func(hash common.Hash, sink chan *eth.Response) (*eth.Request, error) {
 		atomic.AddUint32(&counter, 1)
-		return secondHeaderFetcher(hash)
+		return secondHeaderFetcher(hash, sink)
 	}
 	// Iteratively announce blocks until all are imported.
 	imported := make(chan *types.Block)
@@ -1035,15 +1141,15 @@ func testPendingDeduplication(t *testing.T, protocol int) {
 
 	delay := 50 * time.Millisecond
 	counter := uint32(0)
-	headerWrapper := func(hash common.Hash) error {
+	headerWrapper := func(hash common.Hash, sink chan *eth.Response) (*eth.Request, error) {
 		atomic.AddUint32(&counter, 1)
 
 		// Simulate a long running fetch
 		go func() {
 			time.Sleep(delay)
-			headerFetcher(hash)
+			headerFetcher(hash, sink)
 		}()
-		return nil
+		return nil, eth.ErrLegacyRequest
 	}
 	// Announce the same block many times until it's fetched (wait for any pending ops)
 	for tester.getBlock(hashes[0]) == nil {
@@ -5222,4 +5328,46 @@ func TestFinishImportDoesNotBlockAfterStop(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("finishImport blocked after the fetcher stopped")
 	}
+}
+
+// TestHeaderRequestsAreConcurrent checks that every hash announced by one peer
+// in a single fetch round is requested before any of them completes. A sequential
+// loop would stall the whole batch behind the first requester.
+func TestHeaderRequestsAreConcurrent(t *testing.T) {
+	chain, _ := makeChain(2, 0, genesis)
+	// makeChain returns its hashes in reverse order and appends the parent:
+	// chain[0] is the newest block, chain[2] is the genesis head.
+	hashes := chain[:2]
+
+	tester := newTester(t)
+	requested := make(chan struct{}, len(hashes))
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+
+	headerFetcher := func(hash common.Hash, sink chan *eth.Response) (*eth.Request, error) {
+		requested <- struct{}{}
+		<-release
+		return nil, errors.New("released without a reply")
+	}
+	bodyFetcher := func(hashes []common.Hash, sink chan *eth.Response) (*eth.Request, error) {
+		return nil, errors.New("released without a reply")
+	}
+	// Announce both hashes before either expires, so one fetch round collects them
+	// into a single batch for the peer.
+	for i, hash := range hashes {
+		if err := tester.fetcher.Notify("valid", hash, uint64(len(hashes)-i), time.Now(), headerFetcher, bodyFetcher); err != nil {
+			t.Fatalf("failed to notify: %v", err)
+		}
+	}
+	// Both requesters must be entered while neither has returned.
+	for i := range hashes {
+		select {
+		case <-requested:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("only %d of %d header requests were issued concurrently", i, len(hashes))
+		}
+	}
+	unblock()
 }
