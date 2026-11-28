@@ -182,7 +182,7 @@ In this context, "semantically different" means the two configs differ after ign
 
 Additional notes:
 
-- For built-in networks, adding a new future fork in `params/config.go` does not automatically rewrite an existing stored built-in `ChainConfig` during an ordinary restart if runtime hydration already makes the effective config match the bundled config.
+- For built-in networks, adding a new future fork in `params/config.go` does not automatically rewrite an existing stored built-in `ChainConfig` during an ordinary restart if runtime hydration already makes the effective config match the bundled config. If the effective configs do differ, the mismatch policy decides whether the bundled config is adopted; see the built-in drift section below.
 - For same-hash custom chains, first explicit initialization can also persist a chain-config override marker for that data directory.
 
 ## Chain Config Mismatch Policy (`--chain-config-mismatch-policy`)
@@ -213,6 +213,18 @@ Set the policy with the `--chain-config-mismatch-policy` flag (or the `ChainConf
   - Writable mode: runs; mismatch recurs on next restart.
   - Readonly mode: runs read-only with no database writes.
 
+Built-in drift (same genesis hash, same chain ID):
+
+A stored built-in config that no longer equals the bundled one (for example a fork schedule from a previous release) is not a `ConfigCompatError` while every changed fork stays above the head, but the policy still applies:
+
+- `exit`: startup stops, and the error names the two ways forward. This applies when the head is above block 0 or no genesis is supplied; with the head still at block 0 and a genesis supplied (for example `XDC init` on a genesis-only data directory), the stored drift is repaired and persisted instead, because no imported block can depend on the stale schedule.
+- `rewind-and-update` / `update-config-only`: adopt the bundled config. Writable startup persists it; readonly startup uses it in memory only, because no compatibility error exists to refuse or write. No rewind happens, because no changed fork sits below the head.
+- `ignore-mismatch`: run with the bundled config but leave the stored blob untouched, so the drift is reported again on the next start. This also covers the genesis-only repair at head 0: startup adopts the bundled config in memory but does not persist it.
+
+`update-config-only` and `rewind-and-update` are per-upgrade operator decisions, not permanent settings. If either stays in `config.toml` or in the service flags, every later release whose bundled config differs above the head is adopted automatically at startup, with only a `WARN Adopted bundled built-in chain config` and without backing up the previous stored blob. The same path also replaces an unmarked same-hash custom config that still differs from the bundled one after backfill when no genesis is supplied. Keep the policy out of the permanent configuration, and back up the data directory before starting with it.
+
+`--allow-builtin-config-override` does not apply here: it keeps a same-hash custom config, it does not adopt an updated bundled one. The policy only releases the stored-versus-bundled conflict; a supplied `genesis.json` that itself differs from the bundled config remains a hard conflict. Adoption always uses the bundled config of the running binary, so never combine it with a binary that trails the network's activated schedule.
+
 Behavior change relative to older startup logic:
 
 - The previous behavior was equivalent to `rewind-and-update` and ran unconditionally on writable startup. The default is now `exit`, so an incompatible config makes the node stop and hand the decision to the operator instead of silently rewinding the chain and rewriting stored config.
@@ -223,7 +235,7 @@ Operational guidance:
 - Prefer `exit` (the default) and investigate why the resolved config disagrees with the stored config before choosing a recovery mode. A mismatch usually means the wrong `--networkid`/`--datadir`/`genesis.json` combination, not a routine upgrade.
 - Use `rewind-and-update` only when you intend to roll the head back to the fork boundary and reprocess blocks under the new rules. This is the only policy that keeps the head consistent with the new config.
 - `update-config-only` and `ignore-mismatch` are advanced escape hatches and **high-risk options**. They do **not** reprocess blocks that were already imported past the changed fork boundary, so the running head can diverge in state/consensus from a node that rewound. `update-config-only` additionally marks the mismatch as resolved on disk, so the warning will not recur even though no reprocessing happened. Treat both as `may cause state/consensus divergence; expert use only` and use them only when you fully understand the consensus implications.
-- `rewind-and-update` and `update-config-only` require a writable open. In readonly mode they refuse to start so the database is never mutated; reopen in writable mode, or use `exit`/`ignore-mismatch`, to proceed without writes.
+- `rewind-and-update` and `update-config-only` require a writable open when a `ConfigCompatError` exists (a changed fork sits at or below the head). In readonly mode they then refuse to start so the database is never mutated; reopen in writable mode, or use `exit`/`ignore-mismatch`, to proceed without writes. Built-in drift whose changed forks all sit above the head produces no `ConfigCompatError`: readonly startup adopts the bundled config in memory and leaves the stored blob untouched, so it does not repair the metadata.
 
 ## XDPoS Schedule Rule (`1 <= Gap < Epoch`)
 
@@ -303,6 +315,8 @@ The startup helpers now have distinct writable vs. readonly roles:
 | `LoadChainConfigWithCompat` | Readonly startup checks                                    | No database writes                                                                        | `(*params.ChainConfig, common.Hash, *params.ConfigCompatError, error)` | Mirrors writable normalization rules, but only reports what writable startup would need to repair or rewind.                                                       |
 | `LoadChainConfig`           | Legacy readonly callers that only need the resolved config | No database writes                                                                        | `(*params.ChainConfig, common.Hash, error)`                            | Compatibility rewind metadata is intentionally discarded. Callers that need to distinguish hard failure from required repair must use `LoadChainConfigWithCompat`. |
 
+`SetupGenesisBlockWithPolicy` and `LoadChainConfigWithCompatWithPolicy` are the policy-aware variants used by node startup and by the mismatch-policy paths below; the helpers in the table above keep the default `exit` policy.
+
 Important behavior changes relative to older startup logic:
 
 - `SetupGenesisBlock` no longer relies on a broad `params.AllEthashProtocolChanges` fallback for ambiguous stored metadata. Classification now follows the network classes and same-hash override rules described in this document.
@@ -314,7 +328,7 @@ Important behavior changes relative to older startup logic:
 Same-hash custom chains now persist a dedicated metadata marker under the rawdb key prefix:
 
 ```text
-ethereum-cfgoverride-<genesisHash>
+xdc-cfg-override-<genesisHash>
 ```
 
 The value is a versioned payload written by `WriteChainConfigOverride` when a data directory is intentionally using a custom `ChainConfig` for a genesis hash that also matches a bundled built-in network. The current format is two bytes:
@@ -370,6 +384,13 @@ Ordinary built-in Mainnet, Testnet, or Devnet database using the bundled config
   - State after successful upgrade or repair: Remains a built-in network database. Ordinary startup does not need to persist `chainConfigOverride` metadata for this path.
   - Can the same post-upgrade database be reopened by an older binary? Usually yes. The additive override-marker schema is not required for an ordinary built-in database, so rollback risk is much lower. Still take a backup before any downgrade.
   - Operator guidance: A normal rolling upgrade is acceptable. Keep the network selection explicit with `--mainnet`, `--testnet`, or `--devnet`.
+
+Ordinary built-in database whose stored config is a previous bundled schedule (same genesis hash and chain ID)
+
+  - First startup on the current binary: Stops with `errGenesisConfigConflict` under the default `exit` policy when every changed fork is still above the head and the head is above block 0, because no `ConfigCompatError` exists to rewind. Start with `--chain-config-mismatch-policy=update-config-only` (or `rewind-and-update`) to adopt the bundled config and persist it, or back up the data directory and delete the chain-config blob for that genesis hash (rawdb key `ethereum-config-` followed by the 32 raw hash bytes, not the hex text) so `repair_missing_chain_config` rebuilds it from the bundled genesis. `XDC init` against an existing data directory whose head is above block 0 hits the same conflict under the default policy; against a genesis-only data directory (head block 0) it repairs and persists the bundled config instead.
+  - State after successful upgrade or repair: The stored config equals the bundled one again. No `chainConfigOverride` marker is written, no block is rewound, and the head does not move.
+  - Can the same post-upgrade database be reopened by an older binary? No, not safely. The older binary bundles the previous schedule again, sees the same stored-versus-bundled drift, and refuses to start (or, under a mismatch policy, would adopt its own older schedule). Keep the upgraded binary or restore a pre-upgrade backup.
+  - Operator guidance: Prefer `update-config-only` on a synced node, but only after confirming that every changed fork sits above the head. When a changed fork is at or below the head, setup returns a `ConfigCompatError` first and `update-config-only` persists the config without rewinding, leaving already-imported blocks under the old rules. `ignore-mismatch` also starts but leaves the stored blob stale. Reserve a fresh data directory for cases where no policy path is available.
 
 Legacy pre-marker same-hash custom database on a built-in genesis hash or chain ID, with no persisted override marker yet
 
