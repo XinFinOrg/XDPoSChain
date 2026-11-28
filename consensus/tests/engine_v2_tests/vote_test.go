@@ -1,6 +1,7 @@
 package engine_v2_tests
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 	"strconv"
@@ -9,7 +10,9 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/accounts"
 	"github.com/XinFinOrg/XDPoSChain/accounts/abi/bind/backends"
+	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/stretchr/testify/assert"
@@ -731,4 +734,39 @@ func TestVotePoolKeepGoodHygiene(t *testing.T) {
 			assert.Fail(t, "Did not clean up the vote pool")
 		}
 	}
+}
+
+func TestVotePoolKeepsOneVotePerSignerPerRound(t *testing.T) {
+	t.Parallel()
+	blockchain, _, _, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 915, params.TestXDPoSMockChainConfig, nil)
+	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+	engineV2.SetNewRoundFaker(blockchain, types.Round(14), false)
+
+	const n = 100
+	rejected := 0
+	for i := 0; i < n; i++ {
+		blockInfo := &types.BlockInfo{
+			Hash:   common.BigToHash(big.NewInt(int64(i + 1))),
+			Round:  types.Round(14),
+			Number: big.NewInt(915),
+		}
+		signedHash, err := signFn(accounts.Account{Address: signer}, types.VoteSigHash(&types.VoteForSign{
+			ProposedBlockInfo: blockInfo,
+			GapNumber:         450,
+		}).Bytes())
+		assert.Nil(t, err)
+		voteMsg := &types.Vote{ProposedBlockInfo: blockInfo, Signature: signedHash, GapNumber: 450}
+
+		verified, err := engineV2.VerifyVoteMessage(blockchain, voteMsg)
+		assert.Nil(t, err)
+		assert.True(t, verified)
+
+		err = engineV2.VoteHandler(blockchain, voteMsg)
+		if errors.Is(err, utils.ErrDuplicatePoolSigner) {
+			rejected++
+		}
+	}
+
+	assert.Equal(t, 1, len(engineV2.ReceivedVotes()), "one signer must hold one pool key per round")
+	assert.Equal(t, n-1, rejected)
 }

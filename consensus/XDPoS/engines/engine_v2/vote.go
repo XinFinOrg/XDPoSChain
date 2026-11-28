@@ -70,8 +70,13 @@ func (x *XDPoS_v2) voteHandler(chain consensus.ChainReader, voteMsg *types.Vote)
 		x.votePoolCollectionTime = time.Now()
 	}
 
-	// Collect vote
-	numberOfVotesInPool, pooledVotes := x.votePool.Add(voteMsg)
+	// Collect vote. One signer occupies one slot for this block, so signature
+	// variants cannot grow the pool.
+	numberOfVotesInPool, pooledVotes, added := x.votePool.Add(voteMsg)
+	if !added {
+		log.Debug("[voteHandler] duplicate signer, vote not pooled", "signer", voteMsg.GetSigner().Hex(), "proposedBlockInfoRound", voteMsg.ProposedBlockInfo.Round, "proposedBlockInfoHash", voteMsg.ProposedBlockInfo.Hash.Hex())
+		return utils.ErrDuplicatePoolSigner
+	}
 	log.Trace("[voteHandler] New vote", "signer", voteMsg.GetSigner().Hex(), "proposedBlockInfoRound", voteMsg.ProposedBlockInfo.Round, "proposedBlockInfoNumber", voteMsg.ProposedBlockInfo.Number.Uint64(), "proposedBlockInfoHash", voteMsg.ProposedBlockInfo.Hash.Hex())
 	log.Debug("[voteHandler] collect votes", "number", numberOfVotesInPool)
 

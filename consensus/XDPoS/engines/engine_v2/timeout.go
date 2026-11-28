@@ -24,8 +24,13 @@ func (x *XDPoS_v2) timeoutHandler(blockChainReader consensus.ChainReader, timeou
 			CurrentRound:  x.currentRound,
 		}
 	}
-	// Collect timeout, generate TC
-	numberOfTimeoutsInPool, pooledTimeouts := x.timeoutPool.Add(timeout)
+	// Collect timeout, generate TC. One signer occupies one slot for this
+	// round, so signature variants cannot grow the pool.
+	numberOfTimeoutsInPool, pooledTimeouts, added := x.timeoutPool.Add(timeout)
+	if !added {
+		log.Debug("[timeoutHandler] duplicate signer, timeout not pooled", "signer", timeout.GetSigner().Hex(), "round", timeout.Round, "gapNumber", timeout.GapNumber)
+		return utils.ErrDuplicatePoolSigner
+	}
 	log.Debug("[timeoutHandler] collect timeout", "number", numberOfTimeoutsInPool)
 
 	epochInfo, err := x.getEpochSwitchInfo(blockChainReader, []*types.Header{blockChainReader.CurrentHeader()}, blockChainReader.CurrentHeader().Hash())
@@ -301,7 +306,8 @@ func (x *XDPoS_v2) sendTimeout(chain consensus.ChainReader) error {
 	timeoutMsg.SetSigner(x.signer)
 	log.Warn("[sendTimeout] Timeout message generated, ready to send!", "timeoutMsgRound", timeoutMsg.Round, "timeoutMsgGapNumber", timeoutMsg.GapNumber, "whosTurn", x.whosTurn)
 	err = x.timeoutHandler(chain, timeoutMsg)
-	if err != nil {
+	// Resend a duplicate so a stuck round still reaches TimeoutSyncThreshold.
+	if err != nil && !errors.Is(err, utils.ErrDuplicatePoolSigner) {
 		log.Error("TimeoutHandler error", "TimeoutRound", timeoutMsg.Round, "Error", err)
 		return err
 	}

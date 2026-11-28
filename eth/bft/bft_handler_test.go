@@ -542,3 +542,39 @@ func TestSyncInfoRejectsOversizedBlockNumber(t *testing.T) {
 		t.Fatalf("verifySyncInfo called %d times for a 2^64+1350 QC block number, want 0", n)
 	}
 }
+
+// TestVoteDoesNotForwardDuplicateSigner checks that a vote the engine rejects
+// as a repeat signer is handled and not relayed.
+func TestVoteDoesNotForwardDuplicateSigner(t *testing.T) {
+	tester := newTester()
+	handlerCounter := uint32(0)
+	broadcastCounter := uint32(0)
+
+	tester.bfter.consensus.verifyVote = func(chain consensus.ChainReader, vote *types.Vote) (bool, error) {
+		return true, nil
+	}
+	tester.bfter.consensus.voteHandler = func(chain consensus.ChainReader, vote *types.Vote) error {
+		atomic.AddUint32(&handlerCounter, 1)
+		return utils.ErrDuplicatePoolSigner
+	}
+	tester.bfter.broadcast.Vote = func(*types.Vote) {
+		atomic.AddUint32(&broadcastCounter, 1)
+	}
+
+	vote := types.Vote{
+		ProposedBlockInfo: &types.BlockInfo{Number: big.NewInt(1350)},
+		Signature:         []byte{1},
+		GapNumber:         450,
+	}
+	if err := tester.bfter.Vote(peerID, &vote); err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if atomic.LoadUint32(&handlerCounter) != 1 {
+		t.Fatalf("vote handler calls: have %d, want 1", handlerCounter)
+	}
+	if atomic.LoadUint32(&broadcastCounter) != 0 {
+		t.Fatalf("duplicate signer vote was broadcast %d times", broadcastCounter)
+	}
+}

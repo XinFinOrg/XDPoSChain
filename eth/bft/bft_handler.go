@@ -1,6 +1,7 @@
 package bft
 
 import (
+	"errors"
 	"math/big"
 
 	"github.com/XinFinOrg/XDPoSChain/consensus"
@@ -134,10 +135,14 @@ func (b *Bfter) Vote(peer string, vote *types.Vote) error {
 	}
 
 	if verified {
+		err = b.consensus.voteHandler(b.blockChainReader, vote)
+		if errors.Is(err, utils.ErrDuplicatePoolSigner) {
+			log.Debug("[Vote] duplicate signer, not forwarding", "peer", peer, "signer", vote.GetSigner().Hex(), "vote", vote.Hash())
+			return nil
+		}
 		if !b.enqueueForBroadcast(vote) {
 			return nil
 		}
-		err = b.consensus.voteHandler(b.blockChainReader, vote)
 		if err != nil {
 			if _, ok := err.(*utils.ErrIncomingMessageRoundTooFarFromCurrentRound); ok {
 				log.Debug("[Vote] Vote round not equal", "error", err, "vote", vote.Hash())
@@ -171,10 +176,14 @@ func (b *Bfter) Timeout(peer string, timeout *types.Timeout) error {
 	log.Debug("[Timeout] Received Timeout", "gap", gapNum, "hash", timeout.Hash().Hex(), "round", timeout.Round, "signer", timeout.GetSigner().Hex()) //get signer after verifyTimeout
 
 	if verified {
+		err = b.consensus.timeoutHandler(b.blockChainReader, timeout)
+		if errors.Is(err, utils.ErrDuplicatePoolSigner) {
+			log.Debug("[Timeout] duplicate signer, not forwarding", "peer", peer, "signer", timeout.GetSigner().Hex(), "round", timeout.Round)
+			return nil
+		}
 		if !b.enqueueForBroadcast(timeout) {
 			return nil
 		}
-		err = b.consensus.timeoutHandler(b.blockChainReader, timeout)
 		if err != nil {
 			if _, ok := err.(*utils.ErrIncomingMessageRoundNotEqualCurrentRound); ok {
 				log.Debug("[Timeout] Timeout round not equal", "error", err)
