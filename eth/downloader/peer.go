@@ -84,8 +84,8 @@ type peerConnection struct {
 
 	peer Peer
 
-	deliver func(dataPack) error   // Injects xdc/166 responses into the downloader queue
-	cancel  func() <-chan struct{} // Current sync cancellation channel
+	deliver func(dataPack, <-chan struct{}) error // Injects xdc/166 responses into the downloader queue
+	cancel  func() <-chan struct{}                // Current sync cancellation channel
 
 	version uint       // Eth protocol version number to switch strategies
 	log     log.Logger // Contextual logger to add extra infos to peer logs
@@ -142,7 +142,7 @@ func shortPeerID(id string) string {
 // newPeerConnection creates a new downloader peer. The deliver and cancel
 // callbacks bridge xdc/166 request sinks back into the downloader; they are
 // unused by the legacy request path.
-func newPeerConnection(id string, version uint, peer Peer, logger log.Logger, deliver func(dataPack) error, cancel func() <-chan struct{}) *peerConnection {
+func newPeerConnection(id string, version uint, peer Peer, logger log.Logger, deliver func(dataPack, <-chan struct{}) error, cancel func() <-chan struct{}) *peerConnection {
 	return &peerConnection{
 		id:      id,
 		lacking: make(map[common.Hash]struct{}),
@@ -180,6 +180,7 @@ func (p *peerConnection) FetchHeaders(from uint64, count int) error {
 	}
 	epoch := atomic.AddUint64(&p.headerEpoch, 1)
 	p.headerStarted = time.Now()
+	cancel := p.cancelChannel()
 
 	go func() {
 		resCh := make(chan *eth.Response)
@@ -195,7 +196,7 @@ func (p *peerConnection) FetchHeaders(from uint64, count int) error {
 			p.log.Debug("Failed to request headers", "err", err)
 			return
 		}
-		p.waitResponse(req, resCh, p.packHeaders)
+		p.waitResponse(req, resCh, p.packHeaders, cancel)
 	}()
 	return nil
 }
@@ -213,6 +214,8 @@ func (p *peerConnection) FetchBodies(request *fetchRequest) error {
 	for _, header := range request.Headers {
 		hashes = append(hashes, header.Hash())
 	}
+	cancel := p.cancelChannel()
+
 	go func() {
 		resCh := make(chan *eth.Response)
 		req, err := p.peer.RequestBodies(hashes, resCh)
@@ -227,7 +230,7 @@ func (p *peerConnection) FetchBodies(request *fetchRequest) error {
 		p.waitResponse(req, resCh, func(res *eth.Response) dataPack {
 			txs, uncles := res.Res.(*eth.BlockBodiesPacket).Unpack()
 			return &bodyPack{p.id, txs, uncles}
-		})
+		}, cancel)
 	}()
 	return nil
 }
@@ -245,6 +248,8 @@ func (p *peerConnection) FetchReceipts(request *fetchRequest) error {
 	for _, header := range request.Headers {
 		hashes = append(hashes, header.Hash())
 	}
+	cancel := p.cancelChannel()
+
 	go func() {
 		resCh := make(chan *eth.Response)
 		req, err := p.peer.RequestReceipts(hashes, resCh)
@@ -258,7 +263,7 @@ func (p *peerConnection) FetchReceipts(request *fetchRequest) error {
 		}
 		p.waitResponse(req, resCh, func(res *eth.Response) dataPack {
 			return &receiptPack{p.id, [][]*types.Receipt(*res.Res.(*eth.ReceiptsPacket))}
-		})
+		}, cancel)
 	}()
 	return nil
 }
@@ -270,6 +275,7 @@ func (p *peerConnection) FetchNodeData(hashes []common.Hash) error {
 		return errAlreadyFetching
 	}
 	p.stateStarted = time.Now()
+	cancel := p.cancelChannel()
 
 	go func() {
 		resCh := make(chan *eth.Response)
@@ -286,7 +292,7 @@ func (p *peerConnection) FetchNodeData(hashes []common.Hash) error {
 		}
 		p.waitResponse(req, resCh, func(res *eth.Response) dataPack {
 			return &statePack{p.id, [][]byte(*res.Res.(*eth.NodeDataPacket))}
-		})
+		}, cancel)
 	}()
 	return nil
 }
@@ -295,26 +301,30 @@ func (p *peerConnection) FetchNodeData(hashes []common.Hash) error {
 // the downloader without reserving an idle slot (the ancestor search does not
 // use fetchParts).
 func (p *peerConnection) requestHeadersByHash(hash common.Hash, amount int, skip int, reverse bool) {
+	cancel := p.cancelChannel()
+
 	go func() {
 		resCh := make(chan *eth.Response)
 		req, err := p.peer.RequestHeadersByHash(hash, amount, skip, reverse, resCh)
 		if err != nil {
 			return // Legacy replies arrive through the node layer.
 		}
-		p.waitResponse(req, resCh, p.packHeaders)
+		p.waitResponse(req, resCh, p.packHeaders, cancel)
 	}()
 }
 
 // requestHeadersByNumber issues a numbered header request without reserving an
 // idle slot (see requestHeadersByHash).
 func (p *peerConnection) requestHeadersByNumber(origin uint64, amount int, skip int, reverse bool) {
+	cancel := p.cancelChannel()
+
 	go func() {
 		resCh := make(chan *eth.Response)
 		req, err := p.peer.RequestHeadersByNumber(origin, amount, skip, reverse, resCh)
 		if err != nil {
 			return
 		}
-		p.waitResponse(req, resCh, p.packHeaders)
+		p.waitResponse(req, resCh, p.packHeaders, cancel)
 	}()
 }
 
@@ -327,7 +337,14 @@ func (p *peerConnection) packHeaders(res *eth.Response) dataPack {
 // response taken from the sink must always be acknowledged on Done, including
 // when delivery fails; the peer-teardown and sync-cancel paths took no
 // response and therefore owe no verdict.
-func (p *peerConnection) waitResponse(req *eth.Request, resCh chan *eth.Response, pack func(*eth.Response) dataPack) {
+//
+// cancel is the cancellation channel of the sync that issued the request. The
+// caller reads it before starting its request goroutine: the reply belongs to
+// that sync and must not be delivered into a later sync's shared channel. The
+// goroutine is not covered by the downloader's cancellation barrier, so reading
+// the current channel here could pick up a sync that started after this one was
+// cancelled.
+func (p *peerConnection) waitResponse(req *eth.Request, resCh chan *eth.Response, pack func(*eth.Response) dataPack, cancel <-chan struct{}) {
 	if req == nil {
 		return
 	}
@@ -340,10 +357,17 @@ func (p *peerConnection) waitResponse(req *eth.Request, resCh chan *eth.Response
 		}
 		var err error
 		if p.deliver != nil {
-			err = p.deliver(pack(res))
+			err = p.deliver(pack(res), cancel)
+		}
+		// A cancelled sync is a local condition, not a peer fault: acknowledge
+		// it so the reader keeps the connection instead of disconnecting an
+		// honest peer.
+		if errors.Is(err, errNoSyncActive) {
+			err = nil
 		}
 		res.Done <- err
-	case <-p.cancelChannel():
+	case <-req.Terminated():
+	case <-cancel:
 	}
 }
 

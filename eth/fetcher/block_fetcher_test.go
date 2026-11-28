@@ -1049,6 +1049,155 @@ func TestAnnouncedBlockFetchedThroughSink(t *testing.T) {
 	}
 }
 
+// TestFilterHeadersIgnoresResponseDuration checks that the header filter uses
+// the receive time, not the round trip added to it: a large response duration
+// must not stamp the imported block with a time in the future.
+func TestFilterHeadersIgnoresResponseDuration(t *testing.T) {
+	hashes, blocks := makeChain(2, 0, genesis)
+
+	// Start from a tester whose head is block 1, so the empty block 2 can be
+	// imported as soon as its header arrives. makeChain returns its hashes in
+	// reverse order: hashes[0] is the newest block.
+	tester := newIdleTester()
+	tester.hashes = append(tester.hashes, hashes[1])
+	tester.blocks[hashes[1]] = blocks[hashes[1]]
+	tester.fetcher.Start()
+	t.Cleanup(tester.fetcher.Stop)
+
+	headerFetcher := func(hash common.Hash, sink chan *eth.Response) (*eth.Request, error) {
+		headers := eth.BlockHeadersPacket{blocks[hash].Header()}
+		go func() {
+			select {
+			case sink <- &eth.Response{Res: &headers, Time: 30 * time.Second, Done: make(chan error, 1)}:
+			case <-tester.fetcher.quit:
+			}
+		}()
+		return &eth.Request{}, nil
+	}
+	bodyFetcher := func(hashes []common.Hash, sink chan *eth.Response) (*eth.Request, error) {
+		return &eth.Request{}, nil
+	}
+	imported := make(chan *types.Block)
+	tester.watchImports(imported)
+	if err := tester.fetcher.Notify("valid", hashes[0], 2, time.Now().Add(-arriveTimeout), headerFetcher, bodyFetcher); err != nil {
+		t.Fatalf("failed to notify: %v", err)
+	}
+	select {
+	case block := <-imported:
+		if block.ReceivedAt.After(time.Now().Add(time.Second)) {
+			t.Fatalf("block receive time %v is in the future", block.ReceivedAt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("block was not imported")
+	}
+}
+
+// TestWaitResponseDropsSilentPeer checks that a peer which advertises a block
+// and then does not serve the requested header is dropped instead of leaving
+// the sink waiter (and its dispatcher entry) blocked forever.
+func TestWaitResponseDropsSilentPeer(t *testing.T) {
+	tester := newIdleTester()
+	tester.fetcher.responseTimeout = 100 * time.Millisecond
+
+	type verdict struct {
+		res *eth.Response
+		ok  bool
+	}
+	verdictCh := make(chan verdict, 1)
+	go func() {
+		res, ok := tester.fetcher.waitResponse("silent", &eth.Request{}, make(chan *eth.Response))
+		verdictCh <- verdict{res, ok}
+	}()
+	var got verdict
+	select {
+	case got = <-verdictCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter did not return after the response timeout")
+	}
+	if got.ok || got.res != nil {
+		t.Fatalf("silent peer: have (%v, %v), want (nil, false)", got.res, got.ok)
+	}
+	tester.lock.RLock()
+	dropped := tester.drops["silent"]
+	tester.lock.RUnlock()
+	if !dropped {
+		t.Fatal("silent peer was not dropped")
+	}
+}
+
+// TestWaitResponseStopsOnQuit checks that shutting the fetcher down releases a
+// sink waiter through quit, not through the timeout path that drops the peer.
+func TestWaitResponseStopsOnQuit(t *testing.T) {
+	tester := newIdleTester()
+	tester.fetcher.responseTimeout = 5 * time.Second
+	tester.fetcher.Stop()
+
+	done := make(chan struct{})
+	go func() {
+		tester.fetcher.waitResponse("peer", &eth.Request{}, make(chan *eth.Response))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not release the sink waiter")
+	}
+	tester.lock.RLock()
+	dropped := tester.drops["peer"]
+	tester.lock.RUnlock()
+	if dropped {
+		t.Fatal("Stop released the waiter through the timeout path")
+	}
+}
+
+// TestWaitResponseTimeoutRacingShutdown checks that a timeout firing together
+// with the fetcher shutdown is not blamed on the peer. Go picks randomly among
+// ready select cases, so without the shutdown recheck roughly half of these
+// iterations would take the timeout branch and drop the peer.
+func TestWaitResponseTimeoutRacingShutdown(t *testing.T) {
+	tester := newIdleTester()
+	tester.fetcher.responseTimeout = 0
+	tester.fetcher.Stop()
+
+	for i := 0; i < 100; i++ {
+		if res, ok := tester.fetcher.waitResponse("peer", &eth.Request{}, make(chan *eth.Response)); ok || res != nil {
+			t.Fatalf("iteration %d: have (%v, %v), want (nil, false)", i, res, ok)
+		}
+	}
+	tester.lock.RLock()
+	dropped := tester.drops["peer"]
+	tester.lock.RUnlock()
+	if dropped {
+		t.Fatal("a timeout racing the shutdown dropped the peer")
+	}
+}
+
+// TestWaitResponseTakesReadyReplyAtTimeout checks that a reply already waiting
+// when the response timer fires is accepted instead of being discarded with a
+// peer drop. Go picks randomly among ready select cases, so without the reply
+// recheck roughly half of these iterations would take the timeout branch.
+func TestWaitResponseTakesReadyReplyAtTimeout(t *testing.T) {
+	tester := newIdleTester()
+	tester.fetcher.responseTimeout = 0
+
+	for i := 0; i < 100; i++ {
+		resCh := make(chan *eth.Response, 1)
+		want := &eth.Response{Res: &eth.BlockHeadersPacket{}, Done: make(chan error, 1)}
+		resCh <- want
+
+		res, ok := tester.fetcher.waitResponse("peer", &eth.Request{}, resCh)
+		if !ok || res != want {
+			t.Fatalf("iteration %d: have (%v, %v), want the ready reply", i, res, ok)
+		}
+	}
+	tester.lock.RLock()
+	dropped := tester.drops["peer"]
+	tester.lock.RUnlock()
+	if dropped {
+		t.Fatal("a ready reply racing the timeout dropped the peer")
+	}
+}
+
 // Tests that if blocks are announced by multiple peers (or even the same buggy
 // peer), they will only get downloaded at most once.
 func TestConcurrentAnnouncements62(t *testing.T) { testConcurrentAnnouncements(t, 62) }

@@ -40,8 +40,8 @@ func TestWaitResponseAcknowledgesDeliveryError(t *testing.T) {
 	}
 	resCh <- res
 
-	p := &peerConnection{deliver: func(dataPack) error { return deliverErr }}
-	p.waitResponse(&eth.Request{}, resCh, func(*eth.Response) dataPack { return &headerPack{} })
+	p := &peerConnection{deliver: func(dataPack, <-chan struct{}) error { return deliverErr }}
+	p.waitResponse(&eth.Request{}, resCh, func(*eth.Response) dataPack { return &headerPack{} }, make(chan struct{}))
 
 	select {
 	case err := <-res.Done:
@@ -50,6 +50,126 @@ func TestWaitResponseAcknowledgesDeliveryError(t *testing.T) {
 		}
 	default:
 		t.Fatal("response was not acknowledged on Done")
+	}
+}
+
+// TestWaitResponseAcknowledgesLocalCancel checks that a delivery aborted by a
+// cancelled sync is acknowledged with nil instead of disconnecting the peer,
+// which did nothing wrong.
+func TestWaitResponseAcknowledgesLocalCancel(t *testing.T) {
+	resCh := make(chan *eth.Response, 1)
+	res := &eth.Response{
+		Res:  &eth.BlockHeadersPacket{},
+		Done: make(chan error, 1),
+	}
+	resCh <- res
+
+	p := &peerConnection{deliver: func(dataPack, <-chan struct{}) error { return errNoSyncActive }}
+	p.waitResponse(&eth.Request{}, resCh, func(*eth.Response) dataPack { return &headerPack{} }, make(chan struct{}))
+
+	select {
+	case err := <-res.Done:
+		if err != nil {
+			t.Fatalf("Done verdict: have %v, want nil", err)
+		}
+	default:
+		t.Fatal("response was not acknowledged on Done")
+	}
+}
+
+// TestWaitResponseUsesIssuingSyncChannel checks that a reply is delivered with
+// the cancellation channel of the sync that issued the request, not with
+// whatever channel happens to be current when the waiting goroutine runs.
+func TestWaitResponseUsesIssuingSyncChannel(t *testing.T) {
+	passed := make(chan struct{})
+	current := make(chan struct{})
+	var got <-chan struct{}
+
+	p := &peerConnection{
+		deliver: func(_ dataPack, cancel <-chan struct{}) error {
+			got = cancel
+			return nil
+		},
+		cancel: func() <-chan struct{} { return current },
+	}
+	resCh := make(chan *eth.Response, 1)
+	res := &eth.Response{Res: &eth.BlockHeadersPacket{}, Done: make(chan error, 1)}
+	resCh <- res
+
+	p.waitResponse(&eth.Request{}, resCh, func(*eth.Response) dataPack { return &headerPack{} }, passed)
+
+	if got != (<-chan struct{})(passed) {
+		t.Fatal("delivery used the current sync channel instead of the issuing sync's")
+	}
+}
+
+// TestDeliverWithCancelRejectsCancelledSync checks that a reply is judged
+// against the sync that issued its request: once that sync is cancelled the
+// packet must not enter the shared delivery channel, even while a newer sync is
+// already running.
+func TestDeliverWithCancelRejectsCancelledSync(t *testing.T) {
+	// A newer sync is already running: its channel must not admit the packet.
+	d := &Downloader{headerCh: make(chan dataPack, 1), cancelCh: make(chan struct{})}
+
+	cancelled := make(chan struct{})
+	close(cancelled)
+	if err := d.deliverWithCancel("peer", d.headerCh, &headerPack{peerId: "peer"}, headerInMeter, headerDropMeter, cancelled); !errors.Is(err, errNoSyncActive) {
+		t.Fatalf("delivery from a cancelled sync: have %v, want %v", err, errNoSyncActive)
+	}
+	select {
+	case packet := <-d.headerCh:
+		t.Fatalf("packet from a cancelled sync was delivered: %v", packet)
+	default:
+	}
+	// The same packet must go through while the issuing sync is still live.
+	live := make(chan struct{})
+	if err := d.deliverWithCancel("peer", d.headerCh, &headerPack{peerId: "peer"}, headerInMeter, headerDropMeter, live); err != nil {
+		t.Fatalf("delivery from a live sync failed: %v", err)
+	}
+	select {
+	case <-d.headerCh:
+	default:
+		t.Fatal("packet from a live sync was not delivered")
+	}
+}
+
+// TestCancelWaitsForInFlightDelivery checks the delivery barrier: Cancel must
+// not return while a reply that already passed the cancellation precheck is
+// still being admitted, or that reply could land in a channel the next sync has
+// already drained.
+func TestCancelWaitsForInFlightDelivery(t *testing.T) {
+	tester := newTester()
+	defer tester.terminate()
+
+	d := tester.downloader
+	// Cancel closes the sync channel before it takes the delivery gate, so
+	// waiting on the channel proves that Cancel is running and blocked on the
+	// gate instead of merely not being scheduled yet.
+	cancelled := make(chan struct{})
+	d.cancelCh = cancelled
+	d.deliverGate.RLock() // Stand in for an in-flight delivery past the precheck.
+
+	done := make(chan struct{})
+	go func() {
+		d.Cancel()
+		close(done)
+	}()
+	select {
+	case <-cancelled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Cancel did not close the sync channel")
+	}
+	select {
+	case <-done:
+		t.Fatal("Cancel returned while a delivery was in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+	d.deliverGate.RUnlock()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Cancel did not return after the delivery finished")
 	}
 }
 
