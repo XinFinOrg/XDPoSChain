@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -144,7 +145,8 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 			}
 
 			validatorsAddress := common.ExtractAddressFromBytes(header.Validators)
-			if !utils.CompareSignersLists(localMasterNodes, validatorsAddress) {
+			// The stored order is the next epoch's leader schedule, so a permutation of the same set is a different list.
+			if !slices.Equal(localMasterNodes, validatorsAddress) {
 				for i, addr := range localMasterNodes {
 					log.Warn("[verifyHeader] localMasterNodes", "i", i, "addr", addr.Hex())
 				}

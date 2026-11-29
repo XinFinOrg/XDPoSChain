@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"testing"
 	"time"
 
@@ -174,6 +175,21 @@ func TestShouldVerifyBlock(t *testing.T) {
 	validatorsNotLegit := blockchain.GetBlockByNumber(901).Header()
 	validatorsNotLegit.Validators = append(validatorsNotLegit.Validators, acc1Addr[:]...)
 	err = adaptor.VerifyHeader(blockchain, validatorsNotLegit, true)
+	assert.Equal(t, utils.ErrValidatorsNotLegit, err)
+
+	// Same members in a different order are a different leader schedule.
+	reorderedValidators := blockchain.GetBlockByNumber(901).Header()
+	validators := common.ExtractAddressFromBytes(reorderedValidators.Validators)
+	if len(validators) < 2 {
+		t.Fatal("epoch-switch header needs at least two validators")
+	}
+	slices.Reverse(validators)
+	packed := make([]byte, 0, len(validators)*common.AddressLength)
+	for _, v := range validators {
+		packed = append(packed, v[:]...)
+	}
+	reorderedValidators.Validators = packed
+	err = adaptor.VerifyHeader(blockchain, reorderedValidators, true)
 	assert.Equal(t, utils.ErrValidatorsNotLegit, err)
 
 	// Make the penalties not legit by adding something to the penalty
