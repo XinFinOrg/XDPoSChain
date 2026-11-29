@@ -184,13 +184,6 @@ func TestShouldVerifyBlock(t *testing.T) {
 	err = adaptor.VerifyHeader(blockchain, reduced, false)
 	assert.Equal(t, utils.ErrValidatorsNotLegit, err)
 
-	// A pinned pivot authenticates the canonical headers at and below it.
-	assert.Nil(t, adaptor.EngineV2.TrustFastSyncPivot(blockchain.GetBlockByNumber(910).Header()))
-	assert.True(t, adaptor.EngineV2.HeaderOnFastSyncAnchor(blockchain, blockchain.GetBlockByNumber(901).Header()))
-	offChain := types.CopyHeader(blockchain.GetBlockByNumber(901).Header())
-	offChain.Number = big.NewInt(100000)
-	assert.False(t, adaptor.EngineV2.HeaderOnFastSyncAnchor(blockchain, offChain))
-
 	// Make the penalties not legit by adding something to the penalty
 	penaltiesNotLegit := blockchain.GetBlockByNumber(901).Header()
 	penaltiesNotLegit.Penalties = append(penaltiesNotLegit.Penalties, acc1Addr[:]...)

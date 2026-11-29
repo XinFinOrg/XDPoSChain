@@ -4,7 +4,6 @@ import (
 	"errors"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
-	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 )
@@ -51,18 +50,21 @@ func (x *XDPoS_v2) TrustFastSyncPivot(header *types.Header) error {
 
 // HeaderOnFastSyncAnchor reports whether header is the pinned pivot or a
 // canonical ancestor of it. A side header at the same height is not.
-func (x *XDPoS_v2) HeaderOnFastSyncAnchor(chain consensus.ChainReader, header *types.Header) bool {
+//
+// The canonical hashes come from the database, not from a ChainReader: the
+// reader VerifyHeaders passes returns the batch's own headers by number, so a
+// side header in the batch would look canonical.
+func (x *XDPoS_v2) HeaderOnFastSyncAnchor(header *types.Header) bool {
 	if header == nil || header.Number == nil {
 		return false
 	}
 	anchor := x.anchor()
-	if anchor.hash == (common.Hash{}) || header.Number.Uint64() > anchor.number {
+	number := header.Number.Uint64()
+	if anchor.hash == (common.Hash{}) || number > anchor.number {
 		return false
 	}
-	canon := chain.GetHeaderByNumber(header.Number.Uint64())
-	if canon == nil || canon.Hash() != header.Hash() {
+	if rawdb.ReadCanonicalHash(x.db, anchor.number) != anchor.hash {
 		return false
 	}
-	anchorHeader := chain.GetHeaderByNumber(anchor.number)
-	return anchorHeader != nil && anchorHeader.Hash() == anchor.hash
+	return rawdb.ReadCanonicalHash(x.db, number) == header.Hash()
 }

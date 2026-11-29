@@ -140,7 +140,7 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 		// sits under a pinned fast-sync pivot.
 		verifiedNodes, verifyErr := x.VerifyEpochSwitchMasternodes(chain, header, round)
 		if verifyErr != nil {
-			if !snapshotUnavailable(verifyErr) || (fullVerify && !x.HeaderOnFastSyncAnchor(chain, header)) {
+			if !snapshotUnavailable(verifyErr) || (fullVerify && !x.HeaderOnFastSyncAnchor(header)) {
 				log.Error("[verifyHeader] Fail to verify epoch switch master nodes", "Number", header.Number, "Hash", header.Hash(), "fullVerify", fullVerify, "err", verifyErr)
 				return verifyErr
 			}
@@ -241,7 +241,7 @@ func (x *XDPoS_v2) CheckEpochSwitchMasternodes(chain consensus.ChainReader, head
 		return err
 	}
 	_, err = x.VerifyEpochSwitchMasternodes(chain, header, round)
-	if err != nil && snapshotUnavailable(err) && x.HeaderOnFastSyncAnchor(chain, header) {
+	if err != nil && snapshotUnavailable(err) && x.HeaderOnFastSyncAnchor(header) {
 		return nil
 	}
 	return err
