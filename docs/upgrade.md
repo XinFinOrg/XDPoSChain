@@ -115,6 +115,12 @@ Presence tracking is not uniform across every field class. Use the list below wh
   - After `CloneForBackfill` on programmatic configs: partially. Non-zero values are inferrable; zero needs JSON presence.
   - Backfill meaning: without presence tracking, zero falls back to "missing".
 
+- XDPoS addresses
+  - Examples: `foundationWalletAddr`, `newFoundationWalletAddr`
+  - JSON-backed configs: yes. A JSON zero address is preserved as an explicit override, and a declared zero `newFoundationWalletAddr` is written back even though the field is otherwise omitted when zero.
+  - After `CloneForBackfill` on programmatic configs: partially. Only non-zero addresses can be inferred as present.
+  - Backfill meaning: zero address is authoritative only when JSON key presence was captured.
+
 - XDPoS boolean
   - Examples: `SkipV1Validation`
   - JSON-backed configs: yes.
@@ -638,6 +644,17 @@ Prague is already behind the head the network had reached on 2026-10-27 (`846063
 - Devnet: `tipFixedRewardBlock` is unset and `tipProportionalRewardBlock` is `50000`. That changes the rules of a fork that existing devnet databases have already passed, so the built-in devnet direct restart described in the compatibility matrix above does not apply to this change. Opening an existing devnet database fails with `provided genesis config conflicts with built-in chain config`; start devnet nodes from a fresh data directory.
 - Testnet: `tipProportionalRewardBlock` is `84733000` (around 2026-10-30). The network has already passed it, so the first paying checkpoint is `84733200` (`94148 × 900`), which pays the epoch before activation under the new model, exactly as the activation-boundary bullet above describes. Nodes that already run this schedule restart on their existing data directory; nodes whose stored chain config predates it stop at startup under the default `exit` policy — see "Testnet Fork Schedule" above.
 - Mainnet and localnet leave `tipProportionalRewardBlock` unset.
+
+## Foundation Wallet Rotation: TIPFoundationWallet
+
+- `tipFoundationWalletBlock` moves the foundation share of the epoch reward from `XDPoS.foundationWalletAddr` to `XDPoS.newFoundationWalletAddr`. Checkpoints below the block keep paying the old address, so the chain history replays unchanged. The V1 and V2 reward hooks and `GetVotersRewards` all take the address from `FoundationWalletAddrAt`.
+- Activation boundary: the address is chosen at the paying checkpoint, the same way the reward model is chosen in the section above. The first checkpoint at or after the activation height pays the new address, although the epoch it rewards ends before activation.
+- Validation: once the block is set, `newFoundationWalletAddr` must be a non-zero address that differs from `foundationWalletAddr`, otherwise startup is refused. The fork sits outside the linear fork order. Its one ordering rule is that it must be scheduled at or after `tipProportionalRewardBlock` when that block is set too; see ADR 0002.
+- Schedule: no built-in network schedules the rotation. Mainnet, testnet, devnet and localnet leave `tipFoundationWalletBlock` unset and `newFoundationWalletAddr` empty, so their rewards do not change.
+- Backfill: built-in networks and localnet receive both fields through the full backfill, so a node whose stored chain config predates them picks up a rotation as soon as a release schedules one. Custom networks, including same-hash custom overrides, receive only the narrow backfill, which covers neither field. A custom chain rotates only when its own config declares both.
+- Opting out: to decline a rotation that the backfill source schedules, declare `"tipFoundationWalletBlock": null`. An explicit zero `newFoundationWalletAddr` is kept as written, also after the node writes the config back, but it does not switch the rotation off. If the block is still inherited, startup is refused because the rotation has no address to pay.
+- JSON: `newFoundationWalletAddr` is left out when it is the zero address and the source JSON did not declare it, so configs without the rotation serialize as before. A zero address that the JSON declared is written back.
+- Changing the schedule: moving or removing `tipFoundationWalletBlock`, or changing `newFoundationWalletAddr`, is a plain update while the block is still ahead of the head. Once the head has reached the block, either change rewrites rewards that were already paid, and the compatibility check asks for a rewind to the block before activation. Changing `foundationWalletAddr` is rejected as before, with or without the rotation.
 
 ## Prague / EIP-2935
 

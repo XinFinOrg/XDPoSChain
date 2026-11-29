@@ -179,3 +179,67 @@ func TestFoundationWalletBackfill(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &storedExplicit))
 	assert.Equal(t, explicit.XDPoS.NewFoundationWalletAddr, storedExplicit.BackfillMissingFieldsFrom(src).XDPoS.NewFoundationWalletAddr)
 }
+
+// TestFoundationWalletExplicitZeroSurvivesWriteBack covers a config that sets
+// newFoundationWalletAddr to the zero address on purpose. The key must survive
+// a decode, encode and decode cycle, so backfill keeps the explicit zero and
+// does not copy in the address of a source that schedules the rotation.
+func TestFoundationWalletExplicitZeroSurvivesWriteBack(t *testing.T) {
+	src := foundationRotationConfig(200_000_100)
+
+	base, err := json.Marshal(XDCMainnetChainConfig)
+	require.NoError(t, err)
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(base, &raw))
+	raw["XDPoS"].(map[string]any)["newFoundationWalletAddr"] = "0x0000000000000000000000000000000000000000"
+	explicitZero, err := json.Marshal(raw)
+	require.NoError(t, err)
+
+	var decoded ChainConfig
+	require.NoError(t, json.Unmarshal(explicitZero, &decoded))
+	assert.True(t, decoded.BackfillMissingFieldsFrom(src).XDPoS.NewFoundationWalletAddr.IsZero())
+
+	written, err := json.Marshal(&decoded)
+	require.NoError(t, err)
+	assert.Contains(t, string(written), `"newFoundationWalletAddr"`)
+
+	var reread ChainConfig
+	require.NoError(t, json.Unmarshal(written, &reread))
+	assert.True(t, reread.XDPoS.NewFoundationWalletAddr.IsZero())
+	filled := reread.BackfillMissingFieldsFrom(src)
+	assert.True(t, filled.XDPoS.NewFoundationWalletAddr.IsZero())
+
+	// The block is still inherited, so the config fails validation instead of
+	// paying the foundation share to an address the chain never chose.
+	assert.Equal(t, src.TIPFoundationWalletBlock, filled.TIPFoundationWalletBlock)
+	err = filled.CheckConfigForkOrder()
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrMissingForkSwitch)
+}
+
+// TestFoundationWalletOptOut covers a chain that declines a rotation its
+// backfill source schedules: an explicit null tipFoundationWalletBlock survives
+// a write-back and keeps the rotation off.
+func TestFoundationWalletOptOut(t *testing.T) {
+	src := foundationRotationConfig(200_000_100)
+
+	base, err := json.Marshal(XDCMainnetChainConfig)
+	require.NoError(t, err)
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(base, &raw))
+	raw["tipFoundationWalletBlock"] = nil
+	optOut, err := json.Marshal(raw)
+	require.NoError(t, err)
+
+	var decoded ChainConfig
+	require.NoError(t, json.Unmarshal(optOut, &decoded))
+	written, err := json.Marshal(&decoded)
+	require.NoError(t, err)
+	var reread ChainConfig
+	require.NoError(t, json.Unmarshal(written, &reread))
+
+	filled := reread.BackfillMissingFieldsFrom(src)
+	assert.Nil(t, filled.TIPFoundationWalletBlock)
+	require.NoError(t, filled.CheckConfigForkOrder())
+	assert.Equal(t, filled.XDPoS.FoundationWalletAddr, filled.FoundationWalletAddrAt(big.NewInt(1<<62)))
+}

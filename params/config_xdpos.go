@@ -99,6 +99,33 @@ func (c *XDPoSConfig) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// MarshalJSON keeps a zero newFoundationWalletAddr that the source JSON declared,
+// which omitzero would drop. It is the only XDPoS field that can be omitted, so
+// the others need no handling here.
+func (c *XDPoSConfig) MarshalJSON() ([]byte, error) {
+	if c == nil {
+		return []byte("null"), nil
+	}
+	type xdposConfigAlias XDPoSConfig
+	data, err := json.Marshal((*xdposConfigAlias)(c))
+	if err != nil || !c.NewFoundationWalletAddr.IsZero() || !c.json.tracked || !c.json.preserve {
+		return data, err
+	}
+	if _, ok := c.json.keys["newFoundationWalletAddr"]; !ok {
+		return data, nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(c.NewFoundationWalletAddr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal XDPoS field newFoundationWalletAddr: %w", err)
+	}
+	raw["newFoundationWalletAddr"] = encoded
+	return json.Marshal(raw)
+}
+
 // V2 stores the round-indexed XDPoS v2 runtime configs.
 //
 // BuildConfigIndex is the freeze point for AllConfigs. Callers must finish

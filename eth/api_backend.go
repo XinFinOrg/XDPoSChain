@@ -530,7 +530,6 @@ func (b *EthAPIBackend) GetVotersRewards(masternodeAddr common.Address) map[comm
 	}
 	chain := b.eth.blockchain
 	header := chain.CurrentBlock()
-	number := header.Number.Uint64()
 
 	// calculate for 2 epochs ago
 	currentCheckpointNumber, _, err := engine.GetCurrentEpochSwitchBlock(chain, header.Number)
@@ -569,7 +568,7 @@ func (b *EthAPIBackend) GetVotersRewards(masternodeAddr common.Address) map[comm
 	// Get signers in blockSigner smartcontract.
 	// Get reward inflation.
 	chainReward := new(big.Int).Mul(new(big.Int).SetUint64(chain.Config().XDPoS.Reward), new(big.Int).SetUint64(params.Ether))
-	chainReward = util.RewardInflation(chain, chainReward, number, common.BlocksPerYear)
+	chainReward = util.RewardInflation(chain, chainReward, lastCheckpointNumber, common.BlocksPerYear)
 	totalSigner := new(uint64)
 	signers, err := contracts.GetRewardForCheckpoint(engine, chain, lastCheckpointBlock.Header(), rCheckpoint, totalSigner)
 
@@ -592,7 +591,7 @@ func (b *EthAPIBackend) GetVotersRewards(masternodeAddr common.Address) map[comm
 	var voterResults map[common.Address]*big.Int
 	for signer, calcReward := range rewardSigners {
 		if signer == masternodeAddr {
-			rewards, err := contracts.CalculateRewardForHolders(chain.Config(), foundationWalletAddr, state, masternodeAddr, calcReward, header.Number)
+			rewards, err := contracts.CalculateRewardForHolders(chain.Config(), foundationWalletAddr, state, masternodeAddr, calcReward, lastCheckpointBlock.Number())
 			if err != nil {
 				log.Error("Fail to calculate reward for holders.", "error", err)
 				return nil

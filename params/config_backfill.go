@@ -1331,7 +1331,7 @@ func (c *XDPoSConfig) backfillMissingScalarFieldsFrom(src *XDPoSConfig) {
 		}
 	}
 	for _, field := range addressFields {
-		if *field.dst != field.src && c.isJSONFieldMissing(field.key, field.dst.IsZero()) {
+		if c.isJSONFieldMissing(field.key, field.dst.IsZero()) {
 			log.Info("Backfilled missing field", "field", "XDPoS."+field.key, "old", field.dst.Hex(), "new", field.src.Hex())
 			*field.dst = field.src
 		}
