@@ -19,6 +19,7 @@ package eth
 import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/p2p"
 )
 
 // broadcastBlocks is a write loop that multiplexes blocks and block accouncements
@@ -29,12 +30,14 @@ func (p *Peer) broadcastBlocks() {
 		select {
 		case prop := <-p.queuedBlocks:
 			if err := p.SendNewBlock(prop.block, prop.td); err != nil {
+				p.dropAfterBroadcastFailure("block", err)
 				return
 			}
 			p.Log().Trace("Propagated block", "number", prop.block.Number(), "hash", prop.block.Hash(), "td", prop.td)
 
 		case block := <-p.queuedBlockAnns:
 			if err := p.SendNewBlockHashes([]common.Hash{block.Hash()}, []uint64{block.NumberU64()}); err != nil {
+				p.dropAfterBroadcastFailure("block announcement", err)
 				return
 			}
 			p.Log().Trace("Announced block", "number", block.Number(), "hash", block.Hash())
@@ -43,6 +46,47 @@ func (p *Peer) broadcastBlocks() {
 			return
 		}
 	}
+}
+
+// broadcastConsensus is the per-peer writer for votes, timeouts and sync infos.
+// One peer's write blocks only this loop. The caller enqueues and returns, so a
+// peer that stops reading cannot hold up propagation to anyone else.
+func (p *Peer) broadcastConsensus() {
+	for {
+		select {
+		case vote := <-p.queuedVotes:
+			if err := p.SendVote(vote); err != nil {
+				p.dropAfterBroadcastFailure("vote", err)
+				return
+			}
+			p.Log().Trace("Propagated vote", "hash", vote.Hash())
+
+		case timeout := <-p.queuedTimeouts:
+			if err := p.SendTimeout(timeout); err != nil {
+				p.dropAfterBroadcastFailure("timeout", err)
+				return
+			}
+			p.Log().Trace("Propagated timeout", "hash", timeout.Hash())
+
+		case syncInfo := <-p.queuedSyncInfos:
+			if err := p.SendSyncInfo(syncInfo); err != nil {
+				p.dropAfterBroadcastFailure("sync info", err)
+				return
+			}
+			p.Log().Trace("Propagated sync info", "hash", syncInfo.Hash())
+
+		case <-p.term:
+			return
+		}
+	}
+}
+
+// dropAfterBroadcastFailure disconnects a peer whose propagation write failed.
+// The failure is the short write deadline or a closed connection, and keeping
+// the peer would only fill its queue with messages it is not reading.
+func (p *Peer) dropAfterBroadcastFailure(kind string, err error) {
+	p.Log().Debug("Broadcast failed, dropping peer", "kind", kind, "peer", p.id, "err", err)
+	p.Disconnect(p2p.DiscNetworkError)
 }
 
 // broadcastTransactions is a write loop that schedules transaction broadcasts

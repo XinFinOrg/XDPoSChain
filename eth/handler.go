@@ -520,9 +520,10 @@ func (pm *handler) BroadcastBlock(block *types.Block, propagate bool) {
 			log.Error("Propagating dangling block", "number", block.Number(), "hash", hash)
 			return
 		}
-		// Send the block to a subset of our peers
+		// Queue the block on each peer. The per-peer writer performs the send, so
+		// one peer that stops reading cannot delay the rest.
 		for _, peer := range peers {
-			peer.SendNewBlock(block, td)
+			peer.AsyncSendNewBlock(block, td)
 		}
 		log.Trace("Propagated block", "hash", hash, "recipients", len(peers), "duration", common.PrettyDuration(time.Since(block.ReceivedAt)))
 		return
@@ -530,7 +531,7 @@ func (pm *handler) BroadcastBlock(block *types.Block, propagate bool) {
 	// Otherwise if the block is indeed in out own chain, announce it
 	if pm.chain.HasBlock(hash, block.NumberU64()) {
 		for _, peer := range peers {
-			peer.SendNewBlockHashes([]common.Hash{hash}, []uint64{block.NumberU64()})
+			peer.AsyncSendNewBlockHash(block)
 		}
 		log.Trace("Announced block", "hash", hash, "recipients", len(peers), "duration", common.PrettyDuration(time.Since(block.ReceivedAt)))
 	}
@@ -590,11 +591,13 @@ func (pm *handler) BroadcastVote(vote *types.Vote) {
 	peers := pm.peers.PeersWithoutVote(hash)
 	if len(peers) > 0 {
 		for _, peer := range peers {
-			err := peer.SendVote(vote)
-			if err != nil {
-				log.Debug("[BroadcastVote] Fail to broadcast vote message", "peerId", peer.ID(), "version", peer.Version(), "blockNum", vote.ProposedBlockInfo.Number, "err", err)
-				pm.removePeer(peer.ID())
+			if peer.AsyncSendVote(vote) {
+				continue
 			}
+			// The queue is full or the peer is shutting down: it is not reading
+			// as fast as consensus produces messages, so drop it.
+			log.Debug("[BroadcastVote] peer fell behind, dropping", "peerId", peer.ID(), "version", peer.Version(), "blockNum", vote.ProposedBlockInfo.Number)
+			pm.removePeer(peer.ID())
 		}
 		log.Trace("Propagated Vote", "vote hash", vote.Hash(), "voted block hash", vote.ProposedBlockInfo.Hash.Hex(), "number", vote.ProposedBlockInfo.Number, "round", vote.ProposedBlockInfo.Round, "recipients", len(peers))
 	}
@@ -607,11 +610,11 @@ func (pm *handler) BroadcastTimeout(timeout *types.Timeout) {
 	peers := pm.peers.PeersWithoutTimeout(hash)
 	if len(peers) > 0 {
 		for _, peer := range peers {
-			err := peer.SendTimeout(timeout)
-			if err != nil {
-				log.Debug("[BroadcastTimeout] Fail to broadcast timeout message, remove peer", "peerId", peer.ID(), "version", peer.Version(), "timeout", timeout, "err", err)
-				pm.removePeer(peer.ID())
+			if peer.AsyncSendTimeout(timeout) {
+				continue
 			}
+			log.Debug("[BroadcastTimeout] peer fell behind, dropping", "peerId", peer.ID(), "version", peer.Version(), "round", timeout.Round)
+			pm.removePeer(peer.ID())
 		}
 		log.Trace("Propagated Timeout", "hash", hash, "recipients", len(peers))
 	}
@@ -624,11 +627,11 @@ func (pm *handler) BroadcastSyncInfo(syncInfo *types.SyncInfo) {
 	peers := pm.peers.PeersWithoutSyncInfo(hash)
 	if len(peers) > 0 {
 		for _, peer := range peers {
-			err := peer.SendSyncInfo(syncInfo)
-			if err != nil {
-				log.Debug("[BroadcastSyncInfo] Fail to broadcast syncInfo message, remove peer", "peerId", peer.ID(), "version", peer.Version(), "syncInfo", syncInfo, "err", err)
-				pm.removePeer(peer.ID())
+			if peer.AsyncSendSyncInfo(syncInfo) {
+				continue
 			}
+			log.Debug("[BroadcastSyncInfo] peer fell behind, dropping", "peerId", peer.ID(), "version", peer.Version())
+			pm.removePeer(peer.ID())
 		}
 		log.Trace("Propagated SyncInfo", "hash", hash, "recipients", len(peers))
 	}

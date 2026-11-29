@@ -2,6 +2,7 @@ package countdown
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -239,4 +240,49 @@ func TestCountdownShouldAvoidDeadlock(t *testing.T) {
 	countdown.Reset(fakeI, 0, 0)
 	defer stopCountdown(t, countdown)
 	awaitCallback(t, called)
+}
+
+// TestCountdownAllowsOneInFlightCallback checks that a callback still running
+// when the timer expires again does not start a second one, and that a later
+// expiry can run once the first callback has returned.
+func TestCountdownAllowsOneInFlightCallback(t *testing.T) {
+	t.Parallel()
+
+	const timeout = 20 * time.Millisecond
+
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	var calls atomic.Int32
+
+	countdown, err := NewExpCountDown(timeout, 0, 0)
+	require.NoError(t, err)
+	countdown.OnTimeoutFn = func(time.Time, any) error {
+		if calls.Add(1) == 1 {
+			started <- struct{}{}
+			<-release
+		}
+		return nil
+	}
+	countdown.Reset(nil, 0, 0)
+	defer stopCountdown(t, countdown)
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first callback did not start")
+	}
+	time.Sleep(20 * timeout)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("in-flight callbacks = %d, want 1", got)
+	}
+	close(release)
+
+	deadline := time.After(time.Second)
+	for calls.Load() < 2 {
+		select {
+		case <-deadline:
+			t.Fatal("callback did not run again after the in-flight one returned")
+		case <-time.After(timeout):
+		}
+	}
 }
