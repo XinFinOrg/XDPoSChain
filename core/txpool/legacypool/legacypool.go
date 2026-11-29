@@ -1371,6 +1371,18 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 				log.Info("Dropped transactions below raised gas price floor", "dropped", dropped, "floor", floor, "previous", previous)
 			}
 		}
+
+		// Discard pooled sign transactions invalidated by a reorg or an epoch
+		// switch (e.g. a resigned candidate, a sign tx that aged past the two-epoch
+		// window, or a backward reorg past the lookahead cap). Sweeping must
+		// precede promoteExecutables so stale queued sign txs are not promoted
+		// back into pending.
+		if moved && pool.shouldSweepSignTxs(oldPoolHead, newPoolHead) {
+			nextNumber := new(big.Int).Add(newPoolHead.Number, common.Big1)
+			if dropped := pool.sweepInvalidSignTxs(nextNumber); dropped > 0 {
+				log.Debug("Dropped invalid sign transactions", "dropped", dropped, "next", nextNumber)
+			}
+		}
 		// Nonces were reset, discard any events that became stale
 		for addr := range events {
 			events[addr].Forward(pool.pendingNonces.get(addr))
@@ -1784,6 +1796,47 @@ func (pool *LegacyPool) sweepUnderpriced(minGasPrice *big.Int) int {
 	return pool.dropWhere(func(tx *types.Transaction) bool {
 		return tx.IsSpecialTransaction() || tx.GasPriceIntCmp(minGasPrice) >= 0
 	}, "below-gas-price-floor")
+}
+
+// shouldSweepSignTxs reports whether moving the pool from oldHead to newHead
+// warrants sweeping pooled sign transactions: either a reorg occurred (newHead
+// does not extend oldHead directly) or the head crossed an XDPoS epoch boundary.
+func (pool *LegacyPool) shouldSweepSignTxs(oldHead, newHead *types.Header) bool {
+	if oldHead == nil || newHead == nil || oldHead.Number == nil || newHead.Number == nil {
+		return false
+	}
+	if oldHead.Hash() == newHead.Hash() {
+		return false
+	}
+	if oldHead.Hash() != newHead.ParentHash {
+		return true
+	}
+	if pool.chainconfig.XDPoS != nil && pool.chainconfig.XDPoS.Epoch > 0 &&
+		oldHead.Number.IsUint64() && newHead.Number.IsUint64() {
+		epoch := pool.chainconfig.XDPoS.Epoch
+		return oldHead.Number.Uint64()/epoch != newHead.Number.Uint64()/epoch
+	}
+	return false
+}
+
+// sweepInvalidSignTxs drops every pooled sign transaction that no longer passes
+// CheckSignTxFields for nextNumber or whose sender is no longer a signer.
+func (pool *LegacyPool) sweepInvalidSignTxs(nextNumber *big.Int) int {
+	return pool.dropWhere(func(tx *types.Transaction) bool {
+		if !core.IsSignTransactionRoute(pool.chainconfig, nextNumber, tx) {
+			return true
+		}
+		if err := core.CheckSignTxFields(pool.chainconfig, nextNumber, tx); err != nil {
+			return false
+		}
+		if pool.isSigner != nil {
+			from, err := types.Sender(pool.signer, tx)
+			if err != nil || !pool.isSigner(from) {
+				return false
+			}
+		}
+		return true
+	}, "invalid-sign-tx")
 }
 
 // dropWhere removes every pooled transaction the keep predicate rejects,

@@ -20,6 +20,7 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"math/big"
+	"sync/atomic"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -227,5 +228,190 @@ func TestSignTxAdmissionLookahead(t *testing.T) {
 				t.Fatalf("err = %v, want %v", err, tt.want)
 			}
 		})
+	}
+}
+
+func signTxDataForBlock(signed uint64, tag byte) []byte {
+	data := common.Hex2Bytes(common.HexSignMethod)
+	data = append(data, common.LeftPadBytes(new(big.Int).SetUint64(signed).Bytes(), 32)...)
+	hash := common.Hash{tag, 0x01}
+	return append(data, hash.Bytes()...)
+}
+
+// TestSweepInvalidSignTxsOnEpochSwitch checks that crossing an XDPoS epoch
+// boundary drops pooled sign transactions whose sender is no longer a signer
+// (pending or queued) or whose signed block aged past the two-epoch window,
+// while leaving still-valid sign transactions and regular transactions intact.
+func TestSweepInvalidSignTxsOnEpochSwitch(t *testing.T) {
+	t.Parallel()
+
+	resignedKey, _ := crypto.GenerateKey()
+	expiredKey, _ := crypto.GenerateKey()
+	activeKey, _ := crypto.GenerateKey()
+	payerKey, _ := crypto.GenerateKey()
+
+	resigned := crypto.PubkeyToAddress(resignedKey.PublicKey)
+	expired := crypto.PubkeyToAddress(expiredKey.PublicKey)
+	active := crypto.PubkeyToAddress(activeKey.PublicKey)
+	payer := crypto.PubkeyToAddress(payerKey.PublicKey)
+
+	cfg := cloneLegacyPoolTestChainConfig(params.TestChainConfig)
+	cfg.TIPSigningBlock = big.NewInt(0)
+	cfg.TIP2019Block = big.NewInt(0)
+	cfg.XDPoS = &params.XDPoSConfig{Epoch: 30}
+
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+
+	head58 := &types.Header{Number: big.NewInt(58), Root: types.EmptyRootHash, GasLimit: 10000000}
+	head59 := &types.Header{Number: big.NewInt(59), ParentHash: head58.Hash(), Root: types.EmptyRootHash, GasLimit: 10000000}
+	head60 := &types.Header{Number: big.NewInt(60), ParentHash: head59.Hash(), Root: types.EmptyRootHash, GasLimit: 10000000}
+
+	bc := newTestBlockChain(cfg, 10000000, statedb, new(event.Feed))
+	chain := &reorgTestChain{
+		testBlockChain: bc,
+		blocks: map[common.Hash]*types.Block{
+			head58.Hash(): types.NewBlockWithHeader(head58),
+			head59.Hash(): types.NewBlockWithHeader(head59),
+			head60.Hash(): types.NewBlockWithHeader(head60),
+		},
+	}
+	pool, _ := setupPoolWithChain(chain)
+	defer pool.Close()
+	testAddBalance(pool, payer, big.NewInt(1_000_000_000_000_000))
+	testAddBalance(pool, resigned, big.NewInt(1))
+
+	var resignedOut atomic.Bool
+	pool.SetSigner(func(addr common.Address) bool {
+		if addr == resigned {
+			return !resignedOut.Load()
+		}
+		return addr == expired || addr == active
+	})
+
+	// Move pool to block 58 first, then to 59 (same epoch: 58/30 == 59/30).
+	pool.Reset(nil, head58)
+	if pool.shouldSweepSignTxs(head58, head58) {
+		t.Fatal("same-head reset should not trigger sign tx sweep")
+	}
+	if pool.shouldSweepSignTxs(head58, head59) {
+		t.Fatal("normal intra-epoch advance should not trigger sign tx sweep")
+	}
+	pool.Reset(head58, head59)
+
+	// At head 59 (next=60), window is 2*30=60 so signed=0 is at the boundary
+	// (60-0 == 60) and admitted. At head 60 (next=61), 61-0 == 61 > 60 -> expired.
+	resignedPending := types.MustSignNewTx(resignedKey, pool.signer, &types.LegacyTx{
+		Nonce: 0, To: &common.BlockSignersBinary, Gas: 200000, GasPrice: big.NewInt(0), Value: big.NewInt(0),
+		Data: signTxDataForBlock(45, 0x01),
+	})
+	resignedQueued := types.MustSignNewTx(resignedKey, pool.signer, &types.LegacyTx{
+		Nonce: 2, To: &common.BlockSignersBinary, Gas: 200000, GasPrice: big.NewInt(0), Value: big.NewInt(0),
+		Data: signTxDataForBlock(45, 0x02),
+	})
+	expiredTx := types.MustSignNewTx(expiredKey, pool.signer, &types.LegacyTx{
+		Nonce: 0, To: &common.BlockSignersBinary, Gas: 200000, GasPrice: big.NewInt(0), Value: big.NewInt(0),
+		Data: signTxDataForBlock(0, 0x03),
+	})
+	validTx := types.MustSignNewTx(activeKey, pool.signer, &types.LegacyTx{
+		Nonce: 0, To: &common.BlockSignersBinary, Gas: 200000, GasPrice: big.NewInt(0), Value: big.NewInt(0),
+		Data: signTxDataForBlock(45, 0x04),
+	})
+	regularTx := pricedTransaction(0, 100000, big.NewInt(common.DefaultMinGasPrice), payerKey)
+
+	for name, tx := range map[string]*types.Transaction{
+		"resignedPending": resignedPending,
+		"resignedQueued":  resignedQueued,
+		"expiredTx":       expiredTx,
+		"validTx":         validTx,
+		"regularTx":       regularTx,
+	} {
+		if err := pool.Add([]*types.Transaction{tx}, true)[0]; err != nil {
+			t.Fatalf("admit %s: %v", name, err)
+		}
+	}
+
+	// Validator resigns as the chain crosses into epoch 2 (59 -> 60).
+	resignedOut.Store(true)
+	pool.Reset(head59, head60)
+
+	for _, want := range []struct {
+		name string
+		tx   *types.Transaction
+		in   bool
+	}{
+		{"resigned pending sign tx", resignedPending, false},
+		{"resigned queued sign tx", resignedQueued, false},
+		{"expired sign tx", expiredTx, false},
+		{"still-valid sign tx", validTx, true},
+		{"regular tx", regularTx, true},
+	} {
+		if inPool := pool.all.Get(want.tx.Hash()) != nil; inPool != want.in {
+			t.Errorf("%s: in pool = %v, want %v", want.name, inPool, want.in)
+		}
+	}
+}
+
+// TestSweepInvalidSignTxsOnBackwardReorg checks that a reorg to an earlier
+// height sweeps pooled unmined sign transactions whose signed block now sits
+// past the lookahead cap, while keeping sign transactions still within bounds.
+func TestSweepInvalidSignTxsOnBackwardReorg(t *testing.T) {
+	t.Parallel()
+
+	futureKey, _ := crypto.GenerateKey()
+	validKey, _ := crypto.GenerateKey()
+	futureAddr := crypto.PubkeyToAddress(futureKey.PublicKey)
+	validAddr := crypto.PubkeyToAddress(validKey.PublicKey)
+
+	cfg := cloneLegacyPoolTestChainConfig(params.TestChainConfig)
+	cfg.TIPSigningBlock = big.NewInt(0)
+	cfg.TIP2019Block = big.NewInt(0)
+	cfg.XDPoS = &params.XDPoSConfig{Epoch: 900}
+
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+
+	commonAncestor := &types.Header{Number: big.NewInt(14), Root: types.EmptyRootHash, GasLimit: 10000000}
+	oldHead := &types.Header{Number: big.NewInt(45), ParentHash: commonAncestor.Hash(), Root: types.EmptyRootHash, GasLimit: 10000000, Extra: []byte("old")}
+	newHead := &types.Header{Number: big.NewInt(15), ParentHash: commonAncestor.Hash(), Root: types.EmptyRootHash, GasLimit: 10000000, Extra: []byte("new")}
+
+	bc := newTestBlockChain(cfg, 10000000, statedb, new(event.Feed))
+	chain := &reorgTestChain{
+		testBlockChain: bc,
+		blocks: map[common.Hash]*types.Block{
+			commonAncestor.Hash(): types.NewBlockWithHeader(commonAncestor),
+			oldHead.Hash():        types.NewBlockWithHeader(oldHead),
+			newHead.Hash():        types.NewBlockWithHeader(newHead),
+		},
+	}
+	pool, _ := setupPoolWithChain(chain)
+	defer pool.Close()
+	pool.SetSigner(func(addr common.Address) bool { return addr == futureAddr || addr == validAddr })
+
+	// Move pool to block 45 (within same epoch, no reorg from nil).
+	pool.Reset(nil, oldHead)
+
+	// At head 45, both signed=45 and signed=15 are valid.
+	futureTx := types.MustSignNewTx(futureKey, pool.signer, &types.LegacyTx{
+		Nonce: 0, To: &common.BlockSignersBinary, Gas: 200000, GasPrice: big.NewInt(0), Value: big.NewInt(0),
+		Data: signTxDataForBlock(45, 0x10),
+	})
+	validTx := types.MustSignNewTx(validKey, pool.signer, &types.LegacyTx{
+		Nonce: 0, To: &common.BlockSignersBinary, Gas: 200000, GasPrice: big.NewInt(0), Value: big.NewInt(0),
+		Data: signTxDataForBlock(15, 0x11),
+	})
+	for _, tx := range []*types.Transaction{futureTx, validTx} {
+		if err := pool.Add([]*types.Transaction{tx}, true)[0]; err != nil {
+			t.Fatalf("admit tx: %v", err)
+		}
+	}
+
+	// Reorg back to block 15 (next=16, lookahead limit=30): signed=45 exceeds
+	// lookahead and must be dropped; signed=15 stays valid.
+	pool.Reset(oldHead, newHead)
+
+	if pool.all.Get(futureTx.Hash()) != nil {
+		t.Error("sign tx beyond lookahead after backward reorg remained in pool")
+	}
+	if pool.all.Get(validTx.Hash()) == nil {
+		t.Error("sign tx still within bounds after backward reorg was dropped")
 	}
 }
