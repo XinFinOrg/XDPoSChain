@@ -17,6 +17,7 @@
 package eth
 
 import (
+	"errors"
 	"math/rand"
 	"sync/atomic"
 	"time"
@@ -263,6 +264,20 @@ func (pm *handler) requestSync(p *peer) {
 	}
 }
 
+// stopUntrustedFastSync switches the node to full sync when the downloader refused a
+// fast sync past the XDPoS v2 switch because no pivot hash was pinned. The refusal
+// comes from this node's configuration, so retrying fast sync would get it again
+// from every peer. A full sync executes every block and needs no trusted pivot.
+func (pm *handler) stopUntrustedFastSync(err error) {
+	if !errors.Is(err, downloader.ErrFastSyncUntrustedEpochSwitch) {
+		return
+	}
+	if atomic.CompareAndSwapUint32(&pm.snapSync, 1, 0) {
+		log.Warn("Fast sync past the XDPoS v2 switch needs a pinned pivot, falling back to full sync",
+			"hint", "set --fastsyncpivotnumber, --fastsyncpivothash and --fastsyncpivotroot to fast sync")
+	}
+}
+
 // syncResult is the outcome of a sync attempt with a peer.
 type syncResult struct {
 	peer string
@@ -448,6 +463,7 @@ func (pm *handler) synchronise(peer *peer) error {
 
 	// Run the sync cycle, and disable fast sync if we've went past the pivot block
 	if err := pm.downloader.Synchronise(peer.ID(), pHead, pTd, mode); err != nil {
+		pm.stopUntrustedFastSync(err)
 		return err
 	}
 	if atomic.LoadUint32(&pm.snapSync) == 1 {

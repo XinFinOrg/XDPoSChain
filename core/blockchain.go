@@ -1039,6 +1039,46 @@ func (bc *BlockChain) FastSyncCommitHead(hash common.Hash) error {
 	return nil
 }
 
+// TrustFastSyncPivot records a pivot whose hash the downloader has checked
+// against the operator-supplied value. Epoch-switch headers at or below it
+// are authenticated by that hash chain.
+func (bc *BlockChain) TrustFastSyncPivot(header *types.Header) error {
+	engine, ok := bc.engine.(*XDPoS.XDPoS)
+	if !ok || engine.EngineV2 == nil {
+		return nil
+	}
+	return engine.EngineV2.TrustFastSyncPivot(header)
+}
+
+// guardUnanchoredEpochSwitches refuses to execute an epoch switch whose
+// validator list was neither derived from the gap snapshot nor bound to a
+// pinned fast-sync pivot. Rebuilding pruned state verifies seals only after
+// the gap block in the same batch has been executed, so this check runs first.
+func (bc *BlockChain) guardUnanchoredEpochSwitches(blocks types.Blocks) error {
+	engine, ok := bc.engine.(*XDPoS.XDPoS)
+	if !ok || engine.EngineV2 == nil || bc.chainConfig.XDPoS == nil || bc.chainConfig.XDPoS.V2 == nil || bc.chainConfig.XDPoS.V2.SwitchBlock == nil {
+		return nil
+	}
+	switchBlock := bc.chainConfig.XDPoS.V2.SwitchBlock
+	for _, block := range blocks {
+		header := block.Header()
+		if header.Number == nil || header.Number.Cmp(switchBlock) <= 0 {
+			continue
+		}
+		isSwitch, _, err := engine.EngineV2.IsEpochSwitch(header)
+		if err != nil {
+			return err
+		}
+		if !isSwitch {
+			continue
+		}
+		if err := engine.EngineV2.CheckEpochSwitchMasternodes(bc, header); err != nil {
+			return fmt.Errorf("epoch switch #%d: %w", header.Number.Uint64(), err)
+		}
+	}
+	return nil
+}
+
 // OrderStateAt returns a new mutable state based on a particular point in time.
 func (bc *BlockChain) OrderStateAt(block *types.Block) (*tradingstate.TradingStateDB, error) {
 	engine, ok := bc.Engine().(*XDPoS.XDPoS)
@@ -3571,6 +3611,12 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header, localTd, exter
 		// memory here.
 		if len(blocks) >= prunedAncestorsImportChunk || memory > 64*1024*1024 {
 			log.Info("Importing heavy sidechain segment", "blocks", len(blocks), "start", blocks[0].NumberU64(), "end", block.NumberU64())
+			// The seal check stays off: VerifyHeaders runs before this batch
+			// executes the gap block that stores the snapshot. Epoch switches
+			// whose validator list cannot be checked are refused first.
+			if err := bc.guardUnanchoredEpochSwitches(blocks); err != nil {
+				return nil, nil, err
+			}
 			// insertChain also reports a block that fails verification or body
 			// validation in the middle of the segment: abort the sidechain import
 			// instead of continuing with a state that can only be rebuilt partially.
@@ -3592,6 +3638,11 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header, localTd, exter
 		return nil, nil, nil
 	}
 	log.Info("Importing sidechain segment", "start", blocks[0].NumberU64(), "end", blocks[len(blocks)-1].NumberU64())
+	// See the heavy-segment import above: the validator list is checked before
+	// the seal-free execution.
+	if err := bc.guardUnanchoredEpochSwitches(blocks); err != nil {
+		return nil, nil, err
+	}
 	// The error of a partially imported segment is propagated as well, see the comment on the
 	// heavy segment import above. Unlike those chunks, the last segment keeps its events and
 	// logs: it is the end of this rebuild, not a chunk dropped to stay within the memory
@@ -3789,13 +3840,17 @@ func (bc *BlockChain) getResultBlock(block *types.Block, verifiedM2 bool, publis
 		// the segment is executed and the head it produces is adopted - so it takes the same
 		// mutex the import entry points take: neither caller of getResultBlock holds it yet,
 		// PrepareBlock never taking it and insertBlock taking it only afterwards.
-		// During reorg, we use verifySeals=false
+		// Seals stay unverified for the same reason as the pruned-ancestor rebuild: the
+		// gap snapshot is written by executing this batch. The validator list is checked first.
 		// insertChain reports blocks failing in the middle of the segment as well, and
 		// the block cannot be calculated on a torn state, so the error is propagated.
 		// It is returned unwrapped so that the callers see the original sentinel.
 		// Its events and logs are kept out of the local scope on purpose: the segment can
 		// move the head, and the caller has to be able to post them whether or not this
 		// call gets past the error below.
+		if err := bc.guardUnanchoredEpochSwitches(winner); err != nil {
+			return nil, nil, nil, err
+		}
 		if !bc.chainmu.TryLock() {
 			return nil, nil, nil, ErrChainStopped
 		}

@@ -3279,6 +3279,75 @@ func TestFastSyncGapPivotEmptyCandidatesAborts(t *testing.T) {
 	}
 }
 
+func TestFastSyncV2EpochSwitchUnanchored(t *testing.T) {
+	cfg := params.TestXDPoSMockChainConfig
+	switchBlock := cfg.XDPoS.V2.SwitchBlock.Uint64()
+	if !fastSyncV2EpochSwitchUnanchored(cfg, switchBlock+1, false) {
+		t.Fatal("untrusted pivot past the v2 switch must be refused")
+	}
+	if fastSyncV2EpochSwitchUnanchored(cfg, switchBlock+1, true) {
+		t.Fatal("trusted pivot past the v2 switch is bound by the pivot hash")
+	}
+	if fastSyncV2EpochSwitchUnanchored(cfg, switchBlock, false) {
+		t.Fatal("pivot at the v2 switch block has no v2 epoch switch at or below it")
+	}
+	if fastSyncV2EpochSwitchUnanchored(params.TestChainConfig, switchBlock+1, false) {
+		t.Fatal("a chain without XDPoS has no epoch-switch list to trust")
+	}
+}
+
+// TestFastSyncPastV2SwitchRequiresTrustedPivot checks that an automatic pivot
+// above the v2 switch block, which would store epoch-switch validator lists
+// taken from the sync peer, is refused before anything is downloaded, and that
+// the refusal is not charged to the peer.
+func TestFastSyncPastV2SwitchRequiresTrustedPivot(t *testing.T) {
+	t.Parallel()
+
+	tester := newTester()
+	tester.configOverride = params.TestXDPoSMockChainConfig
+	defer tester.terminate()
+
+	// Switch block is 900. The automatic pivot is chainLen-1-64, so 1000 blocks
+	// puts it at 935, above the switch.
+	const chainLen = 1000
+	chain := testChainBase.shorten(chainLen)
+	tester.newPeer("peer", xdc100, chain)
+
+	err := tester.sync("peer", nil, FastSync)
+	if !errors.Is(err, ErrFastSyncUntrustedEpochSwitch) {
+		t.Fatalf("fast sync error = %v, want %v", err, ErrFastSyncUntrustedEpochSwitch)
+	}
+	// Only the genesis: no header, body or receipt was fetched before the refusal.
+	assertOwnChain(t, tester, 1)
+	if tester.downloader.BackoffOnError(err) {
+		t.Fatalf("a missing pinned pivot must not back the peer off")
+	}
+}
+
+// TestFastSyncPinnedPivotPastV2Switch checks that the refusal above leaves the
+// trusted path open: a pivot above the v2 switch whose hash the operator pinned
+// syncs to completion.
+func TestFastSyncPinnedPivotPastV2Switch(t *testing.T) {
+	t.Parallel()
+
+	tester := newTester()
+	tester.configOverride = params.TestXDPoSMockChainConfig
+	defer tester.terminate()
+
+	const chainLen = 1000
+	chain := testChainBase.shorten(chainLen)
+	tester.newPeer("peer", xdc100, chain)
+
+	pivotNum := uint64(chainLen - 1 - fsMinFullBlocks) // 935, above the switch at 900
+	pivot := chain.headerm[chain.chain[pivotNum]]
+	tester.downloader.SetPivotBlock(pivotNum, pivot.Hash(), pivot.Root)
+
+	if err := tester.sync("peer", nil, FastSync); err != nil {
+		t.Fatalf("fast sync with a pinned pivot past the v2 switch failed: %v", err)
+	}
+	assertOwnChain(t, tester, chainLen)
+}
+
 // TestRequestTTL verifies that the request timeout scales with the measured
 // round-trip time instead of being pinned to a value so small that responsive
 // peers are still reported as timing out and get dropped.

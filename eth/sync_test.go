@@ -473,6 +473,26 @@ func testFastSyncDisabling(t *testing.T, protocol int) {
 	}
 }
 
+// Tests that a fast sync refused for lack of a pinned pivot switches the node to
+// full sync instead of retrying the same refusal with every peer, and that any
+// other failure leaves fast sync on.
+func TestStopUntrustedFastSync(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FastSync, 0, nil, nil)
+	defer pm.Stop()
+
+	pm.stopUntrustedFastSync(fmt.Errorf("sync failed: %w", downloader.ErrFastSyncUntrustedEpochSwitch))
+	if atomic.LoadUint32(&pm.snapSync) != 0 {
+		t.Fatalf("fast sync still enabled after a refusal for an unpinned pivot")
+	}
+
+	other, _ := newTestHandlerMust(t, downloader.FastSync, 0, nil, nil)
+	defer other.Stop()
+	other.stopUntrustedFastSync(fmt.Errorf("sync failed: %w", core.ErrInsertionInterrupted))
+	if atomic.LoadUint32(&other.snapSync) != 1 {
+		t.Fatalf("an unrelated sync failure disabled fast sync")
+	}
+}
+
 // Tests that a finished sync cycle is charged to the peer that served it only when
 // the downloader says the failure is the peer's to answer for: a cycle this node
 // ended itself - here an interrupted import - leaves the peer's backoff alone,
