@@ -109,6 +109,11 @@ type ChainConfig struct {
 	TIPUpgradePenaltyBlock     *big.Int `json:"tipUpgradePenaltyBlock,omitempty"`
 	TIPEpochHalvingBlock       *big.Int `json:"tipEpochHalvingBlock,omitempty"`
 	TIPProportionalRewardBlock *big.Int `json:"tipProportionalRewardBlock,omitempty"`
+	// TIPValidatorOrderBlock makes an epoch-switch header's validator list match
+	// the expected list in order, not only as a set. The order is the next
+	// epoch's leader schedule. Headers below this block keep the set check, so
+	// the chain history replays unchanged.
+	TIPValidatorOrderBlock *big.Int `json:"tipValidatorOrderBlock,omitempty"`
 
 	TRC21IssuerSMC         common.Address `json:"trc21IssuerSMC,omitempty"`
 	XDCXListingSMC         common.Address `json:"xdcxListingSMC,omitempty"`
@@ -906,6 +911,9 @@ func (c *ChainConfig) String() string {
 	if c.TIPProportionalRewardBlock != nil {
 		result += fmt.Sprintf(", TIPProportionalReward: %v", c.TIPProportionalRewardBlock)
 	}
+	if c.TIPValidatorOrderBlock != nil {
+		result += fmt.Sprintf(", TIPValidatorOrder: %v", c.TIPValidatorOrderBlock)
+	}
 	if c.PragueBlock != nil {
 		result += fmt.Sprintf(", Prague: %v", c.PragueBlock)
 	}
@@ -994,6 +1002,7 @@ func (c *ChainConfig) Description() string {
 	banner += fmt.Sprintf("  - TIPFixedReward:              %-8v\n", c.TIPFixedRewardBlock)
 	banner += fmt.Sprintf("  - TIPUpgradePenalty:           %-8v\n", c.TIPUpgradePenaltyBlock)
 	banner += fmt.Sprintf("  - TIPProportionalReward:       %-8v\n", c.TIPProportionalRewardBlock)
+	banner += fmt.Sprintf("  - TIPValidatorOrder:           %-8v\n", c.TIPValidatorOrderBlock)
 	banner += fmt.Sprintf("  - Prague:                      %-8v\n", c.PragueBlock)
 	banner += fmt.Sprintf("  - Osaka:                       %-8v\n", c.OsakaBlock)
 	banner += fmt.Sprintf("  - Amsterdam:                   %-8v\n", c.AmsterdamBlock)
@@ -1127,6 +1136,9 @@ func (c *ChainConfig) ActiveForks(block *big.Int) []string {
 	}
 	if c.IsTIPUpgradePenalty(block) {
 		activeForks = append(activeForks, "TIPUpgradePenalty")
+	}
+	if c.IsTIPValidatorOrder(block) {
+		activeForks = append(activeForks, "TIPValidatorOrder")
 	}
 	if c.IsTIPXDCX(block) {
 		activeForks = append(activeForks, "TIPXDCX")

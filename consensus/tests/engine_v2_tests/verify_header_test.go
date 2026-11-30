@@ -177,21 +177,6 @@ func TestShouldVerifyBlock(t *testing.T) {
 	err = adaptor.VerifyHeader(blockchain, validatorsNotLegit, true)
 	assert.Equal(t, utils.ErrValidatorsNotLegit, err)
 
-	// Same members in a different order are a different leader schedule.
-	reorderedValidators := blockchain.GetBlockByNumber(901).Header()
-	validators := common.ExtractAddressFromBytes(reorderedValidators.Validators)
-	if len(validators) < 2 {
-		t.Fatal("epoch-switch header needs at least two validators")
-	}
-	slices.Reverse(validators)
-	packed := make([]byte, 0, len(validators)*common.AddressLength)
-	for _, v := range validators {
-		packed = append(packed, v[:]...)
-	}
-	reorderedValidators.Validators = packed
-	err = adaptor.VerifyHeader(blockchain, reorderedValidators, true)
-	assert.Equal(t, utils.ErrValidatorsNotLegit, err)
-
 	// Make the penalties not legit by adding something to the penalty
 	penaltiesNotLegit := blockchain.GetBlockByNumber(901).Header()
 	penaltiesNotLegit.Penalties = append(penaltiesNotLegit.Penalties, acc1Addr[:]...)
@@ -826,4 +811,59 @@ func TestVerifiedHeadersOnlyRemembersFullVerification(t *testing.T) {
 	// behind by the reduced call looks like.
 	err = adaptor.VerifyHeader(blockchain, futureHeader, true)
 	assert.Equal(t, consensus.ErrFutureBlock, err)
+}
+
+// TestVerifyHeaderValidatorOrderFork checks the TIPValidatorOrder gate on an
+// epoch-switch header whose validator list is the right set in reverse order,
+// sealed again by the expected leader so that the order is its only defect.
+// Below the fork the lists are compared as sets, as the chain history was, so
+// the header is accepted. From the fork block on the order is the next epoch's
+// leader schedule and the header is rejected. Building the chain with the fork
+// at block 901 also shows that honest proposers already write the expected
+// order: the chain's own epoch-switch header passes the strict check on import.
+func TestVerifyHeaderValidatorOrderFork(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		forkBlock *big.Int
+		want      error
+	}{
+		{name: "fork not scheduled", forkBlock: nil, want: nil},
+		{name: "header below the fork", forkBlock: big.NewInt(902), want: nil},
+		{name: "header at the fork", forkBlock: big.NewInt(901), want: utils.ErrValidatorsNotLegit},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			b, err := json.Marshal(params.TestXDPoSMockChainConfig)
+			assert.Nil(t, err)
+			var config params.ChainConfig
+			assert.Nil(t, json.Unmarshal(b, &config))
+			config.TIPValidatorOrderBlock = test.forkBlock
+
+			// Block 901 is the first v2 block and an epoch switch.
+			blockchain, _, _, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 910, &config, nil)
+			adaptor := blockchain.Engine().(*XDPoS.XDPoS)
+
+			reordered := blockchain.GetBlockByNumber(901).Header()
+			validators := common.ExtractAddressFromBytes(reordered.Validators)
+			if len(validators) < 2 {
+				t.Fatal("epoch-switch header needs at least two validators")
+			}
+			reversed := slices.Clone(validators)
+			slices.Reverse(reversed)
+			if slices.Equal(reversed, validators) {
+				t.Fatal("reversing the validator list must change its order")
+			}
+			packed := make([]byte, 0, len(reversed)*common.AddressLength)
+			for _, v := range reversed {
+				packed = append(packed, v[:]...)
+			}
+			reordered.Validators = packed
+			leader, leaderSignFn := findSignerAndSignFn(blockchain, reordered, signer, signFn, &config)
+			sealHeader(blockchain, reordered, leader, leaderSignFn)
+
+			assert.Equal(t, test.want, adaptor.VerifyHeader(blockchain, reordered, true))
+		})
+	}
 }

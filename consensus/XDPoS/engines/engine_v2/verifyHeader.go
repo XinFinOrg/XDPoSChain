@@ -15,7 +15,21 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/misc/eip1559"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/params"
 )
+
+// validatorsMatch reports whether an epoch-switch header's validator list
+// matches the list this node derives. From TIPValidatorOrderBlock on, the order
+// has to match too: it is the next epoch's leader schedule, so a permutation of
+// the right set would let the proposer choose who leads which round. Below the
+// fork the lists are compared as sets, the rule those headers were accepted
+// under, so a full sync replays them unchanged.
+func validatorsMatch(config *params.ChainConfig, number *big.Int, expected, actual []common.Address) bool {
+	if config.IsTIPValidatorOrder(number) {
+		return slices.Equal(expected, actual)
+	}
+	return utils.CompareSignersLists(expected, actual)
+}
 
 // Verify individual header
 func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
@@ -145,8 +159,7 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 			}
 
 			validatorsAddress := common.ExtractAddressFromBytes(header.Validators)
-			// The stored order is the next epoch's leader schedule, so a permutation of the same set is a different list.
-			if !slices.Equal(localMasterNodes, validatorsAddress) {
+			if !validatorsMatch(chain.Config(), header.Number, localMasterNodes, validatorsAddress) {
 				for i, addr := range localMasterNodes {
 					log.Warn("[verifyHeader] localMasterNodes", "i", i, "addr", addr.Hex())
 				}
