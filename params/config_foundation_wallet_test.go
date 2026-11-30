@@ -3,6 +3,7 @@ package params
 import (
 	"encoding/json"
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -202,6 +203,15 @@ func TestFoundationWalletExplicitZeroSurvivesWriteBack(t *testing.T) {
 	written, err := json.Marshal(&decoded)
 	require.NoError(t, err)
 	assert.Contains(t, string(written), `"newFoundationWalletAddr"`)
+
+	// The explicit zero is written in the same field order as a set address.
+	zeroSection, err := json.Marshal(decoded.XDPoS)
+	require.NoError(t, err)
+	withAddr := decoded.XDPoS.Clone()
+	withAddr.NewFoundationWalletAddr = testNewFoundationWallet
+	addrSection, err := json.Marshal(withAddr)
+	require.NoError(t, err)
+	assert.Equal(t, strings.Replace(string(addrSection), "0x2222222222222222222222222222222222222222", "0x0000000000000000000000000000000000000000", 1), string(zeroSection))
 
 	var reread ChainConfig
 	require.NoError(t, json.Unmarshal(written, &reread))

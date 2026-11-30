@@ -106,24 +106,30 @@ func (c *XDPoSConfig) MarshalJSON() ([]byte, error) {
 	if c == nil {
 		return []byte("null"), nil
 	}
+	// xdposConfigWithZeroAddr is XDPoSConfig without omitzero on
+	// newFoundationWalletAddr, so the explicit-zero output keeps the field
+	// order. The conversion below stops compiling if the two layouts diverge.
+	type xdposConfigWithZeroAddr struct {
+		Period                  uint64         `json:"period"`
+		Epoch                   uint64         `json:"epoch"`
+		Reward                  uint64         `json:"reward"`
+		RewardCheckpoint        uint64         `json:"rewardCheckpoint"`
+		Gap                     uint64         `json:"gap"`
+		FoundationWalletAddr    common.Address `json:"foundationWalletAddr"`
+		NewFoundationWalletAddr common.Address `json:"newFoundationWalletAddr"`
+		MaxMasternodesV2        int            `json:"maxMasternodesV2"`
+		SkipV1Validation        bool
+		V2                      *V2 `json:"v2"`
+
+		json jsonFieldPresence
+	}
+	if c.NewFoundationWalletAddr.IsZero() && c.json.tracked && c.json.preserve {
+		if _, ok := c.json.keys["newFoundationWalletAddr"]; ok {
+			return json.Marshal((*xdposConfigWithZeroAddr)(c))
+		}
+	}
 	type xdposConfigAlias XDPoSConfig
-	data, err := json.Marshal((*xdposConfigAlias)(c))
-	if err != nil || !c.NewFoundationWalletAddr.IsZero() || !c.json.tracked || !c.json.preserve {
-		return data, err
-	}
-	if _, ok := c.json.keys["newFoundationWalletAddr"]; !ok {
-		return data, nil
-	}
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, err
-	}
-	encoded, err := json.Marshal(c.NewFoundationWalletAddr)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal XDPoS field newFoundationWalletAddr: %w", err)
-	}
-	raw["newFoundationWalletAddr"] = encoded
-	return json.Marshal(raw)
+	return json.Marshal((*xdposConfigAlias)(c))
 }
 
 // V2 stores the round-indexed XDPoS v2 runtime configs.
