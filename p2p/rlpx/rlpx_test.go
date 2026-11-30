@@ -19,7 +19,9 @@ package rlpx
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -364,6 +366,16 @@ func TestHandshakeForwardCompatibility(t *testing.T) {
 	fooIngressHash := derived.IngressMAC.Sum(nil)
 	if !bytes.Equal(fooIngressHash, wantFooIngressHash) {
 		t.Errorf("ingress-mac('foo') mismatch:\ngot %x\nwant %x", fooIngressHash, wantFooIngressHash)
+	}
+}
+
+func TestHandshakeMsgTooBig(t *testing.T) {
+	var h handshakeState
+	prefix := make([]byte, 2)
+	binary.BigEndian.PutUint16(prefix, uint16(maxHandshakeMsgSize+1))
+	_, err := h.readMsg(new(authMsgV4), keyB, bytes.NewReader(prefix))
+	if !errors.Is(err, errHandshakeMsgTooBig) {
+		t.Fatalf("expected errHandshakeMsgTooBig, got %v", err)
 	}
 }
 

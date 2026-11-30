@@ -355,6 +355,10 @@ const (
 	shaLen = 32                     // hash length (for nonce etc)
 
 	eciesOverhead = 65 /* pubkey */ + 16 /* IV */ + 32 /* MAC */
+
+	// maxHandshakeMsgSize mirrors p2p.baseProtocolMaxMsgSize, which cannot be
+	// referenced here without an import cycle
+	maxHandshakeMsgSize = 2 * 1024
 )
 
 var (
@@ -365,6 +369,10 @@ var (
 	// errPlainMessageTooLarge is returned if a decompressed message length exceeds
 	// the allowed 24 bits (i.e. length >= 16MB).
 	errPlainMessageTooLarge = errors.New("message length >= 16MB")
+
+	// errHandshakeMsgTooBig is returned if an encrypted handshake message exceeds
+	// maxHandshakeMsgSize.
+	errHandshakeMsgTooBig = errors.New("message too big")
 )
 
 // Secrets represents the connection secrets which are negotiated during the handshake.
@@ -604,6 +612,10 @@ func (h *handshakeState) readMsg(msg interface{}, prv *ecdsa.PrivateKey, r io.Re
 		return nil, err
 	}
 	size := binary.BigEndian.Uint16(prefix)
+
+	if size > maxHandshakeMsgSize {
+		return nil, errHandshakeMsgTooBig
+	}
 
 	// Read the handshake packet.
 	packet, err := h.rbuf.read(r, int(size))
