@@ -135,19 +135,23 @@ func (b *Bfter) Vote(peer string, vote *types.Vote) error {
 	}
 
 	if verified {
+		// Relay only a vote the engine pooled. A repeat signer, or a round the
+		// pool does not hold, takes no per-signer slot, so relaying it would let
+		// one signer flood the network with copies.
 		err = b.consensus.voteHandler(b.blockChainReader, vote)
 		if errors.Is(err, utils.ErrDuplicatePoolSigner) {
 			log.Debug("[Vote] duplicate signer, not forwarding", "peer", peer, "signer", vote.GetSigner().Hex(), "vote", vote.Hash())
 			return nil
 		}
+		var roundErr *utils.ErrIncomingMessageRoundTooFarFromCurrentRound
+		if errors.As(err, &roundErr) {
+			log.Debug("[Vote] Vote round not equal, not forwarding", "error", err, "vote", vote.Hash())
+			return err
+		}
 		if !b.enqueueForBroadcast(vote) {
 			return nil
 		}
 		if err != nil {
-			if _, ok := err.(*utils.ErrIncomingMessageRoundTooFarFromCurrentRound); ok {
-				log.Debug("[Vote] Vote round not equal", "error", err, "vote", vote.Hash())
-				return err
-			}
 			if _, ok := err.(*utils.ErrIncomingMessageBlockNotFound); ok {
 				log.Debug("[Vote] Vote proposed block not found", "error", err, "vote", vote.Hash())
 				return err
@@ -176,19 +180,21 @@ func (b *Bfter) Timeout(peer string, timeout *types.Timeout) error {
 	log.Debug("[Timeout] Received Timeout", "gap", gapNum, "hash", timeout.Hash().Hex(), "round", timeout.Round, "signer", timeout.GetSigner().Hex()) //get signer after verifyTimeout
 
 	if verified {
+		// Relay only a timeout the engine pooled; see Vote.
 		err = b.consensus.timeoutHandler(b.blockChainReader, timeout)
 		if errors.Is(err, utils.ErrDuplicatePoolSigner) {
 			log.Debug("[Timeout] duplicate signer, not forwarding", "peer", peer, "signer", timeout.GetSigner().Hex(), "round", timeout.Round)
 			return nil
 		}
+		var roundErr *utils.ErrIncomingMessageRoundNotEqualCurrentRound
+		if errors.As(err, &roundErr) {
+			log.Debug("[Timeout] Timeout round not equal, not forwarding", "error", err)
+			return err
+		}
 		if !b.enqueueForBroadcast(timeout) {
 			return nil
 		}
 		if err != nil {
-			if _, ok := err.(*utils.ErrIncomingMessageRoundNotEqualCurrentRound); ok {
-				log.Debug("[Timeout] Timeout round not equal", "error", err)
-				return err
-			}
 			log.Error("[Timeout] Handle BFT Timeout", "error", err)
 			return err
 		}

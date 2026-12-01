@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"runtime"
+	"sort"
 	"sync"
 
 	"github.com/XinFinOrg/XDPoSChain/accounts"
@@ -181,56 +181,64 @@ func (x *XDPoS_v2) signSignature(signingHash common.Hash) (types.Signature, erro
 	return signedHash, nil
 }
 
-func (x *XDPoS_v2) verifyAllSignatures(messageHash common.Hash, signatures []types.Signature, candidates []common.Address) (validSignatures []types.Signature, signers []common.Address, duplicates []common.Address, err error) {
-	errs := make([]error, len(signatures))
-	addresses := make([]common.Address, len(signatures))
-	ok := make([]bool, len(signatures))
-
-	sem := make(chan struct{}, runtime.NumCPU())
-	var wg sync.WaitGroup
-	for i, signature := range signatures {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			verified, signerAddress, verr := x.verifyMsgSignature(messageHash, signature, candidates)
-			switch {
-			case verr != nil:
-				log.Warn("[verifyAllSignatures] error verifying signature", "index", i, "message", messageHash.Hex(), "error", verr)
-				errs[i] = fmt.Errorf("verify sig %d: %w", i, verr)
-			case !verified:
-				log.Warn("[verifyAllSignatures] signer not in masternode list", "index", i, "signer", signerAddress, "message", messageHash.Hex())
-				errs[i] = fmt.Errorf("verify sig %d: signer %v not in masternodes", i, signerAddress)
-			default:
-				addresses[i] = signerAddress
-				ok[i] = true
-			}
-		}()
+// pooledSignatures returns, for a QC or TC, one signature per signer of pooled
+// that is in masternodes, ordered by signer address.
+//
+// It does not recover any signature. Each signer was recovered from its
+// signature, with the low-S check, when the message was admitted:
+// VerifyVoteMessage or VerifyTimeoutMessage for a network message, and
+// verifyVotes for a vote pooled without a signer. Every entry under one pool
+// key signs the same message, so the signatures are valid for the
+// certificate. An entry with no signer is skipped, and a signer seen more than
+// once is kept once and reported once in duplicates.
+func pooledSignatures(pooled map[common.Hash]utils.PoolObj, masternodes []common.Address) (signatures []types.Signature, signers []common.Address, duplicates []common.Address) {
+	allowed := make(map[common.Address]struct{}, len(masternodes))
+	for _, mn := range masternodes {
+		allowed[mn] = struct{}{}
 	}
-	wg.Wait()
-
-	seen := make(map[common.Address]struct{}, len(addresses))
-	dupSeen := make(map[common.Address]struct{})
-	validSignatures = make([]types.Signature, 0, len(addresses))
-	signers = make([]common.Address, 0, len(addresses))
-	for i, address := range addresses {
-		if !ok[i] {
+	type entry struct {
+		signer common.Address
+		hash   common.Hash
+		sig    types.Signature
+	}
+	entries := make([]entry, 0, len(pooled))
+	for hash, obj := range pooled {
+		signer := obj.GetSigner()
+		if signer == (common.Address{}) {
 			continue
 		}
-		if _, already := seen[address]; already {
-			if _, reported := dupSeen[address]; !reported {
-				log.Warn("[verifyAllSignatures] duplicate signer", "signer", address, "message", messageHash.Hex())
-				duplicates = append(duplicates, address)
-				dupSeen[address] = struct{}{}
+		if _, ok := allowed[signer]; !ok {
+			log.Debug("[pooledSignatures] signer not in masternode list", "signer", signer)
+			continue
+		}
+		var sig types.Signature
+		switch v := obj.(type) {
+		case *types.Vote:
+			sig = v.Signature
+		case *types.Timeout:
+			sig = v.Signature
+		default:
+			continue
+		}
+		entries = append(entries, entry{signer: signer, hash: hash, sig: sig})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if c := entries[i].signer.Cmp(entries[j].signer); c != 0 {
+			return c < 0
+		}
+		return entries[i].hash.Cmp(entries[j].hash) < 0
+	})
+	for i, e := range entries {
+		if i > 0 && e.signer == entries[i-1].signer {
+			if len(duplicates) == 0 || duplicates[len(duplicates)-1] != e.signer {
+				duplicates = append(duplicates, e.signer)
 			}
 			continue
 		}
-		seen[address] = struct{}{}
-		signers = append(signers, address)
-		validSignatures = append(validSignatures, signatures[i])
+		signers = append(signers, e.signer)
+		signatures = append(signatures, e.sig)
 	}
-	return validSignatures, signers, duplicates, errors.Join(errs...)
+	return signatures, signers, duplicates
 }
 
 func (x *XDPoS_v2) verifyMsgSignature(signedHashToBeVerified common.Hash, signature types.Signature, masternodes []common.Address) (bool, common.Address, error) {
