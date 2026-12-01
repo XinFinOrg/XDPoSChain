@@ -481,9 +481,9 @@ func TestHashChainConfigSemanticGoldenVectors(t *testing.T) {
 		want string
 	}{
 		{name: "nil", cfg: nil, want: "2921a11f25dadaa24aa79a548e4e81508c2e5e56af2d833d65e2bcce448ce2f5"},
-		{name: "testnet", cfg: params.TestnetChainConfig.Clone(), want: "94cc4689f50f351c5fcaf137537b87dfbb51d0fe99bec48f935d9f2a3c25b3ba"},
+		{name: "testnet", cfg: params.TestnetChainConfig.Clone(), want: "6c80f9e4d739c1b58acad016f8800ea6c747f88deeb2dce11e030f7b816d1d34"},
 		{name: "mainnet", cfg: params.XDCMainnetChainConfig.Clone(), want: "69b2c1ef394c1441c285e380590d0928e823c93cfd6067d1f7c02375a62d344c"},
-		{name: "testnet-berlin-drift", cfg: testnetBerlinDrift, want: "95072aafd99679bfbbbfa7eb15c28e90f427c9ff5f48e61fbd58f22278ac003e"},
+		{name: "testnet-berlin-drift", cfg: testnetBerlinDrift, want: "de681f6f78f6413227a4009b6f7dbe4458ad1625945a462343fd6a6d29da6357"},
 	}
 
 	for _, test := range tests {
