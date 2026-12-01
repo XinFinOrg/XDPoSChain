@@ -542,3 +542,13 @@ func TestSyncInfoRejectsOversizedBlockNumber(t *testing.T) {
 		t.Fatalf("verifySyncInfo called %d times for a 2^64+1350 QC block number, want 0", n)
 	}
 }
+
+// A direct SyncInfo call with no QC block info must not crash the log line
+func TestSyncInfoToleratesMissingProposedBlockInfo(t *testing.T) {
+	tester := newTester()
+	defer tester.bfter.Stop()
+
+	if err := tester.bfter.SyncInfo(peerID, &types.SyncInfo{HighestQuorumCert: &types.QuorumCert{}}); err != nil {
+		t.Fatal(err)
+	}
+}
