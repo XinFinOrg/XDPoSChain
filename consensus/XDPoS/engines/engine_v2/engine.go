@@ -22,6 +22,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/consensus/clique"
 	"github.com/XinFinOrg/XDPoSChain/consensus/misc"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
@@ -1092,6 +1093,14 @@ func (x *XDPoS_v2) processQC(blockChainReader consensus.ChainReader, incomingQuo
 		log.Error("[processQC] Block not found using the QC", "quorumCert.ProposedBlockInfo.Hash", incomingQuorumCert.ProposedBlockInfo.Hash, "incomingQuorumCert.ProposedBlockInfo.Number", incomingQuorumCert.ProposedBlockInfo.Number)
 		return fmt.Errorf("block not found, number: %v, hash: %v", incomingQuorumCert.ProposedBlockInfo.Number, incomingQuorumCert.ProposedBlockInfo.Hash)
 	}
+	// 0. A QC above the committed round must certify a block on the committed
+	// chain. Refuse it before it moves highestQC, the lock or the commit, so
+	// this node neither builds on nor votes for a branch that conflicts with
+	// the committed block.
+	if x.conflictsWithCommittedBlock(blockChainReader, incomingQuorumCert, proposedBlockHeader) {
+		log.Error("[processQC] Refusing a QC that conflicts with the committed block", "qcNumber", incomingQuorumCert.ProposedBlockInfo.Number, "qcRound", incomingQuorumCert.ProposedBlockInfo.Round, "qcHash", incomingQuorumCert.ProposedBlockInfo.Hash, "committedNumber", x.highestCommitBlock.Number, "committedRound", x.highestCommitBlock.Round, "committedHash", x.highestCommitBlock.Hash)
+		return utils.ErrQCConflictsWithCommit
+	}
 	// 1. Update HighestQC
 	if incomingQuorumCert.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round {
 		log.Debug("[processQC] update x.highestQuorumCert", "blockNum", incomingQuorumCert.ProposedBlockInfo.Number, "round", incomingQuorumCert.ProposedBlockInfo.Round, "hash", incomingQuorumCert.ProposedBlockInfo.Hash)
@@ -1213,6 +1222,35 @@ func (x *XDPoS_v2) commitBlocks(blockChainReader consensus.ChainReader, proposed
 	headerQcToBeCommitted := []types.Header{*parentBlock, *proposedBlockHeader}
 	go x.ForensicsProcessor.ForensicsMonitoring(blockChainReader, x, headerQcToBeCommitted, *incomingQc)
 	return true, nil
+}
+
+// conflictsWithCommittedBlock reports whether qc, which certifies header, is a
+// certificate above the committed round for a block that does not descend from
+// the committed block. A QC at or below the committed round cannot move
+// highestQC, the lock or the commit, so only higher ones are checked.
+func (x *XDPoS_v2) conflictsWithCommittedBlock(chain consensus.ChainReader, qc *types.QuorumCert, header *types.Header) bool {
+	committed := x.highestCommitBlock
+	if committed == nil || committed.Number == nil || qc.ProposedBlockInfo.Round <= committed.Round {
+		return false
+	}
+	target := committed.Number.Uint64()
+	// A canonical header has only canonical ancestors, so once the walk meets
+	// one and the commit is canonical too, the answer is known. The parent walk
+	// below stays exact when the canonical index is mid-reorg.
+	committedIsCanonical := rawdb.ReadCanonicalHash(x.db, target) == committed.Hash
+	for header.Number.Uint64() > target {
+		if committedIsCanonical && rawdb.ReadCanonicalHash(x.db, header.Number.Uint64()) == header.Hash() {
+			return false
+		}
+		parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
+		if parent == nil {
+			// A stored header always has its parent, so an ancestry that stops
+			// short of the committed height cannot be shown to extend it.
+			return true
+		}
+		header = parent
+	}
+	return header.Hash() != committed.Hash
 }
 
 // Get master nodes over extra data of epoch switch block.
