@@ -666,7 +666,8 @@ func TestTimeoutDoesNotForwardRoundNotEqual(t *testing.T) {
 	if n := atomic.LoadUint32(&broadcastCounter); n != 0 {
 		t.Fatalf("timeout for another round was broadcast %d times", n)
 	}
-  
+}
+
 // A direct SyncInfo call with no QC block info must not crash the log line
 func TestSyncInfoToleratesMissingProposedBlockInfo(t *testing.T) {
 	tester := newTester()
