@@ -962,15 +962,16 @@ func TestMalformedPayload(t *testing.T) {
 	}
 }
 
-// Tests that a message larger than the protocol cap is rejected without being
-// decoded.
+// Tests that a message larger than the protocol cap is rejected and its payload
+// discarded before the handler returns.
 func TestOversizeMessage(t *testing.T) {
 	backend := newTestBackend(t, 1, nil)
 	peer := newTestPeer(t, "peer", XDC165, backend)
 
-	// The payload is larger than the protocol cap, so it is never read by the
-	// serving side; send it from a goroutine and let the pipe teardown release it.
-	go p2p.Send(peer.app, NodeDataMsg, make([]byte, protocolMaxMsgSize+1))
+	// The serving side discards the payload before returning the size error, so
+	// the writer completes while the pipe is still open.
+	sendErr := make(chan error, 1)
+	go func() { sendErr <- p2p.Send(peer.app, NodeDataMsg, make([]byte, protocolMaxMsgSize+1)) }()
 
 	select {
 	case err := <-peer.errc:
@@ -982,6 +983,14 @@ func TestOversizeMessage(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("oversize message was not rejected within 2 seconds")
+	}
+	select {
+	case err := <-sendErr:
+		if err != nil {
+			t.Fatalf("oversized message send failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("oversized message payload was not discarded before the size error")
 	}
 }
 
@@ -1612,6 +1621,18 @@ func TestHandlerTables(t *testing.T) {
 		{XDC165, eth165, 20},
 		{XDC166, eth166, 20},
 	}
+	covered := make(map[uint]bool, len(tables))
+	for _, tt := range tables {
+		covered[tt.version] = true
+	}
+	for _, version := range ProtocolVersions {
+		if !covered[version] {
+			t.Errorf("handler table fixture misses xdc/%d", version)
+		}
+	}
+	if len(tables) != len(ProtocolVersions) {
+		t.Errorf("handler table fixture covers %d versions, want %d", len(tables), len(ProtocolVersions))
+	}
 	for _, tt := range tables {
 		got := handlersFor(tt.version)
 		if len(got) != tt.codes {
@@ -1679,7 +1700,7 @@ func TestHandlerTables(t *testing.T) {
 // arriving after the handshake must be rejected as an extra status message on
 // every version, not fall through to the invalid-code path.
 func TestExtraStatusMsgRejected(t *testing.T) {
-	for _, version := range []uint{XDC100, XDC164, XDC165, XDC166} {
+	for _, version := range ProtocolVersions {
 		t.Run(fmt.Sprintf("%d", version), func(t *testing.T) {
 			backend := newTestBackend(t, 1, nil)
 			peer := newTestPeer(t, "peer", version, backend)
