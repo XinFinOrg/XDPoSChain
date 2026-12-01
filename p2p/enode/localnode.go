@@ -36,6 +36,8 @@ const (
 	iptrackMinStatements = 10
 	iptrackWindow        = 5 * time.Minute
 	iptrackContactWindow = 10 * time.Minute
+
+	recordUpdateThrottle = time.Millisecond
 )
 
 // LocalNode produces the signed node record of a local node, i.e. a node run in the
@@ -50,6 +52,7 @@ type LocalNode struct {
 	// everything below is protected by a lock
 	mu        sync.Mutex
 	seq       uint64
+	update    time.Time // last record update
 	entries   map[string]enr.Entry
 	endpoint4 lnEndpoint
 	endpoint6 lnEndpoint
@@ -76,6 +79,7 @@ func NewLocalNode(db *DB, key *ecdsa.PrivateKey) *LocalNode {
 		},
 	}
 	ln.seq = db.localSeq(ln.id)
+	ln.update = time.Now()
 	ln.invalidate()
 	return ln
 }
@@ -94,7 +98,20 @@ func (ln *LocalNode) Node() *Node {
 	// Record was invalidated, sign a new copy.
 	ln.mu.Lock()
 	defer ln.mu.Unlock()
+
+	// Another goroutine may have signed while this one waited for the lock
+	if n = ln.cur.Load().(*Node); n != nil {
+		return n
+	}
+
+	// Keep timestamp-based sequence numbers from outrunning the clock
+	lastChange := time.Since(ln.update)
+	if lastChange < recordUpdateThrottle {
+		time.Sleep(recordUpdateThrottle - lastChange)
+	}
+
 	ln.sign()
+	ln.update = time.Now()
 	return ln.cur.Load().(*Node)
 }
 
