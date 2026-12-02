@@ -66,4 +66,15 @@ var (
 	BaseLendingInterest     = big.NewInt(100000000)         // 1e8
 	RelayerLendingFee       = big.NewInt(10000000000000000) // 0.01
 	RelayerLendingCancelFee = big.NewInt(1000000000000000)  // 0.001
+
+	// XDC-specific TIP fork blocks (referenced by params/config.go)
+	// These are the canonical block numbers for XDC network upgrades.
+	TIPXDCXCancellationFee = big.NewInt(38383838)   // XDC mainnet: Istanbul/Petersburg activation
+	TIP2019Block           = big.NewInt(1)          // Genesis block (placeholder, overridden in genesis)
+	TIPSigning             = big.NewInt(3000000)    // BlockSigners contract wipe fork
+	TIPNoHalvingMNReward   = big.NewInt(23779191)   // No halving MN reward fork
+	TIPRandomize           = big.NewInt(4)          // Randomize fork
+	TIPXDCX                = big.NewInt(7200)       // XDCx fork
+	TIPXDCXMinerDisable    = big.NewInt(10800)      // XDCx miner disable fork
+	TIPXDCXLending         = big.NewInt(7200)       // XDCxlending fork
 )
