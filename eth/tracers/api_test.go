@@ -850,6 +850,8 @@ func TestTraceBlockReturnsTransactionToMessageError(t *testing.T) {
 	issuer := common.HexToAddress("0x00000000000000000000000000000000000000bb")
 	config := params.TestChainConfig.Clone()
 	config.Gas50xBlock = big.NewInt(1_000_000_000)
+	// The inherited burn fork at 0 would precede the Gas50x tier this fixture schedules
+	config.TIPBaseFeeBurnBlock = nil
 	config.TRC21IssuerSMC = issuer
 	feeCapacity := new(big.Int).Mul(new(big.Int).SetUint64(params.TxGas), common.TRC21GasPrice)
 

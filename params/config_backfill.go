@@ -209,6 +209,23 @@ var chainConfigForkOrderSpecialCaseRules = func() []chainConfigForkOrderSpecialC
 			after:          "TIPProportionalRewardBlock",
 			shouldValidate: func(before, after *big.Int) bool { return before != nil && after != nil },
 		},
+		{
+			before:         "EIP1559Block",
+			after:          "TIPBaseFeeBurnBlock",
+			shouldValidate: func(before, after *big.Int) bool { return before != nil && after != nil },
+		},
+		{
+			before:         "TIPTRC21FeeBlock",
+			after:          "TIPBaseFeeBurnBlock",
+			shouldValidate: func(before, after *big.Int) bool { return before != nil && after != nil },
+		},
+		{
+			// Below Gas50x a sponsored transaction is priced by the legacy TRC21
+			// schedule while the reported figure counts baseFee × gasUsed.
+			before:         "Gas50xBlock",
+			after:          "TIPBaseFeeBurnBlock",
+			shouldValidate: func(before, after *big.Int) bool { return before != nil && after != nil },
+		},
 	}
 	rules := make([]chainConfigForkOrderSpecialCaseRule, 0, len(ruleDefs))
 	for _, ruleDef := range ruleDefs {
@@ -326,6 +343,7 @@ var chainConfigCompatibilityInsertionDefs = []struct {
 	{after: "ShanghaiBlock", name: "Gas50xBlock"},
 	{after: "ShanghaiBlock", name: "Gas2500xBlock"},
 	{after: "TIPFixedRewardBlock", name: "TIPProportionalRewardBlock"},
+	{after: "EIP1559Block", name: "TIPBaseFeeBurnBlock"},
 }
 
 var chainConfigCompatibilityFields = func() []chainConfigBigIntField {
@@ -800,12 +818,11 @@ func (c *XDPoSConfig) isJSONFieldMissing(key string, fallback bool) bool {
 		return fallback
 	}
 	if key == "foundationWalletAddr" {
-		if _, ok := c.json.keys["foudationWalletAddr"]; ok {
+		if c.json.has("foudationWalletAddr") {
 			return false
 		}
 	}
-	_, ok := c.json.keys[key]
-	return !ok
+	return !c.json.has(key)
 }
 
 // isJSONFieldMissing reports whether key was omitted from the V2 JSON.
@@ -817,12 +834,11 @@ func (v2 *V2) isJSONFieldMissing(key string, fallback bool) bool {
 		return fallback
 	}
 	if key == "switchEpoch" {
-		if _, ok := v2.json.keys["SwitchEpoch"]; ok {
+		if v2.json.has("SwitchEpoch") {
 			return false
 		}
 	}
-	_, ok := v2.json.keys[key]
-	return !ok
+	return !v2.json.has(key)
 }
 
 // isJSONFieldMissing reports whether key was omitted from the V2Config JSON.
@@ -833,8 +849,7 @@ func (c *V2Config) isJSONFieldMissing(key string, fallback bool) bool {
 	if !c.json.tracked {
 		return fallback
 	}
-	_, ok := c.json.keys[key]
-	return !ok
+	return !c.json.has(key)
 }
 
 // isJSONFieldMissing reports whether key was omitted from the timeout JSON.
@@ -845,8 +860,7 @@ func (c *ExpTimeoutConfig) isJSONFieldMissing(key string, fallback bool) bool {
 	if !c.json.tracked {
 		return fallback
 	}
-	_, ok := c.json.keys[key]
-	return !ok
+	return !c.json.has(key)
 }
 
 // cloneV2ConfigMap deep-copies a V2 config map.

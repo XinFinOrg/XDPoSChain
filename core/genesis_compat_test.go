@@ -60,6 +60,128 @@ func TestSetupGenesisAcceptsProvidedBuiltInHashCustomConfigOnEmptyDBWithExplicit
 	}
 }
 
+// TestResolveProvidedChainConfigAcceptsLocalnetBurnSchedule pins that a sparse
+// config reusing the Localnet chain ID is accepted: the declaration check runs
+// before custom hydration, so the Localnet exception lives in that check.
+func TestResolveProvidedChainConfigAcceptsLocalnetBurnSchedule(t *testing.T) {
+	var cfg params.ChainConfig
+	if err := json.Unmarshal([]byte(`{"chainId":5151,"tipBaseFeeBurnBlock":100000}`), &cfg); err != nil {
+		t.Fatalf("failed to decode chain config: %v", err)
+	}
+	resolved, err := resolveProvidedChainConfig(common.HexToHash("0x01"), &cfg, builtInChainConfigMustMatch)
+	if err != nil {
+		t.Fatalf("Localnet burn schedule was rejected: %v", err)
+	}
+	if resolved == nil {
+		t.Fatal("expected a resolved config")
+	}
+	if resolved.TIPTRC21FeeBlock == nil || resolved.Gas50xBlock == nil {
+		t.Fatalf("expected Localnet defaults to supply the XDC shape, have TIPTRC21Fee %v Gas50x %v", resolved.TIPTRC21FeeBlock, resolved.Gas50xBlock)
+	}
+	if err := resolved.CheckConfigForkOrder(); err != nil {
+		t.Fatalf("resolved Localnet config must pass the fork order check: %v", err)
+	}
+}
+
+// TestSetupGenesisRejectsBurnBeforeGas50xOnSameHashOverride pins the burn/Gas50x
+// order on both paths that resolve a built-in genesis hash, a provided override
+// and a stored config. Below Gas50x a sponsored transaction is priced by the
+// legacy TRC21 schedule, so the reported baseFee × gasUsed overstates the burn.
+func TestSetupGenesisRejectsBurnBeforeGas50xOnSameHashOverride(t *testing.T) {
+	// The XDCX disable slots are explicitly null: their own order rules pin
+	// Gas50x below EIP1559, which would mask the burn/Gas50x comparison.
+	const doc = `{"chainId":50,"tipTRC21FeeBlock":38383838,"gas50xBlock":99500000,"eip1559Block":98800200,"tipBaseFeeBurnBlock":99000000,"tipXDCXMinerDisableBlock":null,"tipXDCXReceiverDisableBlock":null,` +
+		`"trc21IssuerSMC":"0x0000000000000000000000000000000000000011","xdcxListingSMC":"0x0000000000000000000000000000000000000012",` +
+		`"relayerRegistrationSMC":"0x0000000000000000000000000000000000000013","lendingRegistrationSMC":"0x0000000000000000000000000000000000000014"}`
+
+	newConfig := func(t *testing.T) *params.ChainConfig {
+		t.Helper()
+		var cfg params.ChainConfig
+		if err := json.Unmarshal([]byte(doc), &cfg); err != nil {
+			t.Fatalf("failed to decode chain config: %v", err)
+		}
+		return &cfg
+	}
+	assertRejected := func(t *testing.T, err error) {
+		t.Helper()
+		if !errors.Is(err, params.ErrWrongForkSwitchOrder) {
+			t.Fatalf("expected a fork order error, have %v", err)
+		}
+		if !strings.Contains(err.Error(), "Gas50xBlock 99500000 > TIPBaseFeeBurnBlock 99000000") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+
+	t.Run("provided", func(t *testing.T) {
+		db := rawdb.NewMemoryDatabase()
+		genesis := DefaultGenesisBlock()
+		genesis.Config = newConfig(t)
+		_, _, _, err := SetupGenesisBlockWithOverride(db, genesis, true)
+		if err == nil {
+			t.Fatal("expected the override to be rejected")
+		}
+		assertRejected(t, err)
+	})
+
+	t.Run("stored", func(t *testing.T) {
+		db := rawdb.NewMemoryDatabase()
+		valid := DefaultGenesisBlock()
+		valid.Config = valid.Config.Clone()
+		valid.Config.ChainID = big.NewInt(9999)
+		_, hash, _, err := SetupGenesisBlockWithOverride(db, valid, true)
+		if err != nil {
+			t.Fatalf("failed to prepare the database: %v", err)
+		}
+		if hash != params.MainnetGenesisHash {
+			t.Fatalf("unexpected genesis hash: have %s want %s", hash.Hex(), params.MainnetGenesisHash.Hex())
+		}
+		rawdb.WriteChainConfig(db, params.MainnetGenesisHash, newConfig(t))
+		_, _, _, err = SetupGenesisBlockWithOverride(db, nil, true)
+		if err == nil {
+			t.Fatal("expected the stored config to be rejected")
+		}
+		assertRejected(t, err)
+	})
+}
+
+// TestSetupGenesisRejectsSameHashBurnOverrideWithoutDeclaration pins that a
+// same-hash override with another chain ID is still a custom network: built-in
+// hydration must not fill the XDC fork shape it has to declare itself.
+func TestSetupGenesisRejectsSameHashBurnOverrideWithoutDeclaration(t *testing.T) {
+	const sparse = `{"chainId":9999,"tipBaseFeeBurnBlock":100000000}`
+	const declared = `{"chainId":9999,"tipTRC21FeeBlock":38383838,"gas50xBlock":99500000,"eip1559Block":98800200,"tipBaseFeeBurnBlock":100000000,` +
+		`"tipXDCXMinerDisableBlock":null,"tipXDCXReceiverDisableBlock":null,` +
+		`"trc21IssuerSMC":"0x0000000000000000000000000000000000000011","xdcxListingSMC":"0x0000000000000000000000000000000000000012",` +
+		`"relayerRegistrationSMC":"0x0000000000000000000000000000000000000013","lendingRegistrationSMC":"0x0000000000000000000000000000000000000014"}`
+
+	run := func(t *testing.T, doc string) error {
+		t.Helper()
+		var cfg params.ChainConfig
+		if err := json.Unmarshal([]byte(doc), &cfg); err != nil {
+			t.Fatalf("failed to decode chain config: %v", err)
+		}
+		genesis := DefaultGenesisBlock()
+		genesis.Config = &cfg
+		_, _, _, err := SetupGenesisBlockWithOverride(rawdb.NewMemoryDatabase(), genesis, true)
+		return err
+	}
+
+	t.Run("sparse declaration rejected", func(t *testing.T) {
+		err := run(t, sparse)
+		if !errors.Is(err, params.ErrMissingForkSwitch) || !errors.Is(err, params.ErrBaseFeeBurnScheduled) {
+			t.Fatalf("expected a burn declaration error, have %v", err)
+		}
+		if !strings.Contains(err.Error(), "must be declared explicitly") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+	t.Run("full declaration accepted", func(t *testing.T) {
+		if err := run(t, declared); err != nil {
+			t.Fatalf("full declaration was rejected: %v", err)
+		}
+	})
+}
+
 // TestSetupGenesisKeepsDeferredForkTrioUnsetForSameHashOverride pins that a
 // same-hash override which defers the XDC anchor and every later fork keeps
 // starting. The trio never gets hydrated: every missing slot's effective height

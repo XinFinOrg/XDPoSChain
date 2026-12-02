@@ -19,6 +19,7 @@ package params
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 	"reflect"
@@ -30,6 +31,137 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/stretchr/testify/assert"
 )
+
+func TestCheckConfigForkOrderBaseFeeBurnPrerequisites(t *testing.T) {
+	valid := func() *ChainConfig {
+		cfg := XDCMainnetChainConfig.Clone()
+		cfg.TIPBaseFeeBurnBlock = big.NewInt(100_000_000)
+		return cfg
+	}
+	t.Run("valid", func(t *testing.T) {
+		assert.NoError(t, valid().CheckConfigForkOrder())
+	})
+	t.Run("missing EIP1559", func(t *testing.T) {
+		cfg := valid()
+		cfg.EIP1559Block = nil
+		err := cfg.CheckConfigForkOrder()
+		assert.ErrorIs(t, err, ErrWrongForkSwitchOrder)
+		assert.ErrorContains(t, err, "EIP1559Block is unset, but TIPBaseFeeBurnBlock 100000000 is scheduled")
+	})
+	t.Run("before EIP1559", func(t *testing.T) {
+		cfg := valid()
+		cfg.TIPBaseFeeBurnBlock = big.NewInt(1)
+		err := cfg.CheckConfigForkOrder()
+		assert.ErrorIs(t, err, ErrWrongForkSwitchOrder)
+		assert.ErrorContains(t, err, "EIP1559Block 98800200 > TIPBaseFeeBurnBlock 1")
+	})
+	// A burn height below Gas50x leaves a sponsored transaction priced by the
+	// legacy TRC21 schedule, so the reported baseFee × gasUsed overstates the burn.
+	// The XDCX disable slots are cleared because their own ordering rules pin
+	// Gas50x below EIP1559, which would mask this comparison.
+	t.Run("before Gas50x", func(t *testing.T) {
+		cfg := valid()
+		cfg.TIPXDCXMinerDisableBlock = nil
+		cfg.TIPXDCXReceiverDisableBlock = nil
+		cfg.Gas50xBlock = big.NewInt(99_500_000)
+		cfg.TIPBaseFeeBurnBlock = big.NewInt(99_000_000)
+		err := cfg.CheckConfigForkOrder()
+		assert.ErrorIs(t, err, ErrWrongForkSwitchOrder)
+		assert.ErrorContains(t, err, "Gas50xBlock 99500000 > TIPBaseFeeBurnBlock 99000000")
+	})
+}
+
+// TestCheckBaseFeeBurnConfigDeclarationSkipsLocalnetShape pins the Localnet
+// exception: that chain ID takes the built-in defaults, which already carry the
+// full XDC fork shape; custom networks keep the declaration requirement.
+func TestCheckBaseFeeBurnConfigDeclarationSkipsLocalnetShape(t *testing.T) {
+	decode := func(t *testing.T, doc string) *ChainConfig {
+		t.Helper()
+		var cfg ChainConfig
+		if err := json.Unmarshal([]byte(doc), &cfg); err != nil {
+			t.Fatalf("failed to decode config: %v", err)
+		}
+		return &cfg
+	}
+	const doc = `{"chainId":%s,"tipBaseFeeBurnBlock":100000}`
+	t.Run("localnet chain id", func(t *testing.T) {
+		assert.NoError(t, decode(t, fmt.Sprintf(doc, "5151")).CheckBaseFeeBurnConfigDeclaration())
+	})
+	t.Run("custom chain id", func(t *testing.T) {
+		err := decode(t, fmt.Sprintf(doc, "9999")).CheckBaseFeeBurnConfigDeclaration()
+		assert.ErrorIs(t, err, ErrMissingForkSwitch)
+		assert.ErrorContains(t, err, "tipTRC21FeeBlock must be declared explicitly")
+	})
+}
+
+// TestCheckBaseFeeBurnConfigDeclarationFoldsKeySpelling pins the declaration check
+// to the keys encoding/json accepts: a differently spelled key still declares the
+// field, so such a config must not be rejected as missing.
+func TestCheckBaseFeeBurnConfigDeclarationFoldsKeySpelling(t *testing.T) {
+	decode := func(t *testing.T, doc string) *ChainConfig {
+		t.Helper()
+		var cfg ChainConfig
+		if err := json.Unmarshal([]byte(doc), &cfg); err != nil {
+			t.Fatalf("failed to decode config: %v", err)
+		}
+		return &cfg
+	}
+	const prefix = `"chainId":9999,"TIPBaseFeeBurnBlock":100000,"TIPTRC21FeeBlock":1000,`
+	const contracts = `"TRC21IssuerSMC":"0x0000000000000000000000000000000000000001",` +
+		`"XDCXListingSMC":"0x0000000000000000000000000000000000000002",` +
+		`"RelayerRegistrationSMC":"0x0000000000000000000000000000000000000003",` +
+		`"LendingRegistrationSMC":"0x0000000000000000000000000000000000000004"`
+	t.Run("declared under another spelling", func(t *testing.T) {
+		cfg := decode(t, "{"+prefix+`"Gas50xBlock":2000,`+contracts+"}")
+		// The values arrive normally, which is what makes a "missing" verdict wrong
+		assert.Equal(t, big.NewInt(1000), cfg.TIPTRC21FeeBlock)
+		assert.Equal(t, big.NewInt(2000), cfg.Gas50xBlock)
+		assert.NoError(t, cfg.CheckBaseFeeBurnConfigDeclaration())
+	})
+	t.Run("genuinely absent key still reported", func(t *testing.T) {
+		// Gas50xBlock is the only key left out, so folding must not hide it
+		err := decode(t, "{"+prefix+contracts+"}").CheckBaseFeeBurnConfigDeclaration()
+		assert.ErrorIs(t, err, ErrMissingForkSwitch)
+		assert.ErrorContains(t, err, "gas50xBlock must be declared explicitly")
+	})
+}
+
+// TestChainConfigMarshalPreservesNullDeclaredUnderAnotherSpelling pins the round
+// trip the declaration check depends on: an explicit null declared under another
+// spelling must reach the stored config, or Localnet hydration refills the field.
+func TestChainConfigMarshalPreservesNullDeclaredUnderAnotherSpelling(t *testing.T) {
+	hydrate := func(c *ChainConfig) *ChainConfig {
+		return c.CloneForBackfill().BackfillMissingFieldsFrom(LocalnetChainConfig)
+	}
+	const doc = `{"chainId":5151,"tipBaseFeeBurnBlock":100000,"Gas2500xBlock":null}`
+	var cfg ChainConfig
+	if err := json.Unmarshal([]byte(doc), &cfg); err != nil {
+		t.Fatalf("failed to decode config: %v", err)
+	}
+	if cfg.Gas2500xBlock != nil {
+		t.Fatalf("decoding must keep the explicit null, got %v", cfg.Gas2500xBlock)
+	}
+	hydrated := hydrate(&cfg)
+	if hydrated.Gas2500xBlock != nil {
+		t.Fatalf("hydration must keep the declared null, got %v", hydrated.Gas2500xBlock)
+	}
+	// Serialize the hydrated clone, not the decoded original: a node writes the
+	// resolved config, and only that path catches a null marshaling would drop.
+	encoded, err := json.Marshal(hydrated)
+	if err != nil {
+		t.Fatalf("failed to marshal config: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"gas2500xBlock":null`) {
+		t.Fatalf("the explicit null must be written under the canonical key, got %s", encoded)
+	}
+	var reloaded ChainConfig
+	if err := json.Unmarshal(encoded, &reloaded); err != nil {
+		t.Fatalf("failed to decode the written config: %v", err)
+	}
+	if got := hydrate(&reloaded).Gas2500xBlock; got != nil {
+		t.Fatalf("the null must survive the round trip, got %v", got)
+	}
+}
 
 // declareStandardForkPrefix declares, at block 0, the standard forks these
 // fixtures schedule past: Homestead through Byzantium plus Petersburg and
@@ -1641,6 +1773,7 @@ func activeForksLegacyMapSort(c *ChainConfig, block *big.Int) []string {
 		"TIPXDCXReceiver":        c.IsTIPXDCXReceiver(block),
 		"XDCxDisable":            c.IsXDCxDisable(block),
 		"EIP1559":                c.IsEIP1559(block),
+		"TIPBaseFeeBurn":         c.IsTIPBaseFeeBurn(block),
 		"Cancun":                 c.IsCancun(block),
 		"DynamicGasLimit":        c.IsDynamicGasLimit(block),
 		"TIPFixedReward":         c.IsTIPFixedReward(block),
@@ -1681,6 +1814,8 @@ func TestActiveForksLegacyMirrorMatchesActiveForks(t *testing.T) {
 	config := newConfig()
 	first := config.ActiveForks(block)
 	assert.Equal(t, first, activeForksLegacyMapSort(config, block))
+	assert.Less(t, slices.Index(first, "TIP2019"), slices.Index(first, "TIPBaseFeeBurn"))
+	assert.Less(t, slices.Index(first, "TIPBaseFeeBurn"), slices.Index(first, "TIPEpochHalving"))
 	assert.Contains(t, first, "XDCxDisable")
 	assert.NotContains(t, first, "TIPXDCXMiner")
 	assert.NotContains(t, first, "TIPXDCXReceiver")

@@ -641,7 +641,20 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 		cfg := st.evm.ChainConfig()
 		if cfg != nil && cfg.TIPTRC21FeeBlock != nil && st.evm.Context.BlockNumber.Cmp(cfg.TIPTRC21FeeBlock) > 0 {
 			if (owner != common.Address{}) {
-				st.state.AddBalance(owner, new(big.Int).Mul(new(big.Int).SetUint64(st.gasUsed()), msg.GasPrice), tracing.BalanceIncreaseRewardTransactionFee)
+				// The burn fork leaves only the tip for the owner (ADR-0007)
+				burn := rules.IsTIPBaseFeeBurn && st.evm.Context.BaseFee != nil
+				fee := msg.GasPrice
+				if burn {
+					fee = new(big.Int).Sub(msg.GasPrice, st.evm.Context.BaseFee)
+					if fee.Sign() < 0 {
+						fee.SetUint64(0)
+					}
+				}
+				// A zero credit still touches an empty owner, which empty-account
+				// deletion can remove together with its storage.
+				if fee.Sign() > 0 || !burn {
+					st.state.AddBalance(owner, new(big.Int).Mul(new(big.Int).SetUint64(st.gasUsed()), fee), tracing.BalanceIncreaseRewardTransactionFee)
+				}
 			}
 		} else {
 			effectiveTip := msg.GasPrice

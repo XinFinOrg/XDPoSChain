@@ -137,6 +137,7 @@ func TestForEachChainConfigForkBlockCoversStandardAndXDCForks(t *testing.T) {
 		"TIPXDCXLendingBlock",
 		"TIPXDCXCancellationFeeBlock",
 		"TIPTRC21FeeBlock",
+		"TIPBaseFeeBurnBlock",
 		"Gas50xBlock",
 		"Gas2500xBlock",
 		"TIPXDCXMinerDisableBlock",
@@ -1469,6 +1470,9 @@ func TestForEachChainConfigForkOrderSpecialCaseRuleCoversSpecialCaseConstraints(
 		{before: "Gas50xBlock", after: "Gas2500xBlock"},
 		{before: "Gas50xBlock", after: "TIPXDCXMinerDisableBlock"},
 		{before: "TIPFixedRewardBlock", after: "TIPProportionalRewardBlock"},
+		{before: "EIP1559Block", after: "TIPBaseFeeBurnBlock"},
+		{before: "TIPTRC21FeeBlock", after: "TIPBaseFeeBurnBlock"},
+		{before: "Gas50xBlock", after: "TIPBaseFeeBurnBlock"},
 	}
 
 	if !reflect.DeepEqual(got, want) {
@@ -1539,10 +1543,34 @@ func TestBackfillFieldJSONKeySetsSeparateBuiltInAndCustomScopes(t *testing.T) {
 	if !slices.Contains(customKeys, "gas50xBlock") {
 		t.Fatalf("expected custom backfill keys to include migrated field gas50xBlock, have %v", customKeys)
 	}
+	if !slices.Contains(builtInKeys, "tipBaseFeeBurnBlock") {
+		t.Fatalf("expected built-in backfill keys to include tipBaseFeeBurnBlock, have %v", builtInKeys)
+	}
+	if slices.Contains(customKeys, "tipBaseFeeBurnBlock") {
+		t.Fatalf("expected custom backfill keys to exclude tipBaseFeeBurnBlock, have %v", customKeys)
+	}
 	for _, key := range customKeys {
 		if !slices.Contains(builtInKeys, key) {
 			t.Fatalf("expected custom backfill key %q to also exist in built-in key set", key)
 		}
+	}
+}
+
+func TestBaseFeeBurnCustomBackfillStaysOptIn(t *testing.T) {
+	source := LocalnetChainConfig.Clone()
+	source.TIPBaseFeeBurnBlock = big.NewInt(300)
+
+	omitted := &ChainConfig{ChainID: big.NewInt(9999)}
+	if hydrated := omitted.BackfillCustomMigratedFieldsFrom(source); hydrated.TIPBaseFeeBurnBlock != nil {
+		t.Fatalf("expected omitted tipBaseFeeBurnBlock to stay nil, have %v", hydrated.TIPBaseFeeBurnBlock)
+	}
+
+	var nulled ChainConfig
+	if err := json.Unmarshal([]byte(`{"chainId":9999,"tipBaseFeeBurnBlock":null}`), &nulled); err != nil {
+		t.Fatalf("failed to decode explicit null config: %v", err)
+	}
+	if hydrated := nulled.BackfillCustomMigratedFieldsFrom(source); hydrated.TIPBaseFeeBurnBlock != nil {
+		t.Fatalf("expected explicit null tipBaseFeeBurnBlock to stay nil, have %v", hydrated.TIPBaseFeeBurnBlock)
 	}
 }
 
@@ -2571,5 +2599,50 @@ func TestExpTimeoutConfigBackfillMissingScalarFieldsFromPreservesExplicitZero(t 
 	}
 	if dest.MaxExponent != src.MaxExponent {
 		t.Fatalf("expected missing MaxExponent to be backfilled, have %d want %d", dest.MaxExponent, src.MaxExponent)
+	}
+}
+
+// TestNestedPresenceFoldsKeySpelling pins the nested presence lookups to the keys
+// encoding/json accepts: a differently spelled key counts as declared, so backfill
+// must not overwrite it; the legacy foudationWalletAddr keeps its own branch.
+func TestNestedPresenceFoldsKeySpelling(t *testing.T) {
+	var xdpos XDPoSConfig
+	if err := json.Unmarshal([]byte(`{"Period":2}`), &xdpos); err != nil {
+		t.Fatalf("failed to decode XDPoS config: %v", err)
+	}
+	if xdpos.isJSONFieldMissing("period", false) {
+		t.Error("a key the decoder accepted under another spelling is still present")
+	}
+	if !xdpos.isJSONFieldMissing("epoch", false) {
+		t.Error("an omitted key must stay missing")
+	}
+	var legacy XDPoSConfig
+	if err := json.Unmarshal([]byte(`{"foudationWalletAddr":"0x0000000000000000000000000000000000000001"}`), &legacy); err != nil {
+		t.Fatalf("failed to decode legacy XDPoS config: %v", err)
+	}
+	if legacy.isJSONFieldMissing("foundationWalletAddr", false) {
+		t.Error("the legacy typo key must still count as a declaration")
+	}
+
+	var v2cfg V2Config
+	if err := json.Unmarshal([]byte(`{"MaxMasternodes":21,"MinePeriod":2}`), &v2cfg); err != nil {
+		t.Fatalf("failed to decode v2 config: %v", err)
+	}
+	if v2cfg.isJSONFieldMissing("maxMasternodes", false) {
+		t.Error("a key the decoder accepted under another spelling is still present")
+	}
+	if !v2cfg.isJSONFieldMissing("switchRound", false) {
+		t.Error("an omitted key must stay missing")
+	}
+
+	var timeout ExpTimeoutConfig
+	if err := json.Unmarshal([]byte(`{"Base":1.5}`), &timeout); err != nil {
+		t.Fatalf("failed to decode timeout config: %v", err)
+	}
+	if timeout.isJSONFieldMissing("base", false) {
+		t.Error("a key the decoder accepted under another spelling is still present")
+	}
+	if !timeout.isJSONFieldMissing("maxExponent", false) {
+		t.Error("an omitted key must stay missing")
 	}
 }

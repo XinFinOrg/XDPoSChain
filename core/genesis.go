@@ -190,6 +190,11 @@ func resolveChainConfigForGenesisHash(hash common.Hash, cfg *params.ChainConfig,
 	if cfg == nil {
 		return nil, nil
 	}
+	// Check before built-in hydration so a same-hash override with another chain
+	// ID cannot inherit the XDC fork shape instead of declaring it.
+	if err := cfg.CheckBaseFeeBurnConfigDeclaration(); err != nil {
+		return nil, err
+	}
 	if builtin := builtInBackfillSourceByHash(hash); builtin != nil {
 		hydrated := cfg.BackfillMissingFieldsFrom(builtin)
 		if hydrated == nil {

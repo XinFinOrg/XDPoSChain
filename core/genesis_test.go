@@ -126,6 +126,7 @@ func TestCloneChainConfigDeepCopiesMigratedForkBlocks(t *testing.T) {
 		TIPXDCXLendingBlock:         big.NewInt(60),
 		TIPXDCXCancellationFeeBlock: big.NewInt(70),
 		TIPTRC21FeeBlock:            big.NewInt(75),
+		TIPBaseFeeBurnBlock:         big.NewInt(76),
 		Gas50xBlock:                 big.NewInt(77),
 		Gas2500xBlock:               big.NewInt(78),
 		BerlinBlock:                 big.NewInt(80),
@@ -839,4 +840,112 @@ func TestIsConsensusOptionalTestChainRejectsLargeChainIDOverflow(t *testing.T) {
 	if isConsensusOptionalTestChain(largeChainID) {
 		t.Fatalf("expected large chain ID %v to not be treated as a consensus-optional test chain", largeChainID)
 	}
+}
+
+func TestResolveProvidedCustomBaseFeeBurnRequiresExplicitXDCFields(t *testing.T) {
+	base := params.LocalnetChainConfig.Clone()
+	base.ChainID = big.NewInt(9999)
+	base.TIPBaseFeeBurnBlock = big.NewInt(300)
+
+	required := []string{
+		"tipTRC21FeeBlock",
+		"gas50xBlock",
+		"trc21IssuerSMC",
+		"xdcxListingSMC",
+		"relayerRegistrationSMC",
+		"lendingRegistrationSMC",
+	}
+	decode := func(t *testing.T, mutate func(map[string]json.RawMessage)) *params.ChainConfig {
+		t.Helper()
+		raw, err := json.Marshal(base)
+		if err != nil {
+			t.Fatalf("failed to marshal base config: %v", err)
+		}
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &object); err != nil {
+			t.Fatalf("failed to inspect base config: %v", err)
+		}
+		if mutate != nil {
+			mutate(object)
+		}
+		raw, err = json.Marshal(object)
+		if err != nil {
+			t.Fatalf("failed to marshal mutated config: %v", err)
+		}
+		var cfg params.ChainConfig
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatalf("failed to decode mutated config: %v", err)
+		}
+		return &cfg
+	}
+
+	t.Run("omitted mandatory fields are rejected", func(t *testing.T) {
+		cfg := decode(t, func(object map[string]json.RawMessage) {
+			for _, key := range required {
+				delete(object, key)
+			}
+		})
+		resolved, err := resolveProvidedChainConfig(common.Hash{}, cfg, builtInChainConfigMustMatch)
+		if !errors.Is(err, params.ErrMissingForkSwitch) {
+			t.Fatalf("unexpected error: have %v want %v", err, params.ErrMissingForkSwitch)
+		}
+		if !strings.Contains(err.Error(), "tipTRC21FeeBlock") {
+			t.Fatalf("expected the error to name tipTRC21FeeBlock, have %v", err)
+		}
+		if resolved != nil {
+			t.Fatalf("expected no resolved config, have %v", resolved)
+		}
+	})
+
+	t.Run("omitted system contract address is rejected", func(t *testing.T) {
+		cfg := decode(t, func(object map[string]json.RawMessage) {
+			delete(object, "trc21IssuerSMC")
+		})
+		resolved, err := resolveProvidedChainConfig(common.Hash{}, cfg, builtInChainConfigMustMatch)
+		if !errors.Is(err, params.ErrMissingForkSwitch) {
+			t.Fatalf("unexpected error: have %v want %v", err, params.ErrMissingForkSwitch)
+		}
+		if !strings.Contains(err.Error(), "trc21IssuerSMC") {
+			t.Fatalf("expected the error to name trc21IssuerSMC, have %v", err)
+		}
+		if resolved != nil {
+			t.Fatalf("expected no resolved config, have %v", resolved)
+		}
+	})
+
+	t.Run("explicit mandatory fields resolve", func(t *testing.T) {
+		cfg := decode(t, nil)
+		resolved, err := resolveProvidedChainConfig(common.Hash{}, cfg, builtInChainConfigMustMatch)
+		if err != nil {
+			t.Fatalf("unexpected resolve error: %v", err)
+		}
+		if resolved == nil || resolved.TIPBaseFeeBurnBlock == nil || resolved.TIPBaseFeeBurnBlock.Cmp(big.NewInt(300)) != 0 {
+			t.Fatalf("expected the resolved config to keep TIPBaseFeeBurnBlock 300, have %v", resolved)
+		}
+		if err := resolved.CheckConfigForkOrder(); err != nil {
+			t.Fatalf("expected the resolved config to validate, have %v", err)
+		}
+	})
+
+	t.Run("legacy config without burn still backfills", func(t *testing.T) {
+		cfg := decode(t, func(object map[string]json.RawMessage) {
+			delete(object, "tipBaseFeeBurnBlock")
+			for _, key := range required {
+				delete(object, key)
+			}
+		})
+		resolved, err := resolveProvidedChainConfig(common.Hash{}, cfg, builtInChainConfigMustMatch)
+		if err != nil {
+			t.Fatalf("unexpected resolve error: %v", err)
+		}
+		if resolved.TIPBaseFeeBurnBlock != nil {
+			t.Fatalf("expected burn to stay disabled, have %v", resolved.TIPBaseFeeBurnBlock)
+		}
+		if resolved.TIPTRC21FeeBlock == nil || resolved.Gas50xBlock == nil {
+			t.Fatalf("expected legacy mandatory fields to be backfilled, have trc21=%v gas50x=%v", resolved.TIPTRC21FeeBlock, resolved.Gas50xBlock)
+		}
+		if err := resolved.CheckConfigForkOrder(); err != nil {
+			t.Fatalf("expected the legacy config to validate, have %v", err)
+		}
+	})
 }
