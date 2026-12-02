@@ -448,6 +448,12 @@ func (f *BlockFetcher) loop() {
 				f.forgetHash(hash)
 			}
 		}
+		// Clean up expired body retrievals; queued blocks are left to the import path
+		for hash, announce := range f.completing {
+			if f.queued[hash] == nil && time.Since(announce.time) > fetchTimeout {
+				f.forgetHash(hash)
+			}
+		}
 		// Import any queued blocks that could potentially fit
 		height := f.chainHeight()
 		for !f.queue.Empty() {
@@ -1675,32 +1681,10 @@ func (f *BlockFetcher) forgetHash(hash common.Hash) {
 			f.announceChangeHook(hash, false)
 		}
 	}
-	// Remove any pending fetches and decrement the DOS counters
-	if announce := f.fetching[hash]; announce != nil {
-		f.announces[announce.origin]--
-		if f.announces[announce.origin] <= 0 {
-			delete(f.announces, announce.origin)
-		}
-		delete(f.fetching, hash)
-	}
-
-	// Remove any pending completion requests and decrement the DOS counters
-	for _, announce := range f.fetched[hash] {
-		f.announces[announce.origin]--
-		if f.announces[announce.origin] <= 0 {
-			delete(f.announces, announce.origin)
-		}
-	}
+	// Remove later stages; the DOS counter was already released above (XDC-32)
+	delete(f.fetching, hash)
 	delete(f.fetched, hash)
-
-	// Remove any pending completions and decrement the DOS counters
-	if announce := f.completing[hash]; announce != nil {
-		f.announces[announce.origin]--
-		if f.announces[announce.origin] <= 0 {
-			delete(f.announces, announce.origin)
-		}
-		delete(f.completing, hash)
-	}
+	delete(f.completing, hash)
 }
 
 // forgetBlock removes all traces of a queued block from the fetcher's internal
