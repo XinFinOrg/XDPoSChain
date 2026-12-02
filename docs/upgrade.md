@@ -649,3 +649,13 @@ The history storage contract at `HistoryStorageAddress` records the hashes of th
 - A one-time catch-up runs in the same step whenever the code is missing at a block at or after activation, for example after a state restore. It fills what it can still resolve out of the last 8,191 blocks and skips the slots whose headers are pruned or unavailable. This has no counterpart upstream, where EIP-2935 never has the contract absent after activation. Upgrading to this binary does not trigger a backfill of its own, and a node that already has the code never enters the branch.
 - Two further local deviations, neither reachable today: a failed system call, or code at the address that differs from `HistoryStorageCode`, panics instead of being ignored as upstream does, and the call keeps the 30,000,000 gas limit EIP-2935 prescribes, with no counterpart to the state budget upstream adds to system calls from Amsterdam on.
 - If you maintain a custom genesis and want predeployment, add an account entry for `HistoryStorageAddress` with `Nonce: 1` and `Code: HistoryStorageCode`.
+
+## Osaka / Base Fee Burn
+
+From Osaka the base fee of every transaction fee is burned and only the tip reaches the owner of the masternode that proposed the block. Before Osaka that owner receives the whole fee, base fee included; see [ADR-0007](adr/0007-burn-the-base-fee-from-osaka.md).
+
+- The rule is keyed on `osakaBlock`, so no chain-config field changes and existing data directories open unchanged. Blocks below `osakaBlock` execute exactly as before.
+- On a network whose `osakaBlock` lies ahead, upgrade every node before that height. A node on an older binary credits the base fee to the owner and rejects the blocks upgraded nodes produce; the fork filter does not separate the two, because both binaries know Osaka.
+- Devnet activated Osaka at `1218600` before this rule existed, so on devnet the change is retroactive: a node syncing from genesis on this binary diverges from the previous chain at `1218601`. Devnet is reset rather than replayed.
+- `eth_getTokenStats` reports `v2.burned`, and the supply tracer reports `burn.1559`, as `baseFee × gasUsed` of each block. From Osaka on that figure is what the chain actually burns; for earlier epochs it is nominal, because the base fee was paid out instead.
+- Once a network has passed `osakaBlock`, giving the base fee back to the owner is another consensus change: it needs a new fork height and another coordinated upgrade. No chain-config value turns it off.

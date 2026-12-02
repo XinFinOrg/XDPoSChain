@@ -91,13 +91,23 @@ _See_: [core/state_transition.go:179](core/state_transition.go), [ADR-0005](docs
 
 **intrinsic base cost**:
 The sender-side part of the intrinsic gas. Before Amsterdam it is the flat 21,000, or 53,000 for a contract creation; from Amsterdam it is decomposed per resource (EIP-2780): 12,000 for the sender, 3,000 for a recipient touch or 12,000 for a creation, and 6,000 when value moves to a different account, while a self-transfer pays only the sender part.
-_Avoid_: base fee, transaction base
+_Avoid_: base cost, transaction base
 _See_: [core/state_transition.go:146](core/state_transition.go), [params/protocol_params.go:77](params/protocol_params.go)
 
 **calldata token**:
 The unit the calldata floor is counted in — one per zero byte and four per non-zero byte before Amsterdam, four per byte from Amsterdam on, with an access list entry adding 20 bytes per address and 32 per storage key (EIP-7981) — multiplied by the per-token cost to obtain the floor.
 _Avoid_: byte weight, token count
 _See_: [params/protocol_params.go:71](params/protocol_params.go)
+
+**base fee**:
+The per-gas part of every transaction fee that equals the gas price of the tier active at the block. From Osaka on it is burned; before Osaka it is paid to the block proposer's owner together with the tip.
+_Avoid_: baseFee, network fee, protocol fee
+_See_: [core/state_transition.go](core/state_transition.go), [ADR-0007](docs/adr/0007-burn-the-base-fee-from-osaka.md)
+
+**tip**:
+The part of a transaction fee above the base fee, paid to the owner of the masternode that proposed the block.
+_Avoid_: priority fee, miner tip
+_See_: [core/state_transition.go](core/state_transition.go), [ADR-0007](docs/adr/0007-burn-the-base-fee-from-osaka.md)
 
 ### Wire protocol
 

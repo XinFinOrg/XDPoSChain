@@ -641,7 +641,16 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 		cfg := st.evm.ChainConfig()
 		if cfg != nil && cfg.TIPTRC21FeeBlock != nil && st.evm.Context.BlockNumber.Cmp(cfg.TIPTRC21FeeBlock) > 0 {
 			if (owner != common.Address{}) {
-				st.state.AddBalance(owner, new(big.Int).Mul(new(big.Int).SetUint64(st.gasUsed()), msg.GasPrice), tracing.BalanceIncreaseRewardTransactionFee)
+				fee := msg.GasPrice
+				// From Osaka the base fee is burned and only the tip reaches the owner (ADR-0007)
+				// The guards avoid a panic on nil contexts and a negative owner balance
+				if rules.IsOsaka && st.evm.Context.BaseFee != nil {
+					fee = new(big.Int).Sub(msg.GasPrice, st.evm.Context.BaseFee)
+					if fee.Sign() < 0 {
+						fee.SetUint64(0)
+					}
+				}
+				st.state.AddBalance(owner, new(big.Int).Mul(new(big.Int).SetUint64(st.gasUsed()), fee), tracing.BalanceIncreaseRewardTransactionFee)
 			}
 		} else {
 			effectiveTip := msg.GasPrice
