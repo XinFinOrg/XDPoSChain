@@ -46,18 +46,14 @@ func TestGasBudget(t *testing.T) {
 	if budget.RegularGas != 100 || budget.StateGas != 10 {
 		t.Fatalf("NewGasBudget: have %v, want <100,10>", budget)
 	}
-	if !budget.CanAfford(GasCosts{RegularGas: 100}) {
-		t.Error("CanAfford: exactly covered regular cost rejected")
-	}
-	if budget.CanAfford(GasCosts{RegularGas: 101}) {
-		t.Error("CanAfford: uncovered regular cost accepted")
-	}
 	// State gas above the reservoir spills into regular gas.
-	if !budget.CanAfford(GasCosts{RegularGas: 95, StateGas: 15}) {
-		t.Error("CanAfford: spillover within the regular balance rejected")
+	probe := budget
+	if _, ok := probe.Charge(GasCosts{RegularGas: 95, StateGas: 15}); !ok {
+		t.Error("Charge: spillover within the regular balance rejected")
 	}
-	if budget.CanAfford(GasCosts{RegularGas: 95, StateGas: 16}) {
-		t.Error("CanAfford: spillover above the regular balance accepted")
+	probe = budget
+	if _, ok := probe.Charge(GasCosts{RegularGas: 95, StateGas: 16}); ok {
+		t.Error("Charge: spillover above the regular balance accepted")
 	}
 	if prior, ok := budget.Charge(GasCosts{RegularGas: 100}); !ok || prior.RegularGas != 100 || budget.RegularGas != 0 {
 		t.Errorf("Charge exact: prior %v, ok %v, left %d", prior, ok, budget.RegularGas)
