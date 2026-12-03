@@ -15,12 +15,17 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/rlp"
 )
 
-// gateWrites leaves room for the two writes of a single RLPx frame after the
-// handshake, so a peer that sends one message can finish before the gate closes
-const gateWrites = 16
+// gateUnlimited admits every write; the handshake and the tests that let the
+// peer talk normally use it
+const gateUnlimited = -1
 
-// gatedConn lets the first allow writes through and blocks the rest until
-// released, so a test can stall a peer between a frame header and its body
+// frameHeaderBytes is the size of an RLPx frame header (16 bytes) plus its MAC
+// (16 bytes): the part of a frame a mid-frame stall lets through
+const frameHeaderBytes = 32
+
+// gatedConn lets the first allow bytes through and blocks the rest until
+// released, so a test can stall a peer between a frame header and its body;
+// a negative allow admits everything
 type gatedConn struct {
 	net.Conn
 	mu    sync.Mutex
@@ -31,15 +36,26 @@ type gatedConn struct {
 
 func (g *gatedConn) Write(b []byte) (int, error) {
 	g.mu.Lock()
-	allowed := g.allow > 0
-	if allowed {
-		g.allow--
+	allowed := len(b)
+	if g.allow >= 0 {
+		if g.allow < allowed {
+			allowed = g.allow
+		}
+		g.allow -= allowed
 	}
 	g.mu.Unlock()
-	if !allowed {
-		<-g.gate
+	if allowed > 0 {
+		if _, err := g.Conn.Write(b[:allowed]); err != nil {
+			return 0, err
+		}
 	}
-	return g.Conn.Write(b)
+	if allowed < len(b) {
+		<-g.gate
+		if _, err := g.Conn.Write(b[allowed:]); err != nil {
+			return allowed, err
+		}
+	}
+	return len(b), nil
 }
 
 func (g *gatedConn) setAllow(n int) {
@@ -52,12 +68,13 @@ func (g *gatedConn) release() {
 	g.once.Do(func() { close(g.gate) })
 }
 
-// newGatedFramePeer returns a client conn and an rlpx peer sharing a pipe; the
-// peer side only lets allowWrites writes through until release is called
-func newGatedFramePeer(t *testing.T, allowWrites int) (*Conn, *rlpx.Conn, *gatedConn) {
+// newGatedFramePeer returns a client conn and an rlpx peer sharing a pipe; after
+// the handshake the peer side only lets allowBytes bytes through until release
+// is called
+func newGatedFramePeer(t *testing.T, allowBytes int) (*Conn, *rlpx.Conn, *gatedConn) {
 	t.Helper()
 	clientPipe, peerPipe := net.Pipe()
-	gated := &gatedConn{Conn: peerPipe, allow: gateWrites, gate: make(chan struct{})}
+	gated := &gatedConn{Conn: peerPipe, allow: gateUnlimited, gate: make(chan struct{})}
 	clientKey, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatalf("failed to generate client key: %v", err)
@@ -83,7 +100,7 @@ func newGatedFramePeer(t *testing.T, allowWrites int) (*Conn, *rlpx.Conn, *gated
 		client.Close()
 		peer.Close()
 	})
-	gated.setAllow(allowWrites)
+	gated.setAllow(allowBytes)
 	return &Conn{Conn: client}, peer, gated
 }
 
@@ -108,7 +125,7 @@ func assertTimeoutAt(t *testing.T, what string, err error, elapsed, budget time.
 // would leave the stream mid-frame; the deadline-carrying read must wait out
 // the whole remaining budget instead
 func TestPooledReadSurvivesMidFrameStall(t *testing.T) {
-	conn, peer, gated := newGatedFramePeer(t, 1) // only the frame header leaves
+	conn, peer, gated := newGatedFramePeer(t, frameHeaderBytes) // only the frame header leaves
 	defer gated.release()
 	payload := bytes.Repeat([]byte{0x42}, 64*1024)
 	rawTxMsg := protoOffset(ethProto) + ethproto.TransactionMsg
@@ -122,9 +139,16 @@ func TestPooledReadSurvivesMidFrameStall(t *testing.T) {
 		time.Sleep(connTimeout + 300*time.Millisecond)
 		gated.release()
 	}()
+	start := time.Now()
 	code, data, err := conn.readUntil(time.Now().Add(5 * time.Second))
+	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("read cut at connTimeout instead of the deadline: %v", err)
+	}
+	// The body only lands after connTimeout, so a read that does not span the
+	// stall never exercised the deadline-carrying path
+	if elapsed < connTimeout {
+		t.Fatalf("read returned after %v, before the %v stall", elapsed, connTimeout)
 	}
 	if code != rawTxMsg {
 		t.Fatalf("got message code %d, want %d", code, rawTxMsg)
@@ -150,7 +174,7 @@ func TestReadUntilHonoursDeadline(t *testing.T) {
 // Serving a header request inside readMsgXdc166Until must not reset the wait to
 // connTimeout: then the next read would outlive the deadline
 func TestReadMsgXdc166UntilHonoursDeadline(t *testing.T) {
-	conn, peer, _ := newGatedFramePeer(t, gateWrites)
+	conn, peer, _ := newGatedFramePeer(t, gateUnlimited)
 	req, err := rlp.EncodeToBytes(&getBlockHeadersPacket166{
 		RequestId: 7,
 		Request:   &getBlockHeadersData{Origin: hashOrNumber{Number: 1}, Amount: 1},
@@ -191,7 +215,7 @@ func TestReadMsgXdc166UntilHonoursDeadline(t *testing.T) {
 // A pong reply written while serving a deadline-bounded read must be cut at
 // the same deadline; Conn.Write would reset the wait to connTimeout
 func TestReadXdc166UntilBoundsPongWrite(t *testing.T) {
-	conn, peer, _ := newGatedFramePeer(t, gateWrites) // the peer stops reading after the ping
+	conn, peer, _ := newGatedFramePeer(t, gateUnlimited) // the peer stops reading after the ping
 	peerErr := make(chan error, 1)
 	go func() {
 		peer.SetWriteDeadline(time.Now().Add(connTimeout))
@@ -214,7 +238,7 @@ func TestReadXdc166UntilBoundsPongWrite(t *testing.T) {
 // A BlockHeaders reply written while serving a deadline-bounded read must be
 // cut at the same deadline; Conn.Write would reset the wait to connTimeout
 func TestReadMsgXdc166UntilBoundsHeaderWrite(t *testing.T) {
-	conn, peer, _ := newGatedFramePeer(t, gateWrites)
+	conn, peer, _ := newGatedFramePeer(t, gateUnlimited)
 	req, err := rlp.EncodeToBytes(&getBlockHeadersPacket166{
 		RequestId: 7,
 		Request:   &getBlockHeadersData{Origin: hashOrNumber{Number: 1}, Amount: 1},

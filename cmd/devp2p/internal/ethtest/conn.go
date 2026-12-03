@@ -99,6 +99,9 @@ func (s *Suite) dialAs(key *ecdsa.PrivateKey) (*Conn, error) {
 }
 
 // Read reads a raw RLPx packet from the connection.
+//
+// The returned data buffer is only valid until the next call to Read: it
+// points into the RLPx read buffer, which is reused.
 func (c *Conn) Read() (uint64, []byte, error) {
 	return c.readUntil(time.Time{})
 }
