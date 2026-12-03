@@ -263,6 +263,81 @@ func TestSupplyEip1559Burn(t *testing.T) {
 	compareAsJSON(t, expected, out[expected.Number])
 }
 
+// TestSupplyEip1559BurnAmsterdam checks that the EIP-1559 burn is the base fee
+// times the gas the transactions paid for. From Amsterdam on, the header's gas
+// used counts gas before refunds (EIP-7778) and no longer equals it.
+func TestSupplyEip1559BurnAmsterdam(t *testing.T) {
+	var (
+		config = *params.AllEthashProtocolChanges
+
+		contract  = common.HexToAddress("0x00000000000000000000000000000000000000cc")
+		key1, _   = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr1     = crypto.PubkeyToAddress(key1.PublicKey)
+		eth1      = new(big.Int).Mul(common.Big1, big.NewInt(params.Ether))
+		gasFeeCap = new(big.Int).Mul(big.NewInt(20), big.NewInt(params.GWei))
+		gasTipCap = new(big.Int).Mul(big.NewInt(2), big.NewInt(params.GWei))
+
+		gspec = &core.Genesis{
+			Config:  &config,
+			BaseFee: big.NewInt(params.InitialBaseFee),
+			Alloc: types.GenesisAlloc{
+				addr1: {Balance: eth1},
+				contract: {
+					// SSTORE(0, 0): clearing a non-zero slot earns a refund, which
+					// EIP-7778 leaves in the receipt gas but excludes from the header.
+					Code:    common.FromHex("0x6000600055"),
+					Storage: map[common.Hash]common.Hash{{}: common.HexToHash("0x01")},
+					Balance: new(big.Int),
+				},
+			},
+		}
+	)
+	signer := types.LatestSigner(gspec.Config)
+
+	refundBlockGenerationFunc := func(b *core.BlockGen) {
+		tx, err := types.SignTx(types.NewTx(&types.DynamicFeeTx{
+			ChainID:   gspec.Config.ChainID,
+			Nonce:     0,
+			To:        &contract,
+			Gas:       100_000,
+			GasFeeCap: gasFeeCap,
+			GasTipCap: gasTipCap,
+		}), signer, key1)
+		if err != nil {
+			t.Fatalf("failed to sign transaction: %v", err)
+		}
+		b.AddTx(tx)
+	}
+
+	out, chain, err := testSupplyTracer(t, gspec, refundBlockGenerationFunc, 1)
+	if err != nil {
+		t.Fatalf("failed to test supply tracer: %v", err)
+	}
+
+	var (
+		head     = chain.CurrentBlock()
+		receipts = chain.GetReceiptsByHash(head.Hash())
+	)
+	if len(receipts) != 1 {
+		t.Fatalf("got %d receipts, want 1", len(receipts))
+	}
+	if head.GasUsed == receipts[0].GasUsed {
+		t.Fatalf("header gas used equals the receipt gas used (%d), the test does not cover Amsterdam accounting", head.GasUsed)
+	}
+	expected := supplyInfo{
+		Issuance: &supplyInfoIssuance{
+			Reward: (*hexutil.Big)(new(big.Int).Set(ethash.ByzantiumBlockReward)),
+		},
+		Burn: &supplyInfoBurn{
+			EIP1559: (*hexutil.Big)(new(big.Int).Mul(new(big.Int).SetUint64(receipts[0].GasUsed), head.BaseFee)),
+		},
+		Number:     1,
+		Hash:       head.Hash(),
+		ParentHash: head.ParentHash,
+	}
+	compareAsJSON(t, expected, out[expected.Number])
+}
+
 // Tests fund retrieval after contract's selfdestruct.
 // Contract A calls contract B which selfdestructs, but B receives eth1
 // after the selfdestruct opcode executes from Contract A.

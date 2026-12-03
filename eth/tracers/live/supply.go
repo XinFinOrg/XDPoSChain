@@ -73,8 +73,9 @@ type supplyInfo struct {
 }
 
 type supply struct {
-	delta  supplyInfo
-	logger *lumberjack.Logger
+	delta   supplyInfo
+	baseFee *big.Int // base fee of the current block, nil before London
+	logger  *lumberjack.Logger
 }
 
 type supplyTracerConfig struct {
@@ -109,6 +110,7 @@ func newSupply(cfg json.RawMessage) (*tracing.Hooks, error) {
 		OnBlockStart:    t.OnBlockStart,
 		OnBlockEnd:      t.OnBlockEnd,
 		OnGenesisBlock:  t.OnGenesisBlock,
+		OnTxEnd:         t.OnTxEnd,
 		OnBalanceChange: t.OnBalanceChange,
 		OnClose:         t.OnClose,
 	}, nil
@@ -144,11 +146,18 @@ func (s *supply) OnBlockStart(ev tracing.BlockEvent) {
 	s.delta.Hash = ev.Block.Hash()
 	s.delta.ParentHash = ev.Block.ParentHash()
 
-	// Calculate Burn for this block
-	if ev.Block.BaseFee() != nil {
-		burn := new(big.Int).Mul(new(big.Int).SetUint64(ev.Block.GasUsed()), ev.Block.BaseFee())
-		s.delta.Burn.EIP1559 = burn
+	// The EIP-1559 burn is summed per transaction from the receipts in OnTxEnd:
+	// from Amsterdam on, the header's gas used is not the gas the transactions
+	// paid for (EIP-7778).
+	s.baseFee = ev.Block.BaseFee()
+}
+
+func (s *supply) OnTxEnd(receipt *types.Receipt, err error) {
+	if receipt == nil || s.baseFee == nil {
+		return
 	}
+	burn := new(big.Int).Mul(new(big.Int).SetUint64(receipt.GasUsed), s.baseFee)
+	s.delta.Burn.EIP1559.Add(s.delta.Burn.EIP1559, burn)
 }
 
 func (s *supply) OnBlockEnd(err error) {

@@ -20,9 +20,13 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
+	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/internal/ethapi/override"
+	"github.com/XinFinOrg/XDPoSChain/params"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSimulateSanitizeBlockOrder(t *testing.T) {
@@ -123,4 +127,37 @@ func newInt(n int64) *hexutil.Big {
 func newUint64(v uint64) *hexutil.Uint64 {
 	rpcUint64 := hexutil.Uint64(v)
 	return &rpcUint64
+}
+
+// TestSanitizeCallClampsToGasBudget checks that a call cannot ask for more gas
+// than the request wide RPC gas cap still allows: the call gas is clamped to
+// the remaining budget before execution, so the EVM never runs past the cap.
+func TestSanitizeCallClampsToGasBudget(t *testing.T) {
+	var (
+		from  = common.HexToAddress("0x00000000000000000000000000000000000000aa")
+		to    = common.HexToAddress("0x00000000000000000000000000000000000000bb")
+		nonce = hexutil.Uint64(0)
+	)
+	// The block pool is larger than every budget below, so only the cross-block
+	// budget can be the binding limit.
+	gp := core.NewGasPool(30_000_000)
+	header := &types.Header{Number: big.NewInt(1), GasLimit: 30_000_000, BaseFee: big.NewInt(0)}
+	for _, tc := range []struct {
+		name   string
+		budget *gasBudget
+		gas    *hexutil.Uint64
+		want   uint64
+	}{
+		{name: "omitted gas defaults to the budget", budget: newGasBudget(21_000), want: 21_000},
+		{name: "explicit gas above the budget is clamped", budget: newGasBudget(21_000), gas: newUint64(100_000), want: 21_000},
+		{name: "exhausted budget clamps to zero", budget: &gasBudget{}, gas: newUint64(21_000), want: 0},
+		{name: "explicit gas below the budget is kept", budget: newGasBudget(50_000), gas: newUint64(21_000), want: 21_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sim := &simulator{budget: tc.budget, chainConfig: &params.ChainConfig{ChainID: big.NewInt(1338)}}
+			call := TransactionArgs{From: &from, To: &to, Nonce: &nonce, Gas: tc.gas}
+			require.NoError(t, sim.sanitizeCall(&call, nil, header, gp))
+			require.Equal(t, tc.want, uint64(*call.Gas))
+		})
+	}
 }

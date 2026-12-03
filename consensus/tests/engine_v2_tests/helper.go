@@ -974,22 +974,21 @@ func createBlockFromHeader(bc *core.BlockChain, customHeader *types.Header, txs 
 		if err != nil {
 			return nil, fmt.Errorf("%v when get state", err)
 		}
-		gp := new(core.GasPool).AddGas(header.GasLimit)
+		gp := core.NewGasPool(header.GasLimit)
 
-		var gasUsed = new(uint64)
 		var receipts types.Receipts
 		for i, tx := range txs {
 			statedb.SetTxContext(tx.Hash(), i)
 			blockContext := core.NewEVMBlockContext(&header, bc, &header.Coinbase)
 			evm := vm.NewEVM(blockContext, statedb, nil, bc.Config(), vm.Config{})
-			receipt, _, _, err := core.ApplyTransaction(nil, evm, gp, statedb, &header, tx, gasUsed)
+			receipt, _, _, err := core.ApplyTransaction(nil, evm, gp, statedb, &header, tx)
 			if err != nil {
 				return nil, fmt.Errorf("%v when applying transaction", err)
 			}
 			receipts = append(receipts, receipt)
 		}
 
-		header.GasUsed = *gasUsed
+		header.GasUsed = gp.Used()
 
 		// Sign all the things and seal it
 		signerAddress, signerFunction := findSignerAndSignFn(bc, &header, signer, signFn, config)

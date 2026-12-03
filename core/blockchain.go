@@ -3819,7 +3819,14 @@ func (bc *BlockChain) getResultBlock(block *types.Block, verifiedM2 bool, publis
 		return nil, nestedEvents, nestedLogs, err
 	}
 	feeCapacity := statedb.GetTRC21FeeCapacityFromStateWithCache(parent.Root)
-	receipts, logs, usedGas, err := bc.processor.ProcessBlockNoValidator(calculatedBlock, statedb, tradingState, bc.vmConfig, feeCapacity)
+	// ProcessBlockNoValidator serves speculative PrepareBlock calculations and the
+	// single-block insertion path, neither of which runs the OnBlockStart/OnBlockEnd
+	// lifecycle processBlock wraps Process in. A live tracer must not see these
+	// transactions: its OnTxEnd/OnBalanceChange would corrupt the block another
+	// goroutine is tracing.
+	vmCfg := bc.vmConfig
+	vmCfg.Tracer = nil
+	receipts, logs, usedGas, err := bc.processor.ProcessBlockNoValidator(calculatedBlock, statedb, tradingState, vmCfg, feeCapacity)
 	process := time.Since(bstart)
 	if err != nil {
 		if !errors.Is(err, ErrStopPreparingBlock) && classifyInsertErr(err).badBlock {

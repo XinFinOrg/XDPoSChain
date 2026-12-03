@@ -26,6 +26,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
@@ -77,5 +78,61 @@ func TestBlockchainInitHook(t *testing.T) {
 	}
 	if gotCfg.AmsterdamBlock != nil {
 		t.Errorf("OnBlockchainInit Amsterdam block = %v, want nil", gotCfg.AmsterdamBlock)
+	}
+}
+
+// TestLiveTracerIsolatedFromPrepareBlock pins that the calculation path used by
+// PrepareBlock and InsertBlock does not drive the live tracer. Those callers do
+// not run the OnBlockStart/OnBlockEnd lifecycle, so a transaction hook fired
+// there would accumulate into the block another goroutine is tracing. The batch
+// insertion path must keep firing them.
+func TestLiveTracerIsolatedFromPrepareBlock(t *testing.T) {
+	t.Parallel()
+
+	var (
+		key, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr   = crypto.PubkeyToAddress(key.PublicKey)
+		to     = common.HexToAddress("0x000000000000000000000000000000000000aaaa")
+		config = params.AllEthashProtocolChanges.Clone()
+		gspec  = &Genesis{
+			Config:  config,
+			BaseFee: big.NewInt(params.InitialBaseFee),
+			Alloc: types.GenesisAlloc{
+				addr: {Balance: big.NewInt(params.Ether)},
+			},
+		}
+		txEnds int
+	)
+	hooks := &tracing.Hooks{
+		OnTxEnd: func(receipt *types.Receipt, err error) { txEnds++ },
+	}
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{Tracer: hooks})
+	if err != nil {
+		t.Fatalf("failed to create the blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	signer := types.LatestSigner(gspec.Config)
+	_, blocks, _ := GenerateChainWithGenesis(gspec, ethash.NewFaker(), 2, func(i int, b *BlockGen) {
+		b.SetCoinbase(common.Address{1})
+		b.AddTx(types.MustSignNewTx(key, signer, &types.LegacyTx{
+			Nonce:    uint64(i),
+			To:       &to,
+			Gas:      params.TxGas,
+			GasPrice: new(big.Int).Mul(big.NewInt(100), big.NewInt(params.GWei)),
+			Value:    big.NewInt(1),
+		}))
+	})
+	if err := chain.InsertBlock(blocks[0]); err != nil {
+		t.Fatalf("failed to insert the prepared block: %v", err)
+	}
+	if txEnds != 0 {
+		t.Fatalf("single-block insertion fired OnTxEnd %d time(s), want 0", txEnds)
+	}
+	if _, err := chain.InsertChain(blocks[1:]); err != nil {
+		t.Fatalf("failed to insert the batch block: %v", err)
+	}
+	if txEnds != 1 {
+		t.Fatalf("batch insertion fired OnTxEnd %d time(s), want 1", txEnds)
 	}
 }
