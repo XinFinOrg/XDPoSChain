@@ -346,29 +346,41 @@ func newFetcherProposedBlockHandler(pm *handler, handleProposedBlock func(*types
 	}
 }
 
+// removePeer removes whichever connection is currently registered under id.
+// Callers that hold a specific connection use removeConn instead.
 func (pm *handler) removePeer(id string) {
-	// Short circuit if the peer was already removed
-	peer := pm.peers.Peer(id)
-	if peer == nil {
+	if peer := pm.peers.Peer(id); peer != nil {
+		pm.removeConn(peer)
+	}
+}
+
+// removeConn removes p only if p itself is still registered under its ID. A
+// broadcast snapshot can outlive that connection, so a new one may already be
+// registered once the server has freed the node ID. handle's defer runs inside
+// the old protocol goroutine and still sees p or an empty entry.
+func (pm *handler) removeConn(p *peer) {
+	// Short circuit if p is no longer the registered connection, and claim the
+	// removal exactly once; concurrent callers become no-ops.
+	if pm.peers.Peer(p.ID()) != p || !p.markRemoved() {
 		return
 	}
-	// Claim the removal exactly once; concurrent callers become no-ops.
-	if !peer.markRemoved() {
-		return
-	}
+	id := p.ID()
 	log.Debug("Removing Ethereum peer", "peer", id)
 
-	// Unregister the peer from the downloader and Ethereum peer set
+	// A connection leaves the peer set only through a removal that wins
+	// markRemoved, and this call just won it for p. So p still holds its ID in
+	// the set, no other connection can register under that ID until p is
+	// unregistered below, and the ID-keyed cleanups here can only reach p. Keep
+	// them ahead of the peer set unregister.
 	pm.downloader.UnregisterPeer(id)
 	pm.txFetcher.Drop(id)
 
-	// Unregister should succeed: the guard above guarantees the peer is still
-	// in the set.
-	if err := pm.peers.Unregister(id); err != nil {
+	// Unregister should succeed by the same argument; it removes only p.
+	if err := pm.peers.UnregisterConn(p); err != nil {
 		log.Debug("Peer removal failed", "peer", id, "err", err)
 	}
 	// Hard disconnect at the networking layer
-	peer.Peer.Disconnect(p2p.DiscUselessPeer)
+	p.Peer.Disconnect(p2p.DiscUselessPeer)
 }
 
 // registerDownloaderPeer registers the peer with the downloader, undoing the
@@ -489,7 +501,7 @@ func (pm *handler) handle(p *peer, handler ethproto.Handler) error {
 		p.Log().Error("Ethereum peer registration failed", "err", err)
 		return err
 	}
-	defer pm.removePeer(p.ID())
+	defer pm.removeConn(p)
 
 	// Register the peer in the downloader. If the downloader considers it banned, we disconnect
 	if err := pm.registerDownloaderPeer(p); err != nil {
@@ -597,7 +609,7 @@ func (pm *handler) BroadcastVote(vote *types.Vote) {
 			// The queue is full or the peer is shutting down: it is not reading
 			// as fast as consensus produces messages, so drop it.
 			log.Debug("[BroadcastVote] peer fell behind, dropping", "peerId", peer.ID(), "version", peer.Version(), "blockNum", vote.ProposedBlockInfo.Number)
-			pm.removePeer(peer.ID())
+			pm.removeConn(peer)
 		}
 		log.Trace("Propagated Vote", "vote hash", vote.Hash(), "voted block hash", vote.ProposedBlockInfo.Hash.Hex(), "number", vote.ProposedBlockInfo.Number, "round", vote.ProposedBlockInfo.Round, "recipients", len(peers))
 	}
@@ -614,7 +626,7 @@ func (pm *handler) BroadcastTimeout(timeout *types.Timeout) {
 				continue
 			}
 			log.Debug("[BroadcastTimeout] peer fell behind, dropping", "peerId", peer.ID(), "version", peer.Version(), "round", timeout.Round)
-			pm.removePeer(peer.ID())
+			pm.removeConn(peer)
 		}
 		log.Trace("Propagated Timeout", "hash", hash, "recipients", len(peers))
 	}
@@ -631,7 +643,7 @@ func (pm *handler) BroadcastSyncInfo(syncInfo *types.SyncInfo) {
 				continue
 			}
 			log.Debug("[BroadcastSyncInfo] peer fell behind, dropping", "peerId", peer.ID(), "version", peer.Version())
-			pm.removePeer(peer.ID())
+			pm.removeConn(peer)
 		}
 		log.Trace("Propagated SyncInfo", "hash", hash, "recipients", len(peers))
 	}

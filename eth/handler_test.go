@@ -198,6 +198,7 @@ func TestBroadcastVoteDoesNotWaitOnSlowPeer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create new blockchain: %v", err)
 	}
+	defer blockchain.Stop()
 	pm, err := newHandler(&handlerConfig{
 		Database:    db,
 		Chain:       blockchain,
@@ -268,8 +269,16 @@ func TestBroadcastVoteDoesNotWaitOnSlowPeer(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("BroadcastVote blocked on a peer that is not reading")
 	}
-	if err := <-got; err != nil {
-		t.Fatal(err)
+	// ReadMsg blocks until a message arrives or the pipe closes, so the reader's
+	// own deadline cannot fire on its own. Bound the wait here; failing lets the
+	// deferred peer cleanup close the pipe and release the reader.
+	select {
+	case err := <-got:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reader peer never received the vote")
 	}
 }
 
@@ -500,6 +509,55 @@ func TestHandlerRemovePeerConcurrent(t *testing.T) {
 	}
 	// Undo the test's own registration.
 	pm.downloader.UnregisterPeer(tp.ID())
+}
+
+// TestRemoveConnSkipsReplacedConnection checks that removing a stale connection,
+// as a broadcast's failed send or handle()'s deferred cleanup does, leaves the
+// newer connection registered under the same node ID in the peer set and the
+// downloader, and that the registered connection itself is still removed.
+func TestRemoveConnSkipsReplacedConnection(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	defer pm.Stop()
+
+	var id enode.ID
+	rand.Read(id[:])
+	newConn := func(name string) *peer {
+		app, net := p2p.MsgPipe()
+		t.Cleanup(func() { app.Close() })
+		p := &peer{
+			Peer: ethproto.NewPeer(ethproto.XDC165, p2p.NewPeer(id, name, nil), net, pm.txpool.Get),
+		}
+		t.Cleanup(p.Close)
+		return p
+	}
+	stale, current := newConn("stale"), newConn("current")
+	if err := pm.peers.Register(current); err != nil {
+		t.Fatalf("failed to register current connection: %v", err)
+	}
+	if err := pm.registerDownloaderPeer(current); err != nil {
+		t.Fatalf("failed to register current connection with the downloader: %v", err)
+	}
+
+	pm.removeConn(stale)
+	if pm.peers.Peer(current.ID()) != current {
+		t.Fatal("removing a stale connection dropped the registered one")
+	}
+	if current.removed.Load() {
+		t.Fatal("removing a stale connection claimed the registered one's removal")
+	}
+	if err := pm.downloader.RegisterPeer(current.ID(), current.Version(), current); err == nil {
+		t.Fatal("removing a stale connection unregistered the current one from the downloader")
+	}
+
+	pm.removeConn(current)
+	if pm.peers.Peer(current.ID()) != nil {
+		t.Fatal("registered connection survived its own removal")
+	}
+	// The downloader entry went with it, so the node ID can register again.
+	if err := pm.downloader.RegisterPeer(current.ID(), current.Version(), current); err != nil {
+		t.Fatalf("downloader kept the removed connection: %v", err)
+	}
+	pm.downloader.UnregisterPeer(current.ID())
 }
 
 // TestRegisterDownloaderPeerUndoesRacedRemoval reproduces the window in handle()
