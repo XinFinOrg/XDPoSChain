@@ -251,8 +251,9 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 	}
 	// A future nonce is not rejected here: like upstream, the pool queues it and
 	// AccountQueue / GlobalQueue bound the queue. Rejecting it would make an
-	// out-of-order delivery permanent, since the tx fetcher fetches announced
-	// hashes in random order and never offers a rejected hash again (#3056).
+	// out-of-order delivery permanent, since the tx fetcher requests a hash only
+	// once from a given peer, in announcement order, and never offers a rejected
+	// hash again (#3056).
 	//
 	// Ensure the transaction doesn't produce a nonce gap in pools that do not
 	// support arbitrary orderings
