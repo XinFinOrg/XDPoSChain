@@ -268,14 +268,45 @@ func (pm *handler) requestSync(p *peer) {
 // fast sync past the XDPoS v2 switch because no pivot hash was pinned. The refusal
 // comes from this node's configuration, so retrying fast sync would get it again
 // from every peer. A full sync executes every block and needs no trusted pivot.
+//
+// The refusal is recorded on its own. Clearing snapSync is not enough. An
+// interrupted fast sync leaves the executed head at genesis and the snap head
+// ahead, and the next synchronise would turn fast sync back on for that pair.
+// The early refusal downloads nothing, so it does not rewind that snap head.
 func (pm *handler) stopUntrustedFastSync(err error) {
 	if !errors.Is(err, downloader.ErrFastSyncUntrustedEpochSwitch) {
 		return
 	}
+	pm.fastSyncRefused.Store(true)
 	if atomic.CompareAndSwapUint32(&pm.snapSync, 1, 0) {
 		log.Warn("Fast sync past the XDPoS v2 switch needs a pinned pivot, falling back to full sync",
 			"hint", "set --fastsyncpivotnumber, --fastsyncpivothash and --fastsyncpivotroot to fast sync")
 	}
+}
+
+// syncMode chooses full or fast sync for this cycle.
+//
+// A recorded refusal stays in force for the process. It is checked before the
+// snap-head recovery: that recovery is for a rewind that was not this refusal,
+// and applying it after the refusal would ask the downloader for the same fast
+// sync on every cycle.
+func (pm *handler) syncMode(currentBlock *types.Header) downloader.SyncMode {
+	if pm.fastSyncRefused.Load() {
+		// The fetcher drops propagated blocks while snapSync is set.
+		atomic.StoreUint32(&pm.snapSync, 0)
+		return downloader.FullSync
+	}
+	if atomic.LoadUint32(&pm.snapSync) == 1 {
+		return downloader.FastSync
+	}
+	if currentBlock.Number.Sign() == 0 && pm.chain.CurrentSnapBlock().Number.Sign() > 0 {
+		// Genesis head with a snap head ahead: resume fast sync after a rewind.
+		log.Warn("[synchronise] Head block is at genesis but the snap head (highest block with stored body and receipts) is ahead: this node was likely rolled back to a block without state, re-enabling fast sync",
+			"snapHead", pm.chain.CurrentSnapBlock().Number)
+		atomic.StoreUint32(&pm.snapSync, 1)
+		return downloader.FastSync
+	}
+	return downloader.FullSync
 }
 
 // syncResult is the outcome of a sync attempt with a peer.
@@ -431,25 +462,7 @@ func (pm *handler) synchronise(peer *peer) error {
 		return nil
 	}
 	// Otherwise try to sync with the downloader
-	mode := downloader.FullSync
-	if atomic.LoadUint32(&pm.snapSync) == 1 {
-		// Fast sync was explicitly requested, and explicitly granted
-		mode = downloader.FastSync
-	} else if currentBlock.Number.Sign() == 0 && pm.chain.CurrentSnapBlock().Number.Sign() > 0 {
-		// The database seems empty as the current block is the genesis. Yet the fast
-		// block is ahead, so fast sync was enabled for this node at a certain point.
-		// The only scenario where this can happen is if the user manually (or via a
-		// bad block) rolled back a fast sync node below the sync point. In this case
-		// however it's safe to reenable fast sync.
-		//
-		// A rewind of a full node can leave the same markers behind, so this switches
-		// a node configured for full sync to fast sync: warn, since the blocks below
-		// the pivot are then stored without being executed.
-		log.Warn("[synchronise] Head block is at genesis but the snap head (highest block with stored body and receipts) is ahead: this node was likely rolled back to a block without state, re-enabling fast sync",
-			"snapHead", pm.chain.CurrentSnapBlock().Number)
-		atomic.StoreUint32(&pm.snapSync, 1)
-		mode = downloader.FastSync
-	}
+	mode := pm.syncMode(currentBlock)
 
 	if mode == downloader.FastSync {
 		// Make sure the peer's total difficulty we are synchronizing is higher.
