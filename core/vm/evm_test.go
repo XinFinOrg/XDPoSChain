@@ -64,6 +64,47 @@ func TestCreateRevertsAccountOnCreationChargeFailure(t *testing.T) {
 	}
 }
 
+// TestCreateWriteProtectionKeepsErrorCode checks that the CREATE guards moved
+// into the dynamic gas functions keep the write-protection VM error code under a
+// static call. The interpreter used to wrap every dynamic gas error as
+// ErrOutOfGas, which changed the reporting for CREATE and CREATE2 on both sides
+// of Amsterdam.
+func TestCreateWriteProtectionKeepsErrorCode(t *testing.T) {
+	cases := []struct {
+		name  string
+		rules params.Rules
+		table *JumpTable
+	}{
+		{"amsterdam", params.Rules{IsAmsterdam: true, IsEIP158: true}, &amsterdamInstructionSet},
+		{"pre-amsterdam", params.Rules{IsEIP158: true, IsConstantinople: true}, &constantinopleInstructionSet},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			evm := newCallGasTestEVM(t, newCallGasTestStateDB(t), tc.rules)
+			evm.table = tc.table
+			for _, tc2 := range []struct {
+				op   OpCode
+				args int
+			}{{CREATE, 3}, {CREATE2, 4}} {
+				code := make([]byte, 0, tc2.args*2+1)
+				for range tc2.args {
+					code = append(code, byte(PUSH1), 0)
+				}
+				code = append(code, byte(tc2.op))
+				contract := NewContract(common.Address{1}, common.Address{2}, new(uint256.Int), NewGasBudget(100_000, 0), nil)
+				contract.Code = code
+				_, err := evm.Run(contract, nil, true)
+				if !errors.Is(err, ErrWriteProtection) {
+					t.Fatalf("op 0x%x error = %v, want %v", tc2.op, err, ErrWriteProtection)
+				}
+				if errors.Is(err, ErrOutOfGas) {
+					t.Fatalf("op 0x%x error %v is wrapped as out-of-gas", tc2.op, err)
+				}
+			}
+		})
+	}
+}
+
 // TestCallRevertKeepsUncappedStateReservoir is the nested-REVERT regression for
 // an uncapped eth_call: the child reverts with a state reservoir above MaxInt64,
 // and the caller must get that reservoir back instead of zero.
@@ -137,5 +178,53 @@ func TestCreate2ChargesTouchedEmptyAccount(t *testing.T) {
 	}
 	if !statedb.Empty(target) {
 		t.Fatal("failed CREATE2 left contract state behind")
+	}
+}
+
+// TestStaticFrameWriteProtectionKeepsOutOfGasMapping pins that only CREATE and
+// CREATE2 expose the write-protection error code from the dynamic gas phase.
+// SSTORE, SELFDESTRUCT and value-bearing CALL already returned ErrWriteProtection
+// from their dynamic calculators before the gas-budget refactor; their legacy
+// wrapped out-of-gas mapping must stay for traces and RPC results.
+func TestStaticFrameWriteProtectionKeepsOutOfGasMapping(t *testing.T) {
+	sstore := []byte{byte(PUSH1), 0, byte(PUSH1), 0, byte(SSTORE)}
+	selfdestruct := []byte{byte(PUSH1), 0, byte(SELFDESTRUCT)}
+	callValue := []byte{
+		byte(PUSH1), 0, // retSize
+		byte(PUSH1), 0, // retOffset
+		byte(PUSH1), 0, // inSize
+		byte(PUSH1), 0, // inOffset
+		byte(PUSH1), 1, // value
+		byte(PUSH1), 0, // address
+		byte(PUSH1), 0xff, // gas
+		byte(CALL),
+	}
+	cases := []struct {
+		name  string
+		code  []byte
+		rules params.Rules
+		table *JumpTable
+	}{
+		{"sstore pre-amsterdam", sstore, params.Rules{IsEIP158: true, IsConstantinople: true}, &constantinopleInstructionSet},
+		{"sstore amsterdam", sstore, params.Rules{IsAmsterdam: true, IsEIP158: true}, &amsterdamInstructionSet},
+		{"selfdestruct pre-amsterdam", selfdestruct, params.Rules{IsEIP158: true, IsConstantinople: true}, &constantinopleInstructionSet},
+		{"selfdestruct amsterdam", selfdestruct, params.Rules{IsAmsterdam: true, IsEIP158: true}, &amsterdamInstructionSet},
+		{"call value pre-amsterdam", callValue, params.Rules{IsEIP158: true, IsConstantinople: true}, &constantinopleInstructionSet},
+		{"call value amsterdam", callValue, params.Rules{IsAmsterdam: true, IsEIP158: true}, &amsterdamInstructionSet},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			evm := newCallGasTestEVM(t, newCallGasTestStateDB(t), tc.rules)
+			evm.table = tc.table
+			contract := NewContract(common.Address{1}, common.Address{2}, new(uint256.Int), NewGasBudget(1_000_000, 0), nil)
+			contract.Code = tc.code
+			_, err := evm.Run(contract, nil, true)
+			if !errors.Is(err, ErrOutOfGas) {
+				t.Fatalf("error = %v, want wrapped %v", err, ErrOutOfGas)
+			}
+			if errors.Is(err, ErrWriteProtection) {
+				t.Fatalf("error %v exposed ErrWriteProtection; only CREATE/CREATE2 may do that", err)
+			}
+		})
 	}
 }
