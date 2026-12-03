@@ -485,13 +485,13 @@ func TestTransactionFetcherMissingRescheduling(t *testing.T) {
 			},
 			// Deliver the middle transaction requested, the one before which
 			// should be dropped and the one after re-requested.
-			doTxEnqueue{peer: "A", txs: []*types.Transaction{testTxs[0]}, direct: true}, // This depends on the deterministic random
+			doTxEnqueue{peer: "A", txs: []*types.Transaction{testTxs[1]}, direct: true},
 			isScheduled{
 				tracking: map[string][]common.Hash{
-					"A": {testTxsHashes[1]},
+					"A": {testTxsHashes[2]},
 				},
 				fetching: map[string][]common.Hash{
-					"A": {testTxsHashes[1]},
+					"A": {testTxsHashes[2]},
 				},
 			},
 		},
@@ -531,7 +531,7 @@ func TestTransactionFetcherMissingCleanup(t *testing.T) {
 			},
 			// Deliver the middle transaction requested, the one before which
 			// should be dropped and the one after re-requested.
-			doTxEnqueue{peer: "A", txs: []*types.Transaction{testTxs[1]}, direct: true}, // This depends on the deterministic random
+			doTxEnqueue{peer: "A", txs: []*types.Transaction{testTxs[1]}, direct: true},
 			isScheduled{nil, nil, nil},
 		},
 	})
@@ -789,7 +789,7 @@ func TestTransactionFetcherRateLimiting(t *testing.T) {
 					"A": hashes,
 				},
 				fetching: map[string][]common.Hash{
-					"A": hashes[1643 : 1643+maxTxRetrievals],
+					"A": hashes[:maxTxRetrievals],
 				},
 			},
 		},
@@ -837,8 +837,8 @@ func TestTransactionFetcherDoSProtection(t *testing.T) {
 					"B": hashesB[:maxTxAnnounces/2-1],
 				},
 				fetching: map[string][]common.Hash{
-					"A": hashesA[1643 : 1643+maxTxRetrievals],
-					"B": append(append([]common.Hash{}, hashesB[maxTxAnnounces/2-3:maxTxAnnounces/2-1]...), hashesB[:maxTxRetrievals-2]...),
+					"A": hashesA[:maxTxRetrievals],
+					"B": hashesB[:maxTxRetrievals],
 				},
 			},
 			// Ensure that adding even one more hash results in dropping the hash
@@ -855,8 +855,8 @@ func TestTransactionFetcherDoSProtection(t *testing.T) {
 					"B": hashesB[:maxTxAnnounces/2-1],
 				},
 				fetching: map[string][]common.Hash{
-					"A": hashesA[1643 : 1643+maxTxRetrievals],
-					"B": append(append([]common.Hash{}, hashesB[maxTxAnnounces/2-3:maxTxAnnounces/2-1]...), hashesB[:maxTxRetrievals-2]...),
+					"A": hashesA[:maxTxRetrievals],
+					"B": hashesB[:maxTxRetrievals],
 				},
 			},
 		},
@@ -1246,6 +1246,227 @@ func TestTransactionFetcherFuzzCrash04(t *testing.T) {
 			doWait{time: txFetchTimeout, step: true},
 		},
 	})
+}
+
+// Tests that announced transactions are requested in the order the peer
+// announced them, even when the announce map's iteration order would differ.
+// The production variant runs with a nil randomizer, which is what the real
+// fetcher uses.
+func TestTransactionFetcherAnnouncementOrder(t *testing.T) {
+	t.Run("seeded", func(t *testing.T) {
+		testTransactionFetcherAnnouncementOrder(t, rand.New(rand.NewSource(0x3a29)))
+	})
+	t.Run("production", func(t *testing.T) {
+		testTransactionFetcherAnnouncementOrder(t, nil)
+	})
+}
+
+func testTransactionFetcherAnnouncementOrder(t *testing.T, rnd *rand.Rand) {
+	clock := new(mclock.Simulated)
+	wait := make(chan struct{})
+	fetched := make(chan []common.Hash, 1)
+
+	fetcher := NewTxFetcherForTests(
+		func(common.Hash) bool { return false },
+		nil,
+		func(peer string, hashes []common.Hash) error {
+			fetched <- append([]common.Hash(nil), hashes...)
+			return nil
+		},
+		clock, rnd,
+	)
+	fetcher.step = wait
+	fetcher.Start()
+	defer fetcher.Stop()
+
+	hashes := []common.Hash{{0x03}, {0x01}, {0x02}, {0x05}, {0x04}}
+	if err := fetcher.Notify("A", hashes); err != nil {
+		t.Fatalf("failed to notify: %v", err)
+	}
+	<-wait
+	clock.Run(txArriveTimeout)
+	<-wait
+
+	select {
+	case got := <-fetched:
+		if len(got) != len(hashes) {
+			t.Fatalf("requested hash count mismatch: have %d, want %d", len(got), len(hashes))
+		}
+		for i := range hashes {
+			if got[i] != hashes[i] {
+				t.Fatalf("hash %d mismatch: have %x, want %x", i, got[i], hashes[i])
+			}
+		}
+	case <-time.After(time.Second):
+		t.Fatal("transaction request timed out")
+	}
+}
+
+// Tests that a repeated announcement from the same peer keeps the sequence
+// number of its first announcement, so the hash is not moved behind the ones
+// announced after it.
+func TestTransactionFetcherRepeatedAnnouncementOrder(t *testing.T) {
+	clock := new(mclock.Simulated)
+	wait := make(chan struct{})
+	fetched := make(chan []common.Hash, 1)
+
+	fetcher := NewTxFetcherForTests(
+		func(common.Hash) bool { return false },
+		nil,
+		func(peer string, hashes []common.Hash) error {
+			fetched <- append([]common.Hash(nil), hashes...)
+			return nil
+		},
+		clock, rand.New(rand.NewSource(0x3a29)),
+	)
+	fetcher.step = wait
+	fetcher.Start()
+	defer fetcher.Stop()
+
+	first := []common.Hash{{0x02}, {0x01}}
+	if err := fetcher.Notify("A", first); err != nil {
+		t.Fatalf("failed to notify: %v", err)
+	}
+	<-wait
+	// Repeat the first hash while both are still in the waitlist.
+	if err := fetcher.Notify("A", first[:1]); err != nil {
+		t.Fatalf("failed to notify: %v", err)
+	}
+	<-wait
+	clock.Run(txArriveTimeout)
+	<-wait
+
+	select {
+	case got := <-fetched:
+		if len(got) != len(first) {
+			t.Fatalf("requested hash count mismatch: have %d, want %d", len(got), len(first))
+		}
+		for i := range first {
+			if got[i] != first[i] {
+				t.Fatalf("hash %d mismatch: have %x, want %x", i, got[i], first[i])
+			}
+		}
+	case <-time.After(time.Second):
+		t.Fatal("transaction request timed out")
+	}
+}
+
+// Tests that forEachHash walks announcements by sequence number on the
+// production iteration path too. The seeded fetcher tests never select that
+// path, so without this a regression that only sorts in tests would go
+// unnoticed.
+func TestTxFetcherForEachHashOrder(t *testing.T) {
+	const count = 32
+
+	announces := make(map[common.Hash]uint64, count)
+	for i := uint64(0); i < count; i++ {
+		// Sequence numbers run opposite to the map keys.
+		announces[common.Hash{byte(i)}] = count - i
+	}
+	// A nil randomizer is what NewTxFetcher uses in production.
+	fetcher := new(TxFetcher)
+	for round := 0; round < 20; round++ {
+		// A map can coincidentally be ranged in sorted order, hence the rounds.
+		var seen []uint64
+		fetcher.forEachHash(announces, func(hash common.Hash) bool {
+			seen = append(seen, announces[hash])
+			return true
+		})
+		if len(seen) != count {
+			t.Fatalf("round %d: hash count mismatch: have %d, want %d", round, len(seen), count)
+		}
+		for i := 1; i < len(seen); i++ {
+			if seen[i-1] >= seen[i] {
+				t.Fatalf("round %d: sequence not ascending at %d: %d >= %d", round, i, seen[i-1], seen[i])
+			}
+		}
+	}
+}
+
+// Tests that hashes announced while already queued are requested in the
+// announcer's order on the direct-announce path, which skips the waitlist.
+// Peer A keeps an earlier request in flight so its new announcements cannot be
+// scheduled from A; peer B then queues the same hashes in reverse order.
+func TestTransactionFetcherAnnouncementOrderDirectAnnounce(t *testing.T) {
+	clock := new(mclock.Simulated)
+	wait := make(chan struct{})
+	fetched := make(chan []common.Hash, 1)
+
+	fetcher := NewTxFetcherForTests(
+		func(common.Hash) bool { return false },
+		nil,
+		func(peer string, hashes []common.Hash) error {
+			if peer == "B" {
+				fetched <- append([]common.Hash(nil), hashes...)
+			}
+			return nil
+		},
+		clock, rand.New(rand.NewSource(0x3a29)),
+	)
+	fetcher.step = wait
+	fetcher.Start()
+	defer fetcher.Stop()
+
+	// Give peer A an in-flight request so its next announcements stay queued.
+	if err := fetcher.Notify("A", []common.Hash{{0x01}, {0x02}}); err != nil {
+		t.Fatalf("failed to notify: %v", err)
+	}
+	<-wait
+	clock.Run(txArriveTimeout)
+	<-wait
+	if req := fetcher.requests["A"]; req == nil || len(req.hashes) != 2 {
+		t.Fatalf("in-flight request mismatch: %v", req)
+	}
+	// Announce hashes unknown so far; the in-flight request keeps them queued
+	// instead of fetching them from A.
+	queued := []common.Hash{{0x09}, {0x08}, {0x07}, {0x06}, {0x05}, {0x04}, {0x03}}
+	if err := fetcher.Notify("A", queued); err != nil {
+		t.Fatalf("failed to notify: %v", err)
+	}
+	<-wait
+	clock.Run(txArriveTimeout)
+	<-wait
+	if len(fetcher.announced) != len(queued) {
+		t.Fatalf("queued hash count mismatch: have %d, want %d", len(fetcher.announced), len(queued))
+	}
+	for _, hash := range queued {
+		if _, ok := fetcher.announced[hash]; !ok {
+			t.Fatalf("hash %x not queued", hash)
+		}
+	}
+	// Announce the queued hashes from B in reverse order: B must request them
+	// in the order B announced them, not in the map's iteration order.
+	reversed := make([]common.Hash, len(queued))
+	for i, hash := range queued {
+		reversed[len(queued)-1-i] = hash
+	}
+	if err := fetcher.Notify("B", reversed); err != nil {
+		t.Fatalf("failed to notify: %v", err)
+	}
+	<-wait
+	// The direct-announce branches must stamp every hash with its own sequence.
+	var prev uint64
+	for _, hash := range reversed {
+		seq := fetcher.announces["B"][hash]
+		if seq <= prev {
+			t.Fatalf("announcement sequence not ascending: %x has %d, previous %d", hash, seq, prev)
+		}
+		prev = seq
+	}
+
+	select {
+	case got := <-fetched:
+		if len(got) != len(reversed) {
+			t.Fatalf("requested hash count mismatch: have %d, want %d", len(got), len(reversed))
+		}
+		for i := range reversed {
+			if got[i] != reversed[i] {
+				t.Fatalf("hash %d mismatch: have %x, want %x", i, got[i], reversed[i])
+			}
+		}
+	case <-time.After(time.Second):
+		t.Fatal("transaction request timed out")
+	}
 }
 
 func testTransactionFetcherParallel(t *testing.T, tt txFetcherTest) {
