@@ -179,10 +179,8 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 			return nil, &ErrStackOverflow{stackLen: sLen, limit: operation.maxStack}
 		}
 		// for tracing: this gas consumption event is emitted below in the debug section.
-		if contract.Gas.RegularGas < cost {
+		if !contract.chargeRegular(cost, nil, tracing.GasChangeIgnored) {
 			return nil, ErrOutOfGas
-		} else {
-			contract.Gas.RegularGas -= cost
 		}
 
 		// All ops with a dynamic memory usage also has a dynamic gas cost.
@@ -212,10 +210,13 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 				return nil, fmt.Errorf("%w: %v", ErrOutOfGas, err)
 			}
 			// for tracing: this gas consumption event is emitted below in the debug section.
-			if contract.Gas.RegularGas < dynamicCost.RegularGas {
+			// EIP-8037: charge regular gas before state gas. The state charge
+			// is a no-op when dynamicCost.StateGas == 0 (e.g., pre-Amsterdam).
+			if !contract.chargeRegular(dynamicCost.RegularGas, nil, tracing.GasChangeIgnored) {
 				return nil, ErrOutOfGas
-			} else {
-				contract.Gas.RegularGas -= dynamicCost.RegularGas
+			}
+			if !contract.chargeState(dynamicCost.StateGas, nil, tracing.GasChangeIgnored) {
+				return nil, ErrOutOfGas
 			}
 		}
 

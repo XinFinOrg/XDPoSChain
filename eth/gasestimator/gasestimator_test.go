@@ -321,11 +321,12 @@ func TestEstimateUnboundedHighTerminates(t *testing.T) {
 	var (
 		from = common.HexToAddress("0x1001")
 		to   = common.HexToAddress("0x1002")
-		// Reverts unless gasleft() exceeds 2^63. The search only walks the low
-		// bound past math.MaxUint64/2 with a contract that rejects such high
-		// limits.
+		// Reverts unless gasleft() exceeds 2^23. Amsterdam caps the regular
+		// budget at params.MaxTxGas (2^24 = 16,777,216), so the threshold has
+		// to stay below that cap while still sitting high enough that the
+		// binary search has to raise the low bound.
 		gasSensitive = []byte{
-			0x67, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // PUSH8 2^63
+			0x67, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, // PUSH8 2^23
 			0x5a,       // GAS
 			0x11,       // GT
 			0x60, 0x13, // PUSH1 0x13
@@ -346,7 +347,7 @@ func TestEstimateUnboundedHighTerminates(t *testing.T) {
 		min  uint64
 	}{
 		{"transfer", nil, 0},
-		{"gas-sensitive", gasSensitive, 1 << 63},
+		{"gas-sensitive", gasSensitive, 1 << 23},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			genesis := &core.Genesis{
@@ -363,7 +364,10 @@ func TestEstimateUnboundedHighTerminates(t *testing.T) {
 				t.Fatalf("failed to create state db: %v", err)
 			}
 			header := types.CopyHeader(block.Header())
-			header.GasLimit = 8_000_000
+			// Amsterdam reserves the transaction gas limit in the state dimension
+			// as well, so the block limit must stay above the threshold the
+			// contract demands from gasleft().
+			header.GasLimit = 1 << 33
 
 			// Zero fee fields keep the balance and base fee recaps from lowering the
 			// high bound; the estimation then starts its binary search at MaxUint64.

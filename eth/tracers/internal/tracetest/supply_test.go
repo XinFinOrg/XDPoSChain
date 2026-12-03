@@ -306,7 +306,7 @@ func TestSupplySelfdestruct(t *testing.T) {
 			Nonce:    0,
 			To:       &aa,
 			Value:    gwei5,
-			Gas:      150000,
+			Gas:      1_000_000,
 			GasPrice: gasPrice,
 		}), signer, key1)
 		if err != nil {
