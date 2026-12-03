@@ -511,8 +511,14 @@ func (f *BlockFetcher) loop() {
 			if _, ok := f.fetching[notification.hash]; ok {
 				break
 			}
-			if _, ok := f.completing[notification.hash]; ok {
-				break
+			if announce, ok := f.completing[notification.hash]; ok {
+				// Expiry runs only at the top of the loop, so an idle loop can still
+				// hold a body request that timed out. Expire it here rather than drop
+				// the announcement; queued blocks stay with the import path.
+				if f.queued[notification.hash] != nil || time.Since(announce.time) <= fetchTimeout {
+					break
+				}
+				f.forgetHash(notification.hash)
 			}
 			f.announces[notification.origin] = count
 			f.announced[notification.hash] = append(f.announced[notification.hash], notification)
@@ -639,6 +645,10 @@ func (f *BlockFetcher) loop() {
 
 							complete = append(complete, block)
 							f.completing[hash] = announce
+							// The header request is done: drop its fetching entry so the
+							// fetching sweep cannot expire this queued block's completing
+							// entry. Its announce slot was already released at fetch time.
+							delete(f.fetching, hash)
 							continue
 						}
 						// Otherwise add to the list of blocks needing completion
