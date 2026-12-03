@@ -133,7 +133,7 @@ func TestPreCheckRejectsTransactionTypesBeforeTheirFork(t *testing.T) {
 			}
 			blockContext := vm.BlockContext{BlockNumber: test.blockNumber}
 			evm := vm.NewEVM(blockContext, statedb, nil, config, vm.Config{NoBaseFee: true})
-			st := newStateTransition(evm, test.msg, new(GasPool).AddGas(test.msg.GasLimit))
+			st := newStateTransition(evm, test.msg, NewGasPool(test.msg.GasLimit))
 
 			err = st.preCheck(config.Rules(test.blockNumber))
 			if test.want == "" {
@@ -170,7 +170,7 @@ func TestApplyMessageRejectsAccessListBeforeEIP1559(t *testing.T) {
 
 	msg := newTestMessage()
 	msg.AccessList = types.AccessList{{Address: testReceiver}}
-	if _, err := ApplyMessage(evm, msg, new(GasPool).AddGas(msg.GasLimit), common.Address{}); !errors.Is(err, ErrTxTypeNotSupported) {
+	if _, err := ApplyMessage(evm, msg, NewGasPool(msg.GasLimit), common.Address{}); !errors.Is(err, ErrTxTypeNotSupported) {
 		t.Fatalf("ApplyMessage error: %v, want %v", err, ErrTxTypeNotSupported)
 	}
 }
@@ -197,7 +197,7 @@ func TestApplyMessageAcceptsAccessListAtEIP1559(t *testing.T) {
 
 	msg := newTestMessage()
 	msg.AccessList = types.AccessList{{Address: testReceiver}}
-	if _, err := ApplyMessage(evm, msg, new(GasPool).AddGas(msg.GasLimit), common.Address{}); err != nil {
+	if _, err := ApplyMessage(evm, msg, NewGasPool(msg.GasLimit), common.Address{}); err != nil {
 		t.Fatalf("ApplyMessage rejected the access list at EIP-1559: %v", err)
 	}
 }
@@ -304,7 +304,7 @@ func TestApplyMessageCalldataFloor(t *testing.T) {
 		msg := newTestMessage()
 		msg.Data = data
 		msg.GasLimit = gasLimit
-		return ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), common.Address{})
+		return ApplyMessage(evm, msg, NewGasPool(gasLimit), common.Address{})
 	}
 
 	amsterdam := params.TestChainConfig.Clone()
@@ -390,7 +390,7 @@ func TestApplyMessageAccessListAmsterdam(t *testing.T) {
 		msg.Data = input
 		msg.AccessList = accessList
 		msg.GasLimit = gasLimit
-		return ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), common.Address{})
+		return ApplyMessage(evm, msg, NewGasPool(gasLimit), common.Address{})
 	}
 
 	amsterdam := params.TestChainConfig.Clone()
@@ -472,7 +472,7 @@ func TestApplyMessageEIP2780Intrinsic(t *testing.T) {
 		evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, amsterdam, vm.Config{NoBaseFee: true})
 
 		msg.GasLimit = gasLimit
-		return ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), common.Address{})
+		return ApplyMessage(evm, msg, NewGasPool(gasLimit), common.Address{})
 	}
 	for _, tt := range []struct {
 		name  string
@@ -546,7 +546,7 @@ func TestPreCheckGasCapAcrossAmsterdam(t *testing.T) {
 			msg := newTestMessage()
 			msg.GasLimit = tt.gas
 			msg.SkipTransactionChecks = false
-			st := newStateTransition(evm, msg, new(GasPool).AddGas(tt.gas))
+			st := newStateTransition(evm, msg, NewGasPool(tt.gas))
 
 			err = st.preCheck(tt.config.Rules(block))
 			if tt.want == nil {

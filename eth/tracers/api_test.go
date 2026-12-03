@@ -213,7 +213,7 @@ func (b *freshStateTraceBackend) StateAtTransaction(ctx context.Context, block *
 		// state itself, the way block processing does, so there is nothing left to commit
 		// here.
 		statedb.SetTxContext(tx.Hash(), idx)
-		if err := core.ApplyTransactionForReplay(msg, new(core.GasPool).AddGas(msg.GasLimit), block.Number(), tx, evm, balance); err != nil {
+		if err := core.ApplyTransactionForReplay(msg, core.NewGasPool(msg.GasLimit), block.Number(), tx, evm, balance); err != nil {
 			// An EVM this replay cannot use is a problem of this caller, not of the
 			// transaction: report it as it is instead of blaming the transaction.
 			if errors.Is(err, core.ErrReplayTracingEVM) || errors.Is(err, core.ErrReplayStateType) {
@@ -263,7 +263,7 @@ func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block
 		// state itself, the way block processing does, so there is nothing left to commit
 		// here.
 		statedb.SetTxContext(tx.Hash(), idx)
-		if err := core.ApplyTransactionForReplay(msg, new(core.GasPool).AddGas(msg.GasLimit), block.Number(), tx, evm, balance); err != nil {
+		if err := core.ApplyTransactionForReplay(msg, core.NewGasPool(msg.GasLimit), block.Number(), tx, evm, balance); err != nil {
 			// An EVM this replay cannot use is a problem of this caller, not of the
 			// transaction: report it as it is instead of blaming the transaction.
 			if errors.Is(err, core.ErrReplayTracingEVM) || errors.Is(err, core.ErrReplayStateType) {

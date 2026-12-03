@@ -1106,7 +1106,7 @@ func (b *Backend) callContract(ctx context.Context, call ethereum.CallMsg, block
 	// Create a new environment which holds all relevant information
 	// about the transaction and calling mechanisms.
 	evm := vm.NewEVM(evmContext, stateDB, nil, b.config, vm.Config{NoBaseFee: true})
-	gaspool := new(core.GasPool).AddGas(gomath.MaxUint64)
+	gaspool := core.NewGasPool(gomath.MaxUint64)
 	return core.ApplyMessage(evm, msg, gaspool, common.Address{})
 }
 
