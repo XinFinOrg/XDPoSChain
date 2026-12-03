@@ -57,7 +57,6 @@ func (p *statePrefetcher) Prefetch(block *types.Block, statedb *state.StateDB, c
 	}
 	var (
 		header       = block.Header()
-		gaspool      = new(GasPool).AddGas(block.GasLimit())
 		blockContext = NewEVMBlockContext(header, p.bc, nil)
 		evm          = vm.NewEVM(blockContext, statedb, nil, p.config, cfg)
 		signer       = types.MakeSigner(p.config, header.Number)
@@ -79,7 +78,7 @@ func (p *statePrefetcher) Prefetch(block *types.Block, statedb *state.StateDB, c
 
 		// We attempt to apply a transaction. The goal is not to execute
 		// the transaction successfully, rather to warm up touched data slots.
-		if _, err := ApplyMessage(evm, msg, gaspool, coinbaseOwner); err != nil {
+		if _, err := ApplyMessage(evm, msg, nil, coinbaseOwner); err != nil {
 			return // Ugh, something went horribly wrong, bail out
 		}
 		// If we're pre-byzantium, pre-load trie nodes for the intermediate root

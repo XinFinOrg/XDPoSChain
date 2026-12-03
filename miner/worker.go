@@ -97,6 +97,10 @@ type Work struct {
 	tcount int            // tx count in cycle
 	size   uint64         // size of the block we are building
 	evm    *vm.EVM
+	// gasPool is the remaining gas of the block, kept for the lifetime of the
+	// Work so that repeated commitTransactions calls (the pending-state update
+	// while mining is disabled) keep accumulating into the same pool.
+	gasPool *core.GasPool
 
 	parentState  *state.StateDB
 	tradingState *tradingstate.TradingStateDB
@@ -732,6 +736,7 @@ func (w *worker) makeCurrent(parent *types.Block, header *types.Header) error {
 		ancestors:    mapset.NewSet[common.Hash](),
 		family:       mapset.NewSet[common.Hash](),
 		header:       header,
+		gasPool:      core.NewGasPool(header.GasLimit),
 		evm:          vm.NewEVM(core.NewEVMBlockContext(header, w.chain, &header.Coinbase), state, XDCxState, w.chainConfig, vm.Config{}),
 		uncles:       make(map[common.Hash]*types.Header),
 		createdAt:    time.Now(),
@@ -1108,7 +1113,7 @@ func (w *worker) commitNewWork() {
 }
 
 func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Address]*big.Int, txs *transactionsByPriceAndNonce, specialTxs types.Transactions, bc *core.BlockChain, pendingLogsFeed *event.Feed) {
-	gp := new(core.GasPool).AddGas(w.header.GasLimit)
+	gp := w.gasPool
 	// EIP-2780 lowers the minimal gas a transaction can carry after Amsterdam.
 	minTxGas := params.TxGas
 	if w.config.IsAmsterdam(w.header.Number) {
@@ -1371,12 +1376,15 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 
 func (w *Work) commitTransaction(balanceFee map[common.Address]*big.Int, tx *types.Transaction, gp *core.GasPool) ([]*types.Log, bool, uint64, error) {
 	snap := w.state.Snapshot()
+	gpSnap := gp.Snapshot()
 
-	receipt, gas, tokenFeeUsed, err := core.ApplyTransaction(balanceFee, w.evm, gp, w.state, w.header, tx, &w.header.GasUsed)
+	receipt, gas, tokenFeeUsed, err := core.ApplyTransaction(balanceFee, w.evm, gp, w.state, w.header, tx)
 	if err != nil {
 		w.state.RevertToSnapshot(snap)
+		gp.Set(gpSnap)
 		return nil, false, 0, err
 	}
+	w.header.GasUsed = gp.Used()
 	w.txs = append(w.txs, tx)
 	w.receipts = append(w.receipts, receipt)
 	w.size += tx.Size()
