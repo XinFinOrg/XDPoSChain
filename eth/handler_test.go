@@ -182,6 +182,97 @@ outer:
 	}
 }
 
+// TestBroadcastVoteDoesNotWaitOnSlowPeer checks that a peer which stops reading
+// cannot hold a vote broadcast. The call has to return while that peer's write
+// is still blocked, and a peer that does read still receives the vote.
+func TestBroadcastVoteDoesNotWaitOnSlowPeer(t *testing.T) {
+	var (
+		evmux  = new(event.TypeMux)
+		pow    = ethash.NewFaker()
+		db     = rawdb.NewMemoryDatabase()
+		config = params.TestChainConfig.Clone()
+		gspec  = &core.Genesis{Config: config}
+	)
+	gspec.MustCommit(db)
+	blockchain, err := core.NewBlockChain(db, nil, gspec, pow, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create new blockchain: %v", err)
+	}
+	pm, err := newHandler(&handlerConfig{
+		Database:    db,
+		Chain:       blockchain,
+		TxPool:      &testTxPool{pool: make(map[common.Hash]*types.Transaction)},
+		Network:     ethconfig.Defaults.NetworkId,
+		Sync:        downloader.FullSync,
+		EventMux:    evmux,
+		ChainConfig: config,
+		Engine:      pow,
+	})
+	if err != nil {
+		t.Fatalf("failed to start test handler: %v", err)
+	}
+	pm.Start(1000)
+	defer pm.Stop()
+
+	const slowPeers = 4
+	peers := make([]*testPeer, 0, slowPeers+1)
+	for i := range slowPeers + 1 {
+		peer, _ := newTestPeer(fmt.Sprintf("peer %d", i), int(ethproto.XDC100), pm, true)
+		defer peer.close()
+		peers = append(peers, peer)
+	}
+	reader := peers[len(peers)-1]
+	for deadline := time.Now().Add(10 * time.Second); pm.peers.Len() < len(peers); {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout waiting for peer registration: have %d, want %d", pm.peers.Len(), len(peers))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	vote := &types.Vote{
+		ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0x11}, Round: 1, Number: big.NewInt(2)},
+		Signature:         types.Signature{0x22},
+		GapNumber:         3,
+	}
+	got := make(chan error, 1)
+	go func() {
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case <-deadline:
+				got <- fmt.Errorf("timed out waiting for the vote")
+				return
+			default:
+			}
+			msg, err := reader.app.ReadMsg()
+			if err != nil {
+				got <- err
+				return
+			}
+			if msg.Code != ethproto.VoteMsg {
+				_ = msg.Discard()
+				continue
+			}
+			got <- nil
+			return
+		}
+	}()
+
+	returned := make(chan struct{})
+	go func() {
+		pm.BroadcastVote(vote)
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("BroadcastVote blocked on a peer that is not reading")
+	}
+	if err := <-got; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Tests that a propagated malformed block (uncles or transactions don't match
 // with the hashes in the header) gets discarded and not broadcast forward.
 func TestBroadcastMalformedBlock164(t *testing.T) {

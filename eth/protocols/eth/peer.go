@@ -63,6 +63,21 @@ const (
 	// above some healthy uncle limit, so use that.
 	maxQueuedBlockAnns = 4
 
+	// maxQueuedVotes is the number of BFT votes buffered for one peer. A masternode
+	// set can vote in one burst while this peer's writer is busy, so the cap sits
+	// above that burst. Past it the peer is not keeping up and is dropped.
+	maxQueuedVotes = 1024
+	// maxQueuedTimeouts is the number of BFT timeouts buffered for one peer.
+	maxQueuedTimeouts = 256
+	// maxQueuedSyncInfos is the number of BFT sync infos buffered for one peer.
+	maxQueuedSyncInfos = 256
+
+	// broadcastWriteTimeout is the write deadline for block and consensus
+	// propagation. It is shorter than the connection-wide frame write timeout so
+	// a peer that stops reading is dropped before its next message waits out the
+	// full frame timeout. Request and response traffic keeps the longer deadline.
+	broadcastWriteTimeout = 5 * time.Second
+
 	// TxsyncPackSize is the target size for the packs of transactions sent by the
 	// transaction broadcast and announce loops. A pack can get larger than this if
 	// a single transaction exceeds this size.
@@ -136,6 +151,10 @@ type Peer struct {
 	knownVote     mapset.Set[common.Hash] // Set of BFT Vote known to be known by this peer
 	knownTimeout  mapset.Set[common.Hash] // Set of BFT timeout known to be known by this peer
 	knownSyncInfo mapset.Set[common.Hash] // Set of BFT Sync Info known to be known by this peer
+
+	queuedVotes     chan *types.Vote     // Queue of votes to broadcast to the peer
+	queuedTimeouts  chan *types.Timeout  // Queue of timeouts to broadcast to the peer
+	queuedSyncInfos chan *types.SyncInfo // Queue of sync infos to broadcast to the peer
 }
 
 // NewPeer creates a new wire peer on top of the given message pipe, starting the
@@ -171,10 +190,15 @@ func NewPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter, getPooledTx func(h
 		knownVote:     mapset.NewSet[common.Hash](),
 		knownTimeout:  mapset.NewSet[common.Hash](),
 		knownSyncInfo: mapset.NewSet[common.Hash](),
+
+		queuedVotes:     make(chan *types.Vote, maxQueuedVotes),
+		queuedTimeouts:  make(chan *types.Timeout, maxQueuedTimeouts),
+		queuedSyncInfos: make(chan *types.SyncInfo, maxQueuedSyncInfos),
 	}
 	// Start up the broadcasters and the request dispatcher. They terminate when
 	// the peer is closed.
 	peer.broadcastWg.Go(peer.broadcastBlocks)
+	peer.broadcastWg.Go(peer.broadcastConsensus)
 	peer.broadcastWg.Go(peer.broadcastTransactions)
 	if version >= XDC165 {
 		peer.broadcastWg.Go(peer.announceTransactions)
@@ -505,7 +529,7 @@ func (p *Peer) SendNewBlockHashes(hashes []common.Hash, numbers []uint64) error 
 		request[i].Hash = hashes[i]
 		request[i].Number = numbers[i]
 	}
-	return p2p.Send(p.rw, NewBlockHashesMsg, request)
+	return p.sendBroadcast(NewBlockHashesMsg, request)
 }
 
 // AsyncSendNewBlockHash queues the availability of a block for propagation to a
@@ -531,7 +555,7 @@ func (p *Peer) SendNewBlock(block *types.Block, td *big.Int) error {
 		p.knownBlocks.Pop()
 	}
 	p.knownBlocks.Add(block.Hash())
-	return p2p.Send(p.rw, NewBlockMsg, &NewBlockPacket{Block: block, TD: td})
+	return p.sendBroadcast(NewBlockMsg, &NewBlockPacket{Block: block, TD: td})
 }
 
 // AsyncSendNewBlock queues an entire block for propagation to a remote peer. If
@@ -617,7 +641,19 @@ func (p *Peer) SendVote(vote *types.Vote) error {
 	}
 
 	p.knownVote.Add(vote.Hash())
-	return p2p.Send(p.rw, VoteMsg, (*VotePacket)(vote))
+	return p.sendBroadcast(VoteMsg, (*VotePacket)(vote))
+}
+
+// AsyncSendVote queues a vote for propagation to the peer. It does not wait for
+// the write. The vote is dropped when the peer is shutting down or its queue is
+// full, which means the peer has fallen behind.
+func (p *Peer) AsyncSendVote(vote *types.Vote) bool {
+	if !enqueue(p.term, p.queuedVotes, vote) {
+		p.Log().Debug("Dropping vote broadcast", "peer", p.id, "hash", vote.Hash())
+		return false
+	}
+	p.MarkVote(vote.Hash())
+	return true
 }
 
 // SendTimeout sends a BFT timeout to the peer and marks it as known.
@@ -627,7 +663,19 @@ func (p *Peer) SendTimeout(timeout *types.Timeout) error {
 	}
 
 	p.knownTimeout.Add(timeout.Hash())
-	return p2p.Send(p.rw, TimeoutMsg, (*TimeoutPacket)(timeout))
+	return p.sendBroadcast(TimeoutMsg, (*TimeoutPacket)(timeout))
+}
+
+// AsyncSendTimeout queues a timeout for propagation to the peer. It does not
+// wait for the write. The timeout is dropped when the peer is shutting down or
+// its queue is full.
+func (p *Peer) AsyncSendTimeout(timeout *types.Timeout) bool {
+	if !enqueue(p.term, p.queuedTimeouts, timeout) {
+		p.Log().Debug("Dropping timeout broadcast", "peer", p.id, "hash", timeout.Hash())
+		return false
+	}
+	p.MarkTimeout(timeout.Hash())
+	return true
 }
 
 // SendSyncInfo sends a BFT sync info to the peer and marks it as known.
@@ -637,7 +685,38 @@ func (p *Peer) SendSyncInfo(syncInfo *types.SyncInfo) error {
 	}
 
 	p.knownSyncInfo.Add(syncInfo.Hash())
-	return p2p.Send(p.rw, SyncInfoMsg, (*SyncInfoPacket)(syncInfo))
+	return p.sendBroadcast(SyncInfoMsg, (*SyncInfoPacket)(syncInfo))
+}
+
+// AsyncSendSyncInfo queues a sync info for propagation to the peer. It does not
+// wait for the write. The sync info is dropped when the peer is shutting down
+// or its queue is full.
+func (p *Peer) AsyncSendSyncInfo(syncInfo *types.SyncInfo) bool {
+	if !enqueue(p.term, p.queuedSyncInfos, syncInfo) {
+		p.Log().Debug("Dropping sync info broadcast", "peer", p.id, "hash", syncInfo.Hash())
+		return false
+	}
+	p.MarkSyncInfo(syncInfo.Hash())
+	return true
+}
+
+// sendBroadcast writes a propagation message with the short broadcast deadline.
+func (p *Peer) sendBroadcast(code uint64, data any) error {
+	return p2p.SendWithWriteTimeout(p.rw, code, data, broadcastWriteTimeout)
+}
+
+// enqueue offers one item to a per-peer broadcast queue. It returns false when
+// the peer is shutting down or the queue is full, and it never waits on the
+// network write.
+func enqueue[T any](term <-chan struct{}, queue chan T, v T) bool {
+	select {
+	case queue <- v:
+		return true
+	case <-term:
+		return false
+	default:
+		return false
+	}
 }
 
 // RequestOneHeader is a wrapper around the header query functions to fetch a

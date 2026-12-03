@@ -600,6 +600,68 @@ func TestAnnounceTransactionsKeepsDrainingAfterSendFailure(t *testing.T) {
 	}
 }
 
+// TestAsyncSendVoteDelivers checks that a queued vote is written by the peer's
+// own broadcast loop.
+func TestAsyncSendVoteDelivers(t *testing.T) {
+	app, peer := newVoteTestPeer(t)
+	vote := testVote(1)
+	if !peer.AsyncSendVote(vote) {
+		t.Fatal("vote was not queued")
+	}
+	msg, err := app.ReadMsg()
+	if err != nil {
+		t.Fatalf("read vote: %v", err)
+	}
+	if msg.Code != VoteMsg {
+		t.Fatalf("message code = %d, want %d", msg.Code, VoteMsg)
+	}
+}
+
+// TestAsyncSendVoteDropsWhenPeerFallsBehind checks that queueing votes for a
+// peer that is not reading stays bounded and does not block the caller.
+func TestAsyncSendVoteDropsWhenPeerFallsBehind(t *testing.T) {
+	_, peer := newVoteTestPeer(t)
+
+	start := time.Now()
+	queued := 0
+	for i := range maxQueuedVotes + 8 {
+		if peer.AsyncSendVote(testVote(uint64(i))) {
+			queued++
+		}
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("AsyncSendVote blocked for %v", elapsed)
+	}
+	if queued < maxQueuedVotes {
+		t.Fatalf("queued %d votes, want at least %d", queued, maxQueuedVotes)
+	}
+}
+
+// newVoteTestPeer builds a peer on a message pipe. Closing the app side
+// unblocks a broadcast loop stuck in a write before the loops are joined.
+func newVoteTestPeer(t *testing.T) (*p2p.MsgPipeRW, *Peer) {
+	t.Helper()
+	app, net := p2p.MsgPipe()
+	var id enode.ID
+	if _, err := rand.Read(id[:]); err != nil {
+		t.Fatalf("failed to generate random peer id: %v", err)
+	}
+	peer := NewPeer(XDC100, p2p.NewPeer(id, "vote-peer", nil), net, func(common.Hash) *types.Transaction { return nil })
+	t.Cleanup(func() {
+		app.Close()
+		closePeerAndWait(t, peer)
+	})
+	return app, peer
+}
+
+func testVote(n uint64) *types.Vote {
+	return &types.Vote{
+		ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{byte(n)}, Round: types.Round(n), Number: big.NewInt(int64(n))},
+		Signature:         types.Signature{byte(n)},
+		GapNumber:         n,
+	}
+}
+
 // mustEncode RLP-encodes the given value or fails the test.
 func mustEncode(t *testing.T, v interface{}) []byte {
 	t.Helper()
