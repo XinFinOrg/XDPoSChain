@@ -659,6 +659,13 @@ var (
 		Value:    30303,
 		Category: flags.NetworkingCategory,
 	}
+	DiscoveryPortFlag = &cli.IntFlag{
+		Name:        "discovery-port",
+		Usage:       "Use a custom UDP port for P2P discovery",
+		Value:       30303,
+		DefaultText: "follows --port when unset",
+		Category:    flags.NetworkingCategory,
+	}
 	PeersAllowlistFlag = &cli.StringFlag{
 		Name:     "peers-allowlist",
 		Usage:    "Comma separated NodeID or enode URLs for peer allowlist (only connect to them)",
@@ -1092,11 +1099,14 @@ func setBootstrapNodesV5(ctx *cli.Context, cfg *p2p.Config) {
 	}
 }
 
-// setListenAddress creates a TCP listening address string from set command
-// line flags.
+// setListenAddress creates TCP/UDP listening address strings from set command
+// line flags
 func setListenAddress(ctx *cli.Context, cfg *p2p.Config) {
 	if ctx.IsSet(ListenPortFlag.Name) {
 		cfg.ListenAddr = fmt.Sprintf(":%d", ctx.Int(ListenPortFlag.Name))
+	}
+	if ctx.IsSet(DiscoveryPortFlag.Name) {
+		cfg.DiscAddr = fmt.Sprintf(":%d", ctx.Int(DiscoveryPortFlag.Name))
 	}
 }
 
