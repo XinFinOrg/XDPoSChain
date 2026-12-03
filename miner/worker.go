@@ -1115,8 +1115,9 @@ func (w *worker) commitNewWork() {
 func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Address]*big.Int, txs *transactionsByPriceAndNonce, specialTxs types.Transactions, bc *core.BlockChain, pendingLogsFeed *event.Feed) {
 	gp := w.gasPool
 	// EIP-2780 lowers the minimal gas a transaction can carry after Amsterdam.
+	isAmsterdam := w.config.IsAmsterdam(w.header.Number)
 	minTxGas := params.TxGas
-	if w.config.IsAmsterdam(w.header.Number) {
+	if isAmsterdam {
 		minTxGas = params.TxBaseCost2780
 	}
 	balanceUpdated := map[common.Address]*big.Int{}
@@ -1160,7 +1161,7 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 			}
 		}
 
-		if gp.Gas() < minTxGas && tx.Gas() > 0 {
+		if gp.Available(isAmsterdam) < minTxGas && tx.Gas() > 0 {
 			log.Warn("Not enough gas for further transactions", "hash", tx.Hash().Hex(), "tx.Gas", tx.Gas(), "gp", gp, "need", minTxGas)
 			break
 		}
@@ -1223,7 +1224,7 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 	}
 	for {
 		// If we don't have enough gas for any further transactions then we're done
-		if gp.Gas() < minTxGas {
+		if gp.Available(isAmsterdam) < minTxGas {
 			log.Warn("Not enough gas for further transactions", "gp", gp, "need", minTxGas)
 			break
 		}
@@ -1241,6 +1242,16 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 			break
 		}
 		tx := resolvedTx
+		// Drop a transaction that cannot be reserved within the remaining
+		// gas. Under Amsterdam the reservation is two-dimensional, so a
+		// transaction may fail the state dimension even when the regular
+		// dimension still has room. Pop keeps the account's next nonce
+		// eligible.
+		if gp.Available(isAmsterdam) < tx.Gas() {
+			log.Trace("Not enough gas left for transaction", "hash", tx.Hash(), "left", gp.Available(isAmsterdam), "needed", tx.Gas())
+			txs.Pop()
+			continue
+		}
 		// if inclusion of the transaction would put the block size over the
 		// maximum we allow, don't add any more txs to the payload.
 		if !w.txFitsSize(tx) {

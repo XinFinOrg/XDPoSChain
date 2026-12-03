@@ -6779,7 +6779,10 @@ func TestDoCallZeroGasCap(t *testing.T) {
 
 			gasLeft := new(big.Int).SetBytes(result.ReturnData).Uint64()
 			if tt.unbounded {
-				require.Greater(t, gasLeft, uint64(math.MaxUint64)-1_000_000)
+				// Amsterdam caps the regular (execution) budget of a
+				// transaction at MaxTxGas; the rest of the gas limit is the
+				// EIP-8037 state-gas reservoir, which GAS does not report.
+				require.GreaterOrEqual(t, gasLeft, params.MaxTxGas-1_000_000)
 			} else {
 				require.Less(t, gasLeft, tt.gasCap)
 			}
