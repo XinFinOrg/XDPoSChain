@@ -128,11 +128,12 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 		pc   = uint64(0) // program counter
 		cost uint64
 		// copies used by tracer
-		pcCopy  uint64 // needed for the deferred EVMLogger
-		gasCopy uint64 // for EVMLogger to log gas remaining before execution
-		logged  bool   // deferred EVMLogger should ignore already logged steps
-		res     []byte // result of the opcode execution function
-		debug   = evm.Config.Tracer != nil
+		pcCopy    uint64      // needed for the deferred EVMLogger
+		gasCopy   uint64      // for EVMLogger to log gas remaining before execution
+		gasBefore tracing.Gas // budget before the opcode, for the gas hook
+		logged    bool        // deferred EVMLogger should ignore already logged steps
+		res       []byte      // result of the opcode execution function
+		debug     = evm.Config.Tracer != nil
 	)
 	// Don't move this deferred function, it's placed before the OnOpcode-deferred method,
 	// so that it gets executed _after_: the OnOpcode needs the stacks before
@@ -165,6 +166,7 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 		if debug {
 			// Capture pre-execution values for tracing.
 			logged, pcCopy, gasCopy = false, pc, contract.Gas.RegularGas
+			gasBefore = contract.Gas.AsTracing()
 		}
 
 		// Get the operation from the jump table and validate the stack to ensure there are
@@ -179,10 +181,8 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 			return nil, &ErrStackOverflow{stackLen: sLen, limit: operation.maxStack}
 		}
 		// for tracing: this gas consumption event is emitted below in the debug section.
-		if contract.Gas.RegularGas < cost {
+		if !contract.chargeRegular(cost, nil, tracing.GasChangeIgnored) {
 			return nil, ErrOutOfGas
-		} else {
-			contract.Gas.RegularGas -= cost
 		}
 
 		// All ops with a dynamic memory usage also has a dynamic gas cost.
@@ -212,19 +212,26 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 				return nil, fmt.Errorf("%w: %v", ErrOutOfGas, err)
 			}
 			// for tracing: this gas consumption event is emitted below in the debug section.
-			if contract.Gas.RegularGas < dynamicCost.RegularGas {
+			// EIP-8037: charge regular gas before state gas. The state charge
+			// is a no-op when dynamicCost.StateGas == 0 (e.g., pre-Amsterdam).
+			if !contract.chargeRegular(dynamicCost.RegularGas, nil, tracing.GasChangeIgnored) {
 				return nil, ErrOutOfGas
-			} else {
-				contract.Gas.RegularGas -= dynamicCost.RegularGas
+			}
+			if !contract.chargeState(dynamicCost.StateGas, nil, tracing.GasChangeIgnored) {
+				return nil, ErrOutOfGas
 			}
 		}
 
 		// Do tracing before memory expansion
 		if debug {
 			if evm.Config.Tracer.HasGasHook() {
+				// Report the budget before the opcode against the one after it,
+				// rather than reconstructing the result from the regular cost:
+				// a state-gas charge also moves the reservoir, and its overflow
+				// comes out of the regular dimension.
 				evm.Config.Tracer.EmitGasChange(
-					tracing.Gas{Regular: gasCopy, State: contract.Gas.StateGas},
-					tracing.Gas{Regular: gasCopy - cost, State: contract.Gas.StateGas},
+					gasBefore,
+					contract.Gas.AsTracing(),
 					tracing.GasChangeCallOpCode,
 				)
 			}

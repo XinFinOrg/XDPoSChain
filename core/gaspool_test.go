@@ -22,15 +22,18 @@ import (
 	"testing"
 )
 
-func TestGasPoolReturnGasLegacy(t *testing.T) {
+func TestGasPoolChargeLegacy(t *testing.T) {
 	gp := NewGasPool(100)
-	if err := gp.SubGas(30); err != nil {
-		t.Fatalf("SubGas failed: %v", err)
+	if err := gp.CheckGasLegacy(30); err != nil {
+		t.Fatalf("CheckGasLegacy failed: %v", err)
+	}
+	if got, want := gp.Gas(), uint64(70); got != want {
+		t.Fatalf("check must deduct the reservation: have %d, want %d", got, want)
 	}
 	// Pre-Amsterdam: the returned amount already includes the refund, so the
 	// pool goes back to initial-gasUsed regardless of the receipt gas.
-	if err := gp.ReturnGas(20, 50); err != nil {
-		t.Fatalf("ReturnGas failed: %v", err)
+	if err := gp.ChargeGasLegacy(20, 50); err != nil {
+		t.Fatalf("ChargeGasLegacy failed: %v", err)
 	}
 	if got, want := gp.Gas(), uint64(90); got != want {
 		t.Fatalf("remaining gas mismatch: have %d, want %d", got, want)
@@ -43,57 +46,79 @@ func TestGasPoolReturnGasLegacy(t *testing.T) {
 	}
 }
 
-func TestGasPoolReturnGasAmsterdam(t *testing.T) {
+func TestGasPoolChargeAmsterdam(t *testing.T) {
 	gp := NewGasPool(100)
-	if err := gp.SubGas(100); err != nil {
-		t.Fatalf("SubGas failed: %v", err)
+	// The regular and state reservations are checked independently.
+	if err := gp.CheckGasAmsterdam(40, 60); err != nil {
+		t.Fatalf("CheckGasAmsterdam failed: %v", err)
 	}
-	// Amsterdam: block gas is the pre-refund peak, so the pool gets back
-	// initial-peakGasUsed, while the receipt carries the post-refund gas.
-	if err := gp.ReturnGas(100-60, 50); err != nil {
-		t.Fatalf("ReturnGas failed: %v", err)
+	if err := gp.CheckGasAmsterdam(60, 40); err != nil {
+		t.Fatalf("CheckGasAmsterdam failed: %v", err)
 	}
-	if got, want := gp.Gas(), uint64(40); got != want {
-		t.Fatalf("remaining gas mismatch: have %d, want %d", got, want)
+	if err := gp.CheckGasAmsterdam(101, 0); !errors.Is(err, ErrGasLimitReached) {
+		t.Fatalf("regular over-reservation not rejected: %v", err)
+	}
+	if err := gp.CheckGasAmsterdam(0, 101); !errors.Is(err, ErrGasLimitReached) {
+		t.Fatalf("state over-reservation not rejected: %v", err)
+	}
+	// Block gas is the larger dimension, the receipt keeps its own figure.
+	if err := gp.ChargeGasAmsterdam(60, 40, 50); err != nil {
+		t.Fatalf("ChargeGasAmsterdam failed: %v", err)
 	}
 	if got, want := gp.Used(), uint64(60); got != want {
 		t.Fatalf("used gas mismatch: have %d, want %d", got, want)
 	}
+	// Amsterdam keeps the pre-Amsterdam budget in sync with the regular
+	// dimension.
+	if got, want := gp.Gas(), uint64(40); got != want {
+		t.Fatalf("remaining gas mismatch: have %d, want %d", got, want)
+	}
 	if got, want := gp.CumulativeUsed(), uint64(50); got != want {
 		t.Fatalf("cumulative gas mismatch: have %d, want %d", got, want)
 	}
+	// The state dimension can become the bound.
+	if err := gp.ChargeGasAmsterdam(0, 50, 30); err != nil {
+		t.Fatalf("ChargeGasAmsterdam failed: %v", err)
+	}
+	if got, want := gp.Used(), uint64(90); got != want {
+		t.Fatalf("used gas mismatch: have %d, want %d", got, want)
+	}
+	// The next reservation is judged against both cumulative figures.
+	if err := gp.CheckGasAmsterdam(10, 10); err != nil {
+		t.Fatalf("CheckGasAmsterdam failed: %v", err)
+	}
+	if err := gp.CheckGasAmsterdam(0, 11); !errors.Is(err, ErrGasLimitReached) {
+		t.Fatalf("state overflow not rejected: %v", err)
+	}
+	if err := gp.ChargeGasAmsterdam(11, 11, 0); !errors.Is(err, ErrGasLimitReached) {
+		t.Fatalf("block overflow not rejected: %v", err)
+	}
 }
 
-func TestGasPoolReturnGasOverflow(t *testing.T) {
+func TestGasPoolChargeGasOverflow(t *testing.T) {
 	gp := NewGasPool(math.MaxUint64)
-	if err := gp.SubGas(2); err != nil {
-		t.Fatalf("SubGas failed: %v", err)
-	}
-	if err := gp.ReturnGas(3, 0); !errors.Is(err, ErrGasLimitOverflow) {
+	if err := gp.ChargeGasLegacy(1, 0); !errors.Is(err, ErrGasLimitOverflow) {
 		t.Fatalf("overflow not reported: %v", err)
 	}
 }
 
 func TestGasPoolSnapshotSet(t *testing.T) {
 	gp := NewGasPool(100)
-	if err := gp.SubGas(40); err != nil {
-		t.Fatalf("SubGas failed: %v", err)
+	if err := gp.ChargeGasAmsterdam(40, 20, 35); err != nil {
+		t.Fatalf("ChargeGasAmsterdam failed: %v", err)
 	}
 	snap := gp.Snapshot()
-	if err := gp.SubGas(30); err != nil {
-		t.Fatalf("SubGas failed: %v", err)
-	}
-	if err := gp.ReturnGas(10, 35); err != nil {
-		t.Fatalf("ReturnGas failed: %v", err)
+	if err := gp.ChargeGasAmsterdam(10, 10, 15); err != nil {
+		t.Fatalf("ChargeGasAmsterdam failed: %v", err)
 	}
 	gp.Set(snap)
-	if got, want := gp.Gas(), uint64(60); got != want {
-		t.Fatalf("remaining gas mismatch: have %d, want %d", got, want)
-	}
 	if got, want := gp.Used(), uint64(40); got != want {
 		t.Fatalf("used gas mismatch: have %d, want %d", got, want)
 	}
-	if got, want := gp.CumulativeUsed(), uint64(0); got != want {
+	if got, want := gp.CumulativeUsed(), uint64(35); got != want {
 		t.Fatalf("cumulative gas mismatch: have %d, want %d", got, want)
+	}
+	if got, want := gp.Gas(), uint64(60); got != want {
+		t.Fatalf("remaining gas mismatch: have %d, want %d", got, want)
 	}
 }
