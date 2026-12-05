@@ -735,6 +735,9 @@ func (sim *simulator) makeHeaders(blocks []simBlock) ([]*types.Header, error) {
 			return nil, errors.New("empty block number")
 		}
 		overrides := block.BlockOverrides
+		if sim.chainConfig.IsSubnet() && overrides.BaseFeePerGas != nil {
+			return nil, errors.New("baseFeePerGas override is not supported on subnet chains")
+		}
 
 		header = overrides.MakeHeader(&types.Header{
 			UncleHash:   types.EmptyUncleHash,

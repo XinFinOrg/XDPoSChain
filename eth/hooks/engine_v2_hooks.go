@@ -436,7 +436,7 @@ func AttachConsensusV2Hooks(adaptor *XDPoS.XDPoS, bc *core.BlockChain, chainConf
 	// shares the reward hook: with the tiered reward forks off, which the subnet
 	// config check enforces, that pays the legacy masternode reward.
 	if chainConfig.IsSubnet() {
-		adaptor.EngineV2.HookPenalty = newSubnetPenaltyHook(adaptor)
+		adaptor.EngineV2.HookPenalty = newSubnetPenaltyHook(adaptor, bc)
 	}
 }
 

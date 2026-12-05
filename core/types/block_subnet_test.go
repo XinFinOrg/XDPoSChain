@@ -18,6 +18,7 @@ package types
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"math/big"
 	"testing"
@@ -198,5 +199,147 @@ func TestSubnetHeaderSurvivesCopyAndBlock(t *testing.T) {
 	unsealed.Validator = nil
 	if unsealed.HashNoValidator() != h.HashNoValidator() {
 		t.Fatal("HashNoValidator depends on the seal")
+	}
+}
+
+// TestHeaderEncodeRLPValueForm verifies that EncodeRLP uses a value receiver so
+// rlp.EncodeToBytes(*header) succeeds for both legacy and subnet headers.
+func TestHeaderEncodeRLPValueForm(t *testing.T) {
+	for _, subnet := range []bool{false, true} {
+		h := subnetTestHeader()
+		h.Subnet = subnet
+		h.Validators = PackAddresses([]common.Address{subnetTestAddr1, subnetTestAddr2})
+		ptrBytes, err := rlp.EncodeToBytes(h)
+		if err != nil {
+			t.Fatalf("encode pointer (subnet=%v): %v", subnet, err)
+		}
+		valBytes, err := rlp.EncodeToBytes(*h)
+		if err != nil {
+			t.Fatalf("encode value (subnet=%v): %v", subnet, err)
+		}
+		if !bytes.Equal(ptrBytes, valBytes) {
+			t.Fatalf("value-form RLP differs from pointer-form (subnet=%v)", subnet)
+		}
+	}
+}
+
+// TestHeaderJSONSubnetAndLegacyRoundTrip verifies Decision A3 (Option 2):
+// subnet headers marshal validators, nextValidators, and penalties as JSON
+// address arrays (even when empty) and restore Header.Subnet = true on
+// UnmarshalJSON, while legacy headers keep hex strings and Header.Subnet = false.
+func TestHeaderJSONSubnetAndLegacyRoundTrip(t *testing.T) {
+	ordinary := subnetTestHeader()
+	epochSwitch := subnetTestHeader()
+	epochSwitch.Validators = PackAddresses([]common.Address{subnetTestAddr1, subnetTestAddr2})
+	gapPlusOne := subnetTestHeader()
+	gapPlusOne.NextValidators = PackAddresses([]common.Address{subnetTestAddr1, subnetTestAddr2, subnetTestAddr3})
+	gapPlusOne.Penalties = PackAddresses([]common.Address{subnetTestAddr3})
+
+	for _, tc := range []struct {
+		name string
+		hdr  *Header
+	}{
+		{"subnet-ordinary-empty-arrays", ordinary},
+		{"subnet-epoch-switch", epochSwitch},
+		{"subnet-gap-plus-one", gapPlusOne},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blob, err := json.Marshal(tc.hdr)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			// Verify JSON encodes address arrays (never null or hex strings).
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(blob, &raw); err != nil {
+				t.Fatalf("unmarshal raw map: %v", err)
+			}
+			for _, field := range []string{"validators", "nextValidators", "penalties"} {
+				v := bytes.TrimSpace(raw[field])
+				if len(v) == 0 || v[0] != '[' {
+					t.Fatalf("field %q = %s, want JSON array", field, v)
+				}
+			}
+
+			var dec Header
+			if err := json.Unmarshal(blob, &dec); err != nil {
+				t.Fatalf("unmarshal Header: %v", err)
+			}
+			if !dec.Subnet {
+				t.Fatal("decoded subnet header lost Subnet=true")
+			}
+			if dec.Hash() != tc.hdr.Hash() {
+				t.Fatalf("decoded subnet hash = %s, want %s", dec.Hash().Hex(), tc.hdr.Hash().Hex())
+			}
+			if !bytes.Equal(dec.Validators, tc.hdr.Validators) ||
+				!bytes.Equal(dec.NextValidators, tc.hdr.NextValidators) ||
+				!bytes.Equal(dec.Penalties, tc.hdr.Penalties) {
+				t.Fatal("decoded address fields do not match original")
+			}
+		})
+	}
+
+	// Legacy headers (with and without BaseFee) keep hex strings and Subnet=false.
+	for _, baseFee := range []*big.Int{nil, big.NewInt(12500000000)} {
+		legacy := subnetTestHeader()
+		legacy.Subnet = false
+		legacy.Validators = PackAddresses([]common.Address{subnetTestAddr1})
+		legacy.Penalties = PackAddresses([]common.Address{subnetTestAddr3})
+		legacy.BaseFee = baseFee
+
+		blob, err := json.Marshal(legacy)
+		if err != nil {
+			t.Fatalf("marshal legacy: %v", err)
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(blob, &raw); err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{"validators", "penalties"} {
+			v := bytes.TrimSpace(raw[field])
+			if len(v) == 0 || v[0] != '"' {
+				t.Fatalf("legacy field %q = %s, want hex string", field, v)
+			}
+		}
+
+		// Decode into a previously-subnet Header to confirm fields reset cleanly.
+		dec := *gapPlusOne
+		if err := json.Unmarshal(blob, &dec); err != nil {
+			t.Fatalf("unmarshal legacy: %v", err)
+		}
+		if dec.Subnet {
+			t.Fatal("legacy header decoded with Subnet=true")
+		}
+		if len(dec.NextValidators) != 0 {
+			t.Fatal("legacy decode did not clear stale NextValidators")
+		}
+		if dec.Hash() != legacy.Hash() {
+			t.Fatalf("legacy hash = %s, want %s", dec.Hash().Hex(), legacy.Hash().Hex())
+		}
+	}
+
+	// Reject malformed mixed hex + array fields and subnet JSON with baseFeePerGas.
+	blob, err := json.Marshal(ordinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mixed map[string]interface{}
+	if err := json.Unmarshal(blob, &mixed); err != nil {
+		t.Fatal(err)
+	}
+	mixed["penalties"] = "0x"
+	mixedBlob, _ := json.Marshal(mixed)
+	var bad Header
+	if err := json.Unmarshal(mixedBlob, &bad); err == nil {
+		t.Fatal("expected mixed hex/array header JSON to fail")
+	}
+
+	var withBaseFee map[string]interface{}
+	if err := json.Unmarshal(blob, &withBaseFee); err != nil {
+		t.Fatal(err)
+	}
+	withBaseFee["baseFeePerGas"] = "0x1"
+	bfBlob, _ := json.Marshal(withBaseFee)
+	if err := json.Unmarshal(bfBlob, &bad); !errors.Is(err, errSubnetHeaderBaseFee) {
+		t.Fatalf("expected errSubnetHeaderBaseFee, got %v", err)
 	}
 }

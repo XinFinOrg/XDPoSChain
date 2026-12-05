@@ -36,10 +36,12 @@ func (c *ChainConfig) IsSubnet() bool {
 //
 //   - The v2 engine runs from genesis: V2.SwitchBlock and V2.SwitchEpoch are 0,
 //     since subnet epochs are numbered by block (epoch = number / Epoch).
-//   - Gap is at least 2, so the block after the gap block (which carries the
-//     next-epoch candidates and penalties) is never the epoch switch block.
-//   - EIP-1559 stays off: the subnet header layout has no base fee field, so a
-//     base fee could be neither hashed nor sent to peers.
+//   - 2 <= Gap <= Epoch - 2, so the block after the gap block (which carries the
+//     next-epoch candidates and penalties) is never the epoch switch block and
+//     block 1 never collides as both a gap block and a gap+1 block.
+//   - EIP-1559 and post-Shanghai forks (Cancun, Prague, Osaka, Amsterdam) stay
+//     off: the subnet header layout has no base fee field, so a base fee could
+//     be neither hashed nor sent to peers.
 //   - The masternode reward is the flat legacy one: no halving
 //     (TIPNoHalvingMNRewardBlock is 0) and none of the tiered reward forks.
 //   - Every v2 config caps the masternodes (maxMasternodes > 0), which the
@@ -58,8 +60,22 @@ func (c *ChainConfig) checkSubnetConfig() error {
 	if x.Gap < 2 {
 		return fmt.Errorf("%w: XDPoS.Gap %d must be at least 2, so the block after the gap block is not the epoch switch block", ErrInvalidSubnetConfig, x.Gap)
 	}
-	if c.EIP1559Block != nil {
-		return fmt.Errorf("%w: EIP1559Block must be unset, the subnet header has no base fee field", ErrInvalidSubnetConfig)
+	if x.Epoch <= x.Gap+1 {
+		return fmt.Errorf("%w: XDPoS.Epoch (%d) - XDPoS.Gap (%d) must be at least 2, so block 1 is not both a gap block and a gap+1 block", ErrInvalidSubnetConfig, x.Epoch, x.Gap)
+	}
+	for _, fork := range []struct {
+		name  string
+		block *big.Int
+	}{
+		{"EIP1559Block", c.EIP1559Block},
+		{"CancunBlock", c.CancunBlock},
+		{"PragueBlock", c.PragueBlock},
+		{"OsakaBlock", c.OsakaBlock},
+		{"AmsterdamBlock", c.AmsterdamBlock},
+	} {
+		if fork.block != nil {
+			return fmt.Errorf("%w: %s must be unset, the subnet header has no base fee field", ErrInvalidSubnetConfig, fork.name)
+		}
 	}
 	if c.TIPNoHalvingMNRewardBlock == nil || c.TIPNoHalvingMNRewardBlock.Sign() != 0 {
 		return fmt.Errorf("%w: TIPNoHalvingMNRewardBlock must be 0, the subnet reward does not halve", ErrInvalidSubnetConfig)

@@ -25,8 +25,8 @@ one. The flag is part of the stored config: the semantic equality, the config
 digest (version 5) and the compatibility check cover it, so a stored chain
 cannot change it. Subnet configs are not backfilled from the built-in networks.
 `params.checkSubnetConfig` rejects the configs the rules cannot run on: v2 not
-from genesis, `gap < 2`, EIP-1559 on, halving or tiered rewards, no masternode
-cap.
+from genesis, `gap < 2` or `epoch - gap < 2`, EIP-1559 or post-Shanghai forks
+on, halving or tiered rewards, no masternode cap.
 
 **The subnet rules branch inside `engine_v2`.** They live in
 `engine_v2/subnet.go` and are reached from a few branch points: epoch
@@ -80,9 +80,11 @@ header verification reader now opens through the chain it wraps.
 
 ## Consequences
 
-- A node importing a gap block and the block after it in one batch stops at the
-  latter with the local `ErrGapSnapshotUnavailable` and resumes in the next
-  sync cycle, once per epoch, like the epoch switch of an XDPoS chain.
+- The downloader splits canonical batches after each gap block, so normal
+  canonical sync does not pause per epoch. An unsplit batch import holding both
+  a gap block and the block after it stops at the latter with the local
+  `ErrGapSnapshotUnavailable`, keeps the blocks before it, and resumes on the
+  next import.
 - The subnet fields of the block after a gap block are only compared with the
   local snapshot on a full verification, like the epoch switch masternodes.
 - The penalty constants (one block, MergeSignRange 15, RangeReturnSigner 150)
