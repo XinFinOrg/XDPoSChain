@@ -49,6 +49,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/eth/ethconfig"
 	"github.com/XinFinOrg/XDPoSChain/eth/filters"
 	"github.com/XinFinOrg/XDPoSChain/eth/gasprice"
+	"github.com/XinFinOrg/XDPoSChain/eth/hooks"
 	"github.com/XinFinOrg/XDPoSChain/eth/tracers"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/ethstats"
@@ -2027,6 +2028,15 @@ func MakeChain(ctx *cli.Context, stack *node.Node, readonly bool, configuredComp
 	}
 	if err != nil {
 		makeChainFatalf("%s", formatBlockChainOpenError(err, readonly))
+	}
+	// Writable CLI chains (such as `XDC import`) insert blocks through the
+	// consensus engine and must attach the consensus hooks so subnet gap blocks
+	// compute and store next-epoch penalties.
+	if !readonly {
+		if c, ok := engine.(*XDPoS.XDPoS); ok {
+			hooks.AttachConsensusV1Hooks(c, chain, config)
+			hooks.AttachConsensusV2Hooks(c, chain, config)
+		}
 	}
 
 	return chain, chainDb
