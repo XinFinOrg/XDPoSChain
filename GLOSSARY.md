@@ -29,14 +29,29 @@ The block at which the v1 engine pays out masternode rewards, every `RewardCheck
 ### Block schedule
 
 **epoch**:
-The unit the validator schedule runs on, `Epoch` in the chain config (900 on mainnet), counted in blocks under the v1 engine and in rounds under the v2 engine; at each epoch switch block the masternode set is re-taken.
+The unit the validator schedule runs on, `Epoch` in the chain config (900 on mainnet), counted in blocks under the v1 engine and on a **subnet**, and in rounds under the v2 engine on non-subnet chains; at each epoch switch block the masternode set is re-taken.
 _Avoid_: cycle, term
-_See_: [params/config_xdpos.go:46](params/config_xdpos.go), [consensus/XDPoS/engines/engine_v2/epochSwitch.go:162](consensus/XDPoS/engines/engine_v2/epochSwitch.go)
+_See_: [params/config_xdpos.go:46](params/config_xdpos.go), [consensus/XDPoS/engines/engine_v2/epochSwitch.go:162](consensus/XDPoS/engines/engine_v2/epochSwitch.go), [ADR-0007](docs/adr/0007-subnet-consensus.md)
 
 **epoch switch block**:
-The block that opens a new epoch — under v1 the block whose number is a multiple of `Epoch`, under v2 the first block whose round falls in a new epoch of rounds.
+The block that opens a new epoch — under v1 and on a **subnet** the block whose number is a multiple of `Epoch`, under v2 on non-subnet chains the first block whose round falls in a new epoch of rounds.
 _Avoid_: epoch boundary, checkpoint block
-_See_: [consensus/XDPoS/engines/engine_v1/engine.go:1084](consensus/XDPoS/engines/engine_v1/engine.go), [consensus/XDPoS/engines/engine_v2/epochSwitch.go:162](consensus/XDPoS/engines/engine_v2/epochSwitch.go)
+_See_: [consensus/XDPoS/engines/engine_v1/engine.go:1084](consensus/XDPoS/engines/engine_v1/engine.go), [consensus/XDPoS/engines/engine_v2/epochSwitch.go:162](consensus/XDPoS/engines/engine_v2/epochSwitch.go), [ADR-0007](docs/adr/0007-subnet-consensus.md)
+
+**subnet**:
+A permissioned XDPoS 2.0 chain enabled by `XDPoS.isSubnet` in the chain config. It runs the v2 engine from genesis with **block-numbered epochs**, a subnet header RLP layout (no base fee, address lists for `validators`, `nextValidators`, and `penalties`), slot-7 validator contract candidates, and penalties computed at the **gap block** and published in the **gap+1 block**.
+_Avoid_: child chain, sidechain
+_See_: [ADR-0007](docs/adr/0007-subnet-consensus.md), [docs/xdc/subnet.md](docs/xdc/subnet.md)
+
+**block-numbered epoch**:
+The subnet epoch numbering rule where epoch `n / Epoch` opens at block `n` whenever `n % Epoch == 0`, regardless of skipped HotStuff rounds.
+_Avoid_: height epoch, fixed epoch
+_See_: [ADR-0007](docs/adr/0007-subnet-consensus.md), [consensus/XDPoS/engines/engine_v2/subnet.go](consensus/XDPoS/engines/engine_v2/subnet.go)
+
+**gap+1 block**:
+On a **subnet**, the block immediately following a **gap block** (`n % Epoch == Epoch - Gap + 1`, plus block 1 for the genesis snapshot) whose header publishes the gap block snapshot in `nextValidators` and `penalties`.
+_Avoid_: publication block, post-gap block
+_See_: [ADR-0007](docs/adr/0007-subnet-consensus.md), [docs/xdc/subnet.md](docs/xdc/subnet.md)
 
 **round**:
 The attempt counter inside an epoch, `types.Round`; a validator's turn is decided per round, and a timeout moves the chain to the next one and resets the timeout pools.
