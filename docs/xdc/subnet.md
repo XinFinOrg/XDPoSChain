@@ -8,7 +8,7 @@ follows the subnet consensus rules of the other subnet clients, Nethermind's
 `XDPoSSubnet` engine and the Go XDC-Subnet client, and the two can validate the
 same subnet side by side.
 
-The design is recorded in [ADR 0005](../adr/0005-subnet-consensus.md).
+The design is recorded in [ADR 0007](../adr/0007-subnet-consensus.md).
 
 ## Consensus rules
 
