@@ -2029,12 +2029,12 @@ func MakeChain(ctx *cli.Context, stack *node.Node, readonly bool, configuredComp
 	if err != nil {
 		makeChainFatalf("%s", formatBlockChainOpenError(err, readonly))
 	}
-	// Writable CLI chains (such as `XDC import`) insert blocks through the
-	// consensus engine and must attach the consensus hooks so subnet gap blocks
-	// compute and store next-epoch penalties.
-	if !readonly {
+	// Writable CLI subnet chains (such as `XDC import`) insert blocks through
+	// the v2 consensus engine and must attach the v2 hooks so subnet gap blocks
+	// compute and store next-epoch penalties. Keep non-subnet CLI imports
+	// unchanged so unexecuted V1 batches are unaffected.
+	if !readonly && config.IsSubnet() {
 		if c, ok := engine.(*XDPoS.XDPoS); ok {
-			hooks.AttachConsensusV1Hooks(c, chain, config)
 			hooks.AttachConsensusV2Hooks(c, chain, config)
 		}
 	}

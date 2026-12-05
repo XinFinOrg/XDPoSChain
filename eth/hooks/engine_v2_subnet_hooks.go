@@ -96,7 +96,11 @@ func newSubnetPenaltyHook(adaptor *XDPoS.XDPoS, bc *core.BlockChain) func(consen
 				return nil, err
 			}
 			if isEpochSwitch || number <= stopNumber {
-				for _, masternode := range adaptor.EngineV2.GetMasternodes(chain, header) {
+				masternodes, err := adaptor.EngineV2.GetMasternodesErr(chain, header)
+				if err != nil {
+					return nil, fmt.Errorf("%w: subnet penalty: masternodes at %d (%s): %v", consensus.ErrGapSnapshotUnavailable, number, hash.Hex(), err)
+				}
+				for _, masternode := range masternodes {
 					if minedBlocks[masternode] < common.MinimunMinerBlockPerEpoch {
 						log.Info("[HookPenalty] subnet masternode did not mine enough blocks", "addr", masternode, "mined", minedBlocks[masternode], "segmentEnd", number)
 						penalties[masternode] = struct{}{}
@@ -140,13 +144,18 @@ func newSubnetPenaltyHook(adaptor *XDPoS.XDPoS, bc *core.BlockChain) func(consen
 					}
 					// Apply the same signing-tx eligibility rule on cache misses as
 					// block adoption does on cache hits: before TIPSigning, only
-					// signing transactions with a successful receipt count.
+					// signing transactions with a successful receipt count. If an
+					// unexecuted fork block has transactions but no stored receipts
+					// yet, fail locally without caching an empty exclusion set.
 					if !chain.Config().IsTIPSigning(block.Number()) {
 						var receipts types.Receipts
 						if rr, ok := chain.(receiptReader); ok {
 							receipts = rr.GetReceiptsByHash(blockHash)
 						} else if bc != nil {
 							receipts = bc.GetReceiptsByHash(blockHash)
+						}
+						if len(block.Transactions()) > 0 && len(receipts) != len(block.Transactions()) {
+							return nil, fmt.Errorf("%w: subnet penalty: missing receipts for block %d (%s)", consensus.ErrGapSnapshotUnavailable, blockNumber, blockHash.Hex())
 						}
 						signingTxs = adaptor.CacheNoneTIPSigningTxs(block.Header(), block.Transactions(), receipts)
 					} else {

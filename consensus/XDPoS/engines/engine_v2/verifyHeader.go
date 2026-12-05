@@ -157,10 +157,15 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 				}
 				return utils.ErrValidatorsNotLegit
 			}
-			// Use the validated header.Validators order for the leader check so
-			// fullVerify=true matches fullVerify=false and subsequent blocks in
-			// the epoch (which rotate leaders from header.Validators).
-			masterNodes = validatorsAddress
+			// On a subnet, use the validated header.Validators order for the
+			// leader check so fullVerify=true matches fullVerify=false and
+			// subsequent blocks in the epoch. Non-subnet chains keep the
+			// computed localMasterNodes order.
+			if x.config.IsSubnet {
+				masterNodes = validatorsAddress
+			} else {
+				masterNodes = localMasterNodes
+			}
 
 			// A subnet epoch switch carries no penalties, which the gap block
 			// rules below enforce.

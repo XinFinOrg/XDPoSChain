@@ -25,9 +25,11 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/eth/hooks"
+	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
 // TestSubnetForkAcrossGapAndEpochSwitch verifies that a competing sidechain
@@ -273,5 +275,25 @@ func TestSubnetHeavierForkUnblocksPastGapPlusOne(t *testing.T) {
 		t.Fatalf("canon head = %d (%s), want heavier fork head %d (%s)",
 			canon.head().NumberU64(), canon.head().Hash().Hex(),
 			fork.head().NumberU64(), fork.head().Hash().Hex())
+	}
+}
+
+// TestV1VerifierRejectsSubnetHeader verifies that XDPoS_v1 rejects a
+// subnet-layout header (Subnet=true) before cascading v1 checks.
+func TestV1VerifierRejectsSubnetHeader(t *testing.T) {
+	cfg := params.LocalnetChainConfig.Clone()
+	cfg.XDPoS.IsSubnet = false
+	cfg.XDPoS.V2.SwitchBlock = big.NewInt(int64(cfg.XDPoS.Epoch))
+	engine, err := XDPoS.New(cfg, rawdb.NewMemoryDatabase())
+	if err != nil {
+		t.Fatalf("XDPoS.New: %v", err)
+	}
+	hdr := &types.Header{
+		Number:     big.NewInt(5),
+		Difficulty: big.NewInt(1),
+		Subnet:     true,
+	}
+	if err := engine.VerifyHeader(nil, hdr, false); !errors.Is(err, utils.ErrInvalidHeaderLayout) {
+		t.Fatalf("v1 VerifyHeader(subnet header) = %v, want %v", err, utils.ErrInvalidHeaderLayout)
 	}
 }

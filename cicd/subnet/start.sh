@@ -34,9 +34,13 @@ fi
 mkdir -p "$DATA_DIR"
 
 keyfile=""
+tmp_datadir=""
 cleanup() {
   if [ -n "$keyfile" ]; then
     rm -f "$keyfile"
+  fi
+  if [ -n "$tmp_datadir" ]; then
+    rm -rf "$tmp_datadir"
   fi
 }
 trap cleanup EXIT
@@ -64,13 +68,37 @@ elif [ -n "${PRIVATE_KEY:-}" ]; then
   keyfile=$(mktemp)
   chmod 600 "$keyfile"
   printf '%s\n' "${PRIVATE_KEY#0x}" > "$keyfile"
-  raw_wallet=$("$XDC_BIN" account import --password "$PWD_FILE" --datadir "$DATA_DIR" "$keyfile" | awk -F '[{}]' 'NF >= 2 {print $2; exit}')
+  set +e
+  import_out=$("$XDC_BIN" account import --password "$PWD_FILE" --datadir "$DATA_DIR" "$keyfile" 2>&1)
+  import_rc=$?
+  set -e
+  if [ "$import_rc" -eq 0 ]; then
+    raw_wallet=$(printf '%s\n' "$import_out" | awk -F '[{}]' 'NF >= 2 {print $2; exit}')
+  elif printf '%s\n' "$import_out" | grep -qi "already exists"; then
+    # Key is already in $DATA_DIR's keystore (e.g. legacy datadir without
+    # .validator-wallet or interrupted first boot). Derive its exact address
+    # via an isolated temporary datadir and verify it is in $DATA_DIR's keystore.
+    tmp_datadir=$(mktemp -d)
+    chmod 700 "$tmp_datadir"
+    raw_wallet=$("$XDC_BIN" account import --password "$PWD_FILE" --datadir "$tmp_datadir" "$keyfile" | awk -F '[{}]' 'NF >= 2 {print $2; exit}')
+    rm -rf "$tmp_datadir"
+    tmp_datadir=""
+  else
+    printf '%s\n' "$import_out" >&2
+    exit "$import_rc"
+  fi
   rm -f "$keyfile"
   keyfile=""
   wallet=$(normalize_wallet "$raw_wallet")
   if [[ ! "$wallet" =~ ^[0-9a-f]{40}$ ]]; then
     echo "Failed to parse validator wallet address from account import." >&2
     exit 1
+  fi
+  if [ "$import_rc" -ne 0 ]; then
+    if ! "$XDC_BIN" account list --datadir "$DATA_DIR" | awk -F '[{}]' 'NF >= 2 {w=tolower($2); sub(/^(xdc|0x)/, "", w); print w}' | grep -Fxq "$wallet"; then
+      echo "Validator wallet $wallet already-exists error did not match keystore under $DATA_DIR" >&2
+      exit 1
+    fi
   fi
   (umask 077 && printf '%s\n' "$wallet" > "$WALLET_FILE")
 else
@@ -129,6 +157,7 @@ fi
 
 args+=(
   --unlock "$wallet" --password "$PWD_FILE" --mine
+  --miner-etherbase "$wallet"
   --miner-gasprice "${GASPRICE:-1}"
   --miner-gaslimit "${GASLIMIT:-420000000}"
 )
