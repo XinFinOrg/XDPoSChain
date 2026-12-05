@@ -42,21 +42,24 @@ func TestGasCostsSumAndString(t *testing.T) {
 }
 
 func TestGasBudget(t *testing.T) {
-	budget := NewGasBudget(100)
-	if budget.RegularGas != 100 || budget.StateGas != 0 {
-		t.Fatalf("NewGasBudget: have %v, want <100,0>", budget)
+	budget := NewGasBudget(100, 10)
+	if budget.RegularGas != 100 || budget.StateGas != 10 {
+		t.Fatalf("NewGasBudget: have %v, want <100,10>", budget)
 	}
-	if !budget.CanAfford(GasCosts{RegularGas: 100}) {
-		t.Error("CanAfford: exactly covered cost rejected")
+	// State gas above the reservoir spills into regular gas.
+	probe := budget
+	if _, ok := probe.Charge(GasCosts{RegularGas: 95, StateGas: 15}); !ok {
+		t.Error("Charge: spillover within the regular balance rejected")
 	}
-	if budget.CanAfford(GasCosts{RegularGas: 101}) {
-		t.Error("CanAfford: uncovered cost accepted")
+	probe = budget
+	if _, ok := probe.Charge(GasCosts{RegularGas: 95, StateGas: 16}); ok {
+		t.Error("Charge: spillover above the regular balance accepted")
 	}
 	if prior, ok := budget.Charge(GasCosts{RegularGas: 100}); !ok || prior.RegularGas != 100 || budget.RegularGas != 0 {
 		t.Errorf("Charge exact: prior %v, ok %v, left %d", prior, ok, budget.RegularGas)
 	}
 
-	insufficient := NewGasBudget(99)
+	insufficient := NewGasBudget(99, 0)
 	if prior, ok := insufficient.Charge(GasCosts{RegularGas: 100}); ok || prior.RegularGas != 99 || insufficient.RegularGas != 99 {
 		t.Errorf("Charge short: prior %v, ok %v, left %d", prior, ok, insufficient.RegularGas)
 	}
@@ -65,34 +68,73 @@ func TestGasBudget(t *testing.T) {
 		t.Error("Charge: state gas covered a regular shortfall")
 	}
 
-	refunding := NewGasBudget(10)
-	if prior, changed := refunding.Refund(GasBudget{}); changed || prior.RegularGas != 10 || refunding.RegularGas != 10 {
-		t.Errorf("Refund zero: prior %v, changed %v, left %d", prior, changed, refunding.RegularGas)
+	// Charge debits the reservoir first and only spills the excess.
+	spill := NewGasBudget(100, 10)
+	prior, ok := spill.Charge(GasCosts{RegularGas: 5, StateGas: 12})
+	if !ok {
+		t.Fatal("Charge with spillover failed")
 	}
-	if prior, changed := refunding.Refund(NewGasBudget(5)); !changed || prior.RegularGas != 10 || refunding.RegularGas != 15 {
-		t.Errorf("Refund: prior %v, changed %v, left %d", prior, changed, refunding.RegularGas)
+	if prior.RegularGas != 100 || prior.StateGas != 10 {
+		t.Errorf("Charge pre-charge budget mismatch: %v", prior)
+	}
+	if spill.RegularGas != 93 || spill.StateGas != 0 {
+		t.Errorf("Charge with spillover: have %v, want <93,0>", spill)
+	}
+	if spill.UsedRegularGas != 5 || spill.UsedStateGas != 12 {
+		t.Errorf("Charge usage mismatch: regular %d state %d", spill.UsedRegularGas, spill.UsedStateGas)
 	}
 
+	// Used is two-dimensional: the reservoir counts as much as regular gas.
 	start := GasBudget{RegularGas: 100, StateGas: 50}
-	end := GasBudget{RegularGas: 70, StateGas: 999}
-	if used := end.Used(start); used != 30 {
-		t.Errorf("Used: have %d, want 30", used)
+	end := GasBudget{RegularGas: 70, StateGas: 30}
+	if used := end.Used(start); used != 50 {
+		t.Errorf("Used: have %d, want 50", used)
 	}
 
-	exhausted := GasBudget{RegularGas: 7, StateGas: 5}
-	exhausted.Exhaust()
-	if exhausted.RegularGas != 0 || exhausted.StateGas != 0 {
-		t.Errorf("Exhaust: have %v, want <0,0>", exhausted)
+	// RefundState credits the reservoir and decrements the signed counter.
+	refund := GasBudget{RegularGas: 10, StateGas: 0, UsedStateGas: 64}
+	refund.RefundState(64)
+	if refund.StateGas != 64 || refund.UsedStateGas != 0 {
+		t.Errorf("RefundState: have %v", refund)
 	}
 
-	src := GasBudget{RegularGas: 7, StateGas: 5}
-	cp := src.Copy()
-	src.RegularGas = 1
-	if cp.RegularGas != 7 || cp.StateGas != 5 {
-		t.Errorf("Copy: have %v, want <7,5>", cp)
+	// Forward drains regular and the whole reservoir into the child.
+	parent := NewGasBudget(100, 30)
+	child := parent.Forward(40)
+	if parent.RegularGas != 60 || parent.StateGas != 0 || parent.UsedRegularGas != 40 {
+		t.Errorf("Forward parent: have %v", parent)
 	}
-	if got := (GasBudget{RegularGas: 7, StateGas: 5}).String(); got != "<7,5>" {
-		t.Errorf("String: have %q, want %q", got, "<7,5>")
+	if child.RegularGas != 40 || child.StateGas != 30 {
+		t.Errorf("Forward child: have %v", child)
+	}
+	all := NewGasBudget(70, 5)
+	if child := all.ForwardAll(); child.RegularGas != 70 || child.StateGas != 5 || all.RegularGas != 0 {
+		t.Errorf("ForwardAll: child %v parent %v", child, all)
+	}
+
+	// Absorb reclaims the unused regular gas and the child reservoir.
+	caller := GasBudget{RegularGas: 100, UsedRegularGas: 40}
+	leftover := GasBudget{RegularGas: 25, StateGas: 7, UsedRegularGas: 15, UsedStateGas: 3}
+	caller.Absorb(leftover, 40)
+	if caller.RegularGas != 125 || caller.StateGas != 7 {
+		t.Errorf("Absorb balance: have %v", caller)
+	}
+	if caller.UsedRegularGas != 15 || caller.UsedStateGas != 3 {
+		t.Errorf("Absorb usage: have regular %d state %d", caller.UsedRegularGas, caller.UsedStateGas)
+	}
+
+	// Exit forms.
+	success := GasBudget{RegularGas: 5, StateGas: 6, UsedRegularGas: 9, UsedStateGas: -2}
+	if got := success.ExitSuccess(); got != success {
+		t.Errorf("ExitSuccess: have %v, want %v", got, success)
+	}
+	revert := GasBudget{RegularGas: 15, StateGas: 0, UsedRegularGas: 4, UsedStateGas: 6}
+	if got := revert.ExitRevert(); got.StateGas != 6 || got.UsedStateGas != 0 || got.RegularGas != 15 {
+		t.Errorf("ExitRevert: have %v", got)
+	}
+	halt := GasBudget{RegularGas: 9, StateGas: 20, UsedRegularGas: 3, UsedStateGas: 0}
+	if got := halt.ExitHalt(20); got.RegularGas != 0 || got.StateGas != 20 || got.UsedRegularGas != 12 {
+		t.Errorf("ExitHalt: have %v", got)
 	}
 
 	for _, tc := range []struct {
@@ -139,15 +181,12 @@ func TestGasCostsStateGasIsZero(t *testing.T) {
 		{"log", makeGasLog(0)},
 		{"keccak256", gasKeccak256},
 		{"pure memory", pureMemoryGascost},
+		{"create", gasCreate},
 		{"create2", gasCreate2},
 		{"create eip-3860", gasCreateEip3860},
 		{"create2 eip-3860", gasCreate2Eip3860},
 		{"exp frontier", gasExpFrontier},
 		{"exp eip-158", gasExpEIP158},
-		{"call intrinsic", gasCallIntrinsic},
-		{"callcode intrinsic", gasCallCodeIntrinsic},
-		{"delegatecall intrinsic", gasDelegateCallIntrinsic},
-		{"staticcall intrinsic", gasStaticCallIntrinsic},
 		{"selfdestruct", gasSelfdestruct},
 		{"selfdestruct eip-2929", gasSelfdestructEIP2929},
 		{"call variant", gasCall},
@@ -158,7 +197,7 @@ func TestGasCostsStateGasIsZero(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			statedb := newCallGasTestStateDB(t)
 			evm := newCallGasTestEVM(t, statedb, rules)
-			contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(100000), nil)
+			contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(100000, 0), nil)
 			stack := callGasTestStack(0, target, new(uint256.Int))
 			defer returnStack(stack)
 

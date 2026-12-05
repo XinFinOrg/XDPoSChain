@@ -17,8 +17,10 @@
 package miner
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,6 +36,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/event"
+	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/holiman/uint256"
 )
@@ -452,6 +455,118 @@ func TestWorkerPacksSubLegacyBaseTxAfterAmsterdam(t *testing.T) {
 	}
 	if len(worker.current.txs) != 2 {
 		t.Fatalf("committed %d transactions, want 2", len(worker.current.txs))
+	}
+}
+
+// TestWorkerSkipsTxBeyondAvailableGas checks that the packing loop drops a
+// transaction whose gas limit exceeds the remaining headroom instead of
+// handing it to ApplyTransaction. EIP-8037 reserves the whole gas limit in
+// both dimensions, so the per-transaction check avoids an execution that is
+// bound to fail the state-dimensional inclusion test.
+func TestWorkerSkipsTxBeyondAvailableGas(t *testing.T) {
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	if err != nil {
+		t.Fatalf("failed to create test key: %v", err)
+	}
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	chainConfig := &params.ChainConfig{
+		ChainID:             big.NewInt(1338),
+		HomesteadBlock:      new(big.Int),
+		EIP150Block:         new(big.Int),
+		EIP155Block:         new(big.Int),
+		EIP158Block:         new(big.Int),
+		ByzantiumBlock:      new(big.Int),
+		ConstantinopleBlock: new(big.Int),
+		PetersburgBlock:     new(big.Int),
+		IstanbulBlock:       new(big.Int),
+		BerlinBlock:         new(big.Int),
+		LondonBlock:         new(big.Int),
+		EIP1559Block:        new(big.Int),
+		MergeBlock:          new(big.Int),
+		ShanghaiBlock:       new(big.Int),
+		CancunBlock:         new(big.Int),
+		PragueBlock:         new(big.Int),
+		OsakaBlock:          new(big.Int),
+		AmsterdamBlock:      new(big.Int),
+		Ethash:              new(params.EthashConfig),
+	}
+	genesis := &core.Genesis{
+		Config:     chainConfig,
+		Alloc:      types.GenesisAlloc{from: {Balance: big.NewInt(params.Ether)}},
+		Difficulty: big.NewInt(1),
+		GasLimit:   params.XDCGenesisGasLimit,
+	}
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, genesis, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	parent := chain.GetBlockByNumber(0)
+	if parent == nil {
+		t.Fatal("expected genesis block")
+	}
+	// Room for the first 21,000-gas transfer; the intrinsic charge leaves less
+	// than that for the second one.
+	header := &types.Header{
+		ParentHash: parent.Hash(),
+		Difficulty: big.NewInt(1),
+		Number:     big.NewInt(1),
+		Time:       parent.Time() + 1,
+		GasLimit:   34_000,
+		BaseFee:    new(big.Int),
+	}
+	worker := &worker{
+		config:      &Config{GasCeil: params.XDCGenesisGasLimit, GasPrice: big.NewInt(1)},
+		chainConfig: chainConfig,
+		engine:      engine,
+		chain:       chain,
+	}
+	if err := worker.makeCurrent(parent, header); err != nil {
+		t.Fatalf("failed to create current work: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	prevLog := log.Root()
+	glog := log.NewGlogHandler(log.NewTerminalHandlerWithLevel(&logBuf, log.LevelTrace, false))
+	glog.Verbosity(log.LevelTrace)
+	log.SetDefault(log.NewLogger(glog))
+	defer log.SetDefault(prevLog)
+
+	signer := types.LatestSigner(chainConfig)
+	first, err := types.SignTx(types.NewTransaction(0, common.HexToAddress("0x00000000000000000000000000000000000000aa"), new(big.Int), 21_000, big.NewInt(1), nil), signer, key)
+	if err != nil {
+		t.Fatalf("failed to sign first transfer: %v", err)
+	}
+	second, err := types.SignTx(types.NewTransaction(1, common.HexToAddress("0x00000000000000000000000000000000000000bb"), new(big.Int), 21_000, big.NewInt(1), nil), signer, key)
+	if err != nil {
+		t.Fatalf("failed to sign second transfer: %v", err)
+	}
+
+	lazy := func(tx *types.Transaction) *txpool.LazyTransaction {
+		fee := uint256.NewInt(1)
+		return &txpool.LazyTransaction{Hash: tx.Hash(), Tx: tx, Time: time.Now(), GasFeeCap: fee, GasTipCap: fee, Gas: tx.Gas()}
+	}
+	txs, specialTxs := newTransactionsByPriceAndNonce(worker.current.signer, map[common.Address][]*txpool.LazyTransaction{
+		from: {lazy(first), lazy(second)},
+	}, nil, header.BaseFee)
+
+	worker.current.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, txs, specialTxs, chain, &event.Feed{})
+
+	if worker.current.tcount != 1 {
+		t.Fatalf("packed %d transactions, want 1: the second 21,000-gas transfer exceeds the remaining headroom", worker.current.tcount)
+	}
+	if len(worker.current.txs) != 1 {
+		t.Fatalf("committed %d transactions, want 1", len(worker.current.txs))
+	}
+	// The skipped transaction must be dropped by the headroom check, not by a
+	// failed ApplyTransaction.
+	if !strings.Contains(logBuf.String(), "Not enough gas left for transaction") {
+		t.Fatalf("packing loop did not report the headroom skip: %s", logBuf.String())
+	}
+	if strings.Contains(logBuf.String(), "Gas limit exceeded for current block") {
+		t.Fatalf("skipped transaction reached ApplyTransaction: %s", logBuf.String())
 	}
 }
 
@@ -890,4 +1005,81 @@ func mustSignDynamicBoundaryTx(t *testing.T, key *ecdsa.PrivateKey, signer types
 		t.Fatalf("failed to sign dynamic fee tx: %v", err)
 	}
 	return signed
+}
+
+// TestWorkerCommitTransactionsKeepsCumulativeGas checks that the gas pool lives
+// for the lifetime of the Work: the pending-state update calls
+// commitTransactions once per transaction batch, and the header gas usage and
+// the receipt cumulative gas must keep accumulating across batches instead of
+// restarting from the last batch.
+func TestWorkerCommitTransactionsKeepsCumulativeGas(t *testing.T) {
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	if err != nil {
+		t.Fatalf("failed to create test key: %v", err)
+	}
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	to := common.HexToAddress("0x00000000000000000000000000000000000000aa")
+	chainConfig := &params.ChainConfig{
+		ChainID:        big.NewInt(1338),
+		HomesteadBlock: new(big.Int),
+		Ethash:         new(params.EthashConfig),
+	}
+	genesis := &core.Genesis{
+		Config: chainConfig,
+		Alloc: types.GenesisAlloc{
+			from: {Balance: big.NewInt(params.Ether)},
+			to:   {Balance: big.NewInt(0)},
+		},
+		Difficulty: big.NewInt(1),
+		GasLimit:   params.XDCGenesisGasLimit,
+	}
+	db := rawdb.NewMemoryDatabase()
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(db, nil, genesis, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	parent := chain.GetBlockByNumber(0)
+	if parent == nil {
+		t.Fatal("expected genesis block")
+	}
+	header := &types.Header{
+		ParentHash: parent.Hash(),
+		Difficulty: big.NewInt(1),
+		Number:     big.NewInt(1),
+		Time:       parent.Time() + 1,
+		GasLimit:   params.XDCGenesisGasLimit,
+		Extra:      []byte{},
+		Validators: []byte{},
+		Validator:  []byte{},
+		Penalties:  []byte{},
+	}
+	worker := &worker{
+		config:      &Config{GasCeil: params.XDCGenesisGasLimit, GasPrice: big.NewInt(1)},
+		chainConfig: chainConfig,
+		engine:      engine,
+		mux:         new(event.TypeMux),
+		chain:       chain,
+	}
+	if err := worker.makeCurrent(parent, header); err != nil {
+		t.Fatalf("failed to create current work: %v", err)
+	}
+	// Submit one transaction per batch, as the pending-state update does.
+	for nonce := uint64(0); nonce < 2; nonce++ {
+		tx, err := types.SignTx(types.NewTransaction(nonce, to, big.NewInt(1), params.TxGas, big.NewInt(1), nil), types.HomesteadSigner{}, key)
+		if err != nil {
+			t.Fatalf("failed to sign tx %d: %v", nonce, err)
+		}
+		worker.current.commitTransactions(worker.mux, map[common.Address]*big.Int{}, nil, types.Transactions{tx}, chain, &event.Feed{})
+		want := (nonce + 1) * params.TxGas
+		if got := worker.current.header.GasUsed; got != want {
+			t.Fatalf("header gas used after batch %d: have %d, want %d", nonce+1, got, want)
+		}
+		receipt := worker.current.receipts[len(worker.current.receipts)-1]
+		if receipt.CumulativeGasUsed != want {
+			t.Fatalf("receipt cumulative gas after batch %d: have %d, want %d", nonce+1, receipt.CumulativeGasUsed, want)
+		}
+	}
 }
