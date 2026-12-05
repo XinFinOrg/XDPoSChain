@@ -163,12 +163,23 @@ image.
 | `PRIVATE_KEY` | imported and unlocked as the miner | required on first start |
 | `NETWORK_ID` | `--networkid` | 102 |
 | `BOOTNODES` | `--bootnodes` | |
+| `ENABLE_RPC`, `ENABLE_WS` | `--http` / `--http=false`, `--ws` / `--ws=false` | `false`, `false` (opt-in) |
+| `RPC_ADDR`, `WS_ADDR` | `--http-addr`, `--ws-addr` | `0.0.0.0`, `0.0.0.0` (when enabled) |
 | `PORT`, `RPCPORT`, `WSPORT` | `--port`, `--http-port`, `--ws-port` | 30303, 8545, 8555 |
+| `ALLOWED_ORIGINS` | `--http-corsdomain`, `--ws-origins` | `localhost` (when enabled) |
+| `RPC_VHOSTS` | `--http-vhosts` | `localhost` (when enabled) |
 | `RPC_API` | `--http-api`, `--ws-api` | `db,eth,net,txpool,web3,XDPoS` |
 | `STATS_SERVICE_ADDRESS`, `STATS_SECRET`, `INSTANCE_NAME` | `--ethstats` | |
 | `SYNC_MODE`, `GC_MODE`, `LOG_LEVEL` | `--syncmode`, `--gcmode`, `--verbosity` | full, full, 3 |
 | `GASPRICE`, `GASLIMIT` | `--miner-gasprice`, `--miner-gaslimit` | 1, 420000000 |
 | `EXTIP` | `--nat extip:` | |
+
+**RPC exposure.** Because a validator container unlocks its mining key
+(`--unlock "$wallet" --mine`), HTTP and WebSocket RPC are **disabled by
+default** (`--http=false`, `--ws=false`), matching XDC mainnet. Only enable
+`ENABLE_RPC=true` or `ENABLE_WS=true` on trusted internal networks (or on a
+dedicated non-validator RPC node), and scope `ALLOWED_ORIGINS` and `RPC_VHOSTS`
+explicitly rather than exposing an unlocked validator RPC port publicly.
 
 Without Docker: `XDC init genesis.json`, then start `XDC` with `--mine` and the
 masternode account unlocked as for any XDPoS network.
