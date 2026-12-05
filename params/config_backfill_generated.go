@@ -270,6 +270,13 @@ var generatedChainConfigBuiltInBackfillForkBlockFields = []chainConfigBigIntFiel
 		get:         func(c *ChainConfig) *big.Int { return c.TIPProportionalRewardBlock },
 		bind:        func(c *ChainConfig) **big.Int { return &c.TIPProportionalRewardBlock },
 	},
+	{
+		name:        "TIPValidatorOrderBlock",
+		jsonKey:     "tipValidatorOrderBlock",
+		xdcSpecific: true,
+		get:         func(c *ChainConfig) *big.Int { return c.TIPValidatorOrderBlock },
+		bind:        func(c *ChainConfig) **big.Int { return &c.TIPValidatorOrderBlock },
+	},
 }
 
 var generatedChainConfigForkOrderFieldDefs = []struct {

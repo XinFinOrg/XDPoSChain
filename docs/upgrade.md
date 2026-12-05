@@ -660,6 +660,16 @@ Prague is already behind the head the network had reached on 2026-10-27 (`846063
 - Testnet: `tipProportionalRewardBlock` is `84733000` (around 2026-10-30). The network has already passed it, so the first paying checkpoint is `84733200` (`94148 × 900`), which pays the epoch before activation under the new model, exactly as the activation-boundary bullet above describes. Nodes that already run this schedule restart on their existing data directory; nodes whose stored chain config predates it stop at startup under the default `exit` policy — see "Testnet Fork Schedule" above.
 - Mainnet and localnet leave `tipProportionalRewardBlock` unset.
 
+## Validator Order: TIPValidatorOrder
+
+- `tipValidatorOrderBlock` makes the validator list in an epoch-switch header match the list the node derives in order, not only in membership. The order is the next epoch's leader schedule, so without this fork the proposer of an epoch switch can publish any permutation of the correct set and choose which validator leads which round. Penalties are still compared as a set: their order follows Go map iteration and differs between nodes.
+- Activation: the strict check applies to an epoch-switch header at or above the fork block. Headers below it keep the set comparison they were accepted under, so a full sync replays existing chains unchanged.
+- Why it is a fork: the order was never enforced, and masternodes with equal stake are ordered only by the sort algorithm. An ungated check would run on every historical header, and a past header in a different order would stop a full sync at that block. A network can schedule the fork from an early height once a replay of its history under the strict check finds no mismatch; otherwise schedule it ahead of the head.
+- Block production does not change: honest proposers already write the derived order.
+- Fork order: the fork has no ordering dependency on any other fork. It sits outside the linear order and is accepted at any height; see ADR 0002.
+- Schedule: no built-in network schedules it. Mainnet, testnet, devnet and localnet leave `tipValidatorOrderBlock` unset. Built-in networks and localnet receive it through the full backfill once a release schedules it. A same-hash custom override receives it too: the full backfill is chosen by genesis hash alone, so a private chain that shares a built-in genesis hash inherits the block that the built-in network schedules. To decline it, such a chain declares `"tipValidatorOrderBlock": null`. Custom networks with their own genesis hash get only the narrow backfill, which does not cover the block, so they enforce the order only when their own config declares it.
+- Mixed versions: a node on an older binary ignores the key and keeps the set comparison, so it would accept a permuted list that upgraded nodes reject. Upgrade every node before the fork activates. Moving or removing the block once the head has reached it asks for a rewind, like any other fork.
+
 ## Prague / EIP-2935
 
 The history storage contract at `HistoryStorageAddress` records the hashes of the last 8,191 blocks so that contracts can read them; `blockhash` itself still answers for 256 blocks only. What follows is how the contract gets into the state, which is where this chain differs from upstream go-ethereum.
