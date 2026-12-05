@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"reflect"
 	"runtime"
@@ -254,6 +255,21 @@ func dumpConfig(ctx *cli.Context) error {
 		cfg.Eth.Genesis = nil
 		comment += "# Note: this config doesn't contain the genesis block.\n\n"
 	}
+	if cfg.Metrics.InfluxDBUsername != "" || cfg.Metrics.InfluxDBPassword != "" || cfg.Metrics.InfluxDBToken != "" {
+		cfg.Metrics.InfluxDBUsername = ""
+		cfg.Metrics.InfluxDBPassword = ""
+		cfg.Metrics.InfluxDBToken = ""
+		comment += "# Note: this config doesn't contain the metrics InfluxDB credentials.\n\n"
+	}
+	if endpoint, err := url.Parse(cfg.Metrics.InfluxDBEndpoint); err == nil && endpoint.User != nil {
+		endpoint.User = nil
+		cfg.Metrics.InfluxDBEndpoint = endpoint.String()
+		comment += "# Note: this config doesn't contain the credentials embedded in the metrics InfluxDB endpoint.\n\n"
+	}
+	if stripped := stripEthstatsSecret(cfg.Ethstats.URL); stripped != cfg.Ethstats.URL {
+		cfg.Ethstats.URL = stripped
+		comment += "# Note: this config doesn't contain the ethstats secret.\n\n"
+	}
 
 	out, err := tomlSettings.Marshal(&cfg)
 	if err != nil {
@@ -262,6 +278,22 @@ func dumpConfig(ctx *cli.Context) error {
 	io.WriteString(os.Stdout, comment)
 	os.Stdout.Write(out)
 	return nil
+}
+
+// stripEthstatsSecret removes the secret from an ethstats URL of the form
+// <nodename:secret@host:port>, keeping the node name and the host address.
+// It splits the URL the same way as ethstats.parseEthstatsURL, so the removed
+// part is exactly the password that client would have used.
+func stripEthstatsSecret(url string) string {
+	hostIndex := strings.LastIndex(url, "@")
+	if hostIndex == -1 {
+		return url
+	}
+	nodename := url[:hostIndex]
+	if passIndex := strings.LastIndex(nodename, ":"); passIndex != -1 {
+		nodename = nodename[:passIndex]
+	}
+	return nodename + url[hostIndex:]
 }
 
 func applyMetricConfig(ctx *cli.Context, cfg *XDCConfig) {

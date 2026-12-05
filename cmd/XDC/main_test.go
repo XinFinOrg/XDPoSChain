@@ -97,6 +97,131 @@ func TestDumpConfigDoesNotResolvePasswords(t *testing.T) {
 	}
 }
 
+const (
+	dumpConfigMetricsNote  = "# Note: this config doesn't contain the metrics InfluxDB credentials."
+	dumpConfigEndpointNote = "# Note: this config doesn't contain the credentials embedded in the metrics InfluxDB endpoint."
+	dumpConfigEthstatsNote = "# Note: this config doesn't contain the ethstats secret."
+)
+
+// This test checks that dumpconfig never prints the metrics InfluxDB
+// credentials or the ethstats secret, from either the config file or the
+// command line flags.
+func TestDumpConfigDoesNotPrintCredentials(t *testing.T) {
+	const (
+		influxUser   = "probe-user"
+		influxPass   = "probe-PASS-123"
+		influxToken  = "probe-TOKEN-456"
+		endpointUser = "endpoint-user"
+		endpointPass = "endpoint-PASS-321"
+		ethstats     = "mynode@10.0.0.1:8080"
+	)
+	path := filepath.Join(t.TempDir(), "config.toml")
+	config := fmt.Sprintf(`[Metrics]
+InfluxDBUsername = %q
+InfluxDBPassword = %q
+InfluxDBToken = %q
+InfluxDBEndpoint = "http://%s:%s@10.0.0.9:8086"
+
+[Ethstats]
+URL = "mynode:STATS-SECRET-9@10.0.0.1:8080"
+`, influxUser, influxPass, influxToken, endpointUser, endpointPass)
+	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	XDC := runXDC(t, "--config", path, "dumpconfig")
+	_, groups := XDC.ExpectRegexp(`(?s)(.*)`)
+	XDC.ExpectExit()
+	if have, want := XDC.ExitStatus(), 0; have != want {
+		t.Fatalf("config file: exit status %d, want %d\nstderr:\n%s", have, want, XDC.StderrText())
+	}
+	wantAbsent := []string{influxUser, influxPass, influxToken, endpointUser, endpointPass, "STATS-SECRET-9"}
+	checkDumpConfigCredentials(t, "config file", groups[1], wantAbsent, ethstats, "10.0.0.9:8086")
+
+	XDC = runXDC(t,
+		"--metrics-influxdb.username", influxUser,
+		"--metrics-influxdb.password", influxPass,
+		"--metrics-influxdb.token", influxToken,
+		"--metrics-influxdb.endpoint", "http://"+endpointUser+":"+endpointPass+"@10.0.0.8:8086",
+		"--ethstats", "mynode:STATS-FLAG-SECRET-7@10.0.0.1:8080",
+		"dumpconfig")
+	_, groups = XDC.ExpectRegexp(`(?s)(.*)`)
+	XDC.ExpectExit()
+	if have, want := XDC.ExitStatus(), 0; have != want {
+		t.Fatalf("flags: exit status %d, want %d\nstderr:\n%s", have, want, XDC.StderrText())
+	}
+	wantAbsent = []string{influxUser, influxPass, influxToken, endpointUser, endpointPass, "STATS-FLAG-SECRET-7"}
+	checkDumpConfigCredentials(t, "flags", groups[1], wantAbsent, ethstats, "10.0.0.8:8086")
+}
+
+// This test checks that dumpconfig only announces an omitted ethstats secret
+// when the configured URL carried one, and prints a secret-less URL unchanged.
+func TestDumpConfigEthstatsNoteOnlyWhenSecret(t *testing.T) {
+	XDC := runXDC(t, "--ethstats", "mynode@10.0.0.1:8080", "dumpconfig")
+	_, groups := XDC.ExpectRegexp(`(?s)(.*)`)
+	XDC.ExpectExit()
+	if have, want := XDC.ExitStatus(), 0; have != want {
+		t.Fatalf("exit status %d, want %d\nstderr:\n%s", have, want, XDC.StderrText())
+	}
+	out := groups[1]
+	if !strings.Contains(out, `URL = "mynode@10.0.0.1:8080"`) {
+		t.Errorf("dumpconfig does not keep the secret-less ethstats URL:\n%s", out)
+	}
+	if strings.Contains(out, dumpConfigEthstatsNote) {
+		t.Errorf("dumpconfig announces an omitted ethstats secret for a URL without one:\n%s", out)
+	}
+	if !strings.Contains(out, dumpConfigMetricsNote) {
+		t.Errorf("dumpconfig does not announce the omitted default InfluxDB credentials:\n%s", out)
+	}
+}
+
+// This test checks the stripping against the URL shapes the ethstats client
+// accepts, see ethstats.parseEthstatsURL.
+func TestStripEthstatsSecret(t *testing.T) {
+	tests := []struct{ url, want string }{
+		{"node:secret@10.0.0.1:8080", "node@10.0.0.1:8080"},
+		{"node:se:cret@10.0.0.1:8080", "node:se@10.0.0.1:8080"},
+		{"node:sec@ret@10.0.0.1:8080", "node@10.0.0.1:8080"},
+		{"node@10.0.0.1:8080", "node@10.0.0.1:8080"},
+		{"node:@10.0.0.1:8080", "node@10.0.0.1:8080"},
+		{"10.0.0.1:8080", "10.0.0.1:8080"},
+		{"node:secret@", "node@"},
+		{"", ""},
+	}
+	for _, test := range tests {
+		if have := stripEthstatsSecret(test.url); have != test.want {
+			t.Errorf("stripEthstatsSecret(%q) = %q, want %q", test.url, have, test.want)
+		}
+	}
+}
+
+// checkDumpConfigCredentials asserts that the dump output carries none of the
+// secrets, keeps the ethstats and InfluxDB hosts, omits the credential fields
+// entirely, and carries each omission note exactly once.
+func checkDumpConfigCredentials(t *testing.T, source, out string, secrets []string, wantHost, wantEndpoint string) {
+	t.Helper()
+	for _, secret := range secrets {
+		if strings.Contains(out, secret) {
+			t.Errorf("%s: dumpconfig printed %q:\n%s", source, secret, out)
+		}
+	}
+	if !strings.Contains(out, wantHost) {
+		t.Errorf("%s: dumpconfig does not keep the ethstats host %q:\n%s", source, wantHost, out)
+	}
+	if !strings.Contains(out, wantEndpoint) {
+		t.Errorf("%s: dumpconfig does not keep the InfluxDB endpoint host %q:\n%s", source, wantEndpoint, out)
+	}
+	for _, field := range []string{"InfluxDBUsername", "InfluxDBPassword", "InfluxDBToken"} {
+		if strings.Contains(out, field) {
+			t.Errorf("%s: dumpconfig still contains the %s field:\n%s", source, field, out)
+		}
+	}
+	for _, note := range []string{dumpConfigMetricsNote, dumpConfigEndpointNote, dumpConfigEthstatsNote} {
+		if count := strings.Count(out, note); count != 1 {
+			t.Errorf("%s: dumpconfig printed %q %d times, want once:\n%s", source, note, count, out)
+		}
+	}
+}
+
 // This test checks that the environment variable names in [Account] Passwords
 // are resolved on the node startup path: a config-file unlock must work without
 // --unlock or --password.
