@@ -3204,6 +3204,16 @@ func TestFastSyncConfiguredPivotHashMatch(t *testing.T) {
 //	block  535    → primary pivot: state synced + committed
 //	blocks 536-600 → full-sync
 func TestFastSyncGapPivotSync(t *testing.T) {
+	testFastSyncGapPivotSync(t, xdc100)
+}
+
+// TestFastSyncGapPivotSync166 runs the fixed-pivot gap sync over the xdc/166
+// concurrent fetchers.
+func TestFastSyncGapPivotSync166(t *testing.T) {
+	testFastSyncGapPivotSync(t, xdc166)
+}
+
+func testFastSyncGapPivotSync(t *testing.T, protocol uint) {
 	t.Parallel()
 
 	tester := newTester()
@@ -3215,7 +3225,7 @@ func TestFastSyncGapPivotSync(t *testing.T) {
 	// 600 blocks: natural pivot = 600-1-64 = 535, gap pivot = 450.
 	chainLen := 600
 	chain := testChainBase.shorten(chainLen)
-	tester.newPeer("peer", xdc100, chain)
+	tester.newPeer("peer", protocol, chain)
 
 	// Natural pivot = headBlock().Number - fsMinFullBlocks = (chainLen-1) - fsMinFullBlocks.
 	pivotNum := uint64(chainLen - 1 - fsMinFullBlocks) // = 535
@@ -3279,6 +3289,16 @@ func TestFastSyncGapPivotSync(t *testing.T) {
 // engine_v2.ErrNoCandidates and must not persist any snapshot, proving the
 // failure propagates before the pivot is committed.
 func TestFastSyncGapPivotEmptyCandidatesAborts(t *testing.T) {
+	testFastSyncGapPivotEmptyCandidatesAborts(t, xdc100)
+}
+
+// TestFastSyncGapPivotEmptyCandidatesAborts166 runs the empty-candidates abort
+// over the xdc/166 concurrent fetchers.
+func TestFastSyncGapPivotEmptyCandidatesAborts166(t *testing.T) {
+	testFastSyncGapPivotEmptyCandidatesAborts(t, xdc166)
+}
+
+func testFastSyncGapPivotEmptyCandidatesAborts(t *testing.T, protocol uint) {
 	// Genesis without any voting-contract storage: the gap block state holds
 	// no masternode candidates.
 	gspec := &core.Genesis{
@@ -3298,7 +3318,7 @@ func TestFastSyncGapPivotEmptyCandidatesAborts(t *testing.T) {
 	// 600 blocks: natural pivot = 600-1-64 = 535, gap pivot = 450.
 	chainLen := 600
 	chain := newTestChainWithDB(chainLen, genesis, peerDb)
-	tester.newPeer("peer", xdc100, chain)
+	tester.newPeer("peer", protocol, chain)
 
 	pivotNum := uint64(chainLen - 1 - fsMinFullBlocks) // = 535
 	pivotHash := chain.headerm[chain.chain[pivotNum]].Hash()

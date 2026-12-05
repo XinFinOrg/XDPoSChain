@@ -325,3 +325,39 @@ func TestFetchNodeDataKeepsSlotOnSendFailure(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+// TestConcurrentPeersFiltersLegacy checks that only the multiplexed xdc/166
+// peers are eligible for the concurrent fetchers.
+func TestConcurrentPeersFiltersLegacy(t *testing.T) {
+	ps := newPeerSet()
+	for _, version := range []uint{xdc100, xdc164, xdc165, xdc166} {
+		id := fmt.Sprintf("peer-%d", version)
+		if err := ps.Register(newPeerConnection(id, version, nil, log.New("id", id), nil, nil)); err != nil {
+			t.Fatalf("failed to register version %d peer: %v", version, err)
+		}
+	}
+	peers := ps.ConcurrentPeers()
+	if len(peers) != 1 || peers[0].version != xdc166 {
+		t.Fatalf("concurrent peers = %v, want only the xdc/166 peer", peers)
+	}
+}
+
+// TestUpdateRateMeasuresThroughput checks that a delivered batch feeds the
+// per-kind throughput used by the concurrent fetcher capacity estimates.
+func TestUpdateRateMeasuresThroughput(t *testing.T) {
+	p := newPeerConnection("peer", xdc166, nil, log.New("id", "peer"), nil, nil)
+
+	if got := p.HeaderCapacity(time.Second); got != 2 {
+		t.Fatalf("initial header capacity = %d, want 2", got)
+	}
+	p.UpdateHeaderRate(100, time.Millisecond)
+	if got := p.HeaderCapacity(time.Second); got != MaxHeaderFetch {
+		t.Fatalf("header capacity after measurement = %d, want %d", got, MaxHeaderFetch)
+	}
+	p.lock.RLock()
+	throughput, rtt := p.headerThroughput, p.rtt
+	p.lock.RUnlock()
+	if throughput <= 0 || rtt <= 0 {
+		t.Fatalf("measurement not recorded: throughput %f rtt %v", throughput, rtt)
+	}
+}
