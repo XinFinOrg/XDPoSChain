@@ -670,3 +670,43 @@ The history storage contract at `HistoryStorageAddress` records the hashes of th
 - A one-time catch-up runs in the same step whenever the code is missing at a block at or after activation, for example after a state restore. It fills what it can still resolve out of the last 8,191 blocks and skips the slots whose headers are pruned or unavailable. This has no counterpart upstream, where EIP-2935 never has the contract absent after activation. Upgrading to this binary does not trigger a backfill of its own, and a node that already has the code never enters the branch.
 - Two further local deviations, neither reachable today: a failed system call, or code at the address that differs from `HistoryStorageCode`, panics instead of being ignored as upstream does, and the call keeps the 30,000,000 gas limit EIP-2935 prescribes, with no counterpart to the state budget upstream adds to system calls from Amsterdam on.
 - If you maintain a custom genesis and want predeployment, add an account entry for `HistoryStorageAddress` with `Nonce: 1` and `Code: HistoryStorageCode`.
+
+## HTTP/WS RPC Defaults
+
+The HTTP and WebSocket RPC defaults are loopback-only. A node that exposes RPC to a network must opt in explicitly.
+
+| Flag | New default | Previous default |
+| --- | --- | --- |
+| `--http-addr` | `127.0.0.1` when `--http` is given without an address | `0.0.0.0` |
+| `--http-corsdomain` | empty, so no CORS header is sent | `*` |
+| `--http-vhosts` | `localhost` | `*` |
+| `--ws-addr` | `127.0.0.1` when `--ws` is given without an address | `0.0.0.0` |
+| `--ws-origins` | empty, so only `http://localhost` and `http://<hostname>` are accepted | `*` |
+
+Deployment scripts that need a public or domain-facing endpoint must set the values explicitly, for example:
+
+```text
+--http --http-addr 0.0.0.0 --http-corsdomain "*" --http-vhosts "*"
+--ws --ws-addr 0.0.0.0 --ws-origins "https://app.example.com"
+```
+
+The legacy aliases (`--rpcaddr`, `--rpccorsdomain`, `--rpcvhosts`, `--rpcapi`, `--wsaddr`, `--wsorigins`, `--wsapi`, and `--rpc` for `--http`) keep working and count as explicitly set.
+
+Two details matter when remote access is re-enabled:
+
+- The virtual-host check only covers host names: a request whose `Host` header is an IP address is always served. Reaching RPC by domain therefore needs that domain in `--http-vhosts`, and binding to `0.0.0.0` also exposes the IP form.
+- Browser WebSocket clients from an origin other than `localhost` or the node hostname must be listed in `--ws-origins`; otherwise the handshake is rejected.
+
+Explicit CLI flags, environment variables (`XDC_HTTP_ADDR`, ...) and TOML values now take precedence over the flag defaults; a TOML `HTTPHost`, `HTTPCors`, `HTTPVirtualHosts` or `HTTPModules` value is no longer overwritten when the corresponding flag is absent.
+
+### Configuration Files Written By Older Releases
+
+A TOML file produced by `XDC dumpconfig` from a release before this change carries the old defaults: `HTTPCors`, `HTTPVirtualHosts` and `WSOrigins` were always serialized, so even a dump taken without `--http` or `--ws` pins them to `["*"]`, and a dump taken with `--http` or `--ws` also pins `HTTPHost` or `WSHost` to `0.0.0.0`. Because TOML values now take precedence over the flag defaults, such a file re-enables the wide surface and the new defaults never apply. A pinned `HTTPHost` or `WSHost` also starts that server without the `--http` or `--ws` flag. The node warns at startup when the pinned values take effect, naming the offending keys.
+
+Audit the file before upgrading and remove or adjust the listed keys:
+
+```text
+grep -nE '^[[:space:]]*(HTTPHost|HTTPCors|HTTPVirtualHosts|WSHost|WSOrigins)[[:space:]]*=' <datadir>/config.toml
+```
+
+A removed `HTTPHost` falls back to `127.0.0.1` when `--http` is given, and a removed `HTTPCors`, `HTTPVirtualHosts` or `WSOrigins` restores the safe defaults described above. Alternatively, regenerate the file with `XDC dumpconfig` from this release.
