@@ -14,10 +14,20 @@ import (
 // headers is allow to be nil. if not nil, headers contain header (as last item) and its parents if any, which can be used to avoid
 // fetching from the database during recursive lookups (useful during VerifyHeaders).
 func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*types.Header, hash common.Hash) (*types.EpochSwitchInfo, error) {
+	info, _, err := x.getEpochSwitchInfoInternal(chain, headers, hash)
+	return info, err
+}
+
+// getEpochSwitchInfoInternal resolves the epoch switch info and also returns
+// any gap-snapshot read error (snapErr). On a subnet, penalties live in the gap
+// snapshot rather than the epoch-switch header, so an entry whose gap snapshot
+// could not be read is never cached in x.epochSwitches and callers that require
+// penalties can surface snapErr instead of returning an empty penalty list.
+func (x *XDPoS_v2) getEpochSwitchInfoInternal(chain consensus.ChainReader, headers []*types.Header, hash common.Hash) (*types.EpochSwitchInfo, error, error) {
 	epochSwitchInfo, ok := x.epochSwitches.Get(hash)
 	if ok && epochSwitchInfo != nil {
 		log.Debug("[getEpochSwitchInfo] cache hit", "number", epochSwitchInfo.EpochSwitchBlockInfo.Number, "hash", hash.Hex())
-		return epochSwitchInfo, nil
+		return epochSwitchInfo, nil, nil
 	}
 	var h *types.Header
 	if len(headers) > 0 {
@@ -27,16 +37,16 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 		log.Debug("[getEpochSwitchInfo] header doesn't provide, get header by hash", "hash", hash.Hex())
 		h = chain.GetHeaderByHash(hash)
 		if h == nil {
-			return nil, fmt.Errorf("[getEpochSwitchInfo] can not find header from db hash %v", hash.Hex())
+			return nil, nil, fmt.Errorf("[getEpochSwitchInfo] can not find header from db hash %v", hash.Hex())
 		}
 	} else {
 		if h.Hash() != hash {
-			return nil, fmt.Errorf("[getEpochSwitchInfo] header hash not match, header hash %v, input hash %v", h.Hash().Hex(), hash.Hex())
+			return nil, nil, fmt.Errorf("[getEpochSwitchInfo] header hash not match, header hash %v, input hash %v", h.Hash().Hex(), hash.Hex())
 		}
 	}
 	isEpochSwitch, _, err := x.IsEpochSwitch(h)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if isEpochSwitch {
 		log.Debug("[getEpochSwitchInfo] header is epoch switch", "hash", hash.Hex(), "number", h.Number.Uint64())
@@ -58,15 +68,15 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 				},
 			}
 			x.epochSwitches.Add(hash, epochSwitchInfo)
-			return epochSwitchInfo, nil
+			return epochSwitchInfo, nil, nil
 		}
 		quorumCert, round, masternodes, err := x.getExtraFields(h)
 		if err != nil {
 			log.Error("[getEpochSwitchInfo] get extra field", "err", err, "number", h.Number.Uint64())
-			return nil, err
+			return nil, nil, err
 		}
 		if len(masternodes) == 0 {
-			return nil, fmt.Errorf("masternodes list is empty at epoch switch block %v", h.Number.Uint64())
+			return nil, nil, fmt.Errorf("masternodes list is empty at epoch switch block %v", h.Number.Uint64())
 		}
 
 		penalties := common.ExtractAddressFromBytes(h.Penalties)
@@ -76,15 +86,24 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 			penalties = []common.Address{}
 		}
 		standbynodes := []common.Address{}
-		snap, err := x.getSnapshot(chain, h.Number.Uint64(), false)
-		if err != nil {
+		var (
+			snap    *SnapshotV2
+			snapErr error
+		)
+		if x.config.IsSubnet {
+			snap, snapErr = x.subnetGapSnapshotForEpochSwitch(chain, h.Number.Uint64(), h.ParentHash, headers)
+		} else {
+			snap, snapErr = x.getSnapshot(chain, h.Number.Uint64(), false)
+		}
+		if snapErr != nil {
 			// While syncing, snapshots for old blocks may not be built yet, so
-			// standbynodes can't be derived — expected and benign, log at Debug.
-			// At a synced head a missing snapshot is unexpected, so Warn instead.
+			// standbynodes (and subnet penalties) can't be derived — expected
+			// and benign during sync, log at Debug. At a synced head a missing
+			// snapshot is unexpected, so Warn instead.
 			if x.HookSyncing != nil && x.HookSyncing() {
-				log.Debug("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes, fast syncing", "err", err)
+				log.Debug("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes, fast syncing", "err", snapErr)
 			} else {
-				log.Warn("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes", "err", err)
+				log.Warn("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes", "err", snapErr)
 			}
 		} else {
 			if x.config.IsSubnet {
@@ -113,23 +132,27 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 			epochSwitchInfo.EpochSwitchParentBlockInfo = quorumCert.ProposedBlockInfo
 		}
 
-		x.epochSwitches.Add(hash, epochSwitchInfo)
-		return epochSwitchInfo, nil
+		if !x.config.IsSubnet || snapErr == nil {
+			x.epochSwitches.Add(hash, epochSwitchInfo)
+		}
+		return epochSwitchInfo, snapErr, nil
 	}
 
 	var potentialParentHeaders []*types.Header
 	if len(headers) > 0 {
 		potentialParentHeaders = headers[:len(headers)-1]
 	}
-	epochSwitchInfo, err = x.getEpochSwitchInfo(chain, potentialParentHeaders, h.ParentHash)
+	epochSwitchInfo, snapErr, err := x.getEpochSwitchInfoInternal(chain, potentialParentHeaders, h.ParentHash)
 	if err != nil {
 		log.Error("[getEpochSwitchInfo] recursive error", "err", err, "hash", hash.Hex(), "number", h.Number.Uint64())
-		return nil, err
+		return nil, nil, err
 	}
 
 	log.Debug("[getEpochSwitchInfo] get epoch switch info recursively", "hash", hash.Hex(), "number", h.Number.Uint64())
-	x.epochSwitches.Add(hash, epochSwitchInfo)
-	return epochSwitchInfo, nil
+	if !x.config.IsSubnet || snapErr == nil {
+		x.epochSwitches.Add(hash, epochSwitchInfo)
+	}
+	return epochSwitchInfo, snapErr, nil
 }
 
 // IsEpochSwitchAtRound() is used by miner to check whether it mines a block in the same epoch with parent

@@ -776,7 +776,11 @@ func (api *BlockChainAPI) GetCandidateStatus(ctx context.Context, coinbaseAddres
 		utils.SortMasternodesByStakeDesc(candidates)
 	}
 
-	penaltyList = api.checkpointPenalties(ctx, header)
+	penaltyList, err = api.checkpointPenalties(ctx, header)
+	if err != nil {
+		result[fieldSuccess] = false
+		return result, err
+	}
 
 	// map slashing status
 	total := len(masternodes)
@@ -910,7 +914,11 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 	}
 
 	// map slashing status
-	penaltyList = api.checkpointPenalties(ctx, header)
+	penaltyList, err = api.checkpointPenalties(ctx, header)
+	if err != nil {
+		result[fieldSuccess] = false
+		return result, err
+	}
 	if len(penaltyList) == 0 {
 		result[fieldCandidates] = candidatesStatusMap
 		return result, nil
@@ -942,12 +950,13 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 // LimitPenaltyEpoch epochs are gathered. A subnet publishes them in the block
 // after the gap block instead and carries them over itself, so the epoch's own
 // list, kept by the engine, is complete.
-func (api *BlockChainAPI) checkpointPenalties(ctx context.Context, header *types.Header) []common.Address {
+func (api *BlockChainAPI) checkpointPenalties(ctx context.Context, header *types.Header) ([]common.Address, error) {
 	if api.b.ChainConfig().IsSubnet() {
-		if engine, ok := api.b.Engine().(*XDPoS.XDPoS); ok {
-			return engine.EngineV2.GetPenalties(api.chainReader, header)
+		engine, ok := api.b.Engine().(*XDPoS.XDPoS)
+		if !ok {
+			return nil, errors.New("undefined XDPoS consensus engine")
 		}
-		return nil
+		return engine.EngineV2.GetPenalties(api.chainReader, header)
 	}
 	epochConfig := api.b.ChainConfig().XDPoS.Epoch
 	penalties := common.CopyBytes(header.Penalties)
@@ -964,7 +973,7 @@ func (api *BlockChainAPI) checkpointPenalties(ctx context.Context, header *types
 		}
 		penalties = append(penalties, checkpointHeader.Penalties...)
 	}
-	return common.ExtractAddressFromBytes(penalties)
+	return common.ExtractAddressFromBytes(penalties), nil
 }
 
 // GetCheckpointFromEpoch returns header of the previous checkpoint

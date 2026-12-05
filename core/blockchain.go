@@ -2783,7 +2783,33 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 				if tdErr != nil {
 					return 0, nil, nil, tdErr
 				}
-				rebuiltEvents, rebuiltLogs, rebuildErr := bc.reimportPrunedAncestors(parent, headTd, bc.GetTd(parent.Hash(), parent.Number.Uint64()))
+				// Compare the total difficulty of the incoming batch tip against
+				// the canonical head, matching insertSideChain. Using only the
+				// stored parent TD would refuse to rebuild pruned ancestors for a
+				// heavier fork whose gap block sits below the canonical head height
+				// and whose successor (gap+1) needs that gap block's state to verify.
+				externTd := bc.GetTd(parent.Hash(), parent.Number.Uint64())
+				if externTd != nil {
+					externTd = new(big.Int).Set(externTd)
+					prevHash := parent.Hash()
+					prevNum := parent.Number.Uint64()
+					for _, block := range chain {
+						if block.ParentHash() != prevHash || block.NumberU64() != prevNum+1 {
+							break
+						}
+						diff := block.Difficulty()
+						if diff == nil || diff.Sign() <= 0 {
+							break
+						}
+						if bc.chainConfig.XDPoS != nil && diff.Cmp(common.Big1) != 0 {
+							break
+						}
+						externTd.Add(externTd, diff)
+						prevHash = block.Hash()
+						prevNum = block.NumberU64()
+					}
+				}
+				rebuiltEvents, rebuiltLogs, rebuildErr := bc.reimportPrunedAncestors(parent, headTd, externTd)
 				// The rebuild imports the ancestors through the normal path, so it can move the
 				// head before this batch is verified. Its head event is left to the deferred
 				// announcement below; whatever else it reported travels with this batch's events.

@@ -142,7 +142,6 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 		// if fullVerify, verify masternodes and penalties; else use them inside header
 		if fullVerify {
 			localMasterNodes, localPenalties, err := x.calcMasternodes(chain, header.Number, header.ParentHash, round)
-			masterNodes = localMasterNodes
 			if err != nil {
 				log.Error("[verifyHeader] Fail to calculate master nodes list with penalty", "Number", header.Number, "Hash", header.Hash())
 				return err
@@ -158,6 +157,10 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 				}
 				return utils.ErrValidatorsNotLegit
 			}
+			// Use the validated header.Validators order for the leader check so
+			// fullVerify=true matches fullVerify=false and subsequent blocks in
+			// the epoch (which rotate leaders from header.Validators).
+			masterNodes = validatorsAddress
 
 			// A subnet epoch switch carries no penalties, which the gap block
 			// rules below enforce.

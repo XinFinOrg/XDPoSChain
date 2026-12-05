@@ -69,7 +69,7 @@ func newSubnetPenaltyHook(adaptor *XDPoS.XDPoS) func(consensus.ChainReader, *big
 		for number, hash := gapNumber-1, parentHash; ; number-- {
 			header := chain.GetHeader(hash, number)
 			if header == nil {
-				return nil, fmt.Errorf("subnet penalty: missing header %d (%s)", number, hash.Hex())
+				return nil, fmt.Errorf("%w: subnet penalty: missing header %d (%s)", consensus.ErrGapSnapshotUnavailable, number, hash.Hex())
 			}
 			// The block after the previous gap block published the penalties
 			// still in force, which carry over to the next epoch.
@@ -119,7 +119,7 @@ func newSubnetPenaltyHook(adaptor *XDPoS.XDPoS) func(consensus.ChainReader, *big
 			if !ok {
 				block := chain.GetBlock(blockHash, blockNumber)
 				if block == nil {
-					return nil, fmt.Errorf("subnet penalty: missing block %d (%s)", blockNumber, blockHash.Hex())
+					return nil, fmt.Errorf("%w: subnet penalty: missing block %d (%s)", consensus.ErrGapSnapshotUnavailable, blockNumber, blockHash.Hex())
 				}
 				signingTxs = adaptor.CacheSigningTxs(blockHash, block.Transactions())
 			}
