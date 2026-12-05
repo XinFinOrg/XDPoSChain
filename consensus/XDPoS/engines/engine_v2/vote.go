@@ -70,8 +70,13 @@ func (x *XDPoS_v2) voteHandler(chain consensus.ChainReader, voteMsg *types.Vote)
 		x.votePoolCollectionTime = time.Now()
 	}
 
-	// Collect vote
-	numberOfVotesInPool, pooledVotes := x.votePool.Add(voteMsg)
+	// One signer occupies one slot per round, so signature variants and votes
+	// for other blocks cannot grow the pool.
+	numberOfVotesInPool, pooledVotes, added := x.votePool.Add(voteMsg)
+	if !added {
+		log.Debug("[voteHandler] duplicate signer, vote not pooled", "signer", voteMsg.GetSigner().Hex(), "proposedBlockInfoRound", voteMsg.ProposedBlockInfo.Round, "proposedBlockInfoHash", voteMsg.ProposedBlockInfo.Hash.Hex())
+		return utils.ErrDuplicatePoolSigner
+	}
 	log.Trace("[voteHandler] New vote", "signer", voteMsg.GetSigner().Hex(), "proposedBlockInfoRound", voteMsg.ProposedBlockInfo.Round, "proposedBlockInfoNumber", voteMsg.ProposedBlockInfo.Number.Uint64(), "proposedBlockInfoHash", voteMsg.ProposedBlockInfo.Hash.Hex())
 	log.Debug("[voteHandler] collect votes", "number", numberOfVotesInPool)
 
@@ -171,31 +176,15 @@ Function that will be called by votePool when it reached threshold.
 In the engine v2, we will need to generate and process QC
 */
 func (x *XDPoS_v2) onVotePoolThresholdReached(chain consensus.ChainReader, pooledVotes map[common.Hash]utils.PoolObj, currentVoteMsg utils.PoolObj, proposedBlockHeader *types.Header) error {
-	// The signature list may contain empty entey. we only care the ones with values
-	var validSignatures []types.Signature
-	emptySigner := common.Address{}
-	for _, vote := range pooledVotes {
-		if vote.GetSigner() != emptySigner {
-			validSignatures = append(validSignatures, vote.(*types.Vote).Signature)
-		}
-	}
-
 	epochInfo, err := x.getEpochSwitchInfo(chain, nil, currentVoteMsg.(*types.Vote).ProposedBlockInfo.Hash)
 	if err != nil {
 		log.Error("[voteHandler] Error when getting epoch switch Info", "error", err)
 		return errors.New("fail on voteHandler due to failure in getting epoch switch info")
 	}
 
-	// verify and deduplicate; drop invalid/duplicate votes rather than bail,
-	// so a single byzantine sender cannot stall QC generation for a round
-	signedVoteObj := types.VoteSigHash(&types.VoteForSign{
-		ProposedBlockInfo: currentVoteMsg.(*types.Vote).ProposedBlockInfo,
-		GapNumber:         currentVoteMsg.(*types.Vote).GapNumber,
-	})
-	validSignatures, _, duplicates, err := x.verifyAllSignatures(signedVoteObj, validSignatures, epochInfo.Masternodes)
-	if err != nil {
-		log.Warn("[onVotePoolThresholdReached] some vote signatures failed verification, continuing with valid subset", "error", err)
-	}
+	// One signature per masternode, taken from the signer recovered when each
+	// vote was admitted: the pool is not verified again on every insert.
+	validSignatures, _, duplicates := pooledSignatures(pooledVotes, epochInfo.Masternodes)
 	if len(duplicates) > 0 {
 		log.Warn("[onVotePoolThresholdReached] duplicate signers in vote pool, dropping duplicates", "duplicates", duplicates)
 	}

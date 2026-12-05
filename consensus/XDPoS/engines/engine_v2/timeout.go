@@ -24,8 +24,13 @@ func (x *XDPoS_v2) timeoutHandler(blockChainReader consensus.ChainReader, timeou
 			CurrentRound:  x.currentRound,
 		}
 	}
-	// Collect timeout, generate TC
-	numberOfTimeoutsInPool, pooledTimeouts := x.timeoutPool.Add(timeout)
+	// Collect timeout, generate TC. One signer occupies one slot for this
+	// round, so signature variants cannot grow the pool.
+	numberOfTimeoutsInPool, pooledTimeouts, added := x.timeoutPool.Add(timeout)
+	if !added {
+		log.Debug("[timeoutHandler] duplicate signer, timeout not pooled", "signer", timeout.GetSigner().Hex(), "round", timeout.Round, "gapNumber", timeout.GapNumber)
+		return utils.ErrDuplicatePoolSigner
+	}
 	log.Debug("[timeoutHandler] collect timeout", "number", numberOfTimeoutsInPool)
 
 	epochInfo, err := x.getEpochSwitchInfo(blockChainReader, []*types.Header{blockChainReader.CurrentHeader()}, blockChainReader.CurrentHeader().Hash())
@@ -57,32 +62,15 @@ In the engine v2, we will need to:
 func (x *XDPoS_v2) onTimeoutPoolThresholdReached(blockChainReader consensus.ChainReader, pooledTimeouts map[common.Hash]utils.PoolObj, currentTimeoutMsg utils.PoolObj, gapNumber uint64) error {
 	timeoutRound := currentTimeoutMsg.(*types.Timeout).Round
 
-	emptySigner := common.Address{}
-	var signatures []types.Signature
-	for _, v := range pooledTimeouts {
-		t := v.(*types.Timeout)
-		if t.GetSigner() == emptySigner {
-			continue
-		}
-		signatures = append(signatures, t.Signature)
-	}
-
 	epochInfo, err := x.getTCEpochInfo(blockChainReader, timeoutRound)
 	if err != nil {
 		log.Error("[onTimeoutPoolThresholdReached] Fail to get epochInfo", "tcRound", timeoutRound, "tcGapNumber", gapNumber, "error", err)
 		return err
 	}
 
-	// verify and deduplicate; drop invalid/duplicate timeouts rather than bail,
-	// so a single byzantine sender cannot stall TC generation for a round
-	signedTimeoutObj := types.TimeoutSigHash(&types.TimeoutForSign{
-		Round:     timeoutRound,
-		GapNumber: gapNumber,
-	})
-	validSignatures, _, duplicates, err := x.verifyAllSignatures(signedTimeoutObj, signatures, epochInfo.Masternodes)
-	if err != nil {
-		log.Warn("[onTimeoutPoolThresholdReached] some timeout signatures failed verification, continuing with valid subset", "error", err)
-	}
+	// One signature per masternode, taken from the signer recovered when each
+	// timeout was admitted: the pool is not verified again on every insert.
+	validSignatures, _, duplicates := pooledSignatures(pooledTimeouts, epochInfo.Masternodes)
 	if len(duplicates) > 0 {
 		log.Warn("[onTimeoutPoolThresholdReached] duplicate signers in timeout pool, dropping duplicates", "duplicates", duplicates)
 	}
@@ -341,7 +329,8 @@ func (x *XDPoS_v2) sendTimeout(chain consensus.ChainReader) error {
 	timeoutMsg.SetSigner(x.signer)
 	log.Warn("[sendTimeout] Timeout message generated, ready to send!", "timeoutMsgRound", timeoutMsg.Round, "timeoutMsgGapNumber", timeoutMsg.GapNumber, "whosTurn", x.whosTurn)
 	err = x.timeoutHandler(chain, timeoutMsg)
-	if err != nil {
+	// Resend a duplicate so a stuck round still reaches TimeoutSyncThreshold.
+	if err != nil && !errors.Is(err, utils.ErrDuplicatePoolSigner) {
 		log.Error("TimeoutHandler error", "TimeoutRound", timeoutMsg.Round, "Error", err)
 		return err
 	}

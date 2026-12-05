@@ -1,6 +1,7 @@
 package engine_v2_tests
 
 import (
+	"errors"
 	"math/big"
 	"strconv"
 	"strings"
@@ -9,7 +10,9 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/accounts"
 	"github.com/XinFinOrg/XDPoSChain/accounts/abi/bind/backends"
+	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/internal/testshort"
 	"github.com/XinFinOrg/XDPoSChain/log"
@@ -445,4 +448,60 @@ func TestGetTCEpochInfo(t *testing.T) {
 	assert.Equal(t, big.NewInt(1800), epochInfo.EpochSwitchBlockInfo.Number)
 	assert.Equal(t, types.Round(900), epochInfo.EpochSwitchBlockInfo.Round)
 	assert.True(t, len(epochInfo.Masternodes) > 0, "should have masternodes")
+}
+
+// pooledTimeoutsBy counts the timeouts in the pool signed by addr.
+func pooledTimeoutsBy(timeouts map[string]map[common.Hash]utils.PoolObj, addr common.Address) int {
+	count := 0
+	for _, byHash := range timeouts {
+		for _, obj := range byHash {
+			if obj.GetSigner() == addr {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// TestTimeoutHandlerRejectsSignatureVariantsAndAcceptsResend checks that
+// re-signed copies of one timeout are rejected, while a resend of the identical
+// timeout, as the countdown does every period in a stuck round, is still
+// accepted. Unlike the SyncInfo countdown tests, it runs in -short mode.
+func TestTimeoutHandlerRejectsSignatureVariantsAndAcceptsResend(t *testing.T) {
+	t.Parallel()
+	blockchain, _, _, signer, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 905, params.TestXDPoSMockChainConfig, nil)
+	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+	engineV2.SetNewRoundFaker(blockchain, types.Round(6), false)
+
+	timeoutSigningHash := types.TimeoutSigHash(&types.TimeoutForSign{Round: types.Round(6), GapNumber: 450}).Bytes()
+	newTimeout := func(sig []byte) *types.Timeout {
+		timeoutMsg := &types.Timeout{Round: types.Round(6), GapNumber: 450, Signature: sig}
+		verified, err := engineV2.VerifyTimeoutMessage(blockchain, timeoutMsg)
+		assert.Nil(t, err)
+		assert.True(t, verified)
+		assert.Equal(t, acc1Addr, timeoutMsg.GetSigner())
+		return timeoutMsg
+	}
+
+	// The same signed timeout twice: both accepted, stored once.
+	signed := SignHashByPK(acc1Key, timeoutSigningHash)
+	assert.Nil(t, engineV2.TimeoutHandler(blockchain, newTimeout(signed)))
+	assert.Nil(t, engineV2.TimeoutHandler(blockchain, newTimeout(signed)), "resend of the identical timeout must be accepted")
+	assert.Equal(t, 1, pooledTimeoutsBy(engineV2.ReceivedTimeouts(), acc1Addr))
+
+	// Re-signed copies: rejected, not stored.
+	for i := 0; i < 50; i++ {
+		err := engineV2.TimeoutHandler(blockchain, newTimeout(signVariant(t, acc1Key, timeoutSigningHash)))
+		assert.True(t, errors.Is(err, utils.ErrDuplicatePoolSigner), "copy %d: %v", i, err)
+	}
+	assert.Equal(t, 1, pooledTimeoutsBy(engineV2.ReceivedTimeouts(), acc1Addr))
+
+	// The node's own countdown in a stuck round: every period resends its
+	// timeout and must not fail, or the SyncInfo after TimeoutSyncThreshold
+	// timeouts is never sent.
+	for i := 0; i < 3; i++ {
+		assert.Nil(t, engineV2.OnCountdownTimeout(time.Now(), blockchain), "countdown %d", i)
+	}
+	assert.Equal(t, 1, pooledTimeoutsBy(engineV2.ReceivedTimeouts(), signer))
+	assert.Equal(t, types.Round(6), engineV2.GetCurrentRoundFaker())
 }
