@@ -80,10 +80,11 @@ type subnetHeaderRLP struct {
 	Penalties      []common.Address
 }
 
-// EncodeRLP implements rlp.Encoder.
-func (h *Header) EncodeRLP(w io.Writer) error {
+// EncodeRLP implements rlp.Encoder with a value receiver so both *Header and
+// non-addressable Header values (such as rlp.EncodeToBytes(*header)) work.
+func (h Header) EncodeRLP(w io.Writer) error {
 	if !h.Subnet {
-		return rlp.Encode(w, (*legacyHeader)(h))
+		return rlp.Encode(w, (*legacyHeader)(&h))
 	}
 	enc, err := h.subnetRLP()
 	if err != nil {

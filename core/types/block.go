@@ -60,9 +60,9 @@ func (n *BlockNonce) UnmarshalText(input []byte) error {
 	return hexutil.UnmarshalFixedText("BlockNonce", input, n[:])
 }
 
-//go:generate go run github.com/fjl/gencodec -type Header -field-override headerMarshaling -out gen_header_json.go
-
 // Header represents a block header in the Ethereum blockchain.
+// JSON marshaling and unmarshaling are implemented in header_json.go to
+// support both legacy hex-string fields and subnet JSON address arrays.
 type Header struct {
 	ParentHash  common.Hash    `json:"parentHash"       gencodec:"required"`
 	UncleHash   common.Hash    `json:"sha3Uncles"       gencodec:"required"`
@@ -87,29 +87,13 @@ type Header struct {
 	// published in the block after the gap block, packed like Validators.
 	NextValidators []byte `json:"nextValidators,omitempty" rlp:"-"`
 	// Subnet selects the XDC subnet RLP layout for this header, see
-	// block_subnet.go. It is not serialized: decoding sets it from the layout
-	// found on the wire, and the engine sets it on the headers it prepares.
+	// block_subnet.go. It is not serialized: RLP decoding sets it from the wire
+	// layout, JSON decoding sets it from address-array fields, and the engine
+	// sets it on the headers it prepares.
 	Subnet bool `json:"-" rlp:"-"`
 
 	// BaseFee was added by EIP-1559 and is ignored in legacy headers.
 	BaseFee *big.Int `json:"baseFeePerGas" rlp:"optional"`
-}
-
-// field type overrides for gencodec
-type headerMarshaling struct {
-	Difficulty *hexutil.Big
-	Number     *hexutil.Big
-	GasLimit   hexutil.Uint64
-	GasUsed    hexutil.Uint64
-	Time       hexutil.Uint64
-	Extra      hexutil.Bytes
-	Validators hexutil.Bytes
-	Validator  hexutil.Bytes
-	Penalties  hexutil.Bytes
-	BaseFee    *hexutil.Big
-	Hash       common.Hash `json:"hash"` // adds call to Hash() in MarshalJSON
-
-	NextValidators hexutil.Bytes
 }
 
 // Hash returns the block hash of the header, which is simply the keccak256 hash of its

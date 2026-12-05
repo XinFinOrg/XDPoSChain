@@ -1360,7 +1360,7 @@ func (x *XDPoS_v2) GetMasternodesByHash(chain consensus.ChainReader, hash common
 	return epochSwitchInfo.Masternodes
 }
 
-// Given hash, get master node from the epoch switch block of the previous `limit` epoch
+// Given hash, get penalty list from the epoch switch block of the previous `limit` epoch.
 func (x *XDPoS_v2) GetPreviousPenaltyByHash(chain consensus.ChainReader, hash common.Hash, limit int) []common.Address {
 	currentEpochSwitchInfo, err := x.getEpochSwitchInfo(chain, nil, hash)
 	if err != nil {
@@ -1375,6 +1375,42 @@ func (x *XDPoS_v2) GetPreviousPenaltyByHash(chain consensus.ChainReader, hash co
 		// avoid negative number
 		log.Error("[GetPreviousPenaltyByHash] Adaptor v2 getPreviousEpochSwitchInfoByHash has error, too large limit", "limit", limit)
 		return []common.Address{}
+	}
+	if x.config.IsSubnet {
+		targetEpoch := epochNum - uint64(limit)
+		if targetEpoch == 0 {
+			return []common.Address{}
+		}
+		targetNumber := targetEpoch * x.config.Epoch
+		var targetHeader *types.Header
+		// Prefer direct canonical lookup when the current epoch switch is canonical;
+		// otherwise walk parent links so fork queries stay on their own branch.
+		switchNum := currentEpochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()
+		switchHash := currentEpochSwitchInfo.EpochSwitchBlockInfo.Hash
+		if canon := chain.GetHeaderByNumber(switchNum); canon != nil && canon.Hash() == switchHash {
+			targetHeader = chain.GetHeaderByNumber(targetNumber)
+		} else {
+			curHash := switchHash
+			for curNum := switchNum; curNum > targetNumber; curNum-- {
+				hdr := chain.GetHeader(curHash, curNum)
+				if hdr == nil {
+					log.Error("[GetPreviousPenaltyByHash] missing subnet ancestor header", "number", curNum, "hash", curHash)
+					return []common.Address{}
+				}
+				curHash = hdr.ParentHash
+			}
+			targetHeader = chain.GetHeader(curHash, targetNumber)
+		}
+		if targetHeader == nil {
+			log.Error("[GetPreviousPenaltyByHash] subnet target epoch switch header not found", "targetEpoch", targetEpoch, "targetNumber", targetNumber)
+			return []common.Address{}
+		}
+		penalties, err := x.GetPenalties(chain, targetHeader)
+		if err != nil {
+			log.Error("[GetPreviousPenaltyByHash] failed to get subnet snapshot penalties", "targetEpoch", targetEpoch, "targetNumber", targetNumber, "err", err)
+			return []common.Address{}
+		}
+		return penalties
 	}
 	_, header, err := x.binarySearchBlockByEpochNumber(chain, epochNum-uint64(limit), currentEpochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()-x.config.Epoch*uint64(limit), currentEpochSwitchInfo.EpochSwitchParentBlockInfo.Number.Uint64())
 	if err != nil {

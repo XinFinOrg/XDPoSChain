@@ -66,7 +66,7 @@ lists no masternodes, so the genesis epoch pays nothing.
 
 ```
 parentHash, uncleHash, coinbase, root, txHash, receiptHash, bloom, difficulty,
-number, gasLimit, time, extra, mixDigest, nonce,
+number, gasLimit, gasUsed, time, extra, mixDigest, nonce,
 validator (bytes), validators ([]address), nextValidators ([]address), penalties ([]address)
 ```
 
@@ -86,8 +86,8 @@ requirements (`foundationWalletAddr`, `maxMasternodesV2`, a v2 config at round
 addresses), the config check enforces:
 
 - `v2.switchBlock` and `v2.switchEpoch` are 0;
-- `2 <= gap < epoch`, so the block after the gap block is never an epoch switch;
-- `eip1559Block` is unset, and so are the forks that require it (Cancun on);
+- `2 <= gap <= epoch - 2`, so the block after the gap block is never an epoch switch and block 1 never collides as both a gap block and a `gap+1` block;
+- `eip1559Block` and post-Shanghai forks (`cancunBlock`, `pragueBlock`, `osakaBlock`, `amsterdamBlock`) are unset;
 - `tipNoHalvingMNRewardBlock` is 0 and the tiered reward forks
   (`tipFixedRewardBlock`, `tipProportionalRewardBlock`, `tipEpochHalvingBlock`)
   are unset;
@@ -199,11 +199,13 @@ masternode account unlocked as for any XDPoS network.
 
 ## Things to know
 
-- **Syncing stops once per epoch.** A node importing a batch that holds both a
-  gap block and the block after it cannot check the latter until the gap block
-  is processed and its snapshot stored. The import keeps the blocks before it
-  and reports a local condition; the next sync cycle resumes from there. The
-  epoch switch of an XDPoS chain behaves the same way.
+- **Unsplit batch imports stop once per epoch.** The downloader splits
+  canonical batches right after each gap block so normal syncing does not pause
+  per epoch. An unsplit batch import (such as a direct `InsertChain` call) that
+  holds both a gap block and the block after it cannot verify the latter until
+  the gap block is processed and its snapshot stored: the import keeps the
+  blocks before it, reports the local `ErrGapSnapshotUnavailable` condition, and
+  resumes on the next import.
 - **Fast sync** takes the penalties of a gap block snapshot from the block
   after it rather than recomputing them, since it has not imported the bodies of
   that epoch yet. Full sync recomputes them.

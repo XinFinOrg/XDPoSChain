@@ -746,7 +746,11 @@ func (api *BlockChainAPI) GetCandidateStatus(ctx context.Context, coinbaseAddres
 
 	// Get masternode list
 	if engine, ok := api.b.Engine().(*XDPoS.XDPoS); ok {
-		masternodes = engine.GetMasternodesFromCheckpointHeader(header)
+		if api.b.ChainConfig().IsSubnet() && header.Number.Sign() == 0 {
+			masternodes = engine.GetMasternodes(api.chainReader, header)
+		} else {
+			masternodes = engine.GetMasternodesFromCheckpointHeader(header)
+		}
 		if len(masternodes) == 0 {
 			log.Error("Failed to get masternodes", "err", err, "len(masternodes)", len(masternodes), "blockNum", header.Number.Uint64())
 			result[fieldSuccess] = false
@@ -768,7 +772,8 @@ func (api *BlockChainAPI) GetCandidateStatus(ctx context.Context, coinbaseAddres
 		}
 	}
 
-	if !isCandidate || len(masternodes) >= maxMasternodes {
+	isSubnet := api.b.ChainConfig().IsSubnet()
+	if !isCandidate || (!isSubnet && len(masternodes) >= maxMasternodes) {
 		return result, nil
 	}
 
@@ -780,6 +785,26 @@ func (api *BlockChainAPI) GetCandidateStatus(ctx context.Context, coinbaseAddres
 	if err != nil {
 		result[fieldSuccess] = false
 		return result, err
+	}
+
+	// On a subnet, masternode seats are filled after excluding penalized
+	// candidates, so all maxMasternodes seats can be occupied even when a
+	// top-ranked candidate was slashed. Classify any penalized candidate
+	// within the top maxMasternodes by stake as SLASHED.
+	if isSubnet {
+		topLimit := min(len(candidates), maxMasternodes)
+		for _, candidate := range candidates[:topLimit] {
+			if candidate.Address != coinbaseAddress {
+				continue
+			}
+			for _, pen := range penaltyList {
+				if pen == coinbaseAddress {
+					result[fieldStatus] = statusSlashed
+					return result, nil
+				}
+			}
+		}
+		return result, nil
 	}
 
 	// map slashing status
@@ -854,7 +879,11 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 
 	// Find candidates that have masternode status
 	if engine, ok := api.b.Engine().(*XDPoS.XDPoS); ok {
-		masternodes = engine.GetMasternodesFromCheckpointHeader(header)
+		if api.b.ChainConfig().IsSubnet() && header.Number.Sign() == 0 {
+			masternodes = engine.GetMasternodes(api.chainReader, header)
+		} else {
+			masternodes = engine.GetMasternodesFromCheckpointHeader(header)
+		}
 		if len(masternodes) == 0 {
 			log.Error("Failed to get masternodes", "err", err, "len(masternodes)", len(masternodes), "blockNum", header.Number.Uint64())
 			result[fieldSuccess] = false
@@ -904,7 +933,8 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 		maxMasternodes = common.MaxMasternodes
 	}
 
-	if len(masternodes) >= maxMasternodes {
+	isSubnet := api.b.ChainConfig().IsSubnet()
+	if !isSubnet && len(masternodes) >= maxMasternodes {
 		result[fieldCandidates] = candidatesStatusMap
 		return result, nil
 	}
@@ -920,6 +950,20 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 		return result, err
 	}
 	if len(penaltyList) == 0 {
+		result[fieldCandidates] = candidatesStatusMap
+		return result, nil
+	}
+
+	if isSubnet {
+		topLimit := min(len(candidates), maxMasternodes)
+		for _, candidate := range candidates[:topLimit] {
+			for _, pen := range penaltyList {
+				if candidate.Address == pen {
+					candidatesStatusMap[pen.String()][fieldStatus] = statusSlashed
+					break
+				}
+			}
+		}
 		result[fieldCandidates] = candidatesStatusMap
 		return result, nil
 	}
@@ -996,6 +1040,13 @@ func (api *BlockChainAPI) GetCheckpointFromEpoch(ctx context.Context, epochNum r
 			}
 
 			epochNum = rpc.EpochNumber(currentEpoch)
+		}
+	} else if api.b.ChainConfig().IsSubnet() {
+		// Subnet epochs are 0-based (epoch k starts at block k * Epoch).
+		if epochNum <= 0 {
+			checkpointNumber = 0
+		} else {
+			checkpointNumber = epoch * uint64(epochNum)
 		}
 	} else if epochNum < 2 {
 		checkpointNumber = 0
@@ -2630,10 +2681,10 @@ func (api *BlockChainAPI) GetTokenStats(ctx context.Context, epochNr rpc.EpochNu
 		return nil, errors.New("mintedRecordAddress is not initialized due to Reward Upgrade is not applied")
 	}
 	currentRound, err := engine.EngineV2.GetRoundNumber(header)
-	currentEpoch := engine.EngineV2.EpochNumber(header.Number.Uint64(), currentRound)
 	if err != nil {
 		return nil, err
 	}
+	currentEpoch := engine.EngineV2.EpochNumber(header.Number.Uint64(), currentRound)
 	onsetEpoch := statedb.GetMintedRecordOnsetEpoch().Big().Uint64()
 	if epochNr >= 0 {
 		if uint64(epochNr) < onsetEpoch {
