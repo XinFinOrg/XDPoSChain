@@ -186,8 +186,11 @@ masternode account unlocked as for any XDPoS network.
 
 ## RPC
 
-- `eth_getBlockBy*` and `eth_getHeaderBy*` report `validators`,
-  `nextValidators` and `penalties` as address lists, as Nethermind does.
+- `eth_getBlockBy*`, `eth_getHeaderBy*`, and `eth_subscribe("newHeads")` report
+  `validators`, `nextValidators`, and `penalties` as address lists (and omit
+  `baseFeePerGas`), as Nethermind does. Decoding those address lists into
+  `types.Header` (including via `ethclient`) restores `Header.Subnet = true` so
+  `Header.Hash()` matches the subnet block hash.
 - `XDPoS_getV2BlockBy*` return the subnet header RLP in `EncodedRLP`, which the
   relayer posts to the checkpoint contract.
 - `XDPoS_networkInformation` adds `NetworkName` and `Denom`.

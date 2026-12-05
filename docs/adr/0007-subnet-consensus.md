@@ -60,9 +60,14 @@ the rest of the client keeps the legacy layout. `types.Header` gains
 `NextValidators` and a non-serialized `Subnet` flag; its `EncodeRLP` picks the
 layout from the flag, and `DecodeRLP` recognizes a subnet header by its 17th
 item being a list, so headers from peers and from the database carry their
-layout with them. The engine sets the flag on the headers it prepares and
-rejects headers whose layout does not match the chain. A process-wide switch
-would have been simpler but untestable alongside mainnet code in one process.
+layout with them. `Header.MarshalJSON` and `Header.UnmarshalJSON` apply the
+matching JSON rule: subnet headers serialize `validators`, `nextValidators`, and
+`penalties` as JSON address arrays (omitting `baseFeePerGas`), and unmarshaling
+address arrays restores `Header.Subnet = true`, so `newHeads` subscriptions and
+`ethclient` clients compute the same subnet hash. The engine sets the flag on
+the headers it prepares and rejects headers whose layout does not match the
+chain. A process-wide switch would have been simpler but untestable alongside
+mainnet code in one process.
 
 **Penalties are computed at the gap block, through the engine.** Core derives
 the snapshot of every gap block through `XDPoS_v2.BuildGapSnapshot`, which on a

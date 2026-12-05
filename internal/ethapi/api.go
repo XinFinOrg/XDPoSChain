@@ -24,6 +24,7 @@ import (
 	"maps"
 	gomath "math"
 	"math/big"
+	"slices"
 	"strings"
 	"time"
 
@@ -746,11 +747,7 @@ func (api *BlockChainAPI) GetCandidateStatus(ctx context.Context, coinbaseAddres
 
 	// Get masternode list
 	if engine, ok := api.b.Engine().(*XDPoS.XDPoS); ok {
-		if api.b.ChainConfig().IsSubnet() && header.Number.Sign() == 0 {
-			masternodes = engine.GetMasternodes(api.chainReader, header)
-		} else {
-			masternodes = engine.GetMasternodesFromCheckpointHeader(header)
-		}
+		masternodes = api.checkpointMasternodes(engine, header)
 		if len(masternodes) == 0 {
 			log.Error("Failed to get masternodes", "err", err, "len(masternodes)", len(masternodes), "blockNum", header.Number.Uint64())
 			result[fieldSuccess] = false
@@ -792,13 +789,10 @@ func (api *BlockChainAPI) GetCandidateStatus(ctx context.Context, coinbaseAddres
 	// top-ranked candidate was slashed. Classify any penalized candidate
 	// within the top maxMasternodes by stake as SLASHED.
 	if isSubnet {
-		topLimit := min(len(candidates), maxMasternodes)
-		for _, candidate := range candidates[:topLimit] {
-			if candidate.Address != coinbaseAddress {
-				continue
-			}
-			for _, pen := range penaltyList {
-				if pen == coinbaseAddress {
+		if slices.Contains(penaltyList, coinbaseAddress) {
+			topLimit := min(len(candidates), maxMasternodes)
+			for _, candidate := range candidates[:topLimit] {
+				if candidate.Address == coinbaseAddress {
 					result[fieldStatus] = statusSlashed
 					return result, nil
 				}
@@ -879,11 +873,7 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 
 	// Find candidates that have masternode status
 	if engine, ok := api.b.Engine().(*XDPoS.XDPoS); ok {
-		if api.b.ChainConfig().IsSubnet() && header.Number.Sign() == 0 {
-			masternodes = engine.GetMasternodes(api.chainReader, header)
-		} else {
-			masternodes = engine.GetMasternodesFromCheckpointHeader(header)
-		}
+		masternodes = api.checkpointMasternodes(engine, header)
 		if len(masternodes) == 0 {
 			log.Error("Failed to get masternodes", "err", err, "len(masternodes)", len(masternodes), "blockNum", header.Number.Uint64())
 			result[fieldSuccess] = false
@@ -955,13 +945,14 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 	}
 
 	if isSubnet {
+		penalties := make(map[common.Address]struct{}, len(penaltyList))
+		for _, pen := range penaltyList {
+			penalties[pen] = struct{}{}
+		}
 		topLimit := min(len(candidates), maxMasternodes)
 		for _, candidate := range candidates[:topLimit] {
-			for _, pen := range penaltyList {
-				if candidate.Address == pen {
-					candidatesStatusMap[pen.String()][fieldStatus] = statusSlashed
-					break
-				}
+			if _, slashed := penalties[candidate.Address]; slashed {
+				candidatesStatusMap[candidate.Address.String()][fieldStatus] = statusSlashed
 			}
 		}
 		result[fieldCandidates] = candidatesStatusMap
@@ -987,6 +978,16 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 	// update result
 	result[fieldCandidates] = candidatesStatusMap
 	return result, nil
+}
+
+// checkpointMasternodes returns the active masternodes at a checkpoint header.
+// On a subnet, epoch 0 (genesis) stores its initial signers in Extra while
+// header.Validators is empty, so GetMasternodes is used for block 0.
+func (api *BlockChainAPI) checkpointMasternodes(engine *XDPoS.XDPoS, header *types.Header) []common.Address {
+	if api.b.ChainConfig().IsSubnet() && header.Number.Sign() == 0 {
+		return engine.GetMasternodes(api.chainReader, header)
+	}
+	return engine.GetMasternodesFromCheckpointHeader(header)
 }
 
 // checkpointPenalties returns the penalties in force at a checkpoint header.
