@@ -616,6 +616,10 @@ func (q *queue) Revoke(peerId string) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
+	if request, ok := q.headerPendPool[peerId]; ok {
+		q.headerTaskQueue.Push(request.From, -int64(request.From))
+		delete(q.headerPendPool, peerId)
+	}
 	if request, ok := q.blockPendPool[peerId]; ok {
 		for _, header := range request.Headers {
 			q.blockTaskQueue.Push(header, -int64(header.Number.Uint64()))
@@ -655,6 +659,65 @@ func (q *queue) ExpireReceipts(timeout time.Duration) map[string]int {
 	defer q.lock.Unlock()
 
 	return q.expire(timeout, q.receiptPendPool, q.receiptTaskQueue, receiptTimeoutMeter)
+}
+
+// ExpireHeadersPeer cancels the pending header request of a specific peer,
+// returning the skeleton task to the queue for rescheduling.
+func (q *queue) ExpireHeadersPeer(peer string) int {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+
+	headerTimeoutMeter.Mark(1)
+	return q.expirePeer(peer, q.headerPendPool, q.headerTaskQueue)
+}
+
+// ExpireBodiesPeer cancels the pending body request of a specific peer,
+// returning the tasks to the queue for rescheduling.
+func (q *queue) ExpireBodiesPeer(peer string) int {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+
+	bodyTimeoutMeter.Mark(1)
+	return q.expirePeer(peer, q.blockPendPool, q.blockTaskQueue)
+}
+
+// ExpireReceiptsPeer cancels the pending receipt request of a specific peer,
+// returning the tasks to the queue for rescheduling.
+func (q *queue) ExpireReceiptsPeer(peer string) int {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+
+	receiptTimeoutMeter.Mark(1)
+	return q.expirePeer(peer, q.receiptPendPool, q.receiptTaskQueue)
+}
+
+// expirePeer is the generic check that moves the pending request of a specific
+// peer back into its task pool, returning the number of failed items.
+//
+// A missing request is not an error: UnregisterPeer both revokes a dropped
+// peer's allocations and publishes the matching peering event, and either path
+// requeues the tasks. Whichever runs first removes the request from the pool,
+// so the other one finds nothing left to do. Returning silently keeps that
+// normal race out of the error log and avoids pushing the tasks twice.
+//
+// Note, this method expects the queue lock to be already held. The reason the
+// lock is not obtained in here is because the parameters already need to
+// access the queue, so they already need a lock anyway.
+func (q *queue) expirePeer(peer string, pendPool map[string]*fetchRequest, taskQueue interface{}) int {
+	request := pendPool[peer]
+	if request == nil {
+		return 0
+	}
+	delete(pendPool, peer)
+
+	// Return any non-satisfied requests to the pool
+	if request.From > 0 {
+		taskQueue.(*prque.Prque[int64, uint64]).Push(request.From, -int64(request.From))
+	}
+	for _, header := range request.Headers {
+		taskQueue.(*prque.Prque[int64, *types.Header]).Push(header, -int64(header.Number.Uint64()))
+	}
+	return len(request.Headers)
 }
 
 // expire is the generic check that move expired tasks from a pending pool back
