@@ -41,14 +41,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
+normalize_wallet() {
+  local raw
+  raw=$(printf '%s' "$1" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+  raw="${raw#xdc}"
+  raw="${raw#0x}"
+  printf '%s' "$raw"
+}
+
 wallet=""
 if [ -f "$WALLET_FILE" ]; then
-  wallet=$(tr -d '[:space:]' < "$WALLET_FILE")
-  if [[ ! "$wallet" =~ ^[0-9a-fA-F]{40}$ ]]; then
+  wallet=$(normalize_wallet "$(cat "$WALLET_FILE")")
+  if [[ ! "$wallet" =~ ^[0-9a-f]{40}$ ]]; then
     echo "Invalid saved validator wallet in $WALLET_FILE" >&2
     exit 1
   fi
-  if ! "$XDC_BIN" account list --datadir "$DATA_DIR" | awk -F '[{}]' '{print tolower($2)}' | grep -Fxq "$(printf '%s' "$wallet" | tr '[:upper:]' '[:lower:]')"; then
+  if ! "$XDC_BIN" account list --datadir "$DATA_DIR" | awk -F '[{}]' 'NF >= 2 {w=tolower($2); sub(/^(xdc|0x)/, "", w); print w}' | grep -Fxq "$wallet"; then
     echo "Saved validator wallet $wallet not found in keystore under $DATA_DIR" >&2
     exit 1
   fi
@@ -56,23 +64,24 @@ elif [ -n "${PRIVATE_KEY:-}" ]; then
   keyfile=$(mktemp)
   chmod 600 "$keyfile"
   printf '%s\n' "${PRIVATE_KEY#0x}" > "$keyfile"
-  wallet=$("$XDC_BIN" account import --password "$PWD_FILE" --datadir "$DATA_DIR" "$keyfile" | awk -F '[{}]' '{print $2}')
+  raw_wallet=$("$XDC_BIN" account import --password "$PWD_FILE" --datadir "$DATA_DIR" "$keyfile" | awk -F '[{}]' 'NF >= 2 {print $2; exit}')
   rm -f "$keyfile"
   keyfile=""
-  if [[ ! "$wallet" =~ ^[0-9a-fA-F]{40}$ ]]; then
+  wallet=$(normalize_wallet "$raw_wallet")
+  if [[ ! "$wallet" =~ ^[0-9a-f]{40}$ ]]; then
     echo "Failed to parse validator wallet address from account import." >&2
     exit 1
   fi
   (umask 077 && printf '%s\n' "$wallet" > "$WALLET_FILE")
 else
-  accounts=$("$XDC_BIN" account list --datadir "$DATA_DIR" | awk -F '[{}]' 'NF >= 2 {print $2}')
+  accounts=$("$XDC_BIN" account list --datadir "$DATA_DIR" | awk -F '[{}]' 'NF >= 2 {w=tolower($2); sub(/^(xdc|0x)/, "", w); print w}')
   account_count=$(printf '%s\n' "$accounts" | awk 'NF {c++} END {print c+0}')
   if [ "$account_count" -ne 1 ]; then
     echo "PRIVATE_KEY is unset and $WALLET_FILE is missing (found $account_count keystore accounts)." >&2
     exit 1
   fi
-  wallet=$(printf '%s\n' "$accounts" | awk 'NF {print; exit}')
-  if [[ ! "$wallet" =~ ^[0-9a-fA-F]{40}$ ]]; then
+  wallet=$(normalize_wallet "$(printf '%s\n' "$accounts" | awk 'NF {print; exit}')")
+  if [[ ! "$wallet" =~ ^[0-9a-f]{40}$ ]]; then
     echo "Failed to parse validator wallet address from keystore." >&2
     exit 1
   fi
