@@ -54,8 +54,8 @@ import (
 
 // isGapPlusOneBlock reports whether the subnet block at number publishes the
 // next-epoch candidates and penalties: the block after a gap block, and block 1
-// for the genesis snapshot. The subnet config check guarantees 2 <= Gap < Epoch,
-// so this is never an epoch switch block.
+// for the genesis snapshot. The subnet config check guarantees
+// 2 <= Gap <= Epoch - 2, so this is never an epoch switch block.
 func (x *XDPoS_v2) isGapPlusOneBlock(number uint64) bool {
 	return number == 1 || number%x.config.Epoch == x.config.Epoch-x.config.Gap+1
 }

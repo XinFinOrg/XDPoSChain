@@ -163,6 +163,9 @@ func TestSubnetMissingGapSnapshotNotCachedAndPropagatesError(t *testing.T) {
 // preserves its executed prefix instead of dropping a healthy peer.
 func TestSubnetMissingLocalAncestorReturnsGapSnapshotUnavailable(t *testing.T) {
 	h := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
+	// Take one masternode offline so the gap block has a pending penalty and
+	// enters the comeback block-body scan.
+	h.offline[h.nodes[1].addr] = true
 	h.extend(testEpoch-testGap, nil)
 	gap := h.bc.GetHeaderByNumber(testEpoch - testGap)
 

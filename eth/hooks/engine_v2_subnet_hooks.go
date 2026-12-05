@@ -65,11 +65,15 @@ func newSubnetPenaltyHook(adaptor *XDPoS.XDPoS, bc *core.BlockChain) func(consen
 			stopNumber = gapNumber - epoch
 		}
 
+		walkLen := 0
+		if gapNumber > stopNumber {
+			walkLen = int(gapNumber - stopNumber)
+		}
 		var (
 			penalties    = make(map[common.Address]struct{})
 			minedBlocks  = make(map[common.Address]int)
-			blockHashes  []common.Hash
-			blockNumbers []uint64
+			blockHashes  = make([]common.Hash, 0, walkLen)
+			blockNumbers = make([]uint64, 0, walkLen)
 		)
 		for number, hash := gapNumber-1, parentHash; ; number-- {
 			header := chain.GetHeader(hash, number)
@@ -106,53 +110,56 @@ func newSubnetPenaltyHook(adaptor *XDPoS.XDPoS, bc *core.BlockChain) func(consen
 			hash = header.ParentHash
 		}
 
-		// Comeback: scan the walked blocks upwards from the start of the range.
+		// Comeback: scan the walked blocks upwards from the start of the range
+		// only if there is at least one penalized node to clear.
 		//
 		// Compatibility note (Decision A2): Both `gapNumber - RangeReturnSigner + 1`
 		// and scanning only the 1-epoch `blockNumbers` slice walked above are
 		// intentionally kept to stay byte-compatible with Nethermind's
 		// SubnetPenaltyHandler and XDC-Subnet's HookPenalty; changing either
 		// boundary would split a mixed Go + Nethermind subnet.
-		startRange := uint64(1)
-		if gapNumber+1 > common.RangeReturnSigner {
-			startRange = gapNumber - common.RangeReturnSigner + 1
-		}
-		signedBlocks := make(map[common.Hash]struct{})
-		for i := len(blockNumbers) - 1; i >= 0; i-- {
-			blockNumber, blockHash := blockNumbers[i], blockHashes[i]
-			if blockNumber < startRange {
-				continue
+		if len(penalties) > 0 {
+			startRange := uint64(1)
+			if gapNumber+1 > common.RangeReturnSigner {
+				startRange = gapNumber - common.RangeReturnSigner + 1
 			}
-			if blockNumber%common.MergeSignRange == 0 {
-				signedBlocks[blockHash] = struct{}{}
-			}
-			signingTxs, ok := adaptor.GetCachedSigningTxs(blockHash)
-			if !ok {
-				block := chain.GetBlock(blockHash, blockNumber)
-				if block == nil {
-					return nil, fmt.Errorf("%w: subnet penalty: missing block %d (%s)", consensus.ErrGapSnapshotUnavailable, blockNumber, blockHash.Hex())
-				}
-				// Apply the same signing-tx eligibility rule on cache misses as
-				// block adoption does on cache hits: before TIPSigning, only
-				// signing transactions with a successful receipt count.
-				if !chain.Config().IsTIPSigning(block.Number()) {
-					var receipts types.Receipts
-					if rr, ok := chain.(receiptReader); ok {
-						receipts = rr.GetReceiptsByHash(blockHash)
-					} else if bc != nil {
-						receipts = bc.GetReceiptsByHash(blockHash)
-					}
-					signingTxs = adaptor.CacheNoneTIPSigningTxs(block.Header(), block.Transactions(), receipts)
-				} else {
-					signingTxs = adaptor.CacheSigningTxs(blockHash, block.Transactions())
-				}
-			}
-			for _, tx := range signingTxs {
-				if _, ok := signedBlocks[signedBlockHash(tx)]; !ok {
+			signedBlocks := make(map[common.Hash]struct{})
+			for i := len(blockNumbers) - 1; i >= 0 && len(penalties) > 0; i-- {
+				blockNumber, blockHash := blockNumbers[i], blockHashes[i]
+				if blockNumber < startRange {
 					continue
 				}
-				if from := tx.From(); from != nil {
-					delete(penalties, *from)
+				if blockNumber%common.MergeSignRange == 0 {
+					signedBlocks[blockHash] = struct{}{}
+				}
+				signingTxs, ok := adaptor.GetCachedSigningTxs(blockHash)
+				if !ok {
+					block := chain.GetBlock(blockHash, blockNumber)
+					if block == nil {
+						return nil, fmt.Errorf("%w: subnet penalty: missing block %d (%s)", consensus.ErrGapSnapshotUnavailable, blockNumber, blockHash.Hex())
+					}
+					// Apply the same signing-tx eligibility rule on cache misses as
+					// block adoption does on cache hits: before TIPSigning, only
+					// signing transactions with a successful receipt count.
+					if !chain.Config().IsTIPSigning(block.Number()) {
+						var receipts types.Receipts
+						if rr, ok := chain.(receiptReader); ok {
+							receipts = rr.GetReceiptsByHash(blockHash)
+						} else if bc != nil {
+							receipts = bc.GetReceiptsByHash(blockHash)
+						}
+						signingTxs = adaptor.CacheNoneTIPSigningTxs(block.Header(), block.Transactions(), receipts)
+					} else {
+						signingTxs = adaptor.CacheSigningTxs(blockHash, block.Transactions())
+					}
+				}
+				for _, tx := range signingTxs {
+					if _, ok := signedBlocks[signedBlockHash(tx)]; !ok {
+						continue
+					}
+					if from := tx.From(); from != nil {
+						delete(penalties, *from)
+					}
 				}
 			}
 		}
