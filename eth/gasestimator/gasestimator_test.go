@@ -406,3 +406,86 @@ func TestEstimateUnboundedHighTerminates(t *testing.T) {
 		})
 	}
 }
+
+// cancellingChainContext cancels the estimation context on the nth header
+// lookup. A header lookup happens once per execution of the BLOCKHASH
+// instruction, which gives the test a deterministic hook between the initial
+// high-bound run and the binary search.
+type cancellingChainContext struct {
+	engine consensus.Engine
+	cancel context.CancelFunc
+	at     int
+	calls  int
+}
+
+func (c *cancellingChainContext) Engine() consensus.Engine {
+	return c.engine
+}
+
+func (c *cancellingChainContext) GetHeader(common.Hash, uint64) *types.Header {
+	c.calls++
+	if c.calls == c.at {
+		c.cancel()
+	}
+	return nil
+}
+
+// TestEstimateCancelledDuringBinarySearch checks that a context cancelled after
+// the initial high-bound execution is reported as an error instead of being
+// mistaken for a successful run, which would return a bogus low estimate.
+func TestEstimateCancelledDuringBinarySearch(t *testing.T) {
+	t.Parallel()
+
+	var (
+		from = common.HexToAddress("0x1001")
+		to   = common.HexToAddress("0x1002")
+		// PUSH1 0x00 BLOCKHASH POP STOP: one header lookup, then halt.
+		code = []byte{0x60, 0x00, 0x40, 0x50, 0x00}
+	)
+	genesis := &core.Genesis{
+		Config: params.MergedTestChainConfig,
+		Alloc: types.GenesisAlloc{
+			from: {Balance: big.NewInt(params.Ether)},
+			to:   {Code: code},
+		},
+	}
+	db := rawdb.NewMemoryDatabase()
+	block := genesis.MustCommit(db)
+
+	stateDB, err := state.New(block.Root(), state.NewDatabase(db))
+	if err != nil {
+		t.Fatalf("failed to create state db: %v", err)
+	}
+	header := types.CopyHeader(block.Header())
+	// BLOCKHASH(0) only reaches the chain context when the reference block is
+	// more than one block ahead, so the estimate runs at number 3.
+	header.Number = big.NewInt(3)
+	header.GasLimit = 50_000_000
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	chain := &cancellingChainContext{engine: ethash.NewFaker(), cancel: cancel, at: 2}
+	opts := &Options{
+		Config: params.MergedTestChainConfig,
+		Chain:  chain,
+		Header: header,
+		State:  stateDB,
+	}
+	msg := &core.Message{
+		From:      from,
+		To:        &to,
+		Value:     new(big.Int),
+		GasLimit:  header.GasLimit,
+		GasPrice:  new(big.Int),
+		GasFeeCap: new(big.Int),
+		GasTipCap: new(big.Int),
+	}
+	_, _, err = Estimate(ctx, msg, opts, 0)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want %v", err, context.Canceled)
+	}
+	if chain.calls < 2 {
+		t.Fatalf("header lookups = %d, want at least 2 (binary search not reached)", chain.calls)
+	}
+}
