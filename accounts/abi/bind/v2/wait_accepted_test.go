@@ -81,9 +81,34 @@ type brokenReceiptBackend struct {
 	receiptCalls int
 }
 
+// errReceiptUnavailable is the receipt lookup error served by brokenReceiptBackend.
+var errReceiptUnavailable = errors.New("receipt lookup unavailable")
+
 func (b *brokenReceiptBackend) TransactionReceipt(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
 	b.receiptCalls++
-	return nil, errors.New("receipt lookup unavailable")
+	return nil, errReceiptUnavailable
+}
+
+// failingLookupBackend answers every transaction lookup with the same error,
+// like a backend that reports a rejected transaction instead of not-found.
+type failingLookupBackend struct {
+	*minedOnlyBackend
+	err error
+}
+
+func (b *failingLookupBackend) TransactionByHash(ctx context.Context, hash common.Hash) (*types.Transaction, bool, error) {
+	return nil, false, b.err
+}
+
+// ctxErrorBackend fails every lookup with the context's own error, like a
+// transport that aborts the in-flight request when the context ends.
+type ctxErrorBackend struct {
+	*minedOnlyBackend
+}
+
+func (b *ctxErrorBackend) TransactionByHash(ctx context.Context, hash common.Hash) (*types.Transaction, bool, error) {
+	<-ctx.Done()
+	return nil, false, ctx.Err()
 }
 
 // TestWaitAccepted tests that WaitAccepted returns once the given transaction is
@@ -91,8 +116,9 @@ func (b *brokenReceiptBackend) TransactionReceipt(ctx context.Context, hash comm
 // the transaction turns up, that a backend which only serves mined transactions
 // still reports a mined one through its receipt, that a backend without receipt
 // lookups falls back to transaction lookups only, that it honors the context
-// deadline while the transaction never turns up, and that the v1 binding
-// forwards to it.
+// deadline while the transaction never turns up, that lookup errors observed
+// while polling are not swallowed by the deadline, that a lookup aborted by the
+// context reports the deadline alone, and that the v1 binding forwards to it.
 func TestWaitAccepted(t *testing.T) {
 	config := *params.TestXDPoSMockChainConfig
 	backend := simulated.New(
@@ -160,12 +186,17 @@ func TestWaitAccepted(t *testing.T) {
 	}
 
 	// A receipt lookup that fails for a reason other than not-found must neither
-	// be mistaken for acceptance nor end the wait: only the deadline can stop it.
+	// be mistaken for acceptance nor end the wait: only the deadline can stop it,
+	// and the error must be kept for the caller.
 	broken := &brokenReceiptBackend{minedOnlyBackend: minedOnly}
 	ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	if err := bind.WaitAccepted(ctx, broken, tx.Hash()); !errors.Is(err, context.DeadlineExceeded) {
+	err = bind.WaitAccepted(ctx, broken, tx.Hash())
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("WaitAccepted returned %v for a failing receipt lookup, want %v", err, context.DeadlineExceeded)
+	}
+	if !errors.Is(err, errReceiptUnavailable) {
+		t.Fatalf("WaitAccepted dropped the receipt lookup error %q: %v", errReceiptUnavailable, err)
 	}
 	if broken.receiptCalls == 0 {
 		t.Fatal("WaitAccepted never probed the receipt while the transaction lookup kept failing")
@@ -177,6 +208,30 @@ func TestWaitAccepted(t *testing.T) {
 	defer cancel()
 	if err := bind.WaitAccepted(ctx, backend, crypto.Keccak256Hash([]byte("missing"))); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("WaitAccepted returned %v for a transaction that is not in the pool, want %v", err, context.DeadlineExceeded)
+	}
+
+	// A backend that reports why it failed on every lookup must not have that
+	// error dropped when the deadline ends the wait: the caller needs it to tell
+	// a rejection from a transaction that simply never turned up.
+	rejection := errors.New("transaction rejected: nonce too low")
+	failing := &failingLookupBackend{minedOnlyBackend: minedOnly, err: rejection}
+	ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	err = bind.WaitAccepted(ctx, failing, crypto.Keccak256Hash([]byte("rejected")))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitAccepted returned %v for a failing transaction lookup, want %v", err, context.DeadlineExceeded)
+	}
+	if !errors.Is(err, rejection) {
+		t.Fatalf("WaitAccepted dropped the lookup error %q: %v", rejection, err)
+	}
+
+	// A lookup that only fails because the context ended must not have that error
+	// wrapped into the deadline: it says nothing about the transaction.
+	aborted := &ctxErrorBackend{minedOnlyBackend: minedOnly}
+	ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := bind.WaitAccepted(ctx, aborted, crypto.Keccak256Hash([]byte("aborted"))); err != context.DeadlineExceeded {
+		t.Fatalf("WaitAccepted returned %v for a lookup aborted by the context, want %v", err, context.DeadlineExceeded)
 	}
 
 	// The v1 binding forwards to the v2 implementation.

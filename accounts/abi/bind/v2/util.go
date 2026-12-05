@@ -19,6 +19,7 @@ package bind
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	ethereum "github.com/XinFinOrg/XDPoSChain"
@@ -81,10 +82,17 @@ func WaitDeployed(ctx context.Context, b DeployBackend, hash common.Hash) (commo
 // mined transactions never reports a pending one, so when the backend also supports
 // receipt lookups, an existing receipt counts as acceptance too. It stops waiting
 // when the context is canceled, returning its error.
+//
+// A transaction rejected by the pool cannot be told apart from one that has not
+// arrived yet: ContractBackend exposes no view of the pool's verdict, and a rejected
+// transaction leaves no trace to poll for. Rejections reported while submitting
+// surface from the Deploy* call itself, before this wait starts; a lookup error seen
+// while polling is returned alongside the context error when the wait gives up.
 func WaitAccepted(ctx context.Context, d ContractBackend, txHash common.Hash) error {
 	queryTicker := time.NewTicker(time.Second)
 	defer queryTicker.Stop()
 	logger := log.New("hash", txHash)
+	var lastErr error
 	// Receipts are probed through a type assertion because widening ContractBackend
 	// would break the generated bindings passing themselves along. The probe costs one
 	// extra request per second while the transaction lookup keeps failing; the ticker is
@@ -106,21 +114,39 @@ func WaitAccepted(ctx context.Context, d ContractBackend, txHash common.Hash) er
 				logger.Trace("Receipt not available yet")
 			} else {
 				logger.Trace("Receipt lookup failed", "err", err)
+				if !isContextError(ctx, err) {
+					lastErr = err
+				}
 			}
 		}
 
-		// ethclient's TransactionByHash reports unknown hashes as ErrNotFound.
+		// ethclient's TransactionByHash reports unknown hashes as ErrNotFound. Any
+		// other error is kept for the deadline below, unless it is the context's own
+		// cancellation, which says nothing about the transaction.
 		if errors.Is(err, ethereum.ErrNotFound) {
 			logger.Trace("Transaction not yet accepted")
 		} else {
 			logger.Trace("Transaction lookup failed", "err", err)
+			if !isContextError(ctx, err) {
+				lastErr = err
+			}
 		}
 
 		// Wait for the next round.
 		select {
 		case <-ctx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("%w: lookup failed: %w", ctx.Err(), lastErr)
+			}
 			return ctx.Err()
 		case <-queryTicker.C:
 		}
 	}
+}
+
+// isContextError reports whether err is the context's own error, which says
+// nothing about the transaction being waited for.
+func isContextError(ctx context.Context, err error) bool {
+	ctxErr := ctx.Err()
+	return ctxErr != nil && errors.Is(err, ctxErr)
 }
