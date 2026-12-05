@@ -35,8 +35,8 @@ import (
 
 func assertAddresses(t *testing.T, what string, got []byte, want []common.Address) {
 	t.Helper()
-	if gotAddrs := common.ExtractAddressFromBytes(got); !slices.Equal(gotAddrs, want) {
-		t.Fatalf("%s: got %v, want %v", what, gotAddrs, want)
+	if !bytes.Equal(got, types.PackAddresses(want)) {
+		t.Fatalf("%s: got %x (%v), want %x (%v)", what, got, common.ExtractAddressFromBytes(got), types.PackAddresses(want), want)
 	}
 }
 
@@ -182,15 +182,29 @@ func TestSubnetHeaderVerification(t *testing.T) {
 		t.Fatalf("gap+1 with reordered candidates: %v", err)
 	}
 
-	// The epoch switch masternodes are compared as a set too, as on mainnet.
+	// The epoch switch masternodes are compared as a set too, as on mainnet,
+	// and the leader check uses the validated header.Validators order for both
+	// fullVerify=true and fullVerify=false.
 	h.extend(testEpoch-1, nil)
-	reorderedSwitch := h.buildBlock(h.head(), blockOpts{mutate: func(hd *types.Header) {
+	reorderedWrongLeader := h.buildBlock(h.head(), blockOpts{mutate: func(hd *types.Header) {
 		addrs := common.ExtractAddressFromBytes(hd.Validators)
 		addrs[0], addrs[1] = addrs[1], addrs[0]
 		hd.Validators = types.PackAddresses(addrs)
 	}})
+	expect("epoch switch with reordered validators and stale leader", reorderedWrongLeader, utils.ErrNotItsTurn)
+	if err := h.engine.VerifyHeader(h.bc, reorderedWrongLeader.Header(), false); !errors.Is(err, utils.ErrNotItsTurn) {
+		t.Fatalf("fullVerify=false on reordered wrong leader: got %v, want %v", err, utils.ErrNotItsTurn)
+	}
+	reorderedSwitch := h.buildBlock(h.head(), blockOpts{mutate: func(hd *types.Header) {
+		addrs := common.ExtractAddressFromBytes(hd.Validators)
+		addrs[2], addrs[3] = addrs[3], addrs[2]
+		hd.Validators = types.PackAddresses(addrs)
+	}})
 	if err := verify(reorderedSwitch); err != nil {
-		t.Fatalf("epoch switch with reordered validators: %v", err)
+		t.Fatalf("epoch switch with reordered validators (fullVerify=true): %v", err)
+	}
+	if err := h.engine.VerifyHeader(h.bc, reorderedSwitch.Header(), false); err != nil {
+		t.Fatalf("epoch switch with reordered validators (fullVerify=false): %v", err)
 	}
 	expect("epoch switch missing a masternode", h.buildBlock(h.head(), blockOpts{mutate: func(hd *types.Header) {
 		hd.Validators = types.PackAddresses(candidates[:3])
@@ -286,8 +300,8 @@ func TestSubnetPenaltyLifecycle(t *testing.T) {
 	// The epoch switch drops the offline node and promotes the standby one.
 	without := slices.DeleteFunc(slices.Clone(candidates), func(a common.Address) bool { return a == offline })
 	assertAddresses(t, "epoch 2 validators", header(2*testEpoch).Validators, without[:4])
-	if !slices.Equal(h.engine.EngineV2.GetPenalties(h.bc, header(2*testEpoch+1)), []common.Address{offline}) {
-		t.Fatal("epoch 2 does not report the penalty")
+	if pens, err := h.engine.EngineV2.GetPenalties(h.bc, header(2*testEpoch+1)); err != nil || !slices.Equal(pens, []common.Address{offline}) {
+		t.Fatalf("epoch 2 penalties: got %v, err %v", pens, err)
 	}
 
 	// It is no longer a masternode, so only the carry-over keeps it penalized.

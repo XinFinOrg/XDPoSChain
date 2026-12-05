@@ -74,14 +74,55 @@ func (x *XDPoS_v2) EpochNumber(number uint64, round types.Round) uint64 {
 	return x.config.V2.SwitchEpoch + uint64(round)/x.config.Epoch
 }
 
+// subnetGapSnapshotForEpochSwitch walks parent links from parentHash
+// (switchNumber-1) back to the epoch switch's preceding gap block and returns
+// its snapshot by hash. Walking ancestry instead of reading the canonical
+// number ensures a competing fork spanning both a gap block and an epoch switch
+// validates and caches against its own gap snapshot.
+func (x *XDPoS_v2) subnetGapSnapshotForEpochSwitch(chain consensus.ChainReader, switchNumber uint64, parentHash common.Hash, headers []*types.Header) (*SnapshotV2, error) {
+	if switchNumber == 0 {
+		return nil, fmt.Errorf("%w: genesis has no preceding gap block", errNotSubnetGapBlock)
+	}
+	gapNumber := uint64(0)
+	if switchNumber > x.config.Gap {
+		gapNumber = switchNumber - x.config.Gap
+	}
+	// Index any batch headers by hash for fast ancestry traversal during
+	// parallel header verification before falling back to chain storage.
+	var batchByHash map[common.Hash]*types.Header
+	if len(headers) > 0 {
+		batchByHash = make(map[common.Hash]*types.Header, len(headers))
+		for _, hdr := range headers {
+			if hdr != nil {
+				batchByHash[hdr.Hash()] = hdr
+			}
+		}
+	}
+	curHash := parentHash
+	for curNum := switchNumber - 1; curNum > gapNumber; curNum-- {
+		var hdr *types.Header
+		if batchByHash != nil {
+			hdr = batchByHash[curHash]
+		}
+		if hdr == nil {
+			hdr = chain.GetHeader(curHash, curNum)
+		}
+		if hdr == nil {
+			return nil, fmt.Errorf("%w: missing ancestor header %d (%s) locating gap block %d", consensus.ErrUnknownAncestor, curNum, curHash.Hex(), gapNumber)
+		}
+		curHash = hdr.ParentHash
+	}
+	return x.getSnapshotByHash(chain, curHash)
+}
+
 // calcSubnetMasternodes returns the masternodes of the epoch that starts at
 // blockNum and the penalties applied to them: the candidates of the gap block
-// snapshot minus its penalties, keeping the candidate order and dropping
-// duplicates, capped at MaxMasternodes.
-func (x *XDPoS_v2) calcSubnetMasternodes(chain consensus.ChainReader, blockNum *big.Int, round types.Round) ([]common.Address, []common.Address, error) {
-	snap, err := x.getSnapshot(chain, blockNum.Uint64(), false)
+// snapshot along parentHash's ancestry minus its penalties, keeping the
+// candidate order and dropping duplicates, capped at MaxMasternodes.
+func (x *XDPoS_v2) calcSubnetMasternodes(chain consensus.ChainReader, blockNum *big.Int, parentHash common.Hash, round types.Round) ([]common.Address, []common.Address, error) {
+	snap, err := x.subnetGapSnapshotForEpochSwitch(chain, blockNum.Uint64(), parentHash, nil)
 	if err != nil {
-		log.Error("[calcSubnetMasternodes] getSnapshot has error", "number", blockNum, "err", err)
+		log.Error("[calcSubnetMasternodes] subnetGapSnapshotForEpochSwitch has error", "number", blockNum, "parentHash", parentHash, "err", err)
 		return nil, nil, err
 	}
 	maxMasternodes := x.config.V2.Config(uint64(round)).MaxMasternodes

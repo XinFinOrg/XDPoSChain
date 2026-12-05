@@ -1248,14 +1248,20 @@ func (x *XDPoS_v2) GetMasternodes(chain consensus.ChainReader, header *types.Hea
 	return epochSwitchInfo.Masternodes
 }
 
-// Given header, get master node from the epoch switch block of that epoch
-func (x *XDPoS_v2) GetPenalties(chain consensus.ChainReader, header *types.Header) []common.Address {
-	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{header}, header.Hash())
+// Given header, get penalties from the epoch switch block of that epoch.
+// On a subnet, penalties live in the epoch's gap snapshot; a snapshot-read
+// failure is returned as an error rather than masked as an empty penalty list.
+func (x *XDPoS_v2) GetPenalties(chain consensus.ChainReader, header *types.Header) ([]common.Address, error) {
+	epochSwitchInfo, snapErr, err := x.getEpochSwitchInfoInternal(chain, []*types.Header{header}, header.Hash())
 	if err != nil {
 		log.Error("[GetPenalties] Adaptor v2 getEpochSwitchInfo has error", "err", err)
-		return []common.Address{}
+		return nil, err
 	}
-	return epochSwitchInfo.Penalties
+	if x.config.IsSubnet && snapErr != nil {
+		log.Error("[GetPenalties] subnet gap snapshot unavailable", "hash", header.Hash(), "number", header.Number, "err", snapErr)
+		return nil, snapErr
+	}
+	return epochSwitchInfo.Penalties, nil
 }
 
 func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.Header) []common.Address {
@@ -1270,7 +1276,7 @@ func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.He
 // Calculate masternodes for a block number and parent hash. In V2, truncating candidates[:MaxMasternodes] is done in this function.
 func (x *XDPoS_v2) calcMasternodes(chain consensus.ChainReader, blockNum *big.Int, parentHash common.Hash, round types.Round) ([]common.Address, []common.Address, error) {
 	if x.config.IsSubnet {
-		return x.calcSubnetMasternodes(chain, blockNum, round)
+		return x.calcSubnetMasternodes(chain, blockNum, parentHash, round)
 	}
 	// using new max masterndoes
 	maxMasternodes := x.config.V2.Config(uint64(round)).MaxMasternodes

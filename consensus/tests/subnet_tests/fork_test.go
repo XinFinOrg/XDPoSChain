@@ -1,0 +1,274 @@
+// Copyright 2026 The XDPoSChain Authors
+// This file is part of the XDPoSChain library.
+//
+// The XDPoSChain library is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// The XDPoSChain library is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with the XDPoSChain library. If not, see <http://www.gnu.org/licenses/>.
+
+package subnet_tests
+
+import (
+	"errors"
+	"math/big"
+	"slices"
+	"testing"
+
+	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/consensus"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
+	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/eth/hooks"
+)
+
+// TestSubnetForkAcrossGapAndEpochSwitch verifies that a competing sidechain
+// fork spanning BOTH a gap block and an epoch switch validates and caches
+// against its own gap block snapshot (via parent-hash ancestry) rather than the
+// canonical chain's gap snapshot.
+func TestSubnetForkAcrossGapAndEpochSwitch(t *testing.T) {
+	// Two independent chains sharing genesis:
+	//   - canon: node 1 goes offline from block 20 -> penalized at gap block 30
+	//   - fork:  node 2 goes offline from block 20 -> penalized at gap block 30
+	// Both chains extend through epoch switch 40 (and fork reaches 42 so it is heavier).
+	canon := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
+	canon.extend(testEpoch-1, nil) // blocks 1..19 shared prefix
+
+	// Build a replica sharing blocks 1..19 to construct the competing fork.
+	fork := canon.replica()
+	fork.offline = make(map[common.Address]bool)
+	for n := uint64(1); n < testEpoch; n++ {
+		fork.insert(canon.bc.GetBlockByNumber(n))
+	}
+
+	// Canonical branch: node 1 offline from block 20..40 (height 40).
+	canonOffline := canon.nodes[1].addr
+	canon.offline[canonOffline] = true
+	canon.extend(2*testEpoch, nil)
+
+	// Fork branch: node 2 offline from block 20..42 (height 42, heavier).
+	forkOffline := fork.nodes[2].addr
+	fork.offline[forkOffline] = true
+	fork.extend(2*testEpoch+2, nil)
+
+	// Confirm the two branches have different penalties at gap block 30 and
+	// different validators at epoch switch 40.
+	canonPen, err := canon.engine.EngineV2.GetPenalties(canon.bc, canon.bc.GetHeaderByNumber(2*testEpoch))
+	if err != nil || !slices.Equal(canonPen, []common.Address{canonOffline}) {
+		t.Fatalf("canon epoch 2 penalties = %v (err %v), want [%v]", canonPen, err, canonOffline)
+	}
+	forkPen, err := fork.engine.EngineV2.GetPenalties(fork.bc, fork.bc.GetHeaderByNumber(2*testEpoch))
+	if err != nil || !slices.Equal(forkPen, []common.Address{forkOffline}) {
+		t.Fatalf("fork epoch 2 penalties = %v (err %v), want [%v]", forkPen, err, forkOffline)
+	}
+
+	// Feed fork blocks 20..40 into canon one by one while canon stays canonical
+	// at height 40 (equal TD): block 40 on the fork is an epoch switch whose
+	// Validators match fork gap block 30 (NOT canonical gap block 30).
+	for n := uint64(testEpoch); n <= 2*testEpoch; n++ {
+		blk := fork.bc.GetBlockByNumber(n)
+		if _, err := canon.bc.InsertChain(types.Blocks{blk}); err != nil {
+			t.Fatalf("canon failed to import fork block %d: %v", n, err)
+		}
+	}
+	// While still non-canonical, querying GetPenalties on the fork's epoch switch
+	// header must return the fork's penalties (NOT canonical penalties).
+	forkSwitchHeader := fork.bc.GetHeaderByNumber(2 * testEpoch)
+	gotForkPen, err := canon.engine.EngineV2.GetPenalties(canon.bc, forkSwitchHeader)
+	if err != nil || !slices.Equal(gotForkPen, []common.Address{forkOffline}) {
+		t.Fatalf("non-canonical fork epoch switch penalties = %v (err %v), want [%v]", gotForkPen, err, forkOffline)
+	}
+
+	// Now extend canon with fork blocks 41..42 so the heavier fork reorgs canon.
+	for n := uint64(2*testEpoch + 1); n <= 2*testEpoch+2; n++ {
+		blk := fork.bc.GetBlockByNumber(n)
+		if _, err := canon.bc.InsertChain(types.Blocks{blk}); err != nil {
+			t.Fatalf("canon failed to reorg onto fork block %d: %v", n, err)
+		}
+	}
+	if canon.head().Hash() != fork.head().Hash() {
+		t.Fatalf("canon head = %s, want fork head %s", canon.head().Hash().Hex(), fork.head().Hash().Hex())
+	}
+	gotHeadPen, err := canon.engine.EngineV2.GetPenalties(canon.bc, canon.head().Header())
+	if err != nil || !slices.Equal(gotHeadPen, []common.Address{forkOffline}) {
+		t.Fatalf("post-reorg head penalties = %v (err %v), want [%v]", gotHeadPen, err, forkOffline)
+	}
+}
+
+// TestSubnetMissingGapSnapshotNotCachedAndPropagatesError verifies that when a
+// subnet gap snapshot cannot be read:
+//  1. GetPenalties returns an error instead of an empty list.
+//  2. The incomplete EpochSwitchInfo is NOT cached in epochSwitches.
+//  3. Once the gap snapshot is restored, GetPenalties immediately returns the
+//     real penalties without needing cache eviction.
+func TestSubnetMissingGapSnapshotNotCachedAndPropagatesError(t *testing.T) {
+	h := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
+	offline := h.nodes[1].addr
+	h.extend(testEpoch-1, nil)
+	h.offline[offline] = true
+	h.extend(2*testEpoch+2, nil)
+
+	gapHeader := h.bc.GetHeaderByNumber(2*testEpoch - testGap)
+	epoch2Header := h.bc.GetHeaderByNumber(2*testEpoch + 1)
+
+	// Open a fresh engine on the same DB with the gap snapshot deleted AND pass
+	// a header-only chain reader (no StateAt) so snapshot derivation fails.
+	freshEngine, err := XDPoS.New(h.config, h.db)
+	if err != nil {
+		t.Fatalf("XDPoS.New: %v", err)
+	}
+	savedBlob, err := rawdb.ReadXdposV2Snapshot(h.db, gapHeader.Hash())
+	if err != nil {
+		t.Fatalf("read gap snapshot: %v", err)
+	}
+	rawdb.DeleteXdposSnapshot(h.db, gapHeader.Hash())
+
+	type headerOnlyReader struct{ consensus.ChainReader }
+	noStateReader := headerOnlyReader{h.bc}
+
+	// Masternode lookup still works during sync even without the gap snapshot.
+	if mns := freshEngine.EngineV2.GetMasternodes(noStateReader, epoch2Header); len(mns) != 4 {
+		t.Fatalf("GetMasternodes without snapshot = %d, want 4", len(mns))
+	}
+	// Penalty lookup must fail closed instead of returning an empty slice.
+	if pens, err := freshEngine.EngineV2.GetPenalties(noStateReader, epoch2Header); err == nil {
+		t.Fatalf("expected error from GetPenalties when gap snapshot unavailable, got penalties=%v", pens)
+	}
+
+	// Restore the gap snapshot on disk: because the incomplete entry was never
+	// cached, GetPenalties must now succeed immediately.
+	if err := rawdb.WriteXdposV2Snapshot(h.db, gapHeader.Hash(), savedBlob); err != nil {
+		t.Fatalf("restore gap snapshot: %v", err)
+	}
+	gotPens, err := freshEngine.EngineV2.GetPenalties(noStateReader, epoch2Header)
+	if err != nil {
+		t.Fatalf("GetPenalties after restoring snapshot failed: %v", err)
+	}
+	if !slices.Equal(gotPens, []common.Address{offline}) {
+		t.Fatalf("GetPenalties after restore = %v, want [%v]", gotPens, offline)
+	}
+}
+
+// TestSubnetMissingLocalAncestorReturnsGapSnapshotUnavailable verifies that
+// missing ancestor headers or bodies in the subnet penalty hook are classified
+// with consensus.ErrGapSnapshotUnavailable (a local condition) so batch sync
+// preserves its executed prefix instead of dropping a healthy peer.
+func TestSubnetMissingLocalAncestorReturnsGapSnapshotUnavailable(t *testing.T) {
+	h := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
+	h.extend(testEpoch-testGap, nil)
+	gap := h.bc.GetHeaderByNumber(testEpoch - testGap)
+
+	// Missing header case: wrap ChainReader to return nil for block 5.
+	mr := &omitHeaderChain{ChainReader: h.bc, omitNum: 5}
+	_, err := h.engine.EngineV2.HookPenalty(mr, gap.Number, gap.ParentHash, nil)
+	if !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+		t.Fatalf("missing ancestor header error = %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
+	}
+
+	// Missing block body case: fresh engine with empty signing-tx cache and a
+	// reader returning nil for block 5's body.
+	coldEngine, err := XDPoS.New(h.config, h.db)
+	if err != nil {
+		t.Fatalf("XDPoS.New: %v", err)
+	}
+	hooks.AttachConsensusV2Hooks(coldEngine, h.bc, h.config)
+	mb := &omitBlockChain{ChainReader: h.bc, omitNum: 5}
+	_, err = coldEngine.EngineV2.HookPenalty(mb, gap.Number, gap.ParentHash, nil)
+	if !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+		t.Fatalf("missing ancestor block body error = %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
+	}
+}
+
+type omitHeaderChain struct {
+	consensus.ChainReader
+	omitNum uint64
+}
+
+func (o *omitHeaderChain) GetHeader(hash common.Hash, number uint64) *types.Header {
+	if number == o.omitNum {
+		return nil
+	}
+	return o.ChainReader.GetHeader(hash, number)
+}
+
+type omitBlockChain struct {
+	consensus.ChainReader
+	omitNum uint64
+}
+
+func (o *omitBlockChain) GetBlock(hash common.Hash, number uint64) *types.Block {
+	if number == o.omitNum {
+		return nil
+	}
+	return o.ChainReader.GetBlock(hash, number)
+}
+
+// TestSubnetHeavierForkUnblocksPastGapPlusOne verifies that a heavier sidechain
+// fork whose blocks up to a gap block were previously written without state
+// (because the fork was still lighter than canonical head when those blocks
+// arrived) is not permanently stuck at its first gap+1 block when a heavier
+// batch arrives: insertChain compares the batch tip TD against canonical head
+// TD, rebuilds pruned ancestors, verifies gap+1, and switches to the heavier fork.
+func TestSubnetHeavierForkUnblocksPastGapPlusOne(t *testing.T) {
+	gapNum := uint64(2*testEpoch - testGap) // 30
+	canon := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
+	canon.extend(testEpoch+5, nil)
+
+	fork := canon.replica()
+	fork.offline = make(map[common.Address]bool)
+	for n := uint64(1); n <= testEpoch+5; n++ {
+		fork.insert(canon.bc.GetBlockByNumber(n))
+	}
+	canon.offline[canon.nodes[1].addr] = true
+	canon.extend(testEpoch+16, nil) // height 36
+
+	fork.offline[fork.nodes[2].addr] = true
+	fork.extend(testEpoch+18, func(n uint64) blockOpts {
+		if n != gapNum {
+			return blockOpts{}
+		}
+		target := fork.head()
+		return blockOpts{txs: func(*types.Header) []*types.Transaction {
+			sender := fork.nodes[0]
+			return []*types.Transaction{fork.signingTx(sender, fork.stateAtHead().GetNonce(sender.addr), target.NumberU64(), target.Hash())}
+		}}
+	})
+
+	forkGap := fork.bc.GetHeaderByNumber(gapNum)
+	if canon.bc.HasState(forkGap.Root) {
+		t.Fatalf("expected fork gap block 30 to have a state root unknown to canon")
+	}
+	// Step 1: Write fork blocks 26..30 without state (simulating insertSideChain
+	// when TD(30) < TD(36)).
+	batch := canon.db.NewBatch()
+	for n := uint64(testEpoch + 6); n <= gapNum; n++ {
+		blk := fork.bc.GetBlockByNumber(n)
+		rawdb.WriteBlock(batch, blk)
+		rawdb.WriteTd(batch, blk.Hash(), n, new(big.Int).SetUint64(n+1))
+	}
+	if err := batch.Write(); err != nil {
+		t.Fatalf("write stateless sidechain segment: %v", err)
+	}
+
+	// Step 2: Deliver the heavier continuation batch 31..38 (starting at gap+1).
+	var cont types.Blocks
+	for n := gapNum + 1; n <= testEpoch+18; n++ {
+		cont = append(cont, fork.bc.GetBlockByNumber(n))
+	}
+	if _, err := canon.bc.InsertChain(cont); err != nil {
+		t.Fatalf("heavier fork batch starting at gap+1 failed: %v", err)
+	}
+	if canon.head().Hash() != fork.head().Hash() {
+		t.Fatalf("canon head = %d (%s), want heavier fork head %d (%s)",
+			canon.head().NumberU64(), canon.head().Hash().Hex(),
+			fork.head().NumberU64(), fork.head().Hash().Hex())
+	}
+}
