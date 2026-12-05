@@ -99,6 +99,11 @@ var (
 	ErrRoundInvalid = errors.New("invalid Round, it shall be bigger than QC round")
 
 	ErrAlreadyMined = errors.New("already mined")
+
+	// ErrQCConflictsWithCommit is a QC above the committed round whose block is
+	// not on the committed chain. processQC refuses it before it can move
+	// highestQC, the lock or the commit.
+	ErrQCConflictsWithCommit = errors.New("quorum certificate conflicts with the committed block")
 )
 
 type ErrIncomingMessageRoundNotEqualCurrentRound struct {

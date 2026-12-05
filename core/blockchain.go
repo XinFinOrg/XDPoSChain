@@ -4130,6 +4130,68 @@ func (bc *BlockChain) collectLogs(b *types.Block, removed bool) []*types.Log {
 	return logs
 }
 
+// refuseCommittedReorg reports a reorg that would leave the canonical chain
+// without the XDPoS committed block at its height. It judges the chain the
+// reorg produces, not only the one it replaces:
+//   - A fork above the commit keeps the block at the committed height.
+//   - A fork at the committed height is allowed only when the common ancestor
+//     is the committed block.
+//   - A fork below it is allowed when the new chain carries the committed
+//     block at that height: the engine commits from QCs on any stored branch,
+//     so this is the reorg that moves the node onto the committed branch. It is
+//     refused when the new chain carries another block there, or when the old
+//     chain has a block there that the new chain does not replace.
+func refuseCommittedReorg(commonBlock *types.Header, oldChain, newChain []*types.Header, committed *types.BlockInfo) error {
+	if committed == nil || committed.Number == nil {
+		return nil
+	}
+	switch commonBlock.Number.Cmp(committed.Number) {
+	case 1:
+		return nil
+	case 0:
+		if commonBlock.Hash() == committed.Hash {
+			return nil
+		}
+		log.Error("Impossible reorg, please file an issue", "OldNum", commonBlock.Number.Uint64(), "OldHash", commonBlock.Hash().Hex(), "LatestCommittedHash", committed.Hash.Hex())
+		return fmt.Errorf("stop reorg, blockchain is under forking attack. OldCommitted num %d, hash %s, committed hash %s", commonBlock.Number, commonBlock.Hash().Hex(), committed.Hash.Hex())
+	}
+	newBlock := headerAtNumber(newChain, committed.Number)
+	oldBlock := headerAtNumber(oldChain, committed.Number)
+	if newBlock != nil && newBlock.Hash() == committed.Hash {
+		if oldBlock != nil {
+			log.Warn("Reorg onto the committed block", "number", committed.Number, "oldHash", oldBlock.Hash().Hex(), "committedHash", committed.Hash.Hex())
+		}
+		return nil
+	}
+	switch {
+	case newBlock != nil:
+		log.Error("Refusing reorg to a block that conflicts with the committed block", "number", committed.Number, "newHash", newBlock.Hash().Hex(), "committedHash", committed.Hash.Hex())
+		return fmt.Errorf("stop reorg, blockchain is under forking attack. New num %d, hash %s, committed hash %s", newBlock.Number, newBlock.Hash().Hex(), committed.Hash.Hex())
+	case oldBlock == nil:
+		// Neither chain reaches the committed height.
+		return nil
+	case oldBlock.Hash() == committed.Hash:
+		log.Warn("Stop reorg, blockchain is under forking attack", "OldCommittedNum", oldBlock.Number, "OldCommittedHash", oldBlock.Hash().Hex())
+		return fmt.Errorf("stop reorg, blockchain is under forking attack. OldCommitted num %d, hash %s", oldBlock.Number, oldBlock.Hash().Hex())
+	default:
+		// The canonical block at the committed height is not the commit, and
+		// the new chain is too short to put the commit there.
+		log.Error("Impossible reorg, please file an issue", "OldNum", oldBlock.Number, "OldHash", oldBlock.Hash().Hex(), "LatestCommittedHash", committed.Hash.Hex())
+		return fmt.Errorf("stop reorg, blockchain is under forking attack. OldCommitted num %d, hash %s, committed hash %s", oldBlock.Number, oldBlock.Hash().Hex(), committed.Hash.Hex())
+	}
+}
+
+// headerAtNumber returns the header in headers at number, or nil.
+func headerAtNumber(headers []*types.Header, number *big.Int) *types.Header {
+	idx := slices.IndexFunc(headers, func(header *types.Header) bool {
+		return header.Number.Cmp(number) == 0
+	})
+	if idx < 0 {
+		return nil
+	}
+	return headers[idx]
+}
+
 // reorgLocked takes two blocks, an old chain and a new chain and will reconstruct the
 // blocks and inserts them to be part of the new canonical chain and accumulates
 // potential missing transactions and returns the blocks of the rewrite instead of posting their
@@ -4206,27 +4268,14 @@ func (bc *BlockChain) reorgLocked(oldHead, newHead *types.Header) ([]*types.Bloc
 		}
 	}
 
-	// Ensure XDPoS engine committed block will be not reverted
+	// A reorg may not take the canonical chain off the XDPoS committed block.
+	// go-ethereum enforces the same rule in forkchoiceUpdated: a finalized hash
+	// that is not canonical is rejected. XDPoS chooses its own head, so the
+	// check is here, before this reorg writes. A hash mismatch used to be
+	// logged and the reorg continued.
 	if xdpos, ok := bc.Engine().(*XDPoS.XDPoS); ok {
-		latestCommittedBlock := xdpos.EngineV2.GetLatestCommittedBlockInfo()
-		if latestCommittedBlock != nil {
-			cmp := commonBlock.Number.Cmp(latestCommittedBlock.Number)
-			if cmp < 0 {
-				for _, oldBlock := range oldChain {
-					if oldBlock.Number.Cmp(latestCommittedBlock.Number) == 0 {
-						if oldBlock.Hash() != latestCommittedBlock.Hash {
-							log.Error("Impossible reorg, please file an issue", "OldNum", oldBlock.Number, "OldHash", oldBlock.Hash().Hex(), "LatestCommittedHash", latestCommittedBlock.Hash.Hex())
-						} else {
-							log.Warn("Stop reorg, blockchain is under forking attack", "OldCommittedNum", oldBlock.Number, "OldCommittedHash", oldBlock.Hash().Hex())
-							return nil, nil, fmt.Errorf("stop reorg, blockchain is under forking attack. OldCommitted num %d, hash %s", oldBlock.Number, oldBlock.Hash().Hex())
-						}
-					}
-				}
-			} else if cmp == 0 {
-				if commonBlock.Hash() != latestCommittedBlock.Hash {
-					log.Error("Impossible reorg, please file an issue", "OldNum", commonBlock.Number.Uint64(), "OldHash", commonBlock.Hash().Hex(), "LatestCommittedHash", latestCommittedBlock.Hash.Hex())
-				}
-			}
+		if err := refuseCommittedReorg(commonBlock, oldChain, newChain, xdpos.EngineV2.GetLatestCommittedBlockInfo()); err != nil {
+			return nil, nil, err
 		}
 	}
 

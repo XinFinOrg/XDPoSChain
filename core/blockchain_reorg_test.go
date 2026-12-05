@@ -18,6 +18,7 @@ package core
 
 import (
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -276,6 +277,70 @@ func TestReorgTxLookupLockCoversHeadWrite(t *testing.T) {
 	}
 	if got, hash, num, _ := bc.ReadTransaction(tx.Hash()); got == nil || hash != fork[0].Hash() || num != 4 {
 		t.Fatal("the transaction is not readable at the adopted head")
+	}
+}
+
+// TestRefuseCommittedReorg pins the finality guard. It judges the chain the
+// reorg produces: a reorg is allowed when the committed block stays at its
+// height or the new chain puts it there, and refused when the result carries
+// another block at the committed height. A mismatch used to be logged and the
+// reorg continued; refusing it without looking at the new chain stranded a
+// node whose commit had moved onto the branch it was reorging to.
+func TestRefuseCommittedReorg(t *testing.T) {
+	header := func(number int64, tag byte) *types.Header {
+		return &types.Header{Number: big.NewInt(number), Extra: []byte{tag}, Difficulty: big.NewInt(1)}
+	}
+	var (
+		committedHeader = header(133, 1)
+		sibling         = header(133, 2)
+		otherSibling    = header(133, 3)
+		common          = header(131, 4) // fork point below the commit
+		old132          = header(132, 5)
+		new132          = header(132, 6)
+		new134          = header(134, 7)
+		above           = header(140, 8)
+		committed       = &types.BlockInfo{Number: new(big.Int).Set(committedHeader.Number), Hash: committedHeader.Hash()}
+	)
+	if committedHeader.Hash() == sibling.Hash() || sibling.Hash() == otherSibling.Hash() {
+		t.Fatal("fixture headers must differ")
+	}
+	// Chains list the blocks above the fork point, newest first, as reorgLocked builds them.
+	chain := func(headers ...*types.Header) []*types.Header { return headers }
+
+	const refusal = "stop reorg, blockchain is under forking attack"
+	tests := []struct {
+		name     string
+		common   *types.Header
+		old, new []*types.Header
+		commit   *types.BlockInfo
+		refuse   bool
+	}{
+		{name: "no commit", common: common, old: chain(committedHeader, old132), new: chain(sibling, new132)},
+		{name: "fork above the commit", common: above, commit: committed},
+		{name: "fork point is the committed block", common: committedHeader, commit: committed},
+		{name: "fork point at the committed height is a different block", common: sibling, commit: committed, refuse: true},
+		{name: "fork below drops the committed block", common: common, old: chain(committedHeader, old132), new: chain(sibling, new132), commit: committed, refuse: true},
+		{name: "fork below drops the committed block for a shorter chain", common: common, old: chain(committedHeader, old132), new: chain(new132), commit: committed, refuse: true},
+		{name: "fork below moves onto the committed block", common: common, old: chain(sibling, old132), new: chain(new134, committedHeader, new132), commit: committed},
+		{name: "fork below reaches the committed block from below it", common: common, old: chain(old132), new: chain(committedHeader, new132), commit: committed},
+		{name: "fork below replaces one wrong block with another", common: common, old: chain(sibling, old132), new: chain(otherSibling, new132), commit: committed, refuse: true},
+		{name: "fork below keeps the chain off the commit and short of it", common: common, old: chain(sibling, old132), new: chain(new132), commit: committed, refuse: true},
+		{name: "fork below installs a wrong block where the old chain had none", common: common, old: chain(old132), new: chain(sibling, new132), commit: committed, refuse: true},
+		{name: "neither chain reaches the committed height", common: common, old: chain(old132), new: chain(new132), commit: committed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := refuseCommittedReorg(tt.common, tt.old, tt.new, tt.commit)
+			if !tt.refuse {
+				if err != nil {
+					t.Fatalf("refused a reorg that leaves the committed block canonical: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), refusal) {
+				t.Fatalf("have %v, want the forking-attack refusal", err)
+			}
+		})
 	}
 }
 
