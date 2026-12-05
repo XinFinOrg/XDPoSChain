@@ -525,6 +525,64 @@ func TestSetBootstrapNodesV5UsesStrictEmptyDefaults(t *testing.T) {
 	}
 }
 
+// TestSetListenAddress pins the mapping from the listening-port flags to the
+// TCP and UDP addresses of the p2p config.
+func TestSetListenAddress(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		flags    map[string]string
+		wantTCP  string
+		wantDisc string
+	}{
+		{
+			name: "defaults leave both addresses unset",
+		},
+		{
+			name:    "only the listening port is set",
+			flags:   map[string]string{ListenPortFlag.Name: "30303"},
+			wantTCP: ":30303",
+		},
+		{
+			name:     "only the discovery port is set",
+			flags:    map[string]string{DiscoveryPortFlag.Name: "30304"},
+			wantDisc: ":30304",
+		},
+		{
+			name: "both ports are set",
+			flags: map[string]string{
+				ListenPortFlag.Name:    "30303",
+				DiscoveryPortFlag.Name: "30304",
+			},
+			wantTCP:  ":30303",
+			wantDisc: ":30304",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			set := flag.NewFlagSet("set-listen-address-test", flag.ContinueOnError)
+			set.Int(ListenPortFlag.Name, 0, "")
+			set.Int(DiscoveryPortFlag.Name, 0, "")
+			for name, value := range tt.flags {
+				if err := set.Set(name, value); err != nil {
+					t.Fatalf("failed to set flag %s: %v", name, err)
+				}
+			}
+
+			cfg := new(p2p.Config)
+			setListenAddress(cli.NewContext(cli.NewApp(), set, nil), cfg)
+
+			if cfg.ListenAddr != tt.wantTCP {
+				t.Errorf("ListenAddr = %q, want %q", cfg.ListenAddr, tt.wantTCP)
+			}
+			if cfg.DiscAddr != tt.wantDisc {
+				t.Errorf("DiscAddr = %q, want %q", cfg.DiscAddr, tt.wantDisc)
+			}
+		})
+	}
+}
+
 // newMakeChainTestCLIContext builds a minimal CLI context for MakeChain tests.
 func newMakeChainTestCLIContext(t *testing.T, values map[string]string) *cli.Context {
 	t.Helper()

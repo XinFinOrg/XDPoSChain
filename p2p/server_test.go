@@ -20,6 +20,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand"
 	"net"
@@ -86,6 +87,71 @@ func startTestServer(t *testing.T, remoteKey *ecdsa.PublicKey, pf func(*Peer)) *
 		t.Fatalf("Could not start server: %v", err)
 	}
 	return server
+}
+
+func TestServerDiscoveryUDPPort(t *testing.T) {
+	// Probe one TCP and one UDP port and start the server on both explicitly.
+	// Fixed ports are required to verify that DiscAddr selects the UDP port:
+	// when it is ignored, the UDP listener follows the TCP port instead. Each
+	// probe releases its socket before the server binds the port, so another
+	// process can still take it in between; retry with fresh ports rather than
+	// fail the test on that race.
+	var (
+		srv      *Server
+		tcpPort  int
+		discPort int
+	)
+	for attempt := 0; ; attempt++ {
+		tcpPort = probePort(t, "tcp")
+		discPort = probePort(t, "udp")
+		srv = &Server{Config: Config{
+			Name:       "test",
+			MaxPeers:   10,
+			ListenAddr: fmt.Sprintf("127.0.0.1:%d", tcpPort),
+			DiscAddr:   fmt.Sprintf("127.0.0.1:%d", discPort),
+			NoDial:     true,
+			PrivateKey: newkey(),
+			Logger:     testlog.Logger(t, log.LvlTrace),
+		}}
+		err := srv.Start()
+		if err == nil {
+			break
+		}
+		if attempt >= 4 {
+			t.Fatalf("could not start server: %v", err)
+		}
+		t.Logf("start attempt %d failed, retrying with fresh ports: %v", attempt+1, err)
+	}
+	defer srv.Stop()
+
+	if got := srv.localnode.Node().UDP(); got != discPort {
+		t.Fatalf("discovery UDP port = %d, want %d (DiscAddr was ignored)", got, discPort)
+	}
+	if got := srv.localnode.Node().TCP(); got != tcpPort {
+		t.Fatalf("TCP port = %d, want %d (ListenAddr was overridden)", got, tcpPort)
+	}
+	if want := fmt.Sprintf("127.0.0.1:%d", tcpPort); srv.ListenAddr != want {
+		t.Fatalf("srv.ListenAddr = %q, want %q", srv.ListenAddr, want)
+	}
+}
+
+// probePort finds a free port for the given network and releases it.
+func probePort(t *testing.T, network string) int {
+	t.Helper()
+	if network == "tcp" {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("failed to find a free tcp port: %v", err)
+		}
+		defer ln.Close()
+		return ln.Addr().(*net.TCPAddr).Port
+	}
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("failed to find a free udp port: %v", err)
+	}
+	defer conn.Close()
+	return conn.LocalAddr().(*net.UDPAddr).Port
 }
 
 func TestServerListen(t *testing.T) {

@@ -55,6 +55,19 @@ func TestNetrestrictFlag(t *testing.T) {
 	}
 }
 
+// This test checks that --discovery-port is registered and reaches the p2p
+// config, while --port keeps the TCP listener on its own port.
+func TestDiscoveryPortFlag(t *testing.T) {
+	XDC := runXDC(t, "--port", "30333", "--discovery-port", "30344", "dumpconfig")
+	// Both addresses are adjacent in the dumped [Node.P2P] section, so match
+	// them in one regexp: ExpectRegexp reads ahead and cannot resume mid-word.
+	XDC.ExpectRegexp(`ListenAddr = ":30333"\r?\nDiscAddr = ":30344"`)
+	XDC.WaitExit()
+	if have, want := XDC.ExitStatus(), 0; have != want {
+		t.Fatalf("exit error, have %d want %d", have, want)
+	}
+}
+
 // This test checks that dumpconfig keeps the configured password environment
 // variable names and never prints the keystore passwords they resolve to.
 func TestDumpConfigDoesNotResolvePasswords(t *testing.T) {
