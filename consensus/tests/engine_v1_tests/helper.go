@@ -297,7 +297,6 @@ func PrepareXDCTestBlockChain(t *testing.T, numOfBlocks int, chainConfig *params
 
 	backend := getCommonBackend(t, chainConfig)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	if err != nil {
 		panic(fmt.Errorf("error while creating simulated wallet for generating singer address and signer fn: %v", err))
