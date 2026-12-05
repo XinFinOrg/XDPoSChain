@@ -49,7 +49,7 @@ case "${1:-}" in
         echo "Fatal: Failed to load the private key" >&2
         exit 1
       fi
-      addr="${FAKE_IMPORT_ADDR:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
+      addr="${FAKE_IMPORT_ADDR:-xdcbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
       echo "Address: {$addr}"
       exit 0
     elif [ "$sub" = "list" ]; then
