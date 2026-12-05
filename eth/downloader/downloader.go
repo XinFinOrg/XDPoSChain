@@ -69,7 +69,8 @@ var (
 	reorgProtThreshold   = 48 // Threshold number of recent blocks to disable mini reorg protection
 	reorgProtHeaderDelay = 2  // Number of headers to delay delivering to cover mini reorgs
 
-	// Fast sync choose not to verify headers before the pivot, hence fsHeaderCheckFrequency = 0. Notice that blocks are full verified after pivot.
+	// Pre-pivot headers skip seal checks. Epoch-switch validator lists are bound
+	// to a trusted pivot hash before commit; later blocks are fully verified.
 	fsHeaderCheckFrequency = 0               // Verification frequency of the downloaded headers during fast sync
 	fsHeaderSafetyNet      = 2048            // Number of headers to discard in case a chain violation is detected
 	fsHeaderContCheck      = 3 * time.Second // Time interval to check for header continuations during state download
@@ -107,6 +108,11 @@ var (
 	errNoSyncActive       = errors.New("no sync active")
 	errTooOld             = fmt.Errorf("peer doesn't speak recent enough protocol version (need version >= %d)", minProtocolVer)
 	errEnoughBlock        = errors.New("downloader download enough block")
+	// ErrFastSyncUntrustedEpochSwitch is returned when a fast sync would commit
+	// an XDPoS v2 chain whose epoch-switch validator lists were taken from the
+	// sync peer. The pivot hash is what binds those headers. It is a condition
+	// of this node's configuration, so every peer gets the same answer.
+	ErrFastSyncUntrustedEpochSwitch = errors.New("fast sync past an XDPoS v2 epoch switch requires --fastsyncpivotnumber, --fastsyncpivothash and --fastsyncpivotroot")
 )
 
 type Downloader struct {
@@ -243,6 +249,13 @@ type BlockChain interface {
 	TrieDB() *trie.Database
 }
 
+// fastSyncPivotTrust is implemented by a chain that records a fast-sync pivot
+// whose hash the operator pinned. Ancestors of that pivot keep the validator
+// list carried in their headers: the hash chain is what authenticates it.
+type fastSyncPivotTrust interface {
+	TrustFastSyncPivot(header *types.Header) error
+}
+
 // New creates a new downloader to fetch hashes and blocks from remote peers.
 func New(stateDb ethdb.Database, mux *event.TypeMux, chain BlockChain, lightchain LightChain, dropPeer peerDropFn, handleProposedBlock proposeBlockHandlerFn) *Downloader {
 	if lightchain == nil {
@@ -335,6 +348,44 @@ func (d *Downloader) gapPivotNumbers(number uint64) []uint64 {
 		gaps = append(gaps, gapNumber)
 	}
 	return gaps
+}
+
+// fastSyncV2EpochSwitchUnanchored reports whether committing this pivot would
+// store XDPoS v2 epoch-switch validator lists that were not bound to a trusted
+// pivot hash. The first v2 block is an epoch switch, so any pivot above the v2
+// switch block has at least one such list at or below it. Header import before
+// the pivot does not have the gap snapshot those lists are judged against.
+func fastSyncV2EpochSwitchUnanchored(cfg *params.ChainConfig, pivot uint64, trusted bool) bool {
+	if trusted || cfg == nil || cfg.XDPoS == nil || cfg.XDPoS.V2 == nil || cfg.XDPoS.V2.SwitchBlock == nil {
+		return false
+	}
+	return pivot > cfg.XDPoS.V2.SwitchBlock.Uint64()
+}
+
+// rejectUnanchoredV2FastSync refuses to commit a fast sync that would accept
+// epoch-switch validator lists from the sync peer.
+func (d *Downloader) rejectUnanchoredV2FastSync(pivot *types.Header, trusted bool) error {
+	if pivot == nil || pivot.Number == nil {
+		return nil
+	}
+	if fastSyncV2EpochSwitchUnanchored(d.blockchain.Config(), pivot.Number.Uint64(), trusted) {
+		log.Error("Refusing fast sync with an untrusted epoch-switch validator list", "pivot", pivot.Number, "hash", pivot.Hash())
+		// Fast sync starts from an empty chain. Drop the headers and gap state
+		// this cycle stored so a later rebuild cannot execute the peer's
+		// validator list. A chain that already has a block head is left in place.
+		if rewinder, ok := d.blockchain.(interface {
+			SetHead(uint64) error
+			CurrentBlock() *types.Header
+		}); ok {
+			if head := rewinder.CurrentBlock(); head == nil || head.Number == nil || head.Number.Sign() == 0 {
+				if err := rewinder.SetHead(0); err != nil {
+					return errors.Join(ErrFastSyncUntrustedEpochSwitch, err)
+				}
+			}
+		}
+		return ErrFastSyncUntrustedEpochSwitch
+	}
+	return nil
 }
 
 // Progress retrieves the synchronisation boundaries, specifically the origin
@@ -599,6 +650,14 @@ func (d *Downloader) syncWithPeer(p *peerConnection, hash common.Hash, td *big.I
 				origin = pivot - 1
 			}
 			log.Info("[syncWithPeer] Activating fast sync with an automatic pivot", "pivot", pivot, "origin", origin, "height", height)
+		}
+		// Refuse before anything is downloaded: the commit-time check in
+		// processFastSyncContent would reject this pivot only after the headers,
+		// bodies, receipts and the whole pivot state had been fetched. That check
+		// stays for an automatic pivot that moves past the switch mid-sync.
+		if fastSyncV2EpochSwitchUnanchored(d.blockchain.Config(), pivot, d.pivotHash != (common.Hash{})) {
+			log.Error("Refusing fast sync with an untrusted epoch-switch validator list", "pivot", pivot, "height", height)
+			return ErrFastSyncUntrustedEpochSwitch
 		}
 	}
 	d.committed = 1
@@ -1643,8 +1702,10 @@ func (d *Downloader) processHeaders(origin uint64, pivot uint64, td *big.Int) er
 							unknown = append(unknown, header)
 						}
 					}
-					// If we're importing pure headers, verify with frequency=0.
-					// It's okay since in InsertChain, headers are verified again (full verify)
+					// Headers before the pivot are not seal-checked. Epoch-switch
+					// validator lists in that range are bound to a trusted pivot
+					// hash before commit; blocks after the pivot are fully verified
+					// when InsertChain imports them.
 					frequency := fsHeaderCheckFrequency
 					if n, err := d.lightchain.InsertHeaderChain(chunk, frequency); err != nil {
 						rollbackErr = err
@@ -1837,6 +1898,10 @@ func (d *Downloader) localInsertFailure(stop localInsertStop, cause error) error
 func (d *Downloader) BackoffOnError(err error) bool {
 	switch err {
 	case nil, errBusy, errCanceled, errCancelStateFetch, errCancelContentProcessing:
+		return false
+	}
+	// A missing pinned pivot is this node's configuration, not the peer's doing.
+	if errors.Is(err, ErrFastSyncUntrustedEpochSwitch) {
 		return false
 	}
 	return !d.blockchain.IsLocalInsertError(err)
@@ -2166,6 +2231,20 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 					log.Info("[processFastSyncContent] Syncing gap block states below the automatic pivot", "pivot", P.Header.Number, "count", len(gapNumbers), "gaps", gapNumbers)
 					if err := d.syncGapPivots(P, gapNumbers, pendingGapRoots, pendingGapHashes, syncedGaps); err != nil {
 						return err
+					}
+				}
+				// The pivot hash, when the operator set one, was compared above.
+				// An empty hash is not a match: epoch switches at or below this
+				// pivot would keep the validator list the sync peer supplied.
+				trusted := d.pivotHash != (common.Hash{})
+				if err := d.rejectUnanchoredV2FastSync(P.Header, trusted); err != nil {
+					return err
+				}
+				if trusted {
+					if anchor, ok := d.blockchain.(fastSyncPivotTrust); ok {
+						if err := anchor.TrustFastSyncPivot(P.Header); err != nil {
+							return err
+						}
 					}
 				}
 				if err := d.commitPivotBlock(P); err != nil {

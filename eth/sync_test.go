@@ -488,6 +488,68 @@ func testFastSyncDisabling(t *testing.T, protocol int) {
 	}
 }
 
+// Tests that a fast sync refused for lack of a pinned pivot switches the node to
+// full sync instead of retrying the same refusal with every peer, and that any
+// other failure leaves fast sync on.
+func TestStopUntrustedFastSync(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FastSync, 0, nil, nil)
+	defer pm.Stop()
+
+	pm.stopUntrustedFastSync(fmt.Errorf("sync failed: %w", downloader.ErrFastSyncUntrustedEpochSwitch))
+	if atomic.LoadUint32(&pm.snapSync) != 0 {
+		t.Fatalf("fast sync still enabled after a refusal for an unpinned pivot")
+	}
+
+	other, _ := newTestHandlerMust(t, downloader.FastSync, 0, nil, nil)
+	defer other.Stop()
+	other.stopUntrustedFastSync(fmt.Errorf("sync failed: %w", core.ErrInsertionInterrupted))
+	if atomic.LoadUint32(&other.snapSync) != 1 {
+		t.Fatalf("an unrelated sync failure disabled fast sync")
+	}
+}
+
+// Tests syncMode with a genesis header while the chain's snap head is ahead.
+// The handler is a full sync of 8 blocks, so its executed head is block 8; the
+// zero header stands in for the genesis head an interrupted fast sync keeps
+// until the pivot commits. That pair selects fast sync. A recorded refusal
+// stays on full sync, including when snapSync is set again afterwards. An
+// unrelated failure still recovers.
+func TestSyncModeAfterUntrustedFastSyncRefusal(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 8, nil, nil)
+	defer pm.Stop()
+	genesis := &types.Header{Number: new(big.Int)}
+
+	if mode := pm.syncMode(genesis); mode != downloader.FastSync {
+		t.Fatalf("snap-head recovery mode = %v, want fast sync", mode)
+	}
+	if atomic.LoadUint32(&pm.snapSync) != 1 {
+		t.Fatalf("snap-head recovery left fast sync disabled")
+	}
+
+	pm.stopUntrustedFastSync(fmt.Errorf("sync failed: %w", downloader.ErrFastSyncUntrustedEpochSwitch))
+	if mode := pm.syncMode(genesis); mode != downloader.FullSync {
+		t.Fatalf("mode after an unpinned-pivot refusal = %v, want full sync", mode)
+	}
+	if atomic.LoadUint32(&pm.snapSync) != 0 {
+		t.Fatalf("fast sync re-enabled after an unpinned-pivot refusal")
+	}
+
+	atomic.StoreUint32(&pm.snapSync, 1)
+	if mode := pm.syncMode(genesis); mode != downloader.FullSync {
+		t.Fatalf("mode after snapSync was set again = %v, want full sync", mode)
+	}
+	if atomic.LoadUint32(&pm.snapSync) != 0 {
+		t.Fatalf("recorded refusal left snapSync set")
+	}
+
+	unrelated, _ := newTestHandlerMust(t, downloader.FullSync, 8, nil, nil)
+	defer unrelated.Stop()
+	unrelated.stopUntrustedFastSync(fmt.Errorf("sync failed: %w", core.ErrInsertionInterrupted))
+	if mode := unrelated.syncMode(genesis); mode != downloader.FastSync {
+		t.Fatalf("mode after an unrelated failure = %v, want fast sync", mode)
+	}
+}
+
 // Tests that a finished sync cycle is charged to the peer that served it only when
 // the downloader says the failure is the peer's to answer for: a cycle this node
 // ended itself - here an interrupted import - leaves the peer's backoff alone,

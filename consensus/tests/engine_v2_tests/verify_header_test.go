@@ -176,6 +176,14 @@ func TestShouldVerifyBlock(t *testing.T) {
 	err = adaptor.VerifyHeader(blockchain, validatorsNotLegit, true)
 	assert.Equal(t, utils.ErrValidatorsNotLegit, err)
 
+	// A reduced check must not trust a validator list the gap snapshot rejects.
+	// Fast sync imports headers with fullVerify false; the list is still checked
+	// once the snapshot exists.
+	reduced := types.CopyHeader(blockchain.GetBlockByNumber(901).Header())
+	reduced.Validators = append(reduced.Validators, acc1Addr[:]...)
+	err = adaptor.VerifyHeader(blockchain, reduced, false)
+	assert.Equal(t, utils.ErrValidatorsNotLegit, err)
+
 	// Make the penalties not legit by adding something to the penalty
 	penaltiesNotLegit := blockchain.GetBlockByNumber(901).Header()
 	penaltiesNotLegit.Penalties = append(penaltiesNotLegit.Penalties, acc1Addr[:]...)
