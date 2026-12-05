@@ -670,6 +670,8 @@ func TestRecheckHoldsBackBelowFloorTransactions(t *testing.T) {
 	cfg := *params.TestChainConfig
 	cfg.Gas50xBlock = big.NewInt(1000)
 	cfg.Gas2500xBlock = nil
+	// The inherited burn fork at 0 would precede the Gas50x tier this fixture schedules
+	cfg.TIPBaseFeeBurnBlock = nil
 
 	env := newTestEnvWithConfig(t, 1, 0, "", &cfg)
 	defer env.close()
@@ -700,6 +702,8 @@ func TestRecheckHoldsBackBelowFloorTransactions(t *testing.T) {
 func TestRecheckResumesAfterFloorDrops(t *testing.T) {
 	cfg := *params.TestChainConfig
 	cfg.Gas50xBlock = big.NewInt(5)
+	// The inherited burn fork at 0 would precede the Gas50x tier this fixture schedules
+	cfg.TIPBaseFeeBurnBlock = nil
 
 	env := newTestEnvWithConfig(t, 10, 0, "", &cfg)
 	defer env.close()
@@ -742,6 +746,8 @@ func TestRecheckResumesAfterFloorDrops(t *testing.T) {
 func TestRecheckResubmitsSpecialTransactionBelowFloor(t *testing.T) {
 	cfg := *params.TestChainConfig
 	cfg.Gas50xBlock = big.NewInt(5)
+	// The inherited burn fork at 0 would precede the Gas50x tier this fixture schedules
+	cfg.TIPBaseFeeBurnBlock = nil
 
 	env := newTestEnvWithConfig(t, 10, 0, "", &cfg)
 	defer env.close()

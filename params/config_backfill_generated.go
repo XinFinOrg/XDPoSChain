@@ -207,6 +207,13 @@ var generatedChainConfigBuiltInBackfillForkBlockFields = []chainConfigBigIntFiel
 		bind:           func(c *ChainConfig) **big.Int { return &c.TIPTRC21FeeBlock },
 	},
 	{
+		name:        "TIPBaseFeeBurnBlock",
+		jsonKey:     "tipBaseFeeBurnBlock",
+		xdcSpecific: true,
+		get:         func(c *ChainConfig) *big.Int { return c.TIPBaseFeeBurnBlock },
+		bind:        func(c *ChainConfig) **big.Int { return &c.TIPBaseFeeBurnBlock },
+	},
+	{
 		name:           "Gas50xBlock",
 		jsonKey:        "gas50xBlock",
 		customMigrated: true,

@@ -258,6 +258,7 @@ func legacyV1TestChainConfig(chainConfig *params.ChainConfig) *params.ChainConfi
 	legacy.MergeBlock = new(big.Int).Set(futureForkBlock)
 	legacy.ShanghaiBlock = new(big.Int).Set(futureForkBlock)
 	legacy.EIP1559Block = new(big.Int).Set(futureForkBlock)
+	legacy.TIPBaseFeeBurnBlock = new(big.Int).Set(futureForkBlock)
 	legacy.CancunBlock = new(big.Int).Set(futureForkBlock)
 	legacy.PragueBlock = new(big.Int).Set(futureForkBlock)
 	legacy.OsakaBlock = new(big.Int).Set(futureForkBlock)

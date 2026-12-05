@@ -91,13 +91,23 @@ _See_: [core/state_transition.go:179](core/state_transition.go), [ADR-0005](docs
 
 **intrinsic base cost**:
 The sender-side part of the intrinsic gas. Before Amsterdam it is the flat 21,000, or 53,000 for a contract creation; from Amsterdam it is decomposed per resource (EIP-2780): 12,000 for the sender, 3,000 for a recipient touch or 12,000 for a creation, and 6,000 when value moves to a different account, while a self-transfer pays only the sender part.
-_Avoid_: base fee, transaction base
+_Avoid_: base cost, transaction base
 _See_: [core/state_transition.go:146](core/state_transition.go), [params/protocol_params.go:77](params/protocol_params.go)
 
 **calldata token**:
 The unit the calldata floor is counted in — one per zero byte and four per non-zero byte before Amsterdam, four per byte from Amsterdam on, with an access list entry adding 20 bytes per address and 32 per storage key (EIP-7981) — multiplied by the per-token cost to obtain the floor.
 _Avoid_: byte weight, token count
 _See_: [params/protocol_params.go:71](params/protocol_params.go)
+
+**base fee**:
+From `EIP1559Block` on, the per-gas price of the tier active at the block, which an ordinary transaction carries as the base-fee part of its fee; a transaction exempt from the price check can be priced below it, even at zero. Before that fork no header carries a base fee, and the whole gas price goes to the coinbase at or below `TIPTRC21FeeBlock` and to the block proposer's registered owner above it; an unregistered owner is credited nothing. From `TIPBaseFeeBurnBlock` on it is burned; before that fork, above `TIPTRC21FeeBlock` it is paid to that owner together with the tip, while at or below that height the coinbase receives the tip alone and the base fee is burned as well. A transaction to the randomize contract or to the block signers pays its gas price like any other transaction, but no account receives that charge, so it leaves circulation; from `TIPSigning` on, block-signer transactions pay no fee at all.
+_Avoid_: baseFee, network fee, protocol fee
+_See_: [core/state_transition.go:646](core/state_transition.go), [ADR-0007](docs/adr/0007-burn-the-base-fee.md)
+
+**tip**:
+The part of a transaction fee above the base fee, paid for a non-special transaction to the registered owner of the masternode that proposed the block above `TIPTRC21FeeBlock` and to the coinbase at or below it; a transaction to the randomize contract or the block signers credits no tip.
+_Avoid_: priority fee, miner tip
+_See_: [core/state_transition.go](core/state_transition.go), [ADR-0007](docs/adr/0007-burn-the-base-fee.md)
 
 ### Wire protocol
 

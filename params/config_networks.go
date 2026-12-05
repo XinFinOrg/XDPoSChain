@@ -47,6 +47,9 @@ const (
 var (
 	ErrMissingForkSwitch    = errors.New("missing fork switch")
 	ErrWrongForkSwitchOrder = errors.New("wrong fork switch order")
+	// ErrBaseFeeBurnScheduled marks a rejection caused by scheduling
+	// TIPBaseFeeBurnBlock, so callers can recognise it without matching the message.
+	ErrBaseFeeBurnScheduled = errors.New("TIPBaseFeeBurnBlock is scheduled")
 )
 
 var (
@@ -320,6 +323,7 @@ var (
 		TIPXDCXLendingBlock:         big.NewInt(38383838),
 		TIPXDCXCancellationFeeBlock: big.NewInt(38383838),
 		TIPTRC21FeeBlock:            big.NewInt(38383838),
+		TIPBaseFeeBurnBlock:         nil,
 		BerlinBlock:                 big.NewInt(76321000),
 		LondonBlock:                 big.NewInt(76321000),
 		MergeBlock:                  big.NewInt(76321000),
@@ -430,6 +434,7 @@ var (
 		TIPXDCXLendingBlock:         big.NewInt(23779191),
 		TIPXDCXCancellationFeeBlock: big.NewInt(23779191),
 		TIPTRC21FeeBlock:            big.NewInt(23779191),
+		TIPBaseFeeBurnBlock:         nil,
 		Gas50xBlock:                 big.NewInt(56828700),
 		Gas2500xBlock:               big.NewInt(83600000),
 		BerlinBlock:                 big.NewInt(61290000),
@@ -493,6 +498,7 @@ var (
 		TIPXDCXLendingBlock:         big.NewInt(0),
 		TIPXDCXCancellationFeeBlock: big.NewInt(0),
 		TIPTRC21FeeBlock:            big.NewInt(0),
+		TIPBaseFeeBurnBlock:         nil,
 		BerlinBlock:                 big.NewInt(0),
 		LondonBlock:                 big.NewInt(0),
 		MergeBlock:                  big.NewInt(0),
@@ -556,6 +562,7 @@ var (
 		TIPXDCXLendingBlock:         big.NewInt(0),
 		TIPXDCXCancellationFeeBlock: big.NewInt(0),
 		TIPTRC21FeeBlock:            big.NewInt(0),
+		TIPBaseFeeBurnBlock:         nil,
 		BerlinBlock:                 big.NewInt(0),
 		LondonBlock:                 big.NewInt(0),
 		MergeBlock:                  big.NewInt(0),
@@ -621,6 +628,7 @@ var (
 		TIPXDCXLendingBlock:         big.NewInt(0),
 		TIPXDCXCancellationFeeBlock: big.NewInt(0),
 		TIPTRC21FeeBlock:            big.NewInt(0),
+		TIPBaseFeeBurnBlock:         big.NewInt(0),
 		BerlinBlock:                 big.NewInt(0),
 		LondonBlock:                 big.NewInt(0),
 		MergeBlock:                  big.NewInt(0),
@@ -674,6 +682,7 @@ var (
 		TIPXDCXLendingBlock:         big.NewInt(0),
 		TIPXDCXCancellationFeeBlock: big.NewInt(0),
 		TIPTRC21FeeBlock:            big.NewInt(0),
+		TIPBaseFeeBurnBlock:         big.NewInt(0),
 		BerlinBlock:                 big.NewInt(0),
 		LondonBlock:                 big.NewInt(0),
 		MergeBlock:                  big.NewInt(0),
@@ -737,6 +746,7 @@ var (
 		TIPXDCXLendingBlock:         big.NewInt(0),
 		TIPXDCXCancellationFeeBlock: big.NewInt(0),
 		TIPTRC21FeeBlock:            big.NewInt(0),
+		TIPBaseFeeBurnBlock:         big.NewInt(0),
 		BerlinBlock:                 big.NewInt(0),
 		LondonBlock:                 big.NewInt(0),
 		MergeBlock:                  big.NewInt(0),
@@ -786,6 +796,7 @@ var (
 		TIPXDCXLendingBlock:         big.NewInt(0),
 		TIPXDCXCancellationFeeBlock: big.NewInt(0),
 		TIPTRC21FeeBlock:            big.NewInt(0),
+		TIPBaseFeeBurnBlock:         big.NewInt(0),
 		BerlinBlock:                 big.NewInt(0),
 		LondonBlock:                 big.NewInt(0),
 		MergeBlock:                  big.NewInt(0),
@@ -849,6 +860,7 @@ var (
 		TIPXDCXLendingBlock:         big.NewInt(0),
 		TIPXDCXCancellationFeeBlock: big.NewInt(0),
 		TIPTRC21FeeBlock:            big.NewInt(0),
+		TIPBaseFeeBurnBlock:         big.NewInt(0),
 		BerlinBlock:                 big.NewInt(0),
 		LondonBlock:                 big.NewInt(0),
 		MergeBlock:                  big.NewInt(0),
@@ -899,6 +911,7 @@ var (
 		TIPXDCXLendingBlock:         big.NewInt(0),
 		TIPXDCXCancellationFeeBlock: big.NewInt(0),
 		TIPTRC21FeeBlock:            big.NewInt(0),
+		TIPBaseFeeBurnBlock:         big.NewInt(0),
 		BerlinBlock:                 big.NewInt(0),
 		LondonBlock:                 big.NewInt(0),
 		MergeBlock:                  big.NewInt(0),

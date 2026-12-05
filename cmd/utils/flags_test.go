@@ -18,6 +18,7 @@
 package utils
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -422,6 +423,31 @@ func TestFormatChainConfigErrorInvalidEpochGap(t *testing.T) {
 	got := FormatChainConfigError(err)
 	want := "invalid XDPoS schedule: XDPoS.Gap 0 designates no gap block inside XDPoS.Epoch 900 (want 1 <= Gap < Epoch).\n" + XDPoSScheduleRecoveryHint
 	if got != want {
+		t.Fatalf("unexpected message: have %q want %q", got, want)
+	}
+}
+
+// TestFormatChainConfigErrorBaseFeeBurnDeclaration pins that a burn declaration
+// error gets no legacy hydration hint. The error comes from the real params
+// path, so rewording it fails here instead of silently invalidating the guard.
+func TestFormatChainConfigErrorBaseFeeBurnDeclaration(t *testing.T) {
+	t.Parallel()
+
+	var cfg params.ChainConfig
+	if err := json.Unmarshal([]byte(`{"chainId":9999,"tipBaseFeeBurnBlock":300}`), &cfg); err != nil {
+		t.Fatalf("failed to decode config: %v", err)
+	}
+	err := cfg.CheckBaseFeeBurnConfigDeclaration()
+	if err == nil {
+		t.Fatal("expected a declaration error")
+	}
+	if !errors.Is(err, params.ErrMissingForkSwitch) {
+		t.Fatalf("unexpected error: have %v want %v", err, params.ErrMissingForkSwitch)
+	}
+	if !errors.Is(err, params.ErrBaseFeeBurnScheduled) {
+		t.Fatalf("declaration rejection must carry the burn sentinel: have %v", err)
+	}
+	if got, want := FormatChainConfigError(err), err.Error(); got != want {
 		t.Fatalf("unexpected message: have %q want %q", got, want)
 	}
 }

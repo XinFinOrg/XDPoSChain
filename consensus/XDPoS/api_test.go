@@ -386,6 +386,28 @@ func TestAPIGetConfig_BeforeXDPoSV2Switch(t *testing.T) {
 	require.Equal(t, uint64(1500), resp.Last.ActivationBlock)
 }
 
+func TestAPIGetConfigReportsBaseFeeBurnFork(t *testing.T) {
+	before := newConfigChainMockWithCurrent(1500)
+	before.config.TIPBaseFeeBurnBlock = big.NewInt(1600)
+
+	resp, err := (&API{chain: before}).GetConfig(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, resp.Current)
+	require.NotContains(t, resp.Current.ActiveForks, forks.TIPBaseFeeBurn.String())
+	require.NotNil(t, resp.Next)
+	require.Equal(t, uint64(1600), resp.Next.ActivationBlock)
+	require.Contains(t, resp.Next.ActiveForks, forks.TIPBaseFeeBurn.String())
+
+	at := newConfigChainMockWithCurrent(1600)
+	at.config.TIPBaseFeeBurnBlock = big.NewInt(1600)
+
+	resp, err = (&API{chain: at}).GetConfig(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, resp.Current)
+	require.Equal(t, uint64(1600), resp.Current.ActivationBlock)
+	require.Contains(t, resp.Current.ActiveForks, forks.TIPBaseFeeBurn.String())
+}
+
 // TestGetSigningTxCountByEpochGenesis pins the answer for the one epoch switch block that has no
 // preceding epoch. Genesis passes the epoch-switch guard of the v1 engine, since block 0 opens
 // epoch 0, and the walk used to underflow on it: the header it looked for was the one at 2^64-1,

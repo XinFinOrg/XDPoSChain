@@ -184,6 +184,17 @@ func TestCheckCompatible(t *testing.T) {
 			},
 		},
 		{
+			stored: &ChainConfig{TIPBaseFeeBurnBlock: big.NewInt(10)},
+			new:    &ChainConfig{TIPBaseFeeBurnBlock: big.NewInt(20)},
+			head:   15,
+			wantErr: &ConfigCompatError{
+				What:         "TIPBaseFeeBurn fork block",
+				StoredConfig: big.NewInt(10),
+				NewConfig:    big.NewInt(20),
+				RewindTo:     9,
+			},
+		},
+		{
 			stored: &ChainConfig{BerlinBlock: big.NewInt(10)},
 			new:    &ChainConfig{BerlinBlock: big.NewInt(20)},
 			head:   15,
@@ -467,6 +478,11 @@ func TestForEachChainConfigCompatibleForkBlockPairUsesForkValidationOrder(t *tes
 
 	want := make([]string, 0)
 	ForEachChainConfigForkOrderBlock(nil, func(name string, _ *big.Int, _ bool) {
+		if name == "EIP1559Block" {
+			want = append(want, name)
+			want = append(want, "TIPBaseFeeBurnBlock")
+			return
+		}
 		if name == "ShanghaiBlock" {
 			want = append(want, name)
 			want = append(want, "Gas50xBlock")
