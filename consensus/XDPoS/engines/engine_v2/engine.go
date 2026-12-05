@@ -1274,12 +1274,22 @@ func (x *XDPoS_v2) GetMasternodesFromEpochSwitchHeader(epochSwitchHeader *types.
 
 // Given header, get master node from the epoch switch block of that epoch
 func (x *XDPoS_v2) GetMasternodes(chain consensus.ChainReader, header *types.Header) []common.Address {
-	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{header}, header.Hash())
+	mns, err := x.GetMasternodesErr(chain, header)
 	if err != nil {
 		log.Error("[GetMasternodes] Adaptor v2 getEpochSwitchInfo has error", "err", err)
 		return []common.Address{}
 	}
-	return epochSwitchInfo.Masternodes
+	return mns
+}
+
+// GetMasternodesErr returns the masternodes of the epoch containing header,
+// propagating any lookup failure instead of returning an empty slice.
+func (x *XDPoS_v2) GetMasternodesErr(chain consensus.ChainReader, header *types.Header) ([]common.Address, error) {
+	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{header}, header.Hash())
+	if err != nil {
+		return nil, err
+	}
+	return epochSwitchInfo.Masternodes, nil
 }
 
 // Given header, get penalties from the epoch switch block of that epoch.

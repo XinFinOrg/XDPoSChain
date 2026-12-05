@@ -295,3 +295,20 @@ func TestCheckpointPenalties(t *testing.T) {
 		}
 	})
 }
+
+func TestGetCheckpointFromEpochSubnetOverflow(t *testing.T) {
+	cfg := params.LocalnetChainConfig.Clone()
+	cfg.XDPoS.Epoch = 20
+	cfg.XDPoS.IsSubnet = true
+	api := NewBlockChainAPI(&stubCheckpointBackend{cfg: cfg}, nil)
+
+	if blk, ep, err := api.GetCheckpointFromEpoch(context.Background(), rpc.EpochNumber(0)); err != nil || blk != 0 || ep != 0 {
+		t.Fatalf("epoch 0 = (%d, %d, %v), want (0, 0, nil)", blk, ep, err)
+	}
+	if blk, ep, err := api.GetCheckpointFromEpoch(context.Background(), rpc.EpochNumber(3)); err != nil || blk != 60 || ep != 3 {
+		t.Fatalf("epoch 3 = (%d, %d, %v), want (60, 3, nil)", blk, ep, err)
+	}
+	if _, _, err := api.GetCheckpointFromEpoch(context.Background(), rpc.EpochNumber(0x4000000000000000)); err == nil {
+		t.Fatal("expected overflowing subnet epoch to be rejected")
+	}
+}

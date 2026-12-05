@@ -52,8 +52,9 @@ miner produced. At every epoch switch on the way, and at the end of the walk,
 each masternode of that epoch that produced fewer than one block of the segment
 just counted is penalized. The penalties the previous block after a gap block
 published carry over. A penalized node comes back once it has sent a signing
-transaction for one of the MergeSignRange (15) blocks among the last
-RangeReturnSigner (150) blocks before the gap block. The list is deduplicated
+transaction for one of the MergeSignRange (15) blocks in the intersection of
+the last RangeReturnSigner (150) blocks before the gap block and the blocks
+walked since the previous gap block. The list is deduplicated
 and sorted by EIP-55 address.
 
 **Rewards.** At each epoch switch the reward of the epoch that started two epoch

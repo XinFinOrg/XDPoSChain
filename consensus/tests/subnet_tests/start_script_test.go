@@ -49,6 +49,17 @@ case "${1:-}" in
         echo "Fatal: Failed to load the private key" >&2
         exit 1
       fi
+      # Simulate "account already exists" only when targeting FAKE_DATA_DIR.
+      datadir=""
+      prev=""
+      for arg in "$@"; do
+        if [ "$prev" = "--datadir" ]; then datadir="$arg"; fi
+        prev="$arg"
+      done
+      if [ "${FAKE_ALREADY_EXISTS:-0}" = "1" ] && [ "$datadir" = "${FAKE_DATA_DIR:-}" ]; then
+        echo "Fatal: Could not create the account: account already exists" >&2
+        exit 1
+      fi
       addr="${FAKE_IMPORT_ADDR:-xdcbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}"
       echo "Address: {$addr}"
       exit 0
@@ -190,6 +201,10 @@ func TestSubnetStartScriptFailureModesAndCleanup(t *testing.T) {
 	if unlockIdx < 0 || unlockIdx+1 >= len(args) || args[unlockIdx+1] != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
 		t.Fatalf("expected --unlock to select imported validator identity, got args: %v", args)
 	}
+	ebIdx := slices.Index(args, "--miner-etherbase")
+	if ebIdx < 0 || ebIdx+1 >= len(args) || args[ebIdx+1] != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
+		t.Fatalf("expected --miner-etherbase to match selected validator wallet, got args: %v", args)
+	}
 	// Default RPC flags (Decision A4): disabled unless opted in.
 	if !slices.Contains(args, "--http=false") || !slices.Contains(args, "--ws=false") {
 		t.Fatalf("expected --http=false and --ws=false by default, got args: %v", args)
@@ -240,5 +255,42 @@ func TestSubnetStartScriptFailureModesAndCleanup(t *testing.T) {
 	}
 	if !slices.Contains(args, "--http") || !slices.Contains(args, "--ws") {
 		t.Fatalf("expected --http and --ws when opted in, got: %v", args)
+	}
+
+	// 4. Legacy datadir recovery: .validator-wallet missing while PRIVATE_KEY is
+	// already in keystore (account import fails with "account already exists").
+	if err := os.Remove(filepath.Join(dataDir, ".validator-wallet")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(argsFile); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runStartScript(t, map[string]string{
+		"TMPDIR":              tmpDir,
+		"DATA_DIR":            dataDir,
+		"GENESIS":             genesis,
+		"PWD_FILE":            pwd,
+		"XDC_BIN":             fakeXDC,
+		"FAKE_DATA_DIR":       dataDir,
+		"FAKE_ARGS_FILE":      argsFile,
+		"FAKE_ALREADY_EXISTS": "1",
+		"PRIVATE_KEY":         "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"FAKE_ACCOUNT_LIST": strings.Join([]string{
+			"Account #0: {aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}",
+			"Account #1: {bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}",
+		}, "\n"),
+	})
+	if err != nil {
+		t.Fatalf("expected already-imported account recovery to succeed: %v\noutput:\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, ".validator-wallet")); err != nil {
+		t.Fatalf("expected .validator-wallet to be recreated on already-exists recovery: %v", err)
+	}
+	entries, err = os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected no leftover temp files/dirs after already-exists recovery, got: %v", entries)
 	}
 }

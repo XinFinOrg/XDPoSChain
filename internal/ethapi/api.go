@@ -1046,6 +1046,8 @@ func (api *BlockChainAPI) GetCheckpointFromEpoch(ctx context.Context, epochNum r
 		// Subnet epochs are 0-based (epoch k starts at block k * Epoch).
 		if epochNum <= 0 {
 			checkpointNumber = 0
+		} else if epoch == 0 || uint64(epochNum) > uint64(gomath.MaxInt64)/epoch {
+			return 0, epochNum, fmt.Errorf("epoch %d out of range", epochNum)
 		} else {
 			checkpointNumber = epoch * uint64(epochNum)
 		}
