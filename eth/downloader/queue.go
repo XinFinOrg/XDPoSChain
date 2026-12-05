@@ -616,6 +616,10 @@ func (q *queue) Revoke(peerId string) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
 
+	if request, ok := q.headerPendPool[peerId]; ok {
+		q.headerTaskQueue.Push(request.From, -int64(request.From))
+		delete(q.headerPendPool, peerId)
+	}
 	if request, ok := q.blockPendPool[peerId]; ok {
 		for _, header := range request.Headers {
 			q.blockTaskQueue.Push(header, -int64(header.Number.Uint64()))
@@ -655,6 +659,49 @@ func (q *queue) ExpireReceipts(timeout time.Duration) map[string]int {
 	defer q.lock.Unlock()
 
 	return q.expire(timeout, q.receiptPendPool, q.receiptTaskQueue, receiptTimeoutMeter)
+}
+
+func (q *queue) ExpireHeadersPeer(peer string) int {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+
+	headerTimeoutMeter.Mark(1)
+	return q.expirePeer(peer, q.headerPendPool, q.headerTaskQueue)
+}
+
+func (q *queue) ExpireBodiesPeer(peer string) int {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+
+	bodyTimeoutMeter.Mark(1)
+	return q.expirePeer(peer, q.blockPendPool, q.blockTaskQueue)
+}
+
+func (q *queue) ExpireReceiptsPeer(peer string) int {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+
+	receiptTimeoutMeter.Mark(1)
+	return q.expirePeer(peer, q.receiptPendPool, q.receiptTaskQueue)
+}
+
+// expirePeer requeues a peer's pending request and returns the failed item
+// count. A missing request is normal: Revoke and the peering event both
+// requeue, and whichever runs second finds nothing. The caller holds q.lock.
+func (q *queue) expirePeer(peer string, pendPool map[string]*fetchRequest, taskQueue interface{}) int {
+	request := pendPool[peer]
+	if request == nil {
+		return 0
+	}
+	delete(pendPool, peer)
+
+	if request.From > 0 {
+		taskQueue.(*prque.Prque[int64, uint64]).Push(request.From, -int64(request.From))
+	}
+	for _, header := range request.Headers {
+		taskQueue.(*prque.Prque[int64, *types.Header]).Push(header, -int64(header.Number.Uint64()))
+	}
+	return len(request.Headers)
 }
 
 // expire is the generic check that move expired tasks from a pending pool back
