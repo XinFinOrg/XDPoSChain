@@ -184,13 +184,14 @@ func (x *XDPoS_v2) BuildGapSnapshot(chain consensus.ChainReader, statedb *state.
 	if err != nil {
 		return nil, err
 	}
-	if x.HookPenalty != nil {
-		penalties, err := x.HookPenalty(chain, header.Number, header.ParentHash, snap.NextEpochCandidates)
-		if err != nil {
-			return nil, fmt.Errorf("computing the next-epoch penalties of gap block %d (%s): %w", number, hash.Hex(), err)
-		}
-		snap.NextEpochPenalties = penalties
+	if x.HookPenalty == nil {
+		return nil, fmt.Errorf("subnet gap block %d (%s): penalty hook is not attached", number, hash.Hex())
 	}
+	penalties, err := x.HookPenalty(chain, header.Number, header.ParentHash, snap.NextEpochCandidates)
+	if err != nil {
+		return nil, fmt.Errorf("computing the next-epoch penalties of gap block %d (%s): %w", number, hash.Hex(), err)
+	}
+	snap.NextEpochPenalties = penalties
 	for i, p := range snap.NextEpochPenalties {
 		log.Info("next-epoch penalty", "number", number, "hash", hash.Hex(), "i", i, "addr", p)
 	}
