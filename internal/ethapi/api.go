@@ -1276,6 +1276,22 @@ func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNr
 	if blockOverrides != nil {
 		header = blockOverrides.MakeHeader(header)
 	}
+	// Bound the estimation (first run plus binary search) by the same RPC EVM
+	// timeout eth_call uses. The state and overrides are applied before the
+	// deadline is installed, like DoCall, so a slow read or override does not
+	// eat the execution budget. A zero timeout keeps the previous unlimited
+	// behaviour.
+	var (
+		cancel  context.CancelFunc
+		timeout = b.RPCEVMTimeout()
+	)
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
+	defer cancel()
+
 	// Construct the gas estimator option from the user input
 	opts := &gasestimator.Options{
 		Config: b.ChainConfig(),
@@ -1296,6 +1312,9 @@ func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNr
 	// Run the gas estimation andwrap any revertals into a custom return
 	estimate, revert, err := gasestimator.Estimate(ctx, call, opts, gasCap)
 	if err != nil {
+		if timeout > 0 && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			return 0, fmt.Errorf("execution aborted (timeout = %v)", timeout)
+		}
 		if len(revert) > 0 {
 			return 0, newRevertError(revert)
 		}
