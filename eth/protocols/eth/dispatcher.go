@@ -65,10 +65,13 @@ var (
 // owns the request timeout: when it stops waiting it must call Close, which
 // removes the pending entry and is the request's terminal outcome.
 //
-// The sink must be owned by this request alone: the dispatcher decides whether
-// the consumer took a response by draining the sink when the request is closed,
-// so a channel shared with another request would let it steal that request's
-// response.
+// A buffered sink must be owned by this request alone: the dispatcher decides
+// whether the consumer took a response by draining the sink when the request is
+// closed, so a buffered channel shared with another request would let it steal
+// that request's response. An unbuffered sink may be shared by several requests
+// served by one consumer (the downloader's concurrent fetcher does this): a
+// completed send means the consumer received the response, so there is nothing
+// left to drain and nothing to steal.
 //
 // Once the response has been handed over on the sink, the consumer owns it: it
 // must deliver the handler verdict on Response.Done. Close cannot replace that
@@ -255,17 +258,20 @@ func (p *Peer) dispatchResponse(res *Response) error {
 				case err := <-res.Done:
 					return err
 				case <-res.Req.cancel:
-					// A non-blocking receive arbitrates ownership atomically: a
-					// drained response means the consumer never took it, so drop
-					// it and release the reader. An empty or closed sink means
-					// the consumer already took the response and owns the
-					// verdict, so wait for it instead of returning nil.
-					select {
-					case _, ok := <-res.Req.sink:
-						if ok {
-							return nil
+					// Only a buffered sink can still hold a response the consumer
+					// never took: with an unbuffered sink the send above completed
+					// because the consumer received the response, so a receive here
+					// could only steal a response that another request sharing the
+					// sink is delivering. Drain the buffered case and otherwise
+					// wait for the verdict the consumer still owes.
+					if cap(res.Req.sink) > 0 {
+						select {
+						case _, ok := <-res.Req.sink:
+							if ok {
+								return nil
+							}
+						default:
 						}
-					default:
 					}
 					select {
 					case err := <-res.Done:

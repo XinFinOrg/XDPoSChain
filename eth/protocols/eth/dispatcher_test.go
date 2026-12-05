@@ -590,6 +590,83 @@ func TestDispatcherCloseAfterClosedSink(t *testing.T) {
 	}
 }
 
+// TestDispatcherSharedSinkNoSteal checks that cancelling a request after its
+// response was taken does not drain a response that another request sharing the
+// same unbuffered sink is delivering. The downloader's concurrent fetcher
+// shares one sink between all requests of a kind, so the cancel arbitration
+// must never consume from an unbuffered sink.
+func TestDispatcherSharedSinkNoSteal(t *testing.T) {
+	peer, app := newDispatcherTestPeer(t)
+
+	// Both requests deliver on the same unbuffered sink, the way the
+	// downloader's concurrent fetcher multiplexes responses.
+	sink := make(chan *Response)
+	reqB := &Request{id: 1, sink: sink, code: GetBlockHeadersMsg, want: BlockHeadersMsg, data: []common.Hash{}}
+	reqA := &Request{id: 2, sink: sink, code: GetBlockHeadersMsg, want: BlockHeadersMsg, data: []common.Hash{}}
+	dispatchTestRequest(t, peer, app, reqB)
+	dispatchTestRequest(t, peer, app, reqA)
+
+	// Deliver B's response and take it out of the sink: B's dispatch now waits
+	// for the verdict the consumer owes it.
+	resB := &Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}, accepted: make(chan struct{})}
+	verdictB := make(chan error, 1)
+	go func() { verdictB <- peer.dispatchResponse(resB) }()
+	select {
+	case <-resB.accepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("response B was not accepted")
+	}
+	select {
+	case res := <-sink:
+		if res != resB {
+			t.Fatalf("received response %p, want %p", res, resB)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("response B was not delivered")
+	}
+	// Start delivering A's response and let it park on the shared sink: the
+	// sink has no reader, so the send cannot complete.
+	resA := &Response{id: 2, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}, accepted: make(chan struct{})}
+	verdictA := make(chan error, 1)
+	go func() { verdictA <- peer.dispatchResponse(resA) }()
+	select {
+	case <-resA.accepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("response A was not accepted")
+	}
+	time.Sleep(20 * time.Millisecond) // let A reach the blocked sink send
+
+	// Abandon B before sending its verdict. A correct dispatcher leaves A's
+	// response parked on the sink and B waiting for the verdict it is owed;
+	// the buggy drain instead steals A's response and lets B return at once.
+	if err := reqB.Close(); err != nil {
+		t.Fatalf("failed to cancel request B: %v", err)
+	}
+	select {
+	case err := <-verdictB:
+		t.Fatalf("cancelled request B returned (%v) instead of waiting for its verdict: response A was stolen", err)
+	case <-time.After(500 * time.Millisecond):
+		// B is still waiting for its Done verdict, as it must.
+	}
+	// A's response must still be deliverable to the consumer.
+	select {
+	case res := <-sink:
+		if res != resA {
+			t.Fatalf("received response %p, want %p", res, resA)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("response A is gone after cancelling request B")
+	}
+	resA.Done <- nil
+	resB.Done <- nil
+	if err := dispatchTestVerdict(t, verdictA); err != nil {
+		t.Fatalf("response A verdict: %v", err)
+	}
+	if err := dispatchTestVerdict(t, verdictB); err != nil {
+		t.Fatalf("response B verdict: %v", err)
+	}
+}
+
 // TestDispatcherDoubleClose checks that closing a request twice is a no-op
 // instead of panicking on an already closed channel, and that the released id
 // stays reserved until the cancelled request's late reply arrives.
