@@ -123,9 +123,16 @@ func subnetTestConfig(maxMasternodes int) *params.ChainConfig {
 // first genesisMNs candidates as masternodes.
 func newSubnetHarness(t *testing.T, maxMasternodes int, stakes []int64, genesisMNs int) *subnetHarness {
 	t.Helper()
+	return newSubnetHarnessWithConfig(t, subnetTestConfig(maxMasternodes), stakes, genesisMNs, nil)
+}
+
+// newSubnetHarnessWithConfig starts a subnet chain using a custom ChainConfig
+// and optional genesis allocator hook.
+func newSubnetHarnessWithConfig(t *testing.T, cfg *params.ChainConfig, stakes []int64, genesisMNs int, mutateGenesis func(*core.Genesis)) *subnetHarness {
+	t.Helper()
 	h := &subnetHarness{
 		t:       t,
-		config:  subnetTestConfig(maxMasternodes),
+		config:  cfg,
 		db:      rawdb.NewMemoryDatabase(),
 		byAddr:  make(map[common.Address]*testNode),
 		offline: make(map[common.Address]bool),
@@ -151,6 +158,9 @@ func newSubnetHarness(t *testing.T, maxMasternodes int, stakes []int64, genesisM
 	}
 	for _, n := range h.nodes {
 		genesis.Alloc[n.addr] = types.Account{Balance: new(big.Int).Mul(big.NewInt(1000), big.NewInt(1e18))}
+	}
+	if mutateGenesis != nil {
+		mutateGenesis(genesis)
 	}
 	h.genesis = genesis
 	h.start()
@@ -284,7 +294,8 @@ func (h *subnetHarness) storedSnapshot(gapHash common.Hash) *engine_v2.SnapshotV
 // masternodesOf returns the masternodes of the epoch the block at number on
 // the chain of parent belongs to, read from its epoch switch header.
 func (h *subnetHarness) masternodesOf(header *types.Header) []common.Address {
-	for header.Number.Uint64()%testEpoch != 0 {
+	epoch := h.config.XDPoS.Epoch
+	for header.Number.Uint64()%epoch != 0 {
 		header = h.bc.GetHeader(header.ParentHash, header.Number.Uint64()-1)
 	}
 	if header.Number.Sign() == 0 {
@@ -296,7 +307,7 @@ func (h *subnetHarness) masternodesOf(header *types.Header) []common.Address {
 // expectedMasternodes computes, from the stored snapshot of its gap block, the
 // masternodes of the epoch that starts at number on top of parent.
 func (h *subnetHarness) expectedMasternodes(parent *types.Header, number uint64) []common.Address {
-	snap := h.gapSnapshot(h.ancestor(parent, number-testGap))
+	snap := h.gapSnapshot(h.ancestor(parent, number-h.config.XDPoS.Gap))
 	var mns []common.Address
 	for _, c := range snap.NextEpochCandidates {
 		if !slices.Contains(snap.NextEpochPenalties, c) && len(mns) < h.config.XDPoS.V2.Config(0).MaxMasternodes {
@@ -323,11 +334,13 @@ type blockOpts struct {
 // buildBlock builds and seals the child of parent.
 func (h *subnetHarness) buildBlock(parent *types.Block, opts blockOpts) *types.Block {
 	h.t.Helper()
+	epoch := h.config.XDPoS.Epoch
+	gap := h.config.XDPoS.Gap
 	number := parent.NumberU64() + 1
 	parentRound := h.round[parent.Hash()]
 
 	var masternodes []common.Address
-	if number%testEpoch == 0 {
+	if number%epoch == 0 {
 		masternodes = h.expectedMasternodes(parent.Header(), number)
 	} else {
 		masternodes = h.masternodesOf(parent.Header())
@@ -335,11 +348,11 @@ func (h *subnetHarness) buildBlock(parent *types.Block, opts blockOpts) *types.B
 	round := opts.round
 	if round == 0 {
 		round = parentRound + 1
-		for h.offline[masternodes[uint64(round)%testEpoch%uint64(len(masternodes))]] {
+		for h.offline[masternodes[uint64(round)%epoch%uint64(len(masternodes))]] {
 			round++
 		}
 	}
-	leader := h.byAddr[masternodes[uint64(round)%testEpoch%uint64(len(masternodes))]]
+	leader := h.byAddr[masternodes[uint64(round)%epoch%uint64(len(masternodes))]]
 
 	header := &types.Header{
 		ParentHash: parent.Hash(),
@@ -352,12 +365,12 @@ func (h *subnetHarness) buildBlock(parent *types.Block, opts blockOpts) *types.B
 		Extra:      h.extra(parent, round),
 		Subnet:     true,
 	}
-	if number%testEpoch == 0 {
+	if number%epoch == 0 {
 		header.Validators = types.PackAddresses(masternodes)
 	}
 	if number == 1 {
 		header.NextValidators = types.PackAddresses(h.genesisMNs)
-	} else if number%testEpoch == testEpoch-testGap+1 {
+	} else if number%epoch == epoch-gap+1 {
 		snap := h.gapSnapshot(parent.Header())
 		header.NextValidators = types.PackAddresses(snap.NextEpochCandidates)
 		header.Penalties = types.PackAddresses(snap.NextEpochPenalties)
@@ -415,10 +428,12 @@ func (h *subnetHarness) extra(parent *types.Block, round types.Round) []byte {
 // masternodes of its epoch.
 func (h *subnetHarness) quorumCert(parent *types.Block) *types.QuorumCert {
 	h.t.Helper()
+	epoch := h.config.XDPoS.Epoch
+	gap := h.config.XDPoS.Gap
 	parentNumber := parent.NumberU64()
 	gapNumber := uint64(0)
-	if switchNumber := parentNumber - parentNumber%testEpoch; switchNumber > testGap {
-		gapNumber = switchNumber - testGap
+	if switchNumber := parentNumber - parentNumber%epoch; switchNumber > gap {
+		gapNumber = switchNumber - gap
 	}
 	info := &types.BlockInfo{Hash: parent.Hash(), Round: h.round[parent.Hash()], Number: parent.Number()}
 	signHash := types.VoteSigHash(&types.VoteForSign{ProposedBlockInfo: info, GapNumber: gapNumber})

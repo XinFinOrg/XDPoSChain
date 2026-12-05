@@ -17,15 +17,21 @@
 package ethapi
 
 import (
+	"context"
 	"encoding/json"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
+	"github.com/XinFinOrg/XDPoSChain/consensus"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/internal/ethapi/override"
 	"github.com/XinFinOrg/XDPoSChain/params"
+	"github.com/XinFinOrg/XDPoSChain/rpc"
 )
 
 // Subnet headers report their address fields as address lists, empty ones as
@@ -163,4 +169,129 @@ func TestSimulateRejectsBaseFeeOverrideOnSubnet(t *testing.T) {
 	if len(hdrs) != 1 || !hdrs[0].Subnet || hdrs[0].BaseFee != nil {
 		t.Fatalf("unexpected simulated subnet header: %+v", hdrs)
 	}
+}
+
+type stubCheckpointBackend struct {
+	Backend
+	cfg     *params.ChainConfig
+	engine  consensus.Engine
+	headers map[uint64]*types.Header
+}
+
+func (b *stubCheckpointBackend) ChainConfig() *params.ChainConfig { return b.cfg }
+func (b *stubCheckpointBackend) Engine() consensus.Engine         { return b.engine }
+func (b *stubCheckpointBackend) HeaderByNumber(_ context.Context, num rpc.BlockNumber) (*types.Header, error) {
+	return b.headers[uint64(num)], nil
+}
+
+type stubChainReader struct {
+	consensus.ChainReader
+	headers map[uint64]*types.Header
+	byHash  map[common.Hash]*types.Header
+}
+
+func (r *stubChainReader) GetHeader(hash common.Hash, num uint64) *types.Header {
+	if h, ok := r.byHash[hash]; ok {
+		return h
+	}
+	return r.headers[num]
+}
+func (r *stubChainReader) GetHeaderByNumber(num uint64) *types.Header { return r.headers[num] }
+func (r *stubChainReader) GetHeaderByHash(hash common.Hash) *types.Header {
+	return r.byHash[hash]
+}
+
+// TestCheckpointPenalties verifies both the legacy non-subnet path (gathering
+// penalties from the current and prior LimitPenaltyEpoch checkpoint headers)
+// and the subnet path (engine type guard + snapshot error propagation).
+func TestCheckpointPenalties(t *testing.T) {
+	const epoch = uint64(20)
+	a1 := common.HexToAddress("0x01")
+	a2 := common.HexToAddress("0x02")
+	a3 := common.HexToAddress("0x03")
+
+	t.Run("legacy-gathers-last-limit-epochs", func(t *testing.T) {
+		cfg := params.LocalnetChainConfig.Clone()
+		cfg.XDPoS.Epoch = epoch
+		cfg.XDPoS.IsSubnet = false
+
+		// Build headers for epochs 0..6 (blocks 0, 20, 40, 60, 80, 100, 120).
+		// Epoch 1 penalty a3 is 5 epochs behind epoch 6 (> LimitPenaltyEpoch=4)
+		// and must be excluded; epoch 2 (a2) and epoch 6 (a1) must be included.
+		hdrs := map[uint64]*types.Header{
+			0:   {Number: big.NewInt(0)},
+			20:  {Number: big.NewInt(20), Penalties: a3.Bytes()},
+			40:  {Number: big.NewInt(40), Penalties: a2.Bytes()},
+			60:  {Number: big.NewInt(60)},
+			80:  {Number: big.NewInt(80)},
+			100: {Number: big.NewInt(100)},
+			120: {Number: big.NewInt(120), Penalties: a1.Bytes()},
+		}
+		api := NewBlockChainAPI(&stubCheckpointBackend{cfg: cfg, headers: hdrs}, nil)
+		got, err := api.checkpointPenalties(context.Background(), hdrs[120])
+		if err != nil {
+			t.Fatalf("legacy checkpointPenalties error: %v", err)
+		}
+		want := []common.Address{a1, a2}
+		if !slices.Equal(got, want) {
+			t.Fatalf("legacy penalties = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("subnet-missing-engine-errors", func(t *testing.T) {
+		cfg := params.LocalnetChainConfig.Clone()
+		cfg.XDPoS.IsSubnet = true
+		api := NewBlockChainAPI(&stubCheckpointBackend{cfg: cfg, engine: nil}, nil)
+		if _, err := api.checkpointPenalties(context.Background(), &types.Header{Number: big.NewInt(20), Subnet: true}); err == nil {
+			t.Fatal("expected error when consensus engine is not XDPoS")
+		}
+	})
+
+	t.Run("subnet-propagates-missing-snapshot-error", func(t *testing.T) {
+		cfg := params.LocalnetChainConfig.Clone()
+		cfg.XDPoS.Epoch = epoch
+		cfg.XDPoS.Gap = 10
+		cfg.XDPoS.IsSubnet = true
+		cfg.EIP1559Block = nil
+		cfg.Gas2500xBlock = nil
+		cfg.CancunBlock = nil
+		cfg.PragueBlock = nil
+		cfg.OsakaBlock = nil
+		cfg.AmsterdamBlock = nil
+		cfg.TIPFixedRewardBlock = nil
+		cfg.TIPProportionalRewardBlock = nil
+		cfg.TIPEpochHalvingBlock = nil
+		cfg.TIPUpgradePenaltyBlock = nil
+		cfg.XDPoS.V2.SwitchBlock = big.NewInt(0)
+		cfg.XDPoS.V2.AllConfigs = map[uint64]*params.V2Config{0: cfg.XDPoS.V2.Config(0)}
+		cfg.XDPoS.V2.BuildConfigIndex()
+
+		db := rawdb.NewMemoryDatabase()
+		engine, err := XDPoS.New(cfg, db)
+		if err != nil {
+			t.Fatalf("XDPoS.New: %v", err)
+		}
+		// Build a 21-block linear header chain with NO stored gap snapshot at block 10.
+		hdrs := make(map[uint64]*types.Header)
+		byHash := make(map[common.Hash]*types.Header)
+		var prev common.Hash
+		for n := uint64(0); n <= epoch; n++ {
+			h := &types.Header{
+				ParentHash: prev,
+				Number:     new(big.Int).SetUint64(n),
+				Difficulty: big.NewInt(1),
+				Subnet:     true,
+			}
+			hdrs[n] = h
+			byHash[h.Hash()] = h
+			prev = h.Hash()
+		}
+		api := NewBlockChainAPI(
+			&stubCheckpointBackend{cfg: cfg, engine: engine, headers: hdrs},
+			&stubChainReader{headers: hdrs, byHash: byHash},
+		)
+		if _, err := api.checkpointPenalties(context.Background(), hdrs[epoch]); err == nil {
+			t.Fatal("expected subnet checkpointPenalties to propagate missing gap snapshot error")
+		}
+	})
 }
