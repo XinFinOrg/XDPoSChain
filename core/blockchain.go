@@ -30,7 +30,6 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/XDCx/tradingstate"
 	"github.com/XinFinOrg/XDPoSChain/XDCxlending/lendingstate"
-	"github.com/XinFinOrg/XDPoSChain/accounts/abi/bind"
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/common/lru"
 	"github.com/XinFinOrg/XDPoSChain/common/mclock"
@@ -44,7 +43,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
-	"github.com/XinFinOrg/XDPoSChain/ethclient"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/event"
 	"github.com/XinFinOrg/XDPoSChain/internal/syncx"
@@ -301,9 +299,6 @@ type BlockChain struct {
 	processor  Processor  // Block transaction processor interface
 	vmConfig   vm.Config
 	logger     *tracing.Hooks
-
-	IPCEndpoint string
-	Client      bind.ContractBackend // Global ipc client instance.
 
 	// Blocks hash array by block number
 	// cache field for tracking finality purpose, can't use for tracking block vs block relationship
@@ -4670,21 +4665,6 @@ func (bc *BlockChain) SetChainConfig(config *params.ChainConfig) {
 		}
 	}
 	bc.chainConfig = config
-}
-
-// Get current IPC Client.
-func (bc *BlockChain) GetClient() (bind.ContractBackend, error) {
-	if bc.Client == nil {
-		// Inject ipc client global instance.
-		client, err := ethclient.Dial(bc.IPCEndpoint)
-		if err != nil {
-			log.Error("Fail to connect IPC", "error", err)
-			return nil, err
-		}
-		bc.Client = client
-	}
-
-	return bc.Client, nil
 }
 
 // needsNextEpochSnapshot reports whether the block at number owes the v2

@@ -47,9 +47,6 @@ func newBlockSignersFixture(t *testing.T) (*internalethapi.BlockChainAPI, *types
 	t.Cleanup(chain.Stop)
 
 	backend := &EthAPIBackend{eth: &Ethereum{blockchain: chain, engine: engine}}
-	// What a node started with --ipcdisable cannot offer.
-	require.Empty(t, chain.IPCEndpoint)
-	require.Nil(t, chain.Client)
 
 	block := chain.GetBlockByNumber(0)
 	require.NotNil(t, block)
