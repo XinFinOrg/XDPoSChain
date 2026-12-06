@@ -1123,6 +1123,19 @@ func (d *Downloader) findAncestor(p *peerConnection, remoteHeader *types.Header)
 	return start, nil
 }
 
+// reorgProtectionCut returns the number of trailing headers to withhold. applied
+// is true when the batch is past the threshold, even if it is too short to cut:
+// withholding every header would stall the fetch loop.
+func reorgProtectionCut(head uint64, headers []*types.Header) (cut int, applied bool) {
+	if len(headers) == 0 || head+uint64(reorgProtThreshold) >= headers[len(headers)-1].Number.Uint64() {
+		return 0, false
+	}
+	if len(headers) <= reorgProtHeaderDelay {
+		return 0, true
+	}
+	return reorgProtHeaderDelay, true
+}
+
 // fetchHeaders keeps retrieving headers concurrently from the number
 // requested, until no more are returned, potentially throttling on the way. To
 // facilitate concurrency but still protect against malicious nodes sending bad
@@ -1229,14 +1242,10 @@ func (d *Downloader) fetchHeaders(p *peerConnection, from uint64, pivot uint64) 
 							head = full
 						}
 					}
-					// If the head is way older than this batch, delay the last few headers
-					if head+uint64(reorgProtThreshold) < headers[n-1].Number.Uint64() {
-						delay := reorgProtHeaderDelay
-						// Only apply the delay if there are headers remaining after cutting,
-						// to avoid looping forever without making progress.
-						if n > delay {
-							p.log.Debug("[fetchHeaders] reorg protection delaying headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n, "delaying", delay, "remaining", n-delay)
-							headers = headers[:n-delay]
+					if cut, applied := reorgProtectionCut(head, headers); applied {
+						if cut > 0 {
+							p.log.Debug("[fetchHeaders] reorg protection delaying headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n, "delaying", cut, "remaining", n-cut)
+							headers = headers[:n-cut]
 						} else {
 							p.log.Debug("[fetchHeaders] reorg protection skipped: would remove all headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n)
 						}
