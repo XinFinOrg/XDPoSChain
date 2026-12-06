@@ -62,6 +62,10 @@ type XDPoS_v2 struct {
 	minePeriodCh chan int
 	newRoundCh   chan types.Round
 
+	quit         chan struct{} // Closed by Close to stop the background goroutines
+	periodicDone chan struct{} // Closed by periodicJob on the way out
+	closeOnce    sync.Once
+
 	timeoutWorker *countdown.CountdownTimer // Timer to generate broadcast timeout msg if threashold reached
 	timeoutCount  int                       // number of timeout being sent
 
@@ -141,6 +145,8 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		BroadcastCh:     make(chan interface{}),
 		minePeriodCh:    minePeriodCh,
 		newRoundCh:      newRoundCh,
+		quit:            make(chan struct{}),
+		periodicDone:    make(chan struct{}),
 
 		round2epochBlockInfo: lru.NewCache[types.Round, *types.BlockInfo](utils.InMemoryRound2Epochs),
 
@@ -175,6 +181,38 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 	return engine, nil
 }
 
+// Close stops the periodic pool hygiene job and the countdown timer, and
+// returns once both have exited, including any timeout callback already
+// running. It is safe to call more than once.
+func (x *XDPoS_v2) Close() error {
+	x.closeOnce.Do(func() {
+		// newEngine sets quit, periodicDone and timeoutWorker together, so a nil
+		// quit means no goroutine was ever started for this engine.
+		if x.quit == nil {
+			return
+		}
+		close(x.quit)
+		x.timeoutWorker.StopTimer()
+		// StopTimer joins the timer loop, not the callback goroutines it
+		// spawned. A callback that passed its quit check before the close holds
+		// x.lock for the whole timeout, so taking the lock waits it out.
+		x.lock.Lock()
+		x.lock.Unlock()
+		<-x.periodicDone
+	})
+	return nil
+}
+
+// quitClosed reports whether Close has started shutting the engine down.
+func (x *XDPoS_v2) quitClosed() bool {
+	select {
+	case <-x.quit:
+		return true
+	default:
+		return false
+	}
+}
+
 func (x *XDPoS_v2) UpdateParams(header *types.Header) {
 	_, round, _, err := x.getExtraFields(header)
 	if err != nil {
@@ -191,7 +229,10 @@ func (x *XDPoS_v2) UpdateParams(header *types.Header) {
 	}
 	// avoid deadlock
 	go func() {
-		x.minePeriodCh <- currentConfig.MinePeriod
+		select {
+		case x.minePeriodCh <- currentConfig.MinePeriod:
+		case <-x.quit:
+		}
 	}()
 }
 
@@ -308,7 +349,10 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 	log.Warn("[initial] miner wait period", "period", currentConfig.MinePeriod)
 	// avoid deadlock
 	go func() {
-		x.minePeriodCh <- currentConfig.MinePeriod
+		select {
+		case x.minePeriodCh <- currentConfig.MinePeriod:
+		case <-x.quit:
+		}
 	}()
 
 	// Kick-off the countdown timer
@@ -1182,7 +1226,10 @@ func (x *XDPoS_v2) setNewRound(blockChainReader consensus.ChainReader, round typ
 
 func (x *XDPoS_v2) broadcastToBftChannel(msg interface{}) {
 	go func() {
-		x.BroadcastCh <- msg
+		select {
+		case x.BroadcastCh <- msg:
+		case <-x.quit:
+		}
 	}()
 }
 
@@ -1404,12 +1451,17 @@ func (x *XDPoS_v2) allowedToSend(chain consensus.ChainReader, blockHeader *types
 // Periodlly execution(Attached to engine initialisation during "new"). Used for pool cleaning etc
 func (x *XDPoS_v2) periodicJob() {
 	go func() {
+		defer close(x.periodicDone)
 		ticker := time.NewTicker(utils.PeriodicJobPeriod * time.Second)
 		defer ticker.Stop()
 		for {
-			<-ticker.C
-			x.hygieneVotePool()
-			x.hygieneTimeoutPool()
+			select {
+			case <-ticker.C:
+				x.hygieneVotePool()
+				x.hygieneTimeoutPool()
+			case <-x.quit:
+				return
+			}
 		}
 	}()
 }

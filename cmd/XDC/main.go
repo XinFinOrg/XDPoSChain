@@ -269,7 +269,7 @@ func XDC(ctx *cli.Context) error {
 	startNode(ctx, stack, backend, cfg, false)
 	stack.Wait()
 	if engine, ok := backend.Engine().(*XDPoS.XDPoS); ok {
-		engine.Stop()
+		engine.Close()
 	}
 	return nil
 }
