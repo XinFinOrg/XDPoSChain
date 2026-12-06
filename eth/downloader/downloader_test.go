@@ -2893,26 +2893,12 @@ func TestRemoteHeaderRequestSpan(t *testing.T) {
 	}
 }
 
-// Tests that synchronisation succeeds when the peer is slightly ahead but within
-// a range that triggers reorg protection AND causes the skeleton to fail (so
-// full-fetch mode is used, returning very few headers per request).
+// Tests that full-fetch sync makes progress when reorg protection cuts every
+// header in the last batch (ethereum/go-ethereum#17839).
 //
-// This is a regression test for a bug introduced in ethereum/go-ethereum#17839:
-// when the peer is between (reorgProtThreshold, MaxHeaderFetch) blocks ahead,
-// the skeleton request returns 0 headers (peer doesn't have the skeleton range),
-// the downloader falls back to full-fetch. On the last batch only 1-2 headers
-// remain; the reorg-protection delay cuts ALL of them (delay=min(2,n)=n,
-// remaining=0), and the downloader retries every fsHeaderContCheck forever
-// without making progress.
-//
-// In production the bug manifested as a permanent stall because block insertion
-// was blocked by the BFT consensus engine (which itself waited for sync to
-// finish), keeping CurrentBlock low. We simulate that condition here by using
-// chainInsertHook to pause insertion long enough that CurrentBlock cannot
-// advance between header-fetch retries.
-//
-// Concretely: gap=51 matches the real-world scenario observed in production
-// (local=3,807,570, peer=3,807,621, localHead+48=3,807,618 < 3,807,621).
+// The test blocks the first insertion until the fetcher requests the block past
+// the peer's head: only the fixed path can issue that request while CurrentBlock
+// is low.
 func TestReorgProtectionDoesNotStallSync100Full(t *testing.T) {
 	testReorgProtectionDoesNotStallSync(t, xdc100, FullSync)
 }
@@ -2968,41 +2954,37 @@ func testReorgProtectionDoesNotStallSync(t *testing.T, protocol uint, mode SyncM
 				tester.ownChainTd[hash] = td
 			}
 
-			// Delay only the FIRST block-insertion call to keep CurrentBlock low
-			// while fetchHeaders makes its second header request. This reproduces
-			// the key condition of the bug:
-			//
-			//   1. fetchHeaders delivers a first batch (gap-2 headers).
-			//   2. fetchHeaders immediately retries; the last batch has only 2
-			//      headers. The reorg-protection check fires because
-			//      localHead+threshold < peerHead, and delay=min(2,2)=2 would
-			//      cut ALL remaining headers. Without the fix this causes a
-			//      fsHeaderContCheck retry loop that resolves only once
-			//      CurrentBlock advances – which requires the first insertion
-			//      batch to finish.
-			//   3. With insertDelay > fsHeaderContCheck the retry happens before
-			//      CurrentBlock can advance, so the loop iterates at least once.
-			//
-			// Only the first hook call sleeps; subsequent calls are instant.
-			// This avoids compounding delays when there are multiple insertion
-			// batches (e.g. gap=191 may produce two batches: 189 then 2 blocks).
-			//
-			// Timeline (D = insertDelay, R = fsHeaderContCheck):
-			//   WITHOUT fix: D (first insert) + R (one retry) = D + R
-			//   WITH fix:    D (first insert, all headers already queued) ≈ D
-			//
-			// timeout = D + R/2 sits between the two, so fix passes, bug fails.
-			insertDelay := 4 * fsHeaderContCheck         // e.g. 2 s
-			timeout := insertDelay + fsHeaderContCheck/2 // e.g. 2.25 s
+			// Hold the first insertion until the fetcher requests the block past
+			// the peer's head: only the fixed path can queue the headers and issue
+			// that request while insertion is blocked. A fixed sleep raced with
+			// the retry tick.
+			const stallTimeout = 10 * time.Second
+
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			defer unblock()
 
 			var firstHookDone uint32
 			tester.downloader.chainInsertHook = func(_ []*fetchResult) {
 				if atomic.CompareAndSwapUint32(&firstHookDone, 0, 1) {
-					time.Sleep(insertDelay)
+					<-release
 				}
 			}
 
 			tester.newPeer("peer", protocol, peerChain)
+
+			pastHead := peerChain.headBlock().Number().Uint64() + 1
+			progressed := make(chan struct{})
+			var progressOnce sync.Once
+			tester.peers["peer"].requestHook = func(origin uint64, _ int, skip int, _ bool) {
+				// skip == 0 selects the full-fetch request. The skeleton phase
+				// probes origin+MaxHeaderFetch-1, which for gap=MaxHeaderFetch-1
+				// is pastHead long before any header is fetched or accepted.
+				if origin == pastHead && skip == 0 {
+					progressOnce.Do(func() { close(progressed) })
+				}
+			}
 
 			done := make(chan error, 1)
 			go func() {
@@ -3010,14 +2992,22 @@ func testReorgProtectionDoesNotStallSync(t *testing.T, protocol uint, mode SyncM
 			}()
 
 			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatalf("sync failed (gap=%d, mode=%v): %v", gap, mode, err)
+			case <-progressed:
+				unblock()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatalf("sync failed (gap=%d, mode=%v): %v", gap, mode, err)
+					}
+				case <-time.After(stallTimeout):
+					t.Fatalf("sync did not finish within %v after insertion was released (gap=%d, mode=%v)",
+						stallTimeout, gap, mode)
 				}
-			case <-time.After(timeout):
-				t.Fatalf("sync timed out after %v (gap=%d, mode=%v): "+
-					"reorg protection is cutting all headers on last batch and stalling the downloader",
-					timeout, gap, mode)
+			case <-time.After(stallTimeout):
+				unblock()
+				t.Fatalf("no progress for %v (gap=%d, mode=%v): "+
+					"reorg protection is cutting all headers on the last batch and stalling the downloader",
+					stallTimeout, gap, mode)
 			}
 
 			assertOwnChain(t, tester, peerChain.len())
