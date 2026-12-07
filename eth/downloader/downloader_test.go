@@ -3288,8 +3288,25 @@ func TestFastSyncV2EpochSwitchUnanchored(t *testing.T) {
 	if fastSyncV2EpochSwitchUnanchored(cfg, switchBlock+1, true) {
 		t.Fatal("trusted pivot past the v2 switch is bound by the pivot hash")
 	}
-	if fastSyncV2EpochSwitchUnanchored(cfg, switchBlock, false) {
-		t.Fatal("pivot at the v2 switch block has no v2 epoch switch at or below it")
+	// The switch block carries the list the first v2 epoch is bootstrapped
+	// from, which a reduced v1 check leaves unchecked.
+	if !fastSyncV2EpochSwitchUnanchored(cfg, switchBlock, false) {
+		t.Fatal("untrusted pivot at the v2 switch block must be refused")
+	}
+	if fastSyncV2EpochSwitchUnanchored(cfg, switchBlock, true) {
+		t.Fatal("trusted pivot at the v2 switch block is bound by the pivot hash")
+	}
+	if fastSyncV2EpochSwitchUnanchored(cfg, switchBlock-1, false) {
+		t.Fatal("pivot below the v2 switch block has no v2 list at or below it")
+	}
+	// A chain that starts in v2 has its switch at the genesis, which the
+	// genesis hash binds. Its first v2 block is still an epoch switch.
+	genesisV2 := &params.ChainConfig{XDPoS: &params.XDPoSConfig{V2: &params.V2{SwitchBlock: big.NewInt(0)}}}
+	if fastSyncV2EpochSwitchUnanchored(genesisV2, 0, false) {
+		t.Fatal("pivot at a genesis v2 switch is bound by the genesis hash")
+	}
+	if !fastSyncV2EpochSwitchUnanchored(genesisV2, 1, false) {
+		t.Fatal("untrusted pivot past a genesis v2 switch must be refused")
 	}
 	if fastSyncV2EpochSwitchUnanchored(params.TestChainConfig, switchBlock+1, false) {
 		t.Fatal("a chain without XDPoS has no epoch-switch list to trust")

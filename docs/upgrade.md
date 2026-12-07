@@ -299,9 +299,9 @@ Fast sync does not execute the blocks below its pivot, so it never builds the ga
 
 ### What changes
 
-- A fast sync whose pivot lies above the XDPoS v2 switch block is refused unless `--fastsyncpivotnumber`, `--fastsyncpivothash` and `--fastsyncpivotroot` are all set. The node logs `Fast sync past the XDPoS v2 switch needs a pinned pivot, falling back to full sync` and continues with a full sync, which executes every block and needs no pivot.
-- An automatic pivot that moves past the switch during the sync is refused when the sync commits, and the headers that sync stored are dropped before the full sync starts.
-- The pinned pivot is recorded in the database. An epoch switch at or below it on the canonical chain keeps the validator list in its header when its gap snapshot is missing. A side-chain header at the same height does not: it is refused at verification and before any re-execution that skips the seal check.
+- A fast sync whose pivot lies at or above the XDPoS v2 switch block (above it, on a chain whose v2 switch is the genesis) is refused unless `--fastsyncpivotnumber`, `--fastsyncpivothash` and `--fastsyncpivotroot` are all set. The node logs `Fast sync past the XDPoS v2 switch needs a pinned pivot, falling back to full sync` and continues with a full sync, which executes every block and needs no pivot.
+- An automatic pivot that moves to or past the v2 switch block during the sync is refused when the sync commits, by the same rule. When the block head is still the genesis, the headers that sync stored are dropped (`SetHead(0)`) before the full sync starts.
+- The pinned pivot is recorded in the database. An epoch switch at or below it on the canonical chain keeps the validator list in its header when its gap snapshot is missing. A side-chain header at the same height does not: it is refused at verification and before any re-execution that skips the seal check. Such a re-execution also refuses an epoch switch whose own gap block is not the canonical one: its branch diverges at or below the gap height, including a fork of the gap block itself, and the node has no snapshot for that gap block. A branch that diverges above the gap block shares the canonical snapshot and is checked against it.
 
 ### Who is affected
 

@@ -351,14 +351,20 @@ func (d *Downloader) gapPivotNumbers(number uint64) []uint64 {
 
 // fastSyncV2EpochSwitchUnanchored reports whether committing this pivot would
 // store XDPoS v2 epoch-switch validator lists that were not bound to a trusted
-// pivot hash. The first v2 block is an epoch switch, so any pivot above the v2
-// switch block has at least one such list at or below it. Header import before
-// the pivot does not have the gap snapshot those lists are judged against.
+// pivot hash. Header import before the pivot does not have the gap snapshot
+// those lists are judged against.
+//
+// A pivot above the v2 switch block has at least one such list at or below it:
+// the first v2 block is an epoch switch. A pivot on the switch block has the
+// list the first v2 epoch is bootstrapped from, which that block carries and
+// which a reduced v1 check leaves unchecked (it does not compare checkpoint
+// signers). A genesis pivot is the exception: the genesis hash binds it, which
+// covers a chain that starts in v2 with its switch at block 0.
 func fastSyncV2EpochSwitchUnanchored(cfg *params.ChainConfig, pivot uint64, trusted bool) bool {
 	if trusted || cfg == nil || cfg.XDPoS == nil || cfg.XDPoS.V2 == nil || cfg.XDPoS.V2.SwitchBlock == nil {
 		return false
 	}
-	return pivot > cfg.XDPoS.V2.SwitchBlock.Uint64()
+	return pivot != 0 && pivot >= cfg.XDPoS.V2.SwitchBlock.Uint64()
 }
 
 // rejectUnanchoredV2FastSync refuses to commit a fast sync that would accept
@@ -624,7 +630,8 @@ func (d *Downloader) syncWithPeer(p *peerConnection, hash common.Hash, td *big.I
 		// Refuse before anything is downloaded: the commit-time check in
 		// processFastSyncContent would reject this pivot only after the headers,
 		// bodies, receipts and the whole pivot state had been fetched. That check
-		// stays for an automatic pivot that moves past the switch mid-sync.
+		// stays for an automatic pivot that moves to or past the switch block
+		// mid-sync.
 		if fastSyncV2EpochSwitchUnanchored(d.blockchain.Config(), pivot, d.pivotHash != (common.Hash{})) {
 			log.Error("Refusing fast sync with an untrusted epoch-switch validator list", "pivot", pivot, "height", height)
 			return ErrFastSyncUntrustedEpochSwitch

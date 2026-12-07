@@ -1054,12 +1054,22 @@ func (bc *BlockChain) TrustFastSyncPivot(header *types.Header) error {
 // validator list was neither derived from the gap snapshot nor bound to a
 // pinned fast-sync pivot. Rebuilding pruned state verifies seals only after
 // the gap block in the same batch has been executed, so this check runs first.
+//
+// The engine finds the gap snapshot by canonical number. The guard walks the
+// switch's own parents to its gap block. When that block is not the canonical
+// one (the branch diverges at or below the gap height, including a fork of the
+// gap block itself), the switch would be checked against another branch's
+// snapshot, so the batch is refused: this node has no snapshot for that gap
+// block. A branch that diverges above the gap block shares the canonical
+// snapshot and is checked against it. Finality keeps an honest reorg from
+// reaching the gap block.
 func (bc *BlockChain) guardUnanchoredEpochSwitches(blocks types.Blocks) error {
 	engine, ok := bc.engine.(*XDPoS.XDPoS)
 	if !ok || engine.EngineV2 == nil || bc.chainConfig.XDPoS == nil || bc.chainConfig.XDPoS.V2 == nil || bc.chainConfig.XDPoS.V2.SwitchBlock == nil {
 		return nil
 	}
 	switchBlock := bc.chainConfig.XDPoS.V2.SwitchBlock
+	var batch map[common.Hash]*types.Header
 	for _, block := range blocks {
 		header := block.Header()
 		if header.Number == nil || header.Number.Cmp(switchBlock) <= 0 {
@@ -1072,11 +1082,49 @@ func (bc *BlockChain) guardUnanchoredEpochSwitches(blocks types.Blocks) error {
 		if !isSwitch {
 			continue
 		}
+		if batch == nil {
+			batch = make(map[common.Hash]*types.Header, len(blocks))
+			for _, b := range blocks {
+				batch[b.Hash()] = b.Header()
+			}
+		}
+		if gapNumber, ok := bc.chainConfig.XDPoS.GapBlockNumber(header.Number.Uint64()); ok {
+			offCanonical, err := bc.gapOffCanonical(header, gapNumber, batch)
+			if err != nil {
+				return fmt.Errorf("epoch switch #%d: %w", header.Number.Uint64(), err)
+			}
+			if offCanonical {
+				return fmt.Errorf("epoch switch #%d: %w: its gap block %d is not canonical", header.Number.Uint64(), consensus.ErrGapSnapshotUnavailable, gapNumber)
+			}
+		}
 		if err := engine.EngineV2.CheckEpochSwitchMasternodes(bc, header); err != nil {
 			return fmt.Errorf("epoch switch #%d: %w", header.Number.Uint64(), err)
 		}
 	}
 	return nil
+}
+
+// gapOffCanonical reports whether the gap block on header's own ancestry
+// differs from the canonical block at gapNumber. Ancestors come from the batch
+// first, then from the database. Once the walk reaches a canonical header, its
+// ancestors are canonical too, so the gap block is.
+func (bc *BlockChain) gapOffCanonical(header *types.Header, gapNumber uint64, batch map[common.Hash]*types.Header) (bool, error) {
+	h := header
+	for h.Number.Uint64() > gapNumber {
+		number := h.Number.Uint64()
+		if rawdb.ReadCanonicalHash(bc.db, number) == h.Hash() {
+			return false, nil
+		}
+		parent := batch[h.ParentHash]
+		if parent == nil {
+			parent = bc.GetHeader(h.ParentHash, number-1)
+		}
+		if parent == nil {
+			return false, fmt.Errorf("%w: parent %x of block %d", consensus.ErrUnknownAncestor, h.ParentHash, number)
+		}
+		h = parent
+	}
+	return rawdb.ReadCanonicalHash(bc.db, gapNumber) != h.Hash(), nil
 }
 
 // OrderStateAt returns a new mutable state based on a particular point in time.

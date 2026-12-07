@@ -138,7 +138,20 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 		// Check the validator list against the gap snapshot when one exists.
 		// Otherwise use the header list only for this pass, or when the header
 		// sits under a pinned fast-sync pivot.
-		verifiedNodes, verifyErr := x.VerifyEpochSwitchMasternodes(chain, header, round)
+		//
+		// A reduced check does not recompute the penalties: they depend on the
+		// signing transactions in the epoch's blocks, which a header chain cannot
+		// serve. It checks the list against the snapshot candidates instead, and
+		// full verification on import compares the penalties exactly.
+		var (
+			verifiedNodes []common.Address
+			verifyErr     error
+		)
+		if fullVerify {
+			verifiedNodes, verifyErr = x.VerifyEpochSwitchMasternodes(chain, header, round)
+		} else {
+			verifiedNodes, verifyErr = x.verifyEpochSwitchCandidates(chain, header, round)
+		}
 		if verifyErr != nil {
 			if !snapshotUnavailable(verifyErr) || (fullVerify && !x.HeaderOnFastSyncAnchor(header)) {
 				log.Error("[verifyHeader] Fail to verify epoch switch master nodes", "Number", header.Number, "Hash", header.Hash(), "fullVerify", fullVerify, "err", verifyErr)
@@ -229,6 +242,36 @@ func (x *XDPoS_v2) VerifyEpochSwitchMasternodes(chain consensus.ChainReader, hea
 		return nil, utils.ErrPenaltiesNotLegit
 	}
 	return localMasterNodes, nil
+}
+
+// verifyEpochSwitchCandidates is the reduced form of VerifyEpochSwitchMasternodes.
+// It reads no block bodies: the penalty list is taken from the header, and the
+// validator list has to be exactly the snapshot candidates without those
+// penalties, capped as calcMasternodes caps it. A peer can therefore only drop
+// candidates through the penalty list, never add an address the snapshot does
+// not name. Whether the penalties themselves are right is left to full
+// verification, which recomputes them from the signing transactions.
+// A missing snapshot is ErrGapSnapshotUnavailable or ErrMissingCanonicalGapHeader.
+func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, header *types.Header, round types.Round) ([]common.Address, error) {
+	snap, err := x.getSnapshot(chain, header.Number.Uint64(), false)
+	if err != nil {
+		return nil, err
+	}
+	penalties := common.ExtractAddressFromBytes(header.Penalties)
+	// calcMasternodes assigns no penalties to the first v2 block, nor when no
+	// penalty hook is set.
+	firstV2 := header.Number.Cmp(new(big.Int).Add(x.config.V2.SwitchBlock, big.NewInt(1))) == 0
+	if (firstV2 || x.HookPenalty == nil) && len(penalties) != 0 {
+		return nil, utils.ErrPenaltiesNotLegit
+	}
+	expected := common.RemoveItemFromArray(snap.NextEpochCandidates, penalties)
+	if maxMasternodes := x.config.V2.Config(uint64(round)).MaxMasternodes; len(expected) > maxMasternodes {
+		expected = expected[:maxMasternodes]
+	}
+	if !utils.CompareSignersLists(expected, common.ExtractAddressFromBytes(header.Validators)) {
+		return nil, utils.ErrValidatorsNotLegit
+	}
+	return expected, nil
 }
 
 // CheckEpochSwitchMasternodes is the execution-time form of the epoch-switch
