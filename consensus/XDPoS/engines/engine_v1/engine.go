@@ -169,6 +169,11 @@ func (x *XDPoS_v1) shouldDisableFullVerify() bool {
 // looking those up from the database. This is useful for concurrently verifying
 // a batch of new headers.
 func (x *XDPoS_v1) verifyHeader(chain consensus.ChainReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
+	// Subnet-layout headers are only valid on subnet chains (which run v2 from
+	// genesis); reject them before any v1 check so they cannot pass at v1 heights.
+	if header.Subnet {
+		return utils.ErrInvalidHeaderLayout
+	}
 	// If we're running a engine faking, accept any block as valid
 	if x.config.SkipV1Validation {
 		return nil

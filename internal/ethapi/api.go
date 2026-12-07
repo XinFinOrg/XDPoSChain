@@ -24,6 +24,7 @@ import (
 	"maps"
 	gomath "math"
 	"math/big"
+	"slices"
 	"strings"
 	"time"
 
@@ -674,7 +675,6 @@ func (api *BlockChainAPI) GetCandidateStatus(ctx context.Context, coinbaseAddres
 		epochNumber              rpc.EpochNumber // if epoch == "latest", print the latest epoch number to epochNumber
 		masternodes, penaltyList []common.Address
 		candidates               []utils.Masternode
-		penalties                []byte
 		err                      error
 	)
 
@@ -683,8 +683,6 @@ func (api *BlockChainAPI) GetCandidateStatus(ctx context.Context, coinbaseAddres
 		fieldCapacity: 0,
 		fieldSuccess:  true,
 	}
-
-	epochConfig := api.b.ChainConfig().XDPoS.Epoch
 
 	// checkpoint block
 	checkpointNumber, epochNumber, err = api.GetCheckpointFromEpoch(ctx, epoch)
@@ -749,7 +747,7 @@ func (api *BlockChainAPI) GetCandidateStatus(ctx context.Context, coinbaseAddres
 
 	// Get masternode list
 	if engine, ok := api.b.Engine().(*XDPoS.XDPoS); ok {
-		masternodes = engine.GetMasternodesFromCheckpointHeader(header)
+		masternodes = api.checkpointMasternodes(engine, header)
 		if len(masternodes) == 0 {
 			log.Error("Failed to get masternodes", "err", err, "len(masternodes)", len(masternodes), "blockNum", header.Number.Uint64())
 			result[fieldSuccess] = false
@@ -771,7 +769,8 @@ func (api *BlockChainAPI) GetCandidateStatus(ctx context.Context, coinbaseAddres
 		}
 	}
 
-	if !isCandidate || len(masternodes) >= maxMasternodes {
+	isSubnet := api.b.ChainConfig().IsSubnet()
+	if !isCandidate || (!isSubnet && len(masternodes) >= maxMasternodes) {
 		return result, nil
 	}
 
@@ -779,22 +778,28 @@ func (api *BlockChainAPI) GetCandidateStatus(ctx context.Context, coinbaseAddres
 		utils.SortMasternodesByStakeDesc(candidates)
 	}
 
-	// Get penalties list
-	penalties = append(penalties, header.Penalties...)
-	// check last 5 epochs to find penalize masternodes
-	for i := 1; i <= common.LimitPenaltyEpoch; i++ {
-		if header.Number.Uint64() < epochConfig*uint64(i) {
-			break
-		}
-		blockNum := header.Number.Uint64() - epochConfig*uint64(i)
-		checkpointHeader, err := api.b.HeaderByNumber(ctx, rpc.BlockNumber(blockNum))
-		if checkpointHeader == nil || err != nil {
-			log.Error("Failed to get header by number", "num", blockNum, "err", err)
-			continue
-		}
-		penalties = append(penalties, checkpointHeader.Penalties...)
+	penaltyList, err = api.checkpointPenalties(ctx, header)
+	if err != nil {
+		result[fieldSuccess] = false
+		return result, err
 	}
-	penaltyList = common.ExtractAddressFromBytes(penalties)
+
+	// On a subnet, masternode seats are filled after excluding penalized
+	// candidates, so all maxMasternodes seats can be occupied even when a
+	// top-ranked candidate was slashed. Classify any penalized candidate
+	// within the top maxMasternodes by stake as SLASHED.
+	if isSubnet {
+		if slices.Contains(penaltyList, coinbaseAddress) {
+			topLimit := min(len(candidates), maxMasternodes)
+			for _, candidate := range candidates[:topLimit] {
+				if candidate.Address == coinbaseAddress {
+					result[fieldStatus] = statusSlashed
+					return result, nil
+				}
+			}
+		}
+		return result, nil
+	}
 
 	// map slashing status
 	total := len(masternodes)
@@ -829,14 +834,11 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 		masternodes      []common.Address
 		penaltyList      []common.Address
 		candidates       []utils.Masternode
-		penalties        []byte
 		err              error
 	)
 	result := map[string]interface{}{
 		fieldSuccess: true,
 	}
-	epochConfig := api.b.ChainConfig().XDPoS.Epoch
-
 	checkpointNumber, epochNumber, err = api.GetCheckpointFromEpoch(ctx, epoch)
 	if err != nil {
 		result[fieldSuccess] = false
@@ -871,7 +873,7 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 
 	// Find candidates that have masternode status
 	if engine, ok := api.b.Engine().(*XDPoS.XDPoS); ok {
-		masternodes = engine.GetMasternodesFromCheckpointHeader(header)
+		masternodes = api.checkpointMasternodes(engine, header)
 		if len(masternodes) == 0 {
 			log.Error("Failed to get masternodes", "err", err, "len(masternodes)", len(masternodes), "blockNum", header.Number.Uint64())
 			result[fieldSuccess] = false
@@ -921,7 +923,8 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 		maxMasternodes = common.MaxMasternodes
 	}
 
-	if len(masternodes) >= maxMasternodes {
+	isSubnet := api.b.ChainConfig().IsSubnet()
+	if !isSubnet && len(masternodes) >= maxMasternodes {
 		result[fieldCandidates] = candidatesStatusMap
 		return result, nil
 	}
@@ -930,27 +933,31 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 		utils.SortMasternodesByStakeDesc(candidates)
 	}
 
-	// Get penalties list
-	penalties = append(penalties, header.Penalties...)
-	// check last 5 epochs to find penalize masternodes
-	for i := 1; i <= common.LimitPenaltyEpoch; i++ {
-		if header.Number.Uint64() < epochConfig*uint64(i) {
-			break
-		}
-		blockNum := header.Number.Uint64() - epochConfig*uint64(i)
-		checkpointHeader, err := api.b.HeaderByNumber(ctx, rpc.BlockNumber(blockNum))
-		if checkpointHeader == nil || err != nil {
-			log.Error("Failed to get header by number", "num", blockNum, "err", err)
-			continue
-		}
-		penalties = append(penalties, checkpointHeader.Penalties...)
-	}
 	// map slashing status
-	if len(penalties) == 0 {
+	penaltyList, err = api.checkpointPenalties(ctx, header)
+	if err != nil {
+		result[fieldSuccess] = false
+		return result, err
+	}
+	if len(penaltyList) == 0 {
 		result[fieldCandidates] = candidatesStatusMap
 		return result, nil
 	}
-	penaltyList = common.ExtractAddressFromBytes(penalties)
+
+	if isSubnet {
+		penalties := make(map[common.Address]struct{}, len(penaltyList))
+		for _, pen := range penaltyList {
+			penalties[pen] = struct{}{}
+		}
+		topLimit := min(len(candidates), maxMasternodes)
+		for _, candidate := range candidates[:topLimit] {
+			if _, slashed := penalties[candidate.Address]; slashed {
+				candidatesStatusMap[candidate.Address.String()][fieldStatus] = statusSlashed
+			}
+		}
+		result[fieldCandidates] = candidatesStatusMap
+		return result, nil
+	}
 
 	// check penalties from checkpoint headers and modify status of a node to SLASHED if it's in top maxMasternodes candidates.
 	// if it's SLASHED but it's out of top maxMasternodes, the status should be still PROPOSED.
@@ -973,6 +980,47 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 	return result, nil
 }
 
+// checkpointMasternodes returns the active masternodes at a checkpoint header.
+// On a subnet, epoch 0 (genesis) stores its initial signers in Extra while
+// header.Validators is empty, so GetMasternodes is used for block 0.
+func (api *BlockChainAPI) checkpointMasternodes(engine *XDPoS.XDPoS, header *types.Header) []common.Address {
+	if api.b.ChainConfig().IsSubnet() && header.Number.Sign() == 0 {
+		return engine.GetMasternodes(api.chainReader, header)
+	}
+	return engine.GetMasternodesFromCheckpointHeader(header)
+}
+
+// checkpointPenalties returns the penalties in force at a checkpoint header.
+// The XDPoS chain records them in the checkpoint headers, so those of the last
+// LimitPenaltyEpoch epochs are gathered. A subnet publishes them in the block
+// after the gap block instead and carries them over itself, so the epoch's own
+// list, kept by the engine, is complete.
+func (api *BlockChainAPI) checkpointPenalties(ctx context.Context, header *types.Header) ([]common.Address, error) {
+	if api.b.ChainConfig().IsSubnet() {
+		engine, ok := api.b.Engine().(*XDPoS.XDPoS)
+		if !ok {
+			return nil, errors.New("undefined XDPoS consensus engine")
+		}
+		return engine.EngineV2.GetPenalties(api.chainReader, header)
+	}
+	epochConfig := api.b.ChainConfig().XDPoS.Epoch
+	penalties := common.CopyBytes(header.Penalties)
+	// check last 5 epochs to find penalize masternodes
+	for i := 1; i <= common.LimitPenaltyEpoch; i++ {
+		if header.Number.Uint64() < epochConfig*uint64(i) {
+			break
+		}
+		blockNum := header.Number.Uint64() - epochConfig*uint64(i)
+		checkpointHeader, err := api.b.HeaderByNumber(ctx, rpc.BlockNumber(blockNum))
+		if checkpointHeader == nil || err != nil {
+			log.Error("Failed to get header by number", "num", blockNum, "err", err)
+			continue
+		}
+		penalties = append(penalties, checkpointHeader.Penalties...)
+	}
+	return common.ExtractAddressFromBytes(penalties), nil
+}
+
 // GetCheckpointFromEpoch returns header of the previous checkpoint
 func (api *BlockChainAPI) GetCheckpointFromEpoch(ctx context.Context, epochNum rpc.EpochNumber) (rpc.BlockNumber, rpc.EpochNumber, error) {
 	if api.b.ChainConfig().XDPoS == nil {
@@ -993,6 +1041,15 @@ func (api *BlockChainAPI) GetCheckpointFromEpoch(ctx context.Context, epochNum r
 			}
 
 			epochNum = rpc.EpochNumber(currentEpoch)
+		}
+	} else if api.b.ChainConfig().IsSubnet() {
+		// Subnet epochs are 0-based (epoch k starts at block k * Epoch).
+		if epochNum <= 0 {
+			checkpointNumber = 0
+		} else if epoch == 0 || uint64(epochNum) > uint64(gomath.MaxInt64)/epoch {
+			return 0, epochNum, fmt.Errorf("epoch %d out of range", epochNum)
+		} else {
+			checkpointNumber = epoch * uint64(epochNum)
 		}
 	} else if epochNum < 2 {
 		checkpointNumber = 0
@@ -1023,7 +1080,7 @@ func (api *BlockChainAPI) getCandidatesFromState(ctx context.Context, blockNr rp
 	if statedb == nil {
 		return nil, errors.New("nil statedb reading the candidates")
 	}
-	candidatesAddresses := statedb.GetCandidates()
+	candidatesAddresses := statedb.GetCandidatesFor(api.b.ChainConfig().IsSubnet())
 	candidates := make([]utils.Masternode, 0, len(candidatesAddresses))
 	for _, address := range candidatesAddresses {
 		candidates = append(candidates, utils.Masternode{Address: address, Stake: statedb.GetCandidateCap(address)})
@@ -1337,6 +1394,13 @@ func RPCMarshalHeader(head *types.Header) map[string]interface{} {
 		"validators":       hexutil.Bytes(head.Validators),
 		"validator":        hexutil.Bytes(head.Validator),
 		"penalties":        hexutil.Bytes(head.Penalties),
+	}
+	// A subnet header lists its address fields, as the other subnet clients
+	// report them.
+	if head.Subnet {
+		result["validators"] = common.ExtractAddressFromBytes(head.Validators)
+		result["nextValidators"] = common.ExtractAddressFromBytes(head.NextValidators)
+		result["penalties"] = common.ExtractAddressFromBytes(head.Penalties)
 	}
 
 	if head.BaseFee != nil {
@@ -2620,10 +2684,10 @@ func (api *BlockChainAPI) GetTokenStats(ctx context.Context, epochNr rpc.EpochNu
 		return nil, errors.New("mintedRecordAddress is not initialized due to Reward Upgrade is not applied")
 	}
 	currentRound, err := engine.EngineV2.GetRoundNumber(header)
-	currentEpoch := api.b.ChainConfig().XDPoS.V2.SwitchEpoch + uint64(currentRound)/api.b.ChainConfig().XDPoS.Epoch
 	if err != nil {
 		return nil, err
 	}
+	currentEpoch := engine.EngineV2.EpochNumber(header.Number.Uint64(), currentRound)
 	onsetEpoch := statedb.GetMintedRecordOnsetEpoch().Big().Uint64()
 	if epochNr >= 0 {
 		if uint64(epochNr) < onsetEpoch {
