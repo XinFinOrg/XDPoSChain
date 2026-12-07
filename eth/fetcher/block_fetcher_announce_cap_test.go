@@ -24,6 +24,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
+	eth "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
 )
 
 // XDC-32 regression tests: each admitted announce must release the peer's
@@ -83,7 +84,7 @@ func syncLoop(t *testing.T, f *BlockFetcher) {
 
 func notifyAll(t *testing.T, f *BlockFetcher, hashes []common.Hash, at time.Time, header headerRequesterFn) {
 	t.Helper()
-	body := func([]common.Hash) error { return nil }
+	body := func([]common.Hash, chan *eth.Response) (*eth.Request, error) { return nil, nil }
 	for _, h := range hashes {
 		if err := f.Notify(capTestPeer, h, 1, at, header, body); err != nil {
 			t.Fatalf("notify failed: %v", err)
@@ -116,7 +117,7 @@ func TestAnnounceCapSurvivesFetchExpiry(t *testing.T) {
 	fetching := make(chan []common.Hash, 16)
 	f.fetchingHook = func(hashes []common.Hash) { fetching <- hashes }
 
-	silent := func(common.Hash) error { return nil } // never delivers headers
+	silent := func(common.Hash, chan *eth.Response) (*eth.Request, error) { return nil, nil } // never delivers headers
 
 	half := hashLimit / 2
 	parked := randomHashes("parked", half)
@@ -151,7 +152,7 @@ func TestAnnounceCapSurvivesKnownHeader(t *testing.T) {
 	f := tester.fetcher
 
 	rec := newAnnounceRecorder(f)
-	silent := func(common.Hash) error { return nil }
+	silent := func(common.Hash, chan *eth.Response) (*eth.Request, error) { return nil, nil }
 
 	_, blocks := makeChain(1, 0, genesis)
 	var block *types.Block
@@ -163,7 +164,7 @@ func TestAnnounceCapSurvivesKnownHeader(t *testing.T) {
 
 	// Import the block locally, then deliver its header.
 	delivered := make(chan struct{})
-	knownHeader := func(hash common.Hash) error {
+	knownHeader := func(common.Hash, chan *eth.Response) (*eth.Request, error) {
 		go func() {
 			if err := tester.insertBlock(block); err != nil {
 				t.Errorf("insert block: %v", err)
@@ -171,7 +172,7 @@ func TestAnnounceCapSurvivesKnownHeader(t *testing.T) {
 			f.FilterHeaders(capTestPeer, []*types.Header{block.Header()}, time.Now())
 			close(delivered)
 		}()
-		return nil
+		return nil, nil
 	}
 
 	parked := randomHashes("parked", hashLimit-1)

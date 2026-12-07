@@ -23,6 +23,7 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	eth "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
 )
 
 // headerAge backdates headers so completing entries expire ~1s after the body
@@ -69,11 +70,11 @@ func TestCompletingExpiresWithoutBody(t *testing.T) {
 	completing := make(chan []common.Hash, 1)
 	f.completingHook = func(hashes []common.Hash) { completing <- hashes }
 
-	serveHeader := func(common.Hash) error {
+	serveHeader := func(common.Hash, chan *eth.Response) (*eth.Request, error) {
 		go f.FilterHeaders(capTestPeer, []*types.Header{header}, time.Now().Add(-headerAge))
-		return nil
+		return nil, nil
 	}
-	withholdBody := func([]common.Hash) error { return nil }
+	withholdBody := func([]common.Hash, chan *eth.Response) (*eth.Request, error) { return nil, nil }
 
 	if err := f.Notify(capTestPeer, hash, 1, time.Now().Add(-arriveTimeout), serveHeader, withholdBody); err != nil {
 		t.Fatal(err)
@@ -140,11 +141,11 @@ func TestCompletingKeptWhileQueuedEmpty(t *testing.T) {
 	}
 	hash := header.Hash()
 
-	serveHeader := func(common.Hash) error {
+	serveHeader := func(common.Hash, chan *eth.Response) (*eth.Request, error) {
 		go f.FilterHeaders(capTestPeer, []*types.Header{header}, time.Now().Add(-headerAge))
-		return nil
+		return nil, nil
 	}
-	noBody := func([]common.Hash) error { return nil }
+	noBody := func([]common.Hash, chan *eth.Response) (*eth.Request, error) { return nil, nil }
 	if err := f.Notify(capTestPeer, hash, 4, time.Now().Add(-arriveTimeout), serveHeader, noBody); err != nil {
 		t.Fatal(err)
 	}
@@ -181,11 +182,11 @@ func TestAnnounceAfterIdleExpiry(t *testing.T) {
 	completing := make(chan []common.Hash, 1)
 	f.completingHook = func(hashes []common.Hash) { completing <- hashes }
 
-	serveHeader := func(common.Hash) error {
+	serveHeader := func(common.Hash, chan *eth.Response) (*eth.Request, error) {
 		go f.FilterHeaders(capTestPeer, []*types.Header{header}, time.Now().Add(-headerAge))
-		return nil
+		return nil, nil
 	}
-	withholdBody := func([]common.Hash) error { return nil }
+	withholdBody := func([]common.Hash, chan *eth.Response) (*eth.Request, error) { return nil, nil }
 	if err := f.Notify(capTestPeer, hash, 1, time.Now().Add(-arriveTimeout), serveHeader, withholdBody); err != nil {
 		t.Fatal(err)
 	}
@@ -235,11 +236,11 @@ func TestQueuedAnnounceRejectedAfterIdleExpiry(t *testing.T) {
 			}
 		}
 	}
-	serveHeader := func(common.Hash) error {
+	serveHeader := func(common.Hash, chan *eth.Response) (*eth.Request, error) {
 		go f.FilterHeaders(capTestPeer, []*types.Header{header}, time.Now().Add(-headerAge))
-		return nil
+		return nil, nil
 	}
-	noBody := func([]common.Hash) error { return nil }
+	noBody := func([]common.Hash, chan *eth.Response) (*eth.Request, error) { return nil, nil }
 	if err := f.Notify(capTestPeer, hash, 4, time.Now().Add(-arriveTimeout), serveHeader, noBody); err != nil {
 		t.Fatal(err)
 	}
