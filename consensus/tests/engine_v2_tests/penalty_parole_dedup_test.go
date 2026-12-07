@@ -41,7 +41,8 @@ func newParoleFixture(t *testing.T) *paroleFixture {
 	epoch := config.XDPoS.Epoch
 	// The test signer is penalised in every epoch, so it is a parolee by the
 	// last checkpoint of the chain.
-	blockchain, _, _, signer, signFn := PrepareXDCTestBlockChainWithPenaltyCustomized(t, int(epoch)*4, &config, nil)
+	blockchain, backend, _, signer, signFn := PrepareXDCTestBlockChainWithPenaltyCustomized(t, int(epoch)*4, &config, nil)
+	t.Cleanup(func() { backend.Close() })
 	// The chain is built on its own copy of the config with the fork pushed out;
 	// the parole rule under test is the one after TIPUpgradePenalty.
 	blockchain.Config().TIPUpgradePenaltyBlock = big.NewInt(0)
@@ -107,6 +108,31 @@ func TestHookPenaltyParoleCountsDistinctSignedBlocks(t *testing.T) {
 		f.adaptor.CacheSigningTxs(signed.Hash(), []*types.Transaction{tx})
 	}
 	assert.False(t, f.penalised(), "signatures of distinct blocks reaching the threshold must release the parolee")
+}
+
+// TestHookPenaltyParoleCreditsEachSigner checks that the parole count is kept
+// per signer: another signer's signature of the same block does not take the
+// parolee's credit for that block.
+func TestHookPenaltyParoleCreditsEachSigner(t *testing.T) {
+	t.Parallel()
+	testshort.Skip(t)
+	f := newParoleFixture(t)
+	epoch, minSigning := f.epoch, f.minSigning
+	other, otherSignFn, err := getSignerAndSignFn(acc2Key)
+	assert.Nil(t, err)
+	assert.NotEqual(t, f.signer, other)
+
+	// Both sign the same threshold of distinct blocks; the other signer's tx
+	// comes first in each block.
+	for i := 1; i <= minSigning; i++ {
+		signed := f.blockchain.GetHeaderByNumber(epoch*4 - common.MergeSignRange*uint64(i))
+		otherTx, err := signingTxWithSignerFn(signed, uint64(i), other, otherSignFn)
+		assert.Nil(t, err)
+		tx, err := signingTxWithSignerFn(signed, uint64(i), f.signer, f.signFn)
+		assert.Nil(t, err)
+		f.adaptor.CacheSigningTxs(signed.Hash(), []*types.Transaction{otherTx, tx})
+	}
+	assert.False(t, f.penalised(), "a block signed by another signer as well must still count for the parolee")
 }
 
 // TestHookPenaltyParoleCountsDuplicateInLaterBlock is the chain-shaped variant
