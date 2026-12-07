@@ -18,6 +18,7 @@ package ethapi
 
 import (
 	"crypto/ecdsa"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -117,10 +118,14 @@ func TestGetSignersFromBlocksRejectsMismatchedBody(t *testing.T) {
 	header := &types.Header{Number: big.NewInt(2), ParentHash: target.Hash(), TxHash: types.EmptyTxsHash}
 	block := types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: types.Transactions{signingTxFor(t, config, key, target)}})
 
+	// The header lookup is served too, so a version that reads the header and the
+	// body separately also gets as far as the body check.
 	backend := &signersBackend{
 		blockLookupBackendMock: &blockLookupBackendMock{
-			backendMock:    &backendMock{config: config, engine: engine},
-			blocksByNumber: map[rpc.BlockNumber]*types.Block{2: block},
+			backendMock:     &backendMock{config: config, engine: engine},
+			headersByNumber: map[rpc.BlockNumber]*types.Header{2: header},
+			blocksByNumber:  map[rpc.BlockNumber]*types.Block{2: block},
+			notFoundErr:     errors.New("unexpected lookup"),
 		},
 		head: header,
 	}
