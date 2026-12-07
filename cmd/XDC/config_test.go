@@ -58,6 +58,8 @@ func legacyKeysContext(t *testing.T, set map[string]string) *cli.Context {
 	} {
 		flagSet.String(name, "", "")
 	}
+	flagSet.Bool(utils.HTTPEnabledFlag.Name, false, "")
+	flagSet.Bool(utils.WSEnabledFlag.Name, false, "")
 	for name, value := range set {
 		if err := flagSet.Set(name, value); err != nil {
 			t.Fatalf("setting %s: %v", name, err)
@@ -81,7 +83,9 @@ func TestPinnedLegacyRPCKeys(t *testing.T) {
 		want []string
 	}{
 		{"all pinned", pinned, nil, []string{"HTTPHost", "HTTPCors", "HTTPVirtualHosts", "WSHost", "WSOrigins"}},
-		{"flags override two", pinned, map[string]string{"http-addr": "1.2.3.4", "http-corsdomain": "a.example"}, []string{"HTTPVirtualHosts", "WSHost", "WSOrigins"}},
+		{"flags override two", pinned, map[string]string{"http": "true", "http-addr": "1.2.3.4", "http-corsdomain": "a.example"}, []string{"HTTPVirtualHosts", "WSHost", "WSOrigins"}},
+		{"address flags without the servers", pinned, map[string]string{"http-addr": "1.2.3.4", "ws-addr": "1.2.3.4"}, []string{"HTTPHost", "HTTPCors", "HTTPVirtualHosts", "WSHost", "WSOrigins"}},
+		{"enabled servers apply the address flags", pinned, map[string]string{"http": "true", "http-addr": "1.2.3.4", "ws": "true", "ws-addr": "1.2.3.4"}, []string{"HTTPCors", "HTTPVirtualHosts", "WSOrigins"}},
 		{"safe config", node.Config{HTTPHost: "127.0.0.1", HTTPVirtualHosts: []string{"localhost"}}, nil, nil},
 		{"http server off hides cors and vhosts", node.Config{HTTPCors: []string{"*"}, HTTPVirtualHosts: []string{"*"}}, nil, nil},
 		{"ws server off hides origins", node.Config{WSOrigins: []string{"*"}}, nil, nil},
@@ -199,6 +203,8 @@ WSHost = "127.0.0.1"
 		{"legacy dump pins every key", legacy, nil, []string{"HTTPHost", "HTTPCors", "HTTPVirtualHosts", "WSHost", "WSOrigins"}, "0.0.0.0"},
 		{"cross-origin keys without a running server", crossOriginOnly, nil, nil, ""},
 		{"flag overrides one key", legacy, []string{"--http-corsdomain="}, []string{"HTTPHost", "HTTPVirtualHosts", "WSHost", "WSOrigins"}, "0.0.0.0"},
+		{"address flag without the server", legacy, []string{"--http-addr=127.0.0.1"}, []string{"HTTPHost", "HTTPCors", "HTTPVirtualHosts", "WSHost", "WSOrigins"}, "0.0.0.0"},
+		{"enabled server applies the address", legacy, []string{"--http", "--http-addr=127.0.0.1", "--ws", "--ws-addr=127.0.0.1"}, []string{"HTTPCors", "HTTPVirtualHosts", "WSOrigins"}, "127.0.0.1"},
 		{"safe config", safe, nil, nil, "127.0.0.1"},
 	}
 	for _, tt := range tests {

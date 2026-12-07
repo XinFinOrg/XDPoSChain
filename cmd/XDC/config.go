@@ -143,8 +143,15 @@ func pinnedLegacyRPCKeys(ctx *cli.Context, cfg *node.Config) []string {
 	httpServing := cfg.HTTPHost != ""
 	wsServing := cfg.WSHost != ""
 
+	// setHTTP and setWS only apply the address flags when the corresponding
+	// server is enabled. Without --http or --ws, an address flag is ignored and
+	// the host from the config file still starts the wide listener, so it must
+	// stay in the warning.
+	httpAddrApplied := ctx.Bool(utils.HTTPEnabledFlag.Name) && ctx.IsSet(utils.HTTPListenAddrFlag.Name)
+	wsAddrApplied := ctx.Bool(utils.WSEnabledFlag.Name) && ctx.IsSet(utils.WSListenAddrFlag.Name)
+
 	var keys []string
-	if !ctx.IsSet(utils.HTTPListenAddrFlag.Name) && cfg.HTTPHost != "" && !isLoopbackHost(cfg.HTTPHost) {
+	if !httpAddrApplied && cfg.HTTPHost != "" && !isLoopbackHost(cfg.HTTPHost) {
 		keys = append(keys, "HTTPHost")
 	}
 	if httpServing && !ctx.IsSet(utils.HTTPCORSDomainFlag.Name) && slices.Contains(cfg.HTTPCors, "*") {
@@ -156,7 +163,7 @@ func pinnedLegacyRPCKeys(ctx *cli.Context, cfg *node.Config) []string {
 	if httpServing && !ctx.IsSet(utils.HTTPVirtualHostsFlag.Name) && slices.Contains(cfg.HTTPVirtualHosts, "*") {
 		keys = append(keys, "HTTPVirtualHosts")
 	}
-	if !ctx.IsSet(utils.WSListenAddrFlag.Name) && cfg.WSHost != "" && !isLoopbackHost(cfg.WSHost) {
+	if !wsAddrApplied && cfg.WSHost != "" && !isLoopbackHost(cfg.WSHost) {
 		keys = append(keys, "WSHost")
 	}
 	if wsServing && !ctx.IsSet(utils.WSAllowedOriginsFlag.Name) && slices.Contains(cfg.WSOrigins, "*") {
