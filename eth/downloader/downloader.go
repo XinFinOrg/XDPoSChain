@@ -479,8 +479,8 @@ func (d *Downloader) Synchronise(id string, head common.Hash, td *big.Int, mode 
 			// The dropPeer method is nil when `--copydb` is used for a local copy.
 			// Timeouts can occur if e.g. compaction hits at the wrong time, and can be ignored
 			logger.Warn("Downloader wants to drop peer, but peerdrop-function is not set")
-		} else {
-			d.dropPeer(id)
+		} else if p := d.peers.Peer(id); p != nil {
+			d.dropPeer(id, p.peer)
 		}
 		return err
 	}
@@ -1263,7 +1263,7 @@ func (d *Downloader) fetchHeaders(p *peerConnection, from uint64, pivot uint64) 
 			// Header retrieval timed out, consider the peer bad and drop
 			p.log.Debug("Header request timed out", "elapsed", ttl)
 			headerTimeoutMeter.Mark(1)
-			d.dropPeer(p.id)
+			d.dropPeer(p.id, p.peer)
 
 			// Finish the sync gracefully instead of dumping the gathered data though
 			for _, ch := range []chan bool{d.bodyWakeCh, d.receiptWakeCh} {
@@ -1312,7 +1312,7 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 				// dropPeer is nil with --copydb, where timeouts can be ignored.
 				p.log.Warn("Downloader wants to drop peer, but peerdrop-function is not set", "peer", shortPeerID(p.id))
 			} else {
-				d.dropPeer(p.id)
+				d.dropPeer(p.id, p.peer)
 			}
 			for _, ch := range []chan bool{d.bodyWakeCh, d.receiptWakeCh} {
 				select {
@@ -1641,7 +1641,7 @@ func (d *Downloader) fetchParts(deliveryCh chan dataPack, deliver func(dataPack)
 							// Timeouts can occur if e.g. compaction hits at the wrong time, and can be ignored
 							peer.log.Warn("Downloader wants to drop peer, but peerdrop-function is not set", "peer", shortPeerID(pid))
 						} else {
-							d.dropPeer(pid)
+							d.dropPeer(pid, peer.peer)
 
 							// If this peer was the master peer, abort sync immediately
 							d.cancelLock.RLock()

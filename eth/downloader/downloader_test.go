@@ -433,7 +433,7 @@ func (dl *downloadTester) newPeerWithSink(id string, version uint, chain *testCh
 }
 
 // dropPeer simulates a hard peer removal from the connection pool.
-func (dl *downloadTester) dropPeer(id string) {
+func (dl *downloadTester) dropPeer(id string, _ Peer) {
 	dl.lock.Lock()
 	defer dl.lock.Unlock()
 

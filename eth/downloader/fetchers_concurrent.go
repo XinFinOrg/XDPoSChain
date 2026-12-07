@@ -63,6 +63,14 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 	}
 	defer timeout.Stop()
 
+	// Timed-out requests leave the timeout heap, so their grace deadline needs
+	// its own wakeup.
+	graceTimeout := time.NewTimer(0)
+	if !graceTimeout.Stop() {
+		<-graceTimeout.C
+	}
+	defer graceTimeout.Stop()
+
 	// Keep timed-out requests tracked so late replies can still unblock their
 	// peers, which stay marked busy until then.
 	stales := make(map[string]*eth.Request)
@@ -71,13 +79,46 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 			req.Close()
 		}
 	}()
+	// Peer ids can be reused by a reconnect before a late reply or timeout.
+	requestPeers := make(map[*eth.Request]*peerConnection)
 	peering := make(chan *peeringEvent, 64)
 
 	peeringSub := d.peers.SubscribeEvents(peering)
 	defer peeringSub.Unsubscribe()
 
+	// Drop asynchronously: removal publishes on the lifecycle feed this loop
+	// consumes and can deadlock when the buffer is full.
+	dropPeer := func(peer *peerConnection) {
+		if peer == nil || d.dropPeer == nil {
+			return
+		}
+		go d.dropPeer(peer.id, peer.peer)
+	}
+
+	// Remember peers already dropped so the grace check does not repeat.
+	dropping := make(map[string]struct{})
+
 	finished := false
 	for {
+		// Drop peers whose timed-out request passed the grace period.
+		for id, req := range stales {
+			if _, ok := dropping[id]; ok {
+				continue
+			}
+			waited := time.Since(req.Sent)
+			if waited <= timeoutGracePeriod {
+				continue
+			}
+			dropping[id] = struct{}{}
+
+			peer := requestPeers[req]
+			logger := log.New("peer", shortPeerID(id))
+			if peer != nil {
+				logger = peer.log
+			}
+			logger.Warn("Peer stalling, dropping", "waited", common.PrettyDuration(waited))
+			dropPeer(peer)
+		}
 		peers := d.peers.ConcurrentPeers()
 
 		if len(peers) == 0 {
@@ -93,15 +134,9 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 				caps  []int
 			)
 			for _, peer := range peers {
-				pendingReq, stale := pending[peer.id], stales[peer.id]
-				if pendingReq == nil && stale == nil {
+				if pending[peer.id] == nil && stales[peer.id] == nil {
 					idles = append(idles, peer)
 					caps = append(caps, queue.capacity(peer, time.Second))
-				} else if stale != nil {
-					if waited := time.Since(stale.Sent); waited > timeoutGracePeriod {
-						peer.log.Warn("Peer stalling, dropping", "waited", common.PrettyDuration(waited))
-						d.dropPeer(peer.id)
-					}
 				}
 			}
 			sort.Sort(&peerCapacitySort{idles, caps})
@@ -137,6 +172,7 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 					continue
 				}
 				pending[peer.id] = req
+				requestPeers[req] = peer
 
 				ttl := d.requestTTL()
 				ordering[req] = timeouts.Size()
@@ -146,9 +182,30 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 					timeout.Reset(ttl)
 				}
 			}
+			// A reservation pass can consume the last empty bodies or receipts
+			// without creating a request, so recheck completion before sleeping.
+			if queue.pending() == 0 && len(pending) == 0 && finished {
+				return nil
+			}
 			if !progressed && !throttled && len(pending) == 0 && len(idles) == len(peers) && queued > 0 {
 				return errPeersUnavailable
 			}
+		}
+		// Arm the grace timer for the earliest stale request, or a loop with no
+		// request timers and no peer churn would never release a stalling peer.
+		var graceDeadline time.Time
+		for id, req := range stales {
+			if _, ok := dropping[id]; ok {
+				continue
+			}
+			if deadline := req.Sent.Add(timeoutGracePeriod); graceDeadline.IsZero() || deadline.Before(graceDeadline) {
+				graceDeadline = deadline
+			}
+		}
+		if graceDeadline.IsZero() {
+			graceTimeout.Stop()
+		} else {
+			graceTimeout.Reset(time.Until(graceDeadline))
 		}
 		select {
 		case <-d.cancelCh:
@@ -166,9 +223,12 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 				}
 				continue
 			}
-			if req, ok := pending[peerid]; ok {
+			// A reconnect may reuse the id before this departure is processed,
+			// so only cancel the request sent to the leaving connection.
+			if req, ok := pending[peerid]; ok && requestPeers[req] == event.peer {
 				queue.unreserve(peerid) // TODO(karalabe): This needs a non-expiration method
 				delete(pending, peerid)
+				delete(requestPeers, req)
 				req.Close()
 
 				if index, live := ordering[req]; live {
@@ -185,10 +245,15 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 					delete(ordering, req)
 				}
 			}
-			if req, ok := stales[peerid]; ok {
+			if req, ok := stales[peerid]; ok && requestPeers[req] == event.peer {
 				delete(stales, peerid)
+				delete(requestPeers, req)
 				req.Close()
 			}
+			delete(dropping, peerid)
+
+		case <-graceTimeout.C:
+			// Loop back to the grace check at the top.
 
 		case <-timeout.C:
 			// The heap can still be waiting after a reset; rearm instead of
@@ -215,19 +280,22 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 
 			fails := queue.unreserve(req.Peer)
 
-			// Below three failures, lower the capacity instead of dropping the
+			// More than two failures lowers the capacity instead of dropping the
 			// peer. The minimum is 2 because RTT and bandwidth are estimated
 			// separately, which needs one request above the minimum in flight.
-			peer := d.peers.Peer(req.Peer)
+			peer := requestPeers[req]
 			if peer == nil {
-				// The peer may have disconnected already; skip its verdict.
+				// A tracked request always has a connection; skip the verdict
+				// rather than crash on corrupted bookkeeping.
 				log.Error("Delivery timeout from unknown peer", "peer", req.Peer)
 				continue
 			}
 			if fails > 2 {
 				queue.updateCapacity(peer, 0, 0)
 			} else {
-				d.dropPeer(peer.id)
+				// Suppress the grace check; the leave event cleans up the maps.
+				dropping[peer.id] = struct{}{}
+				dropPeer(peer)
 
 				d.cancelLock.RLock()
 				master := peer.id == d.cancelPeer
@@ -256,6 +324,8 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 			}
 			delete(pending, res.Req.Peer)
 			delete(stales, res.Req.Peer)
+			delete(dropping, res.Req.Peer)
+			delete(requestPeers, res.Req)
 
 			// Acknowledge before delivery; invalid data drops the peer separately.
 			res.Done <- nil

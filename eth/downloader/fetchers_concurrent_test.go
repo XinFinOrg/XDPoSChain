@@ -17,6 +17,8 @@
 package downloader
 
 import (
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,6 +27,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
+	"github.com/XinFinOrg/XDPoSChain/log"
 )
 
 // gatedBodyPeer holds body replies so same-kind requests can be in flight
@@ -343,5 +346,428 @@ func TestConcurrentFetchLegacyPeerIgnored(t *testing.T) {
 
 	if calls := legacy.count(); calls != 0 {
 		t.Fatalf("legacy peer received %d requests from the concurrent fetchers", calls)
+	}
+}
+
+// emptyBodyQueue consumes the last tasks without creating a request.
+type emptyBodyQueue struct {
+	wakerCh      chan bool
+	pendingCount int
+	reserves     int
+}
+
+func (q *emptyBodyQueue) waker() chan bool                                   { return q.wakerCh }
+func (q *emptyBodyQueue) pending() int                                       { return q.pendingCount }
+func (q *emptyBodyQueue) capacity(*peerConnection, time.Duration) int        { return 1 }
+func (q *emptyBodyQueue) updateCapacity(*peerConnection, int, time.Duration) {}
+
+func (q *emptyBodyQueue) reserve(*peerConnection, int) (*fetchRequest, bool, bool) {
+	q.reserves++
+	if q.reserves == 2 {
+		q.pendingCount = 0
+	}
+	return nil, true, false
+}
+
+func (q *emptyBodyQueue) unreserve(string) int { return 0 }
+
+func (q *emptyBodyQueue) request(*peerConnection, *fetchRequest, chan *eth.Response) (*eth.Request, error) {
+	panic("reservation-only fetch must not send a request")
+}
+
+func (q *emptyBodyQueue) deliver(*peerConnection, *eth.Response) (int, error) {
+	panic("reservation-only fetch must not deliver a response")
+}
+
+func TestConcurrentFetchReservationOnlyCompletion(t *testing.T) {
+	t.Parallel()
+
+	d := &Downloader{
+		peers:    newPeerSet(),
+		cancelCh: make(chan struct{}),
+	}
+	if err := d.peers.Register(newPeerConnection("peer", eth.XDC166, nil, log.New(), nil, nil)); err != nil {
+		t.Fatalf("failed to register peer: %v", err)
+	}
+	queue := &emptyBodyQueue{
+		wakerCh:      make(chan bool, 1),
+		pendingCount: 1,
+	}
+	queue.wakerCh <- false // mark the header fetcher finished
+
+	done := make(chan error, 1)
+	go func() { done <- d.concurrentFetch(queue) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("concurrent fetch failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent fetch stalled after consuming the last empty tasks")
+	}
+}
+
+// stallingQueue holds the fetcher in unreserve until the lifecycle feed is full.
+type stallingQueue struct {
+	wakerCh      chan bool
+	pendingCount int32
+	fillStarted  chan struct{}
+	fillDone     chan struct{}
+	reserved     bool
+}
+
+func (q *stallingQueue) waker() chan bool                                   { return q.wakerCh }
+func (q *stallingQueue) pending() int                                       { return int(atomic.LoadInt32(&q.pendingCount)) }
+func (q *stallingQueue) capacity(*peerConnection, time.Duration) int        { return 1 }
+func (q *stallingQueue) updateCapacity(*peerConnection, int, time.Duration) {}
+
+func (q *stallingQueue) reserve(p *peerConnection, _ int) (*fetchRequest, bool, bool) {
+	if q.reserved {
+		return nil, false, false
+	}
+	q.reserved = true
+	return &fetchRequest{Peer: p, Time: time.Now()}, false, false
+}
+
+func (q *stallingQueue) unreserve(string) int {
+	close(q.fillStarted)
+	<-q.fillDone
+	atomic.StoreInt32(&q.pendingCount, 0)
+	return 1
+}
+
+func (q *stallingQueue) request(peer *peerConnection, _ *fetchRequest, _ chan *eth.Response) (*eth.Request, error) {
+	return &eth.Request{Peer: peer.id, Sent: time.Now()}, nil
+}
+
+func (q *stallingQueue) deliver(*peerConnection, *eth.Response) (int, error) { return 0, nil }
+
+func TestConcurrentFetchDropWithFullEventFeed(t *testing.T) {
+	t.Parallel()
+
+	d := &Downloader{
+		peers:         newPeerSet(),
+		rttEstimate:   uint64(30 * time.Millisecond),
+		rttConfidence: 1000000,
+		cancelCh:      make(chan struct{}),
+	}
+	d.dropPeer = func(id string, _ Peer) { d.peers.Unregister(id) }
+	d.cancelPeer = "master"
+
+	if err := d.peers.Register(newPeerConnection("master", eth.XDC166, nil, log.New(), nil, nil)); err != nil {
+		t.Fatalf("failed to register master peer: %v", err)
+	}
+	queue := &stallingQueue{
+		wakerCh:      make(chan bool),
+		pendingCount: 1,
+		fillStarted:  make(chan struct{}),
+		fillDone:     make(chan struct{}),
+	}
+	done := make(chan error, 1)
+	go func() { done <- d.concurrentFetch(queue) }()
+
+	select {
+	case <-queue.fillStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent fetch never timed out its request")
+	}
+	// Fill the lifecycle feed while the fetcher cannot consume it.
+	for i := 0; i < 64; i++ {
+		filler := newPeerConnection(fmt.Sprintf("filler-%02d", i), eth.XDC166, nil, log.New(), nil, nil)
+		if err := d.peers.Register(filler); err != nil {
+			t.Fatalf("failed to register filler peer %d: %v", i, err)
+		}
+	}
+	close(queue.fillDone)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, errTimeout) {
+			t.Fatalf("concurrent fetch returned %v, want %v", err, errTimeout)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent fetch deadlocked dropping a peer with a full lifecycle feed")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for d.peers.Peer("master") != nil && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestConcurrentFetchStaleGraceDrop(t *testing.T) {
+	oldGrace := timeoutGracePeriod
+	timeoutGracePeriod = 500 * time.Millisecond
+	t.Cleanup(func() { timeoutGracePeriod = oldGrace })
+
+	tester := newTester()
+	defer tester.terminate()
+
+	chain := testChainBase.shorten(600)
+
+	// Keep the timed-out request above the two-item minimum so it lowers
+	// capacity instead of dropping the peer; hold the third response forever.
+	peer := newGatedBodyPeer(tester, "peer", chain, 2)
+	if err := tester.registerGatedPeer(peer, xdc166); err != nil {
+		t.Fatalf("failed to register peer: %v", err)
+	}
+	var lastFetch int
+	tester.downloader.bodyFetchHook = func(headers []*types.Header) {
+		lastFetch = len(headers)
+		atomic.StoreUint64(&tester.downloader.rttEstimate, uint64(50*time.Millisecond))
+		atomic.StoreUint64(&tester.downloader.rttConfidence, 1000000)
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- tester.sync("peer", nil, FullSync) }()
+
+	select {
+	case <-peer.arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("peer never received a gated body request")
+	}
+	// Below three failures the timeout path drops the peer before the grace timer.
+	if lastFetch <= 2 {
+		t.Fatalf("gated body request has %d headers, want more than 2", lastFetch)
+	}
+	// Never release the response: only the grace timer can drop the peer.
+	select {
+	case err := <-errc:
+		if !errors.Is(err, errNoPeers) {
+			t.Fatalf("sync returned %v, want %v", err, errNoPeers)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("sync stalled: the stale peer was not dropped after the grace period")
+	}
+}
+
+// reconnectQueue replaces a timed-out peer with a reconnect reusing its id.
+type reconnectQueue struct {
+	d            *Downloader
+	wakerCh      chan bool
+	pendingCount int32
+	newConn      *peerConnection
+	reserved     bool
+	fails        int
+}
+
+func (q *reconnectQueue) waker() chan bool                            { return q.wakerCh }
+func (q *reconnectQueue) pending() int                                { return int(atomic.LoadInt32(&q.pendingCount)) }
+func (q *reconnectQueue) capacity(*peerConnection, time.Duration) int { return 1 }
+func (q *reconnectQueue) updateCapacity(*peerConnection, int, time.Duration) {
+}
+
+func (q *reconnectQueue) reserve(p *peerConnection, _ int) (*fetchRequest, bool, bool) {
+	if q.reserved {
+		return nil, false, false
+	}
+	q.reserved = true
+	return &fetchRequest{Peer: p, Time: time.Now()}, false, false
+}
+
+func (q *reconnectQueue) unreserve(string) int {
+	// Swap without a lifecycle event so the stale request still references the
+	// old connection when the grace check runs.
+	q.d.peers.lock.Lock()
+	q.d.peers.peers["peer"] = q.newConn
+	q.d.peers.lock.Unlock()
+
+	atomic.StoreInt32(&q.pendingCount, 0)
+	return q.fails
+}
+
+func (q *reconnectQueue) request(peer *peerConnection, _ *fetchRequest, _ chan *eth.Response) (*eth.Request, error) {
+	return &eth.Request{Peer: peer.id, Sent: time.Now().Add(-time.Hour)}, nil
+}
+
+func (q *reconnectQueue) deliver(*peerConnection, *eth.Response) (int, error) { return 0, nil }
+
+func TestConcurrentFetchDropUsesOriginalPeer(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name  string
+		fails int
+	}{
+		{"timeout", 1},
+		{"grace", 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			oldPeer := &downloadTesterPeer{id: "old"}
+			newPeer := &downloadTesterPeer{id: "new"}
+			oldConn := newPeerConnection("peer", eth.XDC166, oldPeer, log.New(), nil, nil)
+			newConn := newPeerConnection("peer", eth.XDC166, newPeer, log.New(), nil, nil)
+
+			d := &Downloader{
+				peers:         newPeerSet(),
+				rttEstimate:   uint64(10 * time.Millisecond),
+				rttConfidence: 1000000,
+				cancelCh:      make(chan struct{}),
+			}
+			dropped := make(chan Peer, 1)
+			d.dropPeer = func(_ string, peer Peer) { dropped <- peer }
+			if err := d.peers.Register(oldConn); err != nil {
+				t.Fatalf("failed to register peer: %v", err)
+			}
+			queue := &reconnectQueue{
+				d:            d,
+				wakerCh:      make(chan bool, 1),
+				pendingCount: 1,
+				newConn:      newConn,
+				fails:        test.fails,
+			}
+			queue.wakerCh <- false // terminate after the drop
+
+			done := make(chan error, 1)
+			go func() { done <- d.concurrentFetch(queue) }()
+
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("concurrent fetch failed: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("concurrent fetch stalled")
+			}
+			select {
+			case peer := <-dropped:
+				if peer != Peer(oldPeer) {
+					t.Fatalf("dropped %p, want the original connection's peer %p", peer, oldPeer)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("no peer drop was requested")
+			}
+		})
+	}
+}
+
+// staleLeaveQueue delivers the old connection's departure after its id is
+// reused by a replacement with a request in flight.
+type staleLeaveQueue struct {
+	wakerCh      chan bool
+	pendingCount int32
+
+	requests   chan *leaveRequest
+	reserves   int32
+	unreserves int32
+
+	swap       func()
+	firstStale chan struct{}
+}
+
+type leaveRequest struct {
+	req  *eth.Request
+	sink chan *eth.Response
+}
+
+func (q *staleLeaveQueue) waker() chan bool                            { return q.wakerCh }
+func (q *staleLeaveQueue) pending() int                                { return int(atomic.LoadInt32(&q.pendingCount)) }
+func (q *staleLeaveQueue) capacity(*peerConnection, time.Duration) int { return 1 }
+func (q *staleLeaveQueue) updateCapacity(*peerConnection, int, time.Duration) {
+}
+
+func (q *staleLeaveQueue) reserve(p *peerConnection, _ int) (*fetchRequest, bool, bool) {
+	if atomic.AddInt32(&q.reserves, 1) == 3 {
+		atomic.StoreInt32(&q.pendingCount, 0)
+	}
+	return &fetchRequest{Peer: p, Time: time.Now()}, false, false
+}
+
+func (q *staleLeaveQueue) unreserve(string) int {
+	if atomic.AddInt32(&q.unreserves, 1) == 1 {
+		q.swap()
+		close(q.firstStale)
+	}
+	return 1
+}
+
+func (q *staleLeaveQueue) request(peer *peerConnection, _ *fetchRequest, sink chan *eth.Response) (*eth.Request, error) {
+	req := &eth.Request{Peer: peer.id, Sent: time.Now()}
+	q.requests <- &leaveRequest{req: req, sink: sink}
+	return req, nil
+}
+
+func (q *staleLeaveQueue) deliver(*peerConnection, *eth.Response) (int, error) { return 0, nil }
+
+func TestConcurrentFetchLeaveKeepsReplacementRequest(t *testing.T) {
+	t.Parallel()
+
+	oldPeer := &downloadTesterPeer{id: "old"}
+	newPeer := &downloadTesterPeer{id: "new"}
+	markerPeer := &downloadTesterPeer{id: "marker"}
+
+	oldConn := newPeerConnection("peer", eth.XDC166, oldPeer, log.New(), nil, nil)
+	newConn := newPeerConnection("peer", eth.XDC166, newPeer, log.New(), nil, nil)
+	markerConn := newPeerConnection("marker", eth.XDC166, markerPeer, log.New(), nil, nil)
+
+	d := &Downloader{
+		peers:         newPeerSet(),
+		rttEstimate:   uint64(10 * time.Millisecond),
+		rttConfidence: 1000000,
+		cancelCh:      make(chan struct{}),
+	}
+	if err := d.peers.Register(oldConn); err != nil {
+		t.Fatalf("failed to register peer: %v", err)
+	}
+	queue := &staleLeaveQueue{
+		wakerCh:      make(chan bool, 1),
+		pendingCount: 1,
+		requests:     make(chan *leaveRequest, 3),
+		firstStale:   make(chan struct{}),
+	}
+	queue.swap = func() {
+		// Keep the replacement requests from timing out during the test.
+		atomic.StoreUint64(&d.rttEstimate, uint64(10*time.Second))
+
+		d.peers.lock.Lock()
+		d.peers.peers["peer"] = newConn
+		d.peers.lock.Unlock()
+	}
+	done := make(chan error, 1)
+	go func() { done <- d.concurrentFetch(queue) }()
+
+	first := <-queue.requests
+	select {
+	case <-queue.firstStale:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first request never timed out")
+	}
+	// The late reply frees the id for the replacement.
+	first.sink <- &eth.Response{Req: first.req, Done: make(chan error, 1)}
+
+	var second *leaveRequest
+	select {
+	case second = <-queue.requests:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replacement connection never received a request")
+	}
+	// The marker peer gets work only after the old departure is processed,
+	// which tells the test the leave was handled before the next reply.
+	d.peers.lock.Lock()
+	d.peers.peers["marker"] = markerConn
+	d.peers.lock.Unlock()
+	d.peers.events.Send(&peeringEvent{peer: oldConn})
+
+	var third *leaveRequest
+	select {
+	case third = <-queue.requests:
+	case <-time.After(5 * time.Second):
+		t.Fatal("marker peer never received a request")
+	}
+	second.sink <- &eth.Response{Req: second.req, Done: make(chan error, 1)}
+	third.sink <- &eth.Response{Req: third.req, Done: make(chan error, 1)}
+	queue.wakerCh <- false
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("concurrent fetch failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent fetch stalled")
+	}
+	// Only the timed-out request may have been returned to the queue; the old
+	// connection's departure must not unreserve the replacement's request.
+	if got := atomic.LoadInt32(&queue.unreserves); got != 1 {
+		t.Fatalf("unreserved %d times, want only the timed-out request", got)
 	}
 }
