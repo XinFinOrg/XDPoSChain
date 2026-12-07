@@ -1610,10 +1610,13 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 	var txs []*types.Transaction
 	for _, set := range events {
 		for _, tx := range set.Flatten() {
-			// truncatePending may have evicted a transaction promoted or queued
-			// for announcement in this run. Announcing it would make peers mark
-			// the hash as known, so an identical re-submission would not be
-			// relayed to them later.
+			// A transaction promoted or queued for announcement may have left
+			// the pool since: through the Osaka gas-cap discard or the
+			// gas-schedule sweep, demoteUnexecutables, truncatePending or
+			// truncateQueue in this run, or any removal (a replacement, a
+			// lifetime eviction) after the pool lock was released. Announcing it
+			// would make peers mark the hash as known, so an identical
+			// re-submission would not be relayed to them later.
 			if pool.all.Get(tx.Hash()) != nil {
 				txs = append(txs, tx)
 			}
