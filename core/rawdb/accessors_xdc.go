@@ -18,6 +18,7 @@ package rawdb
 
 import (
 	"encoding/binary"
+	"fmt"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
@@ -64,33 +65,32 @@ func WriteXdposV2Snapshot(db ethdb.KeyValueWriter, hash common.Hash, blob []byte
 }
 
 // ReadXdposV2HighestVotedRound returns the highest XDPoS v2 round this node has
-// voted in, or 0 if it has never voted. A stored round that cannot be read or
-// is malformed also reads as 0, which lets the node vote again in a round it
-// may have voted in, so that case is logged as an error.
-func ReadXdposV2HighestVotedRound(db ethdb.KeyValueReader) uint64 {
+// voted in. A missing record returns 0 and no error: the node has never voted,
+// or its database predates the record. A record that cannot be read, or whose
+// value is not exactly 8 bytes long, returns an error, so the caller can tell an
+// unknown round apart from "never voted" and refuse to vote.
+func ReadXdposV2HighestVotedRound(db ethdb.KeyValueReader) (uint64, error) {
 	has, err := db.Has(xdposV2HighestVotedRoundKey)
 	if err != nil {
-		log.Error("Failed to read the highest voted round, assuming none", "err", err)
-		return 0
+		return 0, fmt.Errorf("failed to look up the highest voted round: %w", err)
 	}
 	if !has {
-		return 0
+		return 0, nil
 	}
 	data, err := db.Get(xdposV2HighestVotedRoundKey)
 	if err != nil {
-		log.Error("Failed to read the highest voted round, assuming none", "err", err)
-		return 0
+		return 0, fmt.Errorf("failed to read the highest voted round: %w", err)
 	}
 	if len(data) != 8 {
-		log.Error("Malformed highest voted round, assuming none", "len", len(data))
-		return 0
+		return 0, fmt.Errorf("malformed highest voted round: %d bytes, want 8", len(data))
 	}
-	return binary.BigEndian.Uint64(data)
+	return binary.BigEndian.Uint64(data), nil
 }
 
 // WriteXdposV2HighestVotedRound stores the highest XDPoS v2 round this node has
 // voted in. The error is returned rather than logged fatally, so a caller can
-// refuse to vote when the round cannot be recorded.
+// refuse to vote when the round cannot be recorded. The write is not synced to
+// disk: it survives a process restart, but not necessarily a power loss.
 func WriteXdposV2HighestVotedRound(db ethdb.KeyValueWriter, round uint64) error {
 	return db.Put(xdposV2HighestVotedRoundKey, encodeBlockNumber(round))
 }

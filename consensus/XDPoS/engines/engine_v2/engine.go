@@ -76,6 +76,10 @@ type XDPoS_v2 struct {
 	lockQuorumCert     *types.QuorumCert
 	highestTimeoutCert *types.TimeoutCert
 	highestCommitBlock *types.BlockInfo
+	// votedRoundErr is set when the highest voted round persisted by an
+	// earlier run cannot be read. The round is then unknown, and sendVote
+	// refuses to vote while it is set. Protected by lock.
+	votedRoundErr error
 
 	latestReward         map[string]interface{}
 	latestRewardBlocknum uint64
@@ -168,8 +172,15 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		ForensicsProcessor: NewForensics(),
 	}
 	// Resume from the highest round this node voted in before a restart, so
-	// it never votes twice in the same round.
-	engine.highestVotedRound = types.Round(rawdb.ReadXdposV2HighestVotedRound(db))
+	// that it does not vote in that round again. A record that cannot be read
+	// leaves the round unknown: the node keeps running but refuses to vote
+	// (see sendVote) rather than reading it as "never voted".
+	if round, err := rawdb.ReadXdposV2HighestVotedRound(db); err != nil {
+		engine.votedRoundErr = err
+		log.Error(votedRoundUnknownMsg, "err", err)
+	} else {
+		engine.highestVotedRound = types.Round(round)
+	}
 	// Add callback to the timer
 	timeoutTimer.OnTimeoutFn = engine.OnCountdownTimeout
 

@@ -15,7 +15,18 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/metrics"
 )
+
+// votedRoundUnavailable counts the votes this node did not cast because its
+// highest voted round could not be read at startup or recorded before signing.
+// Either way the node keeps relaying blocks, so this counter is the alert target.
+var votedRoundUnavailable = metrics.NewRegisteredCounter("consensus/voted-round-unavailable", nil)
+
+// votedRoundUnknownMsg tells the operator that the node will not vote and how
+// to recover.
+const votedRoundUnknownMsg = "The highest voted round on disk cannot be read: this node keeps syncing and relaying blocks but will not vote. " +
+	"To recover, restart it once with --set-head (for example --set-head -1), which clears the record; see docs/upgrade.md"
 
 // Once Hot stuff voting rule has verified, this node can then send vote
 func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.BlockInfo) error {
@@ -23,6 +34,16 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
 	// Second step: Generate the signature by using node's private key(The signature is the blockInfo signature)
 	// Third step: Construct the vote struct with the above signature & blockinfo struct
 	// Forth step: Send the vote to broadcast channel
+
+	// The round recorded by an earlier run could not be read, so this node
+	// cannot tell whether it already voted in this round. Refuse to vote.
+	// Return nil: the fetcher treats a handler error as an import failure and
+	// would stop relaying the block.
+	if x.votedRoundErr != nil {
+		votedRoundUnavailable.Inc(1)
+		log.Error(votedRoundUnknownMsg, "round", x.currentRound, "BlockInfoHash", blockInfo.Hash, "err", x.votedRoundErr)
+		return nil
+	}
 
 	epochSwitchInfo, err := x.getEpochSwitchInfo(chainReader, nil, blockInfo.Hash)
 	if err != nil {
