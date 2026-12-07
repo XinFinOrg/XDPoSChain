@@ -72,11 +72,18 @@ func RandStringBytes(n int) string {
 	return string(b)
 }
 
+func closeScratchBackend(t *testing.T, backend *backends.SimulatedBackend) {
+	if err := backend.Close(); err != nil {
+		t.Errorf("closing the scratch simulated backend: %v", err)
+	}
+}
+
 func getCommonBackend(t *testing.T, chainConfig *params.ChainConfig) *backends.SimulatedBackend {
 	// initial helper backend
 	contractBackendForSC := backends.NewXDCSimulatedBackend(types.GenesisAlloc{
 		voterAddr: {Balance: new(big.Int).SetUint64(1000000000000000000)},
 	}, 10000000, chainConfig)
+	defer closeScratchBackend(t, contractBackendForSC)
 
 	transactOpts, err := bind.NewKeyedTransactorWithChainID(voterKey, chainConfig.ChainID)
 	if err != nil {
@@ -147,6 +154,11 @@ func getCommonBackend(t *testing.T, chainConfig *params.ChainConfig) *backends.S
 		common.MasternodeVotingSMCBinary: {Balance: new(big.Int).SetUint64(1), Code: code, Storage: storage}, // Binding the MasternodeVotingSMC with newly created 'code' for SC execution
 	}, 10000000, chainConfig)
 
+	t.Cleanup(func() {
+		if err := contractBackend2.Close(); err != nil {
+			t.Errorf("closing the simulated backend: %v", err)
+		}
+	})
 	return contractBackend2
 }
 
