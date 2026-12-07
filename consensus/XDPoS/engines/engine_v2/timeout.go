@@ -43,7 +43,10 @@ func (x *XDPoS_v2) timeoutHandler(blockChainReader consensus.ChainReader, timeou
 // when pooledTimeouts, the pool entries under timeout's pool key, reach the
 // certificate threshold. The caller holds x.lock.
 func (x *XDPoS_v2) checkTimeoutThreshold(blockChainReader consensus.ChainReader, numberOfTimeoutsInPool int, pooledTimeouts map[common.Hash]utils.PoolObj, timeout *types.Timeout) error {
-	epochInfo, err := x.getEpochSwitchInfo(blockChainReader, []*types.Header{blockChainReader.CurrentHeader()}, blockChainReader.CurrentHeader().Hash())
+	// Read the head once: a head change between two reads makes
+	// getEpochSwitchInfo reject the header for not matching the hash.
+	currentHeader := blockChainReader.CurrentHeader()
+	epochInfo, err := x.getEpochSwitchInfo(blockChainReader, []*types.Header{currentHeader}, currentHeader.Hash())
 	if err != nil {
 		log.Error("[timeoutHandler] Error when getting epoch switch Info", "error", err)
 		return fmt.Errorf("fail on timeoutHandler due to failure in getting epoch switch info, %s", err)
@@ -62,28 +65,38 @@ func (x *XDPoS_v2) checkTimeoutThreshold(blockChainReader consensus.ChainReader,
 	return nil
 }
 
+// futureTimeoutKey is a slot in futureTimeouts: one per pool key (round and
+// gap number) and signer, as the timeout pool admits.
+type futureTimeoutKey struct {
+	poolKey string
+	signer  common.Address
+}
+
 // bufferFutureTimeout keeps a verified timeout for currentRound+1 until this
 // node reaches that round. A node one round behind would otherwise drop it,
 // and the hash is already marked known, so a resend would not get it into
 // the pool once the node catches up. Relay is decided apart, by RelayTimeout.
 //
-// It returns nil when the timeout is stored, or is the one already stored for
-// its signer. A different timeout from a signer already held returns
+// A signer gets one slot per gap number, as in the timeout pool: a node whose
+// head crosses an epoch boundary within a round signs that round for a new gap.
+// It returns nil when the timeout is stored, or is the one already stored in
+// its slot. A different timeout for a slot already held returns
 // ErrDuplicatePoolSigner. The caller holds x.lock.
 func (x *XDPoS_v2) bufferFutureTimeout(timeout *types.Timeout) error {
 	if x.futureTimeouts == nil || x.futureTimeoutRound != timeout.Round {
-		x.futureTimeouts = make(map[common.Address]*types.Timeout)
+		x.futureTimeouts = make(map[futureTimeoutKey]*types.Timeout)
 		x.futureTimeoutRound = timeout.Round
 	}
 	signer := timeout.GetSigner()
-	if held, ok := x.futureTimeouts[signer]; ok {
+	key := futureTimeoutKey{poolKey: timeout.PoolKey(), signer: signer}
+	if held, ok := x.futureTimeouts[key]; ok {
 		if held.Hash() == timeout.Hash() {
 			return nil
 		}
 		log.Debug("[bufferFutureTimeout] duplicate signer, timeout not buffered", "signer", signer.Hex(), "round", timeout.Round, "gapNumber", timeout.GapNumber)
 		return utils.ErrDuplicatePoolSigner
 	}
-	x.futureTimeouts[signer] = timeout
+	x.futureTimeouts[key] = timeout
 	log.Debug("[bufferFutureTimeout] buffered timeout for the next round", "signer", signer.Hex(), "round", timeout.Round, "currentRound", x.currentRound, "buffered", len(x.futureTimeouts))
 	return nil
 }
@@ -183,7 +196,8 @@ func (x *XDPoS_v2) onTimeoutPoolThresholdReached(blockChainReader consensus.Chai
 }
 
 func (x *XDPoS_v2) getTCEpochInfo(chain consensus.ChainReader, timeoutRound types.Round) (*types.EpochSwitchInfo, error) {
-	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{chain.CurrentHeader()}, chain.CurrentHeader().Hash())
+	currentHeader := chain.CurrentHeader()
+	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{currentHeader}, currentHeader.Hash())
 	if err != nil {
 		log.Error("[getTCEpochInfo] Error when getting epoch switch info", "error", err)
 		return nil, fmt.Errorf("fail on getTCEpochInfo due to failure in getting epoch switch info, %s", err)

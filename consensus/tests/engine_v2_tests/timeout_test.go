@@ -540,6 +540,21 @@ func TestTimeoutForNextRoundIsBufferedAndPooledOnNewRound(t *testing.T) {
 		assert.True(t, errors.Is(err, utils.ErrDuplicatePoolSigner), "copy %d: %v", i, err)
 	}
 
+	// The same signer for another gap number has its own slot, as in the
+	// timeout pool: a node whose head crosses an epoch boundary within a round
+	// signs the round again for the new gap. A re-signed copy is still refused.
+	otherGapHash := types.TimeoutSigHash(&types.TimeoutForSign{Round: types.Round(6), GapNumber: 1350}).Bytes()
+	otherGap := func(sig []byte) *types.Timeout {
+		timeoutMsg := &types.Timeout{Round: types.Round(6), GapNumber: 1350, Signature: sig}
+		timeoutMsg.SetSigner(acc1Addr) // no snapshot at 1350 on this chain to verify against
+		return timeoutMsg
+	}
+	acc1OtherGap := SignHashByPK(acc1Key, otherGapHash)
+	assert.Nil(t, engineV2.TimeoutHandler(blockchain, otherGap(acc1OtherGap)))
+	assert.Nil(t, engineV2.TimeoutHandler(blockchain, otherGap(acc1OtherGap)))
+	err := engineV2.TimeoutHandler(blockchain, otherGap(signVariant(t, acc1Key, otherGapHash)))
+	assert.True(t, errors.Is(err, utils.ErrDuplicatePoolSigner), "%v", err)
+
 	// Two rounds ahead is still rejected.
 	farHash := types.TimeoutSigHash(&types.TimeoutForSign{Round: types.Round(7), GapNumber: 450}).Bytes()
 	var roundErr *utils.ErrIncomingMessageRoundNotEqualCurrentRound
@@ -565,10 +580,11 @@ func TestTimeoutForNextRoundIsBufferedAndPooledOnNewRound(t *testing.T) {
 	assert.Equal(t, types.Round(6), engineV2.GetCurrentRoundFaker())
 
 	pooled := engineV2.ReceivedTimeouts()
-	assert.Equal(t, 1, pooledTimeoutsBy(pooled, acc1Addr))
+	assert.Equal(t, 2, pooledTimeoutsBy(pooled, acc1Addr), "one per gap number")
 	assert.Equal(t, 1, pooledTimeoutsBy(pooled, acc2Addr))
 	assert.Equal(t, 0, pooledTimeoutsBy(pooled, acc3Addr), "round-7 timeout must not be held")
 	assert.Equal(t, 2, len(pooled["6:450"]))
+	assert.Equal(t, 1, len(pooled["6:1350"]))
 	for _, obj := range pooled["6:450"] {
 		assert.Equal(t, types.Round(6), obj.(*types.Timeout).Round)
 	}
@@ -607,6 +623,16 @@ func TestReplayedTimeoutsFormTCWithoutCountdown(t *testing.T) {
 	t.Parallel()
 	blockchain, _, _, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 905, params.TestXDPoSMockChainConfig, nil)
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+	// Take the engine off the masternode list, so its countdown sends nothing.
+	// The fixture's timer is already running, and a callback it fired could
+	// otherwise take the lock in round 6 and form the TC from its own timeout,
+	// passing this test without checkReplayedTimeouts. allowedToSend reads the
+	// signer when the callback runs, so this also covers a pending callback.
+	outsiderKey, err := crypto.GenerateKey()
+	assert.Nil(t, err)
+	engineV2.Authorize(crypto.PubkeyToAddress(outsiderKey.PublicKey), func(accounts.Account, []byte) ([]byte, error) {
+		return nil, errors.New("countdown must not sign in this test")
+	})
 	engineV2.SetNewRoundFaker(blockchain, types.Round(5), false)
 
 	type signed struct {
@@ -637,8 +663,8 @@ func TestReplayedTimeoutsFormTCWithoutCountdown(t *testing.T) {
 	assert.Equal(t, types.Round(5), engineV2.GetCurrentRoundFaker())
 
 	// The round-5 TC moves the node to round 6; the held timeouts then give
-	// the round-6 TC well inside the 1s countdown of this chain, which would
-	// otherwise produce it.
+	// the round-6 TC. With the countdown silenced, only checkReplayedTimeouts
+	// can produce it.
 	start := time.Now()
 	send(5)
 	assert.Eventually(t, func() bool {

@@ -67,11 +67,12 @@ type XDPoS_v2 struct {
 	timeoutCount  int                       // number of timeout being sent
 
 	timeoutPool *utils.Pool
-	// futureTimeouts holds at most one verified timeout per signer for
-	// futureTimeoutRound, which is currentRound+1 when it was filled. The
-	// timeout pool is cleared on every new round, so these are kept apart and
-	// moved into it by setNewRound. Protected by lock.
-	futureTimeouts     map[common.Address]*types.Timeout
+	// futureTimeouts holds at most one verified timeout per signer and gap
+	// number for futureTimeoutRound, which is currentRound+1 when it was
+	// filled: the same slots the timeout pool gives. The timeout pool is
+	// cleared on every new round, so these are kept apart and moved into it
+	// by setNewRound. Protected by lock.
+	futureTimeouts     map[futureTimeoutKey]*types.Timeout
 	futureTimeoutRound types.Round
 	// relayRound mirrors currentRound for RelayVote and RelayTimeout, which
 	// run without lock. voteRelay and timeoutRelay hold what they relayed.

@@ -50,6 +50,14 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
 	voteMsg.SetSigner(signer)
 
 	err = x.voteHandler(chainReader, voteMsg)
+	if errors.Is(err, utils.ErrDuplicatePoolSigner) {
+		// This signer already holds the round's vote slot, from another node
+		// running the same key. Broadcasting a second vote for the round would
+		// be equivocation, so skip it. Return nil: an error here reaches the
+		// fetcher, which would then not relay the block.
+		log.Warn("sendVote skipped: this signer already voted in the round", "round", blockInfo.Round, "BlockInfoHash", blockInfo.Hash, "signer", signer.Hex())
+		return nil
+	}
 	if err != nil {
 		log.Error("sendVote error", "BlockInfoHash", blockInfo.Hash, "Error", err)
 		return err
