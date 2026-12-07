@@ -127,7 +127,7 @@ var (
 	}
 	AllowBuiltInConfigOverrideFlag = &cli.BoolFlag{
 		Name:     "allow-builtin-config-override",
-		Usage:    "Allow same-hash custom overrides on built-in IDs to use custom chain config",
+		Usage:    "Allow same-hash custom overrides on built-in IDs to use custom chain config (does not adopt an updated builtin config)",
 		Category: flags.EthCategory,
 	}
 	ChainConfigMismatchPolicyFlag = &cli.StringFlag{
@@ -1791,7 +1791,10 @@ func RegisterEthStatsService(stack *node.Node, backend ethapi.Backend, url strin
 
 func RegisterXDCXService(stack *node.Node, cfg *XDCx.Config) (*XDCx.XDCX, *XDCxlending.Lending) {
 	// register XDCx service
-	XDCX := XDCx.New(stack, cfg)
+	XDCX, err := XDCx.New(stack, cfg)
+	if err != nil {
+		Fatalf("Failed to register the XDCx service: %v", err)
+	}
 	// register XDCxlending service
 	lendingServ := XDCxlending.New(stack, XDCX)
 	return XDCX, lendingServ
@@ -1925,7 +1928,7 @@ func formatBlockChainOpenError(err error, readonly bool) string {
 	case errors.Is(err, core.ErrReadOnlyGenesisStateRecovery):
 		return "Can't open blockchain in readonly mode: genesis state is missing and requires recovery. Reopen the database in writable mode to recover the missing genesis state, then retry."
 	case errors.Is(err, core.ErrReadOnlyHeadStateRepair):
-		return "Can't open blockchain in readonly mode: head state is missing and requires repair. Reopen the database in writable mode to repair the missing head state, then retry."
+		return "Can't open blockchain in readonly mode: the head state is missing or the head marker names no stored block, and the chain requires repair. Reopen the database in writable mode to repair it, then retry; a head marker that names no stored block resets the chain to genesis."
 	case errors.Is(err, core.ErrReadOnlyBadHashRewind):
 		return "Can't open blockchain in readonly mode: the local chain contains a denylisted hash and requires rewind. Reopen the database in writable mode so the chain can rewind past the denylisted hash, then retry."
 	case errors.Is(err, core.ErrReadOnlyConfigRewind):
@@ -1984,12 +1987,12 @@ func MakeChain(ctx *cli.Context, stack *node.Node, readonly bool, configuredComp
 		// Readonly startup still needs compatibility metadata so chain open can
 		// surface ErrReadOnlyConfigRewind instead of collapsing rewindable config
 		// drift into a generic config conflict.
-		config, ghash, compatErr, err = core.LoadChainConfigWithCompatWithOverride(chainDb, gspec, ctx.Bool(AllowBuiltInConfigOverrideFlag.Name))
+		config, ghash, compatErr, err = core.LoadChainConfigWithCompatWithPolicy(chainDb, gspec, ctx.Bool(AllowBuiltInConfigOverrideFlag.Name), compatPolicy)
 		if err != nil {
 			makeChainFatalf("%s", FormatChainConfigError(err))
 		}
 	} else {
-		config, ghash, compatErr, err = core.SetupGenesisBlockWithOverride(chainDb, gspec, ctx.Bool(AllowBuiltInConfigOverrideFlag.Name))
+		config, ghash, compatErr, err = core.SetupGenesisBlockWithPolicy(chainDb, gspec, ctx.Bool(AllowBuiltInConfigOverrideFlag.Name), compatPolicy)
 		if err != nil {
 			makeChainFatalf("%s", FormatChainConfigError(err))
 		}
@@ -2050,6 +2053,12 @@ func resolveChainConfigMismatchPolicyOrFatal(ctx *cli.Context, configured string
 		makeChainFatalf("%v", err)
 	}
 	return policy
+}
+
+// ResolveChainConfigMismatchPolicyOrFatal exposes the validated startup policy
+// to commands that resolve startup metadata outside MakeChain.
+func ResolveChainConfigMismatchPolicyOrFatal(ctx *cli.Context, configured string) core.ChainConfigMismatchPolicy {
+	return core.ChainConfigMismatchPolicy(resolveChainConfigMismatchPolicyOrFatal(ctx, configured))
 }
 
 // MakeConsolePreloads retrieves the absolute paths for the console JavaScript

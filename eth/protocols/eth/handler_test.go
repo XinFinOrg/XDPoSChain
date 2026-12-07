@@ -18,9 +18,11 @@ package eth
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"math/big"
 	"math/rand"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -77,6 +79,314 @@ func waitBackendPacket[T Packet](t *testing.T, r *backendPacketRecorder, timeout
 		t.Fatalf("backend received %T, want %T", r.gotPacket, *new(T))
 	}
 	return packet
+}
+
+// expectDispatchedResponse registers a pending xdc/166 request on the test peer,
+// sends the matching response and returns the response delivered to its sink.
+// The caller owns the Response and must write Done once it has inspected it.
+func expectDispatchedResponse(t *testing.T, tp *testPeer, req *Request, send func()) *Response {
+	t.Helper()
+
+	resCh := make(chan *Response, 1)
+	req.sink = resCh
+
+	// dispatchRequest writes the request to the pipe; drain it so the send does
+	// not block the dispatcher.
+	go func() {
+		if msg, err := tp.app.ReadMsg(); err == nil {
+			msg.Discard()
+		}
+	}()
+	if err := tp.Peer.dispatchRequest(req); err != nil {
+		t.Fatalf("failed to dispatch test request: %v", err)
+	}
+	send()
+
+	select {
+	case res := <-resCh:
+		return res
+	case <-time.After(5 * time.Second):
+		t.Fatal("dispatched response never reached its sink")
+		return nil
+	}
+}
+
+// assertNoBackendPacket fails if backend.Handle observed a response over
+// xdc/166, where the reply must be routed through the request dispatcher.
+func assertNoBackendPacket(t *testing.T, r *backendPacketRecorder) {
+	t.Helper()
+
+	select {
+	case <-r.packetHandled:
+		t.Fatalf("backend received %T over xdc/166", r.gotPacket)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// ackAndCheckNoBackendPacket acknowledges res, completes one more exchange on
+// the same reader and only then asserts that the backend saw nothing. The
+// message loop is serial: the follow-up reply proves the handler finished with
+// res, so a handler that still forwards an xdc/166 reply to the backend after
+// dispatching it is caught instead of passing while it waits for the
+// acknowledgement.
+func ackAndCheckNoBackendPacket(t *testing.T, tp *testPeer, backend *testBackend, res *Response, r *backendPacketRecorder) {
+	t.Helper()
+
+	res.Done <- nil
+
+	const barrierID = 790
+	barrier := expectDispatchedResponse(t, tp, &Request{
+		id:   barrierID,
+		code: GetBlockHeadersMsg,
+		want: BlockHeadersMsg,
+		data: &GetBlockHeadersPacket{},
+	}, func() {
+		p2p.Send(tp.app, BlockHeadersMsg, BlockHeadersPacket166{
+			RequestId:          barrierID,
+			BlockHeadersPacket: BlockHeadersPacket{backend.chain.GetBlockByNumber(0).Header()},
+		})
+	})
+	if barrier == nil {
+		return
+	}
+	barrier.Done <- nil
+	assertNoBackendPacket(t, r)
+}
+
+// registerPendingRequest registers a request on the dispatcher without waiting
+// for its response. The outbound request is drained from the pipe.
+func registerPendingRequest(t *testing.T, tp *testPeer, req *Request) {
+	t.Helper()
+
+	go func() {
+		if msg, err := tp.app.ReadMsg(); err == nil {
+			msg.Discard()
+		}
+	}()
+	if err := tp.Peer.dispatchRequest(req); err != nil {
+		t.Fatalf("failed to register pending request: %v", err)
+	}
+}
+
+// TestDispatch166ResponsesByRequestID sends three headers responses out of
+// order and checks each one reaches the sink of its own request.
+func TestDispatch166ResponsesByRequestID(t *testing.T) {
+	backend := newTestBackend(t, 16, nil)
+	peer := newTestPeer(t, "peer", XDC166, backend)
+	chain := backend.chain
+
+	ids := []uint64{101, 102, 103}
+	sinks := make([]chan *Response, len(ids))
+	for i, id := range ids {
+		sinks[i] = make(chan *Response, 1)
+		registerPendingRequest(t, peer, &Request{
+			id:   id,
+			sink: sinks[i],
+			code: GetBlockHeadersMsg,
+			want: BlockHeadersMsg,
+			data: &GetBlockHeadersPacket{},
+		})
+	}
+	// Start the consumers before sending, then reply from one sender goroutine
+	// in strictly reverse order: the unbuffered pipe and the dispatcher's wait
+	// for each acknowledgement keep a later reply from overtaking an earlier one.
+	// Independent senders would race back into request order and hide a
+	// dispatcher that pairs replies by arrival order instead of by id. Sending
+	// from a goroutine keeps the deadline in the test goroutine, so a stalled
+	// reader fails the test instead of blocking it before the check.
+	done := make(chan struct{}, len(ids))
+	for i := range sinks {
+		go func(i int) {
+			res := <-sinks[i]
+			if res == nil {
+				t.Errorf("request %d: nil response", ids[i])
+				done <- struct{}{}
+				return
+			}
+			packet, ok := res.Res.(*BlockHeadersPacket)
+			if !ok || len(*packet) != 1 {
+				t.Errorf("request %d: unexpected response %T", ids[i], res.Res)
+			} else if want := chain.GetBlockByNumber(uint64(i + 1)).Hash(); (*packet)[0].Hash() != want {
+				t.Errorf("request %d: received header %v, want %v", ids[i], (*packet)[0].Hash(), want)
+			}
+			res.Done <- nil
+			done <- struct{}{}
+		}(i)
+	}
+	sendDone := make(chan error, 1)
+	go func() {
+		for i := len(ids) - 1; i >= 0; i-- {
+			header := chain.GetBlockByNumber(uint64(i + 1)).Header()
+			if err := p2p.Send(peer.app, BlockHeadersMsg, BlockHeadersPacket166{
+				RequestId:          ids[i],
+				BlockHeadersPacket: BlockHeadersPacket{header},
+			}); err != nil {
+				sendDone <- err
+				return
+			}
+		}
+		sendDone <- nil
+	}()
+	// Wait for every consumer and for the sender: a successful sendDone must
+	// not count as a delivered response, or the test could pass with only a
+	// subset of the sinks checked.
+	deadline := time.After(5 * time.Second)
+	for completed, sent := 0, false; completed < len(ids) || !sent; {
+		select {
+		case <-done:
+			completed++
+		case err := <-sendDone:
+			if err != nil {
+				t.Fatalf("failed to send response: %v", err)
+			}
+			sent = true
+		case <-deadline:
+			t.Fatal("timed out waiting for out-of-order responses")
+		}
+	}
+}
+
+// TestDispatch166UnknownID checks an unregistered response is dropped without
+// stopping the peer's read loop: a late reply to a locally cancelled request
+// takes the same path and must not disconnect the peer either.
+func TestDispatch166UnknownID(t *testing.T) {
+	backend := newTestBackend(t, 1, nil)
+	peer := newTestPeer(t, "peer", XDC166, backend)
+
+	// The pipe is unbuffered, so a completed Send means the reader has already
+	// taken the dangling reply: the follow-up reply cannot overtake it, and the
+	// test proves the loop survived the unknown id instead of passing on a race.
+	sent := make(chan error, 1)
+	go func() {
+		sent <- p2p.Send(peer.app, BlockHeadersMsg, BlockHeadersPacket166{
+			RequestId:          987654,
+			BlockHeadersPacket: BlockHeadersPacket{backend.chain.GetBlockByNumber(0).Header()},
+		})
+	}()
+	select {
+	case err := <-sent:
+		if err != nil {
+			t.Fatalf("failed to send unknown reply: %v", err)
+		}
+	case err := <-peer.errc:
+		t.Fatalf("reader stopped after an unknown id: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("unknown reply was not consumed by the reader")
+	}
+
+	sink := make(chan *Response, 1)
+	registerPendingRequest(t, peer, &Request{
+		id:   1,
+		sink: sink,
+		code: GetBlockHeadersMsg,
+		want: BlockHeadersMsg,
+		data: &GetBlockHeadersPacket{},
+	})
+	go func() {
+		_ = p2p.Send(peer.app, BlockHeadersMsg, BlockHeadersPacket166{
+			RequestId:          1,
+			BlockHeadersPacket: BlockHeadersPacket{backend.chain.GetBlockByNumber(0).Header()},
+		})
+	}()
+	select {
+	case res := <-sink:
+		if res == nil {
+			t.Fatal("nil response after an unknown id")
+		}
+		res.Done <- nil
+	case err := <-peer.errc:
+		t.Fatalf("reader stopped after an unknown id: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("response after an unknown id was not delivered")
+	}
+}
+
+// TestRequestTerminatedOnPeerClose checks the peer-exit wake-up used by the
+// fetcher and downloader consumers: closing the peer must release a goroutine
+// waiting on the response sink.
+func TestRequestTerminatedOnPeerClose(t *testing.T) {
+	backend := newTestBackend(t, 1, nil)
+	peer := newTestPeer(t, "peer", XDC166, backend)
+
+	req := &Request{
+		id:   7,
+		sink: make(chan *Response),
+		code: GetBlockHeadersMsg,
+		want: BlockHeadersMsg,
+		data: &GetBlockHeadersPacket{},
+	}
+	registerPendingRequest(t, peer, req)
+	peer.Peer.Close()
+
+	select {
+	case <-req.Terminated():
+	case <-time.After(2 * time.Second):
+		t.Fatal("request was not woken by the peer teardown")
+	}
+	select {
+	case res := <-req.sink:
+		t.Fatalf("unexpected response after peer teardown: %v", res)
+	case <-req.Terminated():
+		// Expected: the consumer's sink/term select takes the term branch.
+	case <-time.After(2 * time.Second):
+		t.Fatal("consumer select did not observe the teardown")
+	}
+}
+
+// TestPooledTransactions166BackendPath checks the pooled-tx exception: its
+// reply has no pending dispatcher id and must still reach backend.Handle.
+func TestPooledTransactions166BackendPath(t *testing.T) {
+	backend := newTestBackend(t, 1, nil)
+	backend.accepted.Store(true)
+	recorder := newBackendPacketRecorder(backend, XDC166)
+	peer := newTestPeer(t, "peer", XDC166, backend)
+
+	tx := newTestTransaction(testBankKey, 0, 0)
+	go func() {
+		_ = p2p.Send(peer.app, PooledTransactionsMsg, PooledTransactionsPacket166{
+			RequestId:                55,
+			PooledTransactionsPacket: PooledTransactionsPacket{tx},
+		})
+	}()
+	packet := waitBackendPacket[*PooledTransactionsPacket](t, recorder, "pooled-tx response never reached the backend")
+	if len(*packet) != 1 || (*packet)[0].Hash() != tx.Hash() {
+		t.Fatalf("pooled-tx response mismatch: %v", *packet)
+	}
+}
+
+// TestPooledTransactions166FulfilsTracker checks that a pooled-transaction
+// response served over xdc/166 releases the request id reserved by RequestTxs.
+// A missing Fulfil leaves the id pending until the connection drops, so a peer
+// that answers normally still occupies its slot for the whole session.
+func TestPooledTransactions166FulfilsTracker(t *testing.T) {
+	backend := newTestBackend(t, 1, nil)
+	backend.accepted.Store(true) // otherwise the handler returns before Fulfil
+	recorder := newBackendPacketRecorder(backend, XDC166)
+	peer := newTestPeer(t, "peer", XDC166, backend)
+
+	// Reserve the id the way RequestTxs does on the sending side; the wire request
+	// itself is covered by TestRequestTxsTracks166.
+	const reqID = 77
+	if err := requestTracker.Track(peer.Peer.id, peer.Peer.conn, peer.Peer.version, GetPooledTransactionsMsg, PooledTransactionsMsg, reqID); err != nil {
+		t.Fatalf("failed to reserve the request id: %v", err)
+	}
+	defer requestTracker.Drop(peer.Peer.id, peer.Peer.conn, reqID)
+
+	tx := newTestTransaction(testBankKey, 0, 0)
+	go func() {
+		_ = p2p.Send(peer.app, PooledTransactionsMsg, PooledTransactionsPacket166{
+			RequestId:                reqID,
+			PooledTransactionsPacket: PooledTransactionsPacket{tx},
+		})
+	}()
+	waitBackendPacket[*PooledTransactionsPacket](t, recorder, "pooled-tx response never reached the backend")
+
+	// Fulfil runs before the packet reaches the backend, so the reservation must
+	// be gone by the time the backend sees it.
+	if err := requestTracker.Track(peer.Peer.id, peer.Peer.conn, peer.Peer.version, GetPooledTransactionsMsg, PooledTransactionsMsg, reqID); err != nil {
+		t.Fatalf("pooled-tx response did not fulfil the request id: %v", err)
+	}
+	requestTracker.Drop(peer.Peer.id, peer.Peer.conn, reqID)
 }
 
 func TestGetBlockHeaders165(t *testing.T) { testGetBlockHeaders(t, XDC165) }
@@ -281,18 +591,35 @@ func testGetBlockHeaders(t *testing.T, protocol uint) {
 			}
 		}
 	}
-	// Over xdc/166, deliver a 66-encoded headers response and assert the
-	// backend observed the unwrapped legacy packet, not the *66 wrapper.
+	// Over xdc/166, deliver a 66-encoded headers response and assert it reaches
+	// the request sink rather than backend.Handle.
 	if protocol >= XDC166 {
 		headers := []*types.Header{
 			chain.GetBlockByNumber(1).Header(),
 			chain.GetBlockByNumber(2).Header(),
 		}
-		p2p.Send(peer.app, BlockHeadersMsg, BlockHeadersPacket166{
-			RequestId:          789,
-			BlockHeadersPacket: headers,
+		res := expectDispatchedResponse(t, peer, &Request{
+			id:   789,
+			code: GetBlockHeadersMsg,
+			want: BlockHeadersMsg,
+			data: &GetBlockHeadersPacket{},
+		}, func() {
+			p2p.Send(peer.app, BlockHeadersMsg, BlockHeadersPacket166{
+				RequestId:          789,
+				BlockHeadersPacket: headers,
+			})
 		})
-		waitBackendPacket[*BlockHeadersPacket](t, recorder, "headers response never reached the backend")
+		if res == nil {
+			return
+		}
+		packet, ok := res.Res.(*BlockHeadersPacket)
+		if !ok {
+			t.Fatalf("dispatched %T, want *BlockHeadersPacket", res.Res)
+		}
+		if len(*packet) != len(headers) {
+			t.Fatalf("dispatched %d headers, want %d", len(*packet), len(headers))
+		}
+		ackAndCheckNoBackendPacket(t, peer, backend, res, recorder)
 	}
 }
 
@@ -536,15 +863,33 @@ func testGetBlockBodies(t *testing.T, protocol uint) {
 			}
 		}
 	}
-	// Over xdc/166, deliver a 66-encoded bodies response and assert the
-	// backend observed the unwrapped legacy packet, not the *66 wrapper.
+	// Over xdc/166, deliver a 66-encoded bodies response and assert it reaches
+	// the request sink rather than backend.Handle.
 	if protocol >= XDC166 {
 		block := chain.GetBlockByNumber(1)
-		p2p.Send(peer.app, BlockBodiesMsg, BlockBodiesPacket166{
-			RequestId:         789,
-			BlockBodiesPacket: BlockBodiesPacket{{Transactions: block.Transactions(), Uncles: block.Uncles()}},
+		bodies := BlockBodiesPacket{{Transactions: block.Transactions(), Uncles: block.Uncles()}}
+		res := expectDispatchedResponse(t, peer, &Request{
+			id:   789,
+			code: GetBlockBodiesMsg,
+			want: BlockBodiesMsg,
+			data: &GetBlockBodiesPacket{},
+		}, func() {
+			p2p.Send(peer.app, BlockBodiesMsg, BlockBodiesPacket166{
+				RequestId:         789,
+				BlockBodiesPacket: bodies,
+			})
 		})
-		waitBackendPacket[*BlockBodiesPacket](t, recorder, "bodies response never reached the backend")
+		if res == nil {
+			return
+		}
+		packet, ok := res.Res.(*BlockBodiesPacket)
+		if !ok {
+			t.Fatalf("dispatched %T, want *BlockBodiesPacket", res.Res)
+		}
+		if len(*packet) != len(bodies) {
+			t.Fatalf("dispatched %d bodies, want %d", len(*packet), len(bodies))
+		}
+		ackAndCheckNoBackendPacket(t, peer, backend, res, recorder)
 	}
 }
 
@@ -728,14 +1073,32 @@ func testGetNodeData(t *testing.T, protocol uint) {
 			}
 		}
 	}
-	// Over xdc/166, deliver a 66-encoded node data response and assert the
-	// backend observed the unwrapped legacy packet, not the *66 wrapper.
+	// Over xdc/166, deliver a 66-encoded node data response and assert it
+	// reaches the request sink rather than backend.Handle.
 	if protocol >= XDC166 {
-		p2p.Send(peer.app, NodeDataMsg, NodeDataPacket166{
-			RequestId:      789,
-			NodeDataPacket: NodeDataPacket{{0x01}},
+		data := NodeDataPacket{{0x01}}
+		res := expectDispatchedResponse(t, peer, &Request{
+			id:   789,
+			code: GetNodeDataMsg,
+			want: NodeDataMsg,
+			data: &GetNodeDataPacket{},
+		}, func() {
+			p2p.Send(peer.app, NodeDataMsg, NodeDataPacket166{
+				RequestId:      789,
+				NodeDataPacket: data,
+			})
 		})
-		waitBackendPacket[*NodeDataPacket](t, recorder, "node data response never reached the backend")
+		if res == nil {
+			return
+		}
+		packet, ok := res.Res.(*NodeDataPacket)
+		if !ok {
+			t.Fatalf("dispatched %T, want *NodeDataPacket", res.Res)
+		}
+		if len(*packet) != len(data) {
+			t.Fatalf("dispatched %d node data entries, want %d", len(*packet), len(data))
+		}
+		ackAndCheckNoBackendPacket(t, peer, backend, res, recorder)
 	}
 }
 
@@ -885,14 +1248,32 @@ func testGetReceipt(t *testing.T, protocol uint) {
 			t.Errorf("receipts mismatch: %v", err)
 		}
 	}
-	// Over xdc/166, deliver a 66-encoded receipts response and assert the
-	// backend observed the unwrapped legacy packet, not the *66 wrapper.
+	// Over xdc/166, deliver a 66-encoded receipts response and assert it
+	// reaches the request sink rather than backend.Handle.
 	if protocol >= XDC166 {
-		p2p.Send(peer.app, ReceiptsMsg, ReceiptsPacket166{
-			RequestId:      789,
-			ReceiptsPacket: receipts[:1],
+		packet := receipts[:1]
+		res := expectDispatchedResponse(t, peer, &Request{
+			id:   789,
+			code: GetReceiptsMsg,
+			want: ReceiptsMsg,
+			data: &GetReceiptsPacket{},
+		}, func() {
+			p2p.Send(peer.app, ReceiptsMsg, ReceiptsPacket166{
+				RequestId:      789,
+				ReceiptsPacket: packet,
+			})
 		})
-		waitBackendPacket[*ReceiptsPacket](t, recorder, "receipts response never reached the backend")
+		if res == nil {
+			return
+		}
+		delivered, ok := res.Res.(*ReceiptsPacket)
+		if !ok {
+			t.Fatalf("dispatched %T, want *ReceiptsPacket", res.Res)
+		}
+		if len(*delivered) != len(packet) {
+			t.Fatalf("dispatched %d receipt sets, want %d", len(*delivered), len(packet))
+		}
+		ackAndCheckNoBackendPacket(t, peer, backend, res, recorder)
 	}
 }
 
@@ -960,15 +1341,16 @@ func TestMalformedPayload(t *testing.T) {
 	}
 }
 
-// Tests that a message larger than the protocol cap is rejected without being
-// decoded.
+// Tests that a message larger than the protocol cap is rejected and its payload
+// discarded before the handler returns.
 func TestOversizeMessage(t *testing.T) {
 	backend := newTestBackend(t, 1, nil)
 	peer := newTestPeer(t, "peer", XDC165, backend)
 
-	// The payload is larger than the protocol cap, so it is never read by the
-	// serving side; send it from a goroutine and let the pipe teardown release it.
-	go p2p.Send(peer.app, NodeDataMsg, make([]byte, protocolMaxMsgSize+1))
+	// The serving side discards the payload before returning the size error, so
+	// the writer completes while the pipe is still open.
+	sendErr := make(chan error, 1)
+	go func() { sendErr <- p2p.Send(peer.app, NodeDataMsg, make([]byte, protocolMaxMsgSize+1)) }()
 
 	select {
 	case err := <-peer.errc:
@@ -980,6 +1362,207 @@ func TestOversizeMessage(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("oversize message was not rejected within 2 seconds")
+	}
+	select {
+	case err := <-sendErr:
+		if err != nil {
+			t.Fatalf("oversized message send failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("oversized message payload was not discarded before the size error")
+	}
+}
+
+func TestNewBlockHashesAnnounceLimit(t *testing.T) {
+	base := propHashInRejectedMeter.Snapshot().Count()
+	backend := newTestBackend(t, 1, nil)
+	handled := make(chan int, 1)
+	backend.handler = func(_ *Peer, packet Packet, _ uint32) error {
+		handled <- len(*packet.(*NewBlockHashesPacket))
+		return nil
+	}
+	peer := newTestPeer(t, "peer", XDC165, backend)
+
+	announces := func(n int) NewBlockHashesPacket {
+		packet := make(NewBlockHashesPacket, n)
+		for i := range packet {
+			packet[i].Hash = common.BytesToHash([]byte{byte(i), byte(i >> 8), byte(i >> 16)})
+			packet[i].Number = uint64(i) + 1
+		}
+		return packet
+	}
+	go p2p.Send(peer.app, NewBlockHashesMsg, announces(maxBlockHashesAnnounce))
+
+	select {
+	case got := <-handled:
+		if got != maxBlockHashesAnnounce {
+			t.Fatalf("delivered %d announcements, want %d", got, maxBlockHashesAnnounce)
+		}
+	case err := <-peer.errc:
+		t.Fatalf("at-cap message rejected: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("at-cap message was not handled within 2 seconds")
+	}
+	if got := propHashInRejectedMeter.Snapshot().Count() - base; got != 0 {
+		t.Fatalf("at-cap message marked rejected meter %d times, want 0", got)
+	}
+	before := propHashInRejectedMeter.Snapshot().Count()
+	go p2p.Send(peer.app, NewBlockHashesMsg, announces(maxBlockHashesAnnounce+1))
+
+	select {
+	case err := <-peer.errc:
+		if err == nil {
+			t.Fatal("over-cap message was accepted")
+		}
+		if got := propHashInRejectedMeter.Snapshot().Count() - before; got != 1 {
+			t.Errorf("rejected announce packets metered %d, want 1", got)
+		}
+		if want := errCode(ErrMsgTooLarge).String(); !strings.Contains(err.Error(), want) {
+			t.Errorf("wrong error: got %v, want a %q error", err, want)
+		}
+		if !strings.Contains(err.Error(), "announcements >") {
+			t.Errorf("over-cap refusal did not come from the count gate: %v", err)
+		}
+	case got := <-handled:
+		t.Fatalf("over-cap message reached the backend with %d announcements", got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("over-cap message was not rejected within 2 seconds")
+	}
+}
+
+func TestNewBlockHashesAnnounceFrameLimit(t *testing.T) {
+	base := propHashInRejectedMeter.Snapshot().Count()
+	backend := newTestBackend(t, 1, nil)
+	handled := make(chan int, 1)
+	backend.handler = func(_ *Peer, packet Packet, _ uint32) error {
+		handled <- len(*packet.(*NewBlockHashesPacket))
+		return nil
+	}
+	peer := newTestPeer(t, "peer", XDC165, backend)
+
+	announces := func(n int, number uint64) NewBlockHashesPacket {
+		packet := make(NewBlockHashesPacket, n)
+		for i := range packet {
+			packet[i].Hash = common.BytesToHash([]byte{byte(i), byte(i >> 8), byte(i >> 16)})
+			packet[i].Number = number
+		}
+		return packet
+	}
+	// Worst-case at-cap frame (44,035 bytes) must still pass
+	go p2p.Send(peer.app, NewBlockHashesMsg, announces(maxBlockHashesAnnounce, ^uint64(0)))
+
+	select {
+	case got := <-handled:
+		if got != maxBlockHashesAnnounce {
+			t.Fatalf("delivered %d announcements, want %d", got, maxBlockHashesAnnounce)
+		}
+	case err := <-peer.errc:
+		t.Fatalf("worst-case at-cap frame rejected: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("worst-case at-cap frame was not handled within 2 seconds")
+	}
+	if got := propHashInRejectedMeter.Snapshot().Count() - base; got != 0 {
+		t.Fatalf("at-cap message marked rejected meter %d times, want 0", got)
+	}
+	before := propHashInRejectedMeter.Snapshot().Count()
+	// Overflows the frame bound too, so the refusal must come from the pre-decode gate
+	go p2p.Send(peer.app, NewBlockHashesMsg, announces(maxBlockHashesAnnounce+1, ^uint64(0)))
+
+	select {
+	case err := <-peer.errc:
+		if err == nil {
+			t.Fatal("over-size announce frame was accepted")
+		}
+		if !strings.Contains(err.Error(), "announce frame") {
+			t.Errorf("wrong error: got %v, want the pre-decode frame gate", err)
+		}
+		if got := propHashInRejectedMeter.Snapshot().Count() - before; got != 1 {
+			t.Errorf("rejected announce frames metered %d, want 1", got)
+		}
+	case got := <-handled:
+		t.Fatalf("over-size announce frame reached the backend with %d announcements", got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("over-size announce frame was not rejected within 2 seconds")
+	}
+}
+
+func TestNewBlockHashesAnnounceBudget(t *testing.T) {
+	base := propHashInRejectedMeter.Snapshot().Count()
+	backend := newTestBackend(t, 1, nil)
+	handled := make(chan int, 1)
+	backend.handler = func(_ *Peer, packet Packet, _ uint32) error {
+		handled <- len(*packet.(*NewBlockHashesPacket))
+		return nil
+	}
+	peer := newTestPeer(t, "peer", XDC165, backend)
+
+	announces := func(n int) NewBlockHashesPacket {
+		packet := make(NewBlockHashesPacket, n)
+		for i := range packet {
+			packet[i].Hash = common.BytesToHash([]byte{byte(i), byte(i >> 8), byte(i >> 16)})
+			packet[i].Number = uint64(i) + 1
+		}
+		return packet
+	}
+	go p2p.Send(peer.app, NewBlockHashesMsg, announces(maxBlockHashesAnnounce))
+
+	select {
+	case got := <-handled:
+		if got != maxBlockHashesAnnounce {
+			t.Fatalf("delivered %d announcements, want %d", got, maxBlockHashesAnnounce)
+		}
+	case err := <-peer.errc:
+		t.Fatalf("at-cap message rejected: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("at-cap message was not handled within 2 seconds")
+	}
+	if got := propHashInRejectedMeter.Snapshot().Count() - base; got != 0 {
+		t.Fatalf("at-cap message marked rejected meter %d times, want 0", got)
+	}
+	before := propHashInRejectedMeter.Snapshot().Count()
+	// Sink the bucket so refill cannot pay for the second batch however long the test stalls
+	peer.Peer.announceTokens = -float64(maxAnnounceRate * maxAnnounceBurst)
+	go p2p.Send(peer.app, NewBlockHashesMsg, announces(maxBlockHashesAnnounce))
+
+	select {
+	case err := <-peer.errc:
+		if err == nil {
+			t.Fatal("over-budget message was accepted")
+		}
+		if !strings.Contains(err.Error(), "per-peer budget") {
+			t.Errorf("wrong error: got %v, want the per-peer budget refusal", err)
+		}
+		if got := propHashInRejectedMeter.Snapshot().Count() - before; got != 1 {
+			t.Errorf("over-budget packets metered %d, want 1", got)
+		}
+	case got := <-handled:
+		t.Fatalf("over-budget message reached the backend with %d announcements", got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("over-budget message was not rejected within 2 seconds")
+	}
+}
+
+func TestAnnounceBudget(t *testing.T) {
+	peer := new(Peer)
+	if !peer.spendAnnounceBudget(maxAnnounceBurst) {
+		t.Fatal("fresh peer refused a full burst")
+	}
+	if peer.spendAnnounceBudget(maxAnnounceRate) {
+		t.Fatal("empty bucket paid another announcement")
+	}
+	peer.announceRefill = peer.announceRefill.Add(-time.Second)
+	if !peer.spendAnnounceBudget(maxAnnounceRate) {
+		t.Fatalf("one second of refill did not buy %d announcements", maxAnnounceRate)
+	}
+	if peer.spendAnnounceBudget(maxAnnounceRate) {
+		t.Fatal("bucket paid beyond the refill")
+	}
+	peer.announceRefill = peer.announceRefill.Add(-time.Hour)
+	if !peer.spendAnnounceBudget(maxAnnounceBurst) {
+		t.Fatal("an hour of refill did not reach the burst")
+	}
+	if peer.spendAnnounceBudget(maxAnnounceRate) {
+		t.Fatal("bucket exceeded the burst after a long refill")
 	}
 }
 
@@ -1135,17 +1718,53 @@ func TestRejectMalformed166Responses(t *testing.T) {
 			t.Fatal("malformed 166 response was not rejected within 2 seconds")
 		}
 	}
+	// rejectPending registers the matching request id first. Without it a
+	// dropped sanity check would still be rejected as an unknown id, which
+	// would make the assertion pass for the wrong reason.
+	rejectPending := func(t *testing.T, backend *testBackend, code uint64, payload interface{}, req *Request) {
+		t.Helper()
+		peer := newTestPeer(t, "peer", XDC166, backend)
+		registerPendingRequest(t, peer, req)
 
+		go func() { _ = p2p.Send(peer.app, code, payload) }()
+
+		select {
+		case err := <-peer.errc:
+			if err == nil {
+				t.Fatal("malformed 166 response was accepted")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("malformed 166 response was not rejected within 2 seconds")
+		}
+	}
+
+	t.Run("oversized header extra", func(t *testing.T) {
+		backend := newTestBackend(t, 1, nil)
+		header := &types.Header{Extra: bytes.Repeat([]byte{0x01}, 20*1024+1)}
+		rejectPending(t, backend, BlockHeadersMsg, BlockHeadersPacket166{
+			RequestId:          123,
+			BlockHeadersPacket: BlockHeadersPacket{header},
+		}, &Request{
+			id:   123,
+			code: GetBlockHeadersMsg,
+			want: BlockHeadersMsg,
+			data: &GetBlockHeadersPacket{},
+		})
+	})
 	t.Run("oversized uncle extra", func(t *testing.T) {
 		backend := newTestBackend(t, 1, nil)
 		// The payload decodes cleanly, so the retained sanity check is the only
-		// thing that can reject it: dropping the check lets the backend accept
-		// the packet silently, so the peer is never torn down and this subtest
-		// fails when the 2 s rejection window in reject expires.
+		// thing that can reject it. The request id is registered so a dropped
+		// check cannot masquerade as an unknown-id rejection.
 		bodies := BlockBodiesPacket{{Uncles: []*types.Header{{Extra: bytes.Repeat([]byte{0x01}, 20*1024+1)}}}}
-		reject(t, backend, BlockBodiesMsg, BlockBodiesPacket166{
+		rejectPending(t, backend, BlockBodiesMsg, BlockBodiesPacket166{
 			RequestId:         123,
 			BlockBodiesPacket: bodies,
+		}, &Request{
+			id:   123,
+			code: GetBlockBodiesMsg,
+			want: BlockBodiesMsg,
+			data: &GetBlockBodiesPacket{},
 		})
 	})
 	t.Run("nil block body", func(t *testing.T) {
@@ -1298,11 +1917,6 @@ func TestTransactionGate(t *testing.T) {
 // Tests that transactions are served from the pool on request.
 func TestGetPooledTransactions(t *testing.T) { testGetPooledTransactions(t, XDC165) }
 
-// TestGetPooledTransactions166 doubles as the guard for the version bound on
-// the pooled transaction cases: the wire cases are guarded by
-// `peer.version >= pooledTxsMinVersion`, so xdc/166 passes the gate
-// automatically, and a future edit that moves the bound fails this test
-// instead of silently dropping xdc/166 from the pooled transaction service.
 func TestGetPooledTransactions166(t *testing.T) { testGetPooledTransactions(t, XDC166) }
 
 func testGetPooledTransactions(t *testing.T, protocol uint) {
@@ -1372,16 +1986,154 @@ func testGetPooledTransactions(t *testing.T, protocol uint) {
 	}
 }
 
-// TestPooledTxsMinVersionPinsGate pins the pooled-tx gate bound: the three
-// pooled-tx messages were introduced with xdc/165 and must stay reachable by
-// xdc/166 peers unchanged. TestGetPooledTransactions and
-// TestGetPooledTransactions166 cover both sides behaviourally over the wire.
-func TestPooledTxsMinVersionPinsGate(t *testing.T) {
-	if pooledTxsMinVersion != XDC165 {
-		t.Fatalf("pooled-tx gate bound moved off xdc/165: %d", pooledTxsMinVersion)
+// TestHandlerTables pins each version's handler table: a code missing from a
+// table turns a previously served message into ErrInvalidMsgCode and drops the peer.
+func TestHandlerTables(t *testing.T) {
+	reqid66 := map[uint64]msgHandler{
+		GetBlockHeadersMsg:       handleGetBlockHeaders66,
+		BlockHeadersMsg:          handleBlockHeaders66,
+		GetBlockBodiesMsg:        handleGetBlockBodies66,
+		BlockBodiesMsg:           handleBlockBodies66,
+		GetNodeDataMsg:           handleGetNodeData66,
+		NodeDataMsg:              handleNodeData66,
+		GetReceiptsMsg:           handleGetReceipts66,
+		ReceiptsMsg:              handleReceipts66,
+		GetPooledTransactionsMsg: handleGetPooledTransactions66,
+		PooledTransactionsMsg:    handlePooledTransactions66,
 	}
-	if pooledTxsMinVersion > XDC166 {
-		t.Fatalf("pooled-tx gate excludes xdc/166: min version %d", pooledTxsMinVersion)
+	legacyHandlers := map[uint64]msgHandler{
+		StatusMsg:          handleStatus,
+		NewBlockHashesMsg:  handleNewBlockHashes,
+		TransactionMsg:     handleTransactions,
+		GetBlockHeadersMsg: handleGetBlockHeaders,
+		BlockHeadersMsg:    handleBlockHeaders,
+		GetBlockBodiesMsg:  handleGetBlockBodies,
+		BlockBodiesMsg:     handleBlockBodies,
+		NewBlockMsg:        handleNewBlock,
+		OrderTxMsg:         handleOrderTransactions,
+		LendingTxMsg:       handleLendingTransactions,
+		GetNodeDataMsg:     handleGetNodeData,
+		NodeDataMsg:        handleNodeData,
+		GetReceiptsMsg:     handleGetReceipts,
+		ReceiptsMsg:        handleReceipts,
+		VoteMsg:            handleVote,
+		TimeoutMsg:         handleTimeout,
+		SyncInfoMsg:        handleSyncInfo,
+	}
+	pooledHandlers := map[uint64]msgHandler{
+		NewPooledTransactionHashesMsg: handleNewPooledTransactionHashes,
+		GetPooledTransactionsMsg:      handleGetPooledTransactions,
+		PooledTransactionsMsg:         handlePooledTransactions,
+	}
+
+	tables := []struct {
+		version uint
+		table   map[uint64]msgHandler
+		codes   int
+	}{
+		{XDC100, eth100, 17},
+		{XDC164, eth100, 17},
+		{XDC165, eth165, 20},
+		{XDC166, eth166, 20},
+	}
+	covered := make(map[uint]bool, len(tables))
+	for _, tt := range tables {
+		covered[tt.version] = true
+	}
+	for _, version := range ProtocolVersions {
+		if !covered[version] {
+			t.Errorf("handler table fixture misses xdc/%d", version)
+		}
+	}
+	if len(tables) != len(ProtocolVersions) {
+		t.Errorf("handler table fixture covers %d versions, want %d", len(tables), len(ProtocolVersions))
+	}
+	for _, tt := range tables {
+		got := handlersFor(tt.version)
+		if len(got) != tt.codes {
+			t.Errorf("xdc/%d: %d handlers, want %d", tt.version, len(got), tt.codes)
+		}
+		if reflect.ValueOf(got).Pointer() != reflect.ValueOf(tt.table).Pointer() {
+			t.Errorf("xdc/%d: dispatched to the wrong table", tt.version)
+		}
+		for code := range got {
+			if code >= ProtocolLengths[tt.version] {
+				t.Errorf("xdc/%d: code %#x outside the advertised length %d", tt.version, code, ProtocolLengths[tt.version])
+			}
+		}
+		for code := range pooledHandlers {
+			if _, ok := got[code]; ok != (tt.version >= XDC165) {
+				t.Errorf("xdc/%d: pooled-tx code %#x reachable=%v", tt.version, code, ok)
+			}
+		}
+	}
+	// Length and union prove a code is listed, not that it is wired to the right
+	// handler. xdc/100 and xdc/164 have no other dispatch test for the XDC
+	// packets, so a swapped mapping would otherwise go unnoticed.
+	for code, want := range legacyHandlers {
+		if reflect.ValueOf(eth100[code]).Pointer() != reflect.ValueOf(want).Pointer() {
+			t.Errorf("xdc/100,164: code %#x wired to the wrong handler", code)
+		}
+		if reflect.ValueOf(eth165[code]).Pointer() != reflect.ValueOf(want).Pointer() {
+			t.Errorf("xdc/165: code %#x wired to the wrong handler", code)
+		}
+	}
+	for code, want := range pooledHandlers {
+		if reflect.ValueOf(eth165[code]).Pointer() != reflect.ValueOf(want).Pointer() {
+			t.Errorf("xdc/165: pooled-tx code %#x wired to the wrong handler", code)
+		}
+	}
+	union := make(map[uint64]bool)
+	for _, tt := range tables {
+		for code := range tt.table {
+			union[code] = true
+		}
+	}
+	if len(union) != 20 {
+		t.Errorf("handler tables cover %d codes, want 20", len(union))
+	}
+	for code, handler := range eth165 {
+		want := handler
+		if h, ok := reqid66[code]; ok {
+			want = h
+		}
+		got, ok := eth166[code]
+		if !ok {
+			t.Errorf("xdc/166 is missing code %#x", code)
+			continue
+		}
+		if reflect.ValueOf(got).Pointer() != reflect.ValueOf(want).Pointer() {
+			t.Errorf("xdc/166: code %#x wired to the wrong handler", code)
+		}
+	}
+	if len(eth166) != len(eth165) {
+		t.Errorf("xdc/166 has %d handlers, want %d", len(eth166), len(eth165))
+	}
+}
+
+// TestExtraStatusMsgRejected pins the StatusMsg table entry: a status message
+// arriving after the handshake must be rejected as an extra status message on
+// every version, not fall through to the invalid-code path.
+func TestExtraStatusMsgRejected(t *testing.T) {
+	for _, version := range ProtocolVersions {
+		t.Run(fmt.Sprintf("%d", version), func(t *testing.T) {
+			backend := newTestBackend(t, 1, nil)
+			peer := newTestPeer(t, "peer", version, backend)
+
+			go p2p.Send(peer.app, StatusMsg, []interface{}{})
+
+			select {
+			case err := <-peer.errc:
+				if err == nil {
+					t.Fatal("extra status message was accepted")
+				}
+				if want := errCode(ErrExtraStatusMsg).String(); !strings.Contains(err.Error(), want) {
+					t.Errorf("wrong error: got %v, want a %q error", err, want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("extra status message was not rejected within 2 seconds")
+			}
+		})
 	}
 }
 

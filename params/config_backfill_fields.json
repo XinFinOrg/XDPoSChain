@@ -173,6 +173,12 @@
     "forkOrderOptional": true
   },
   {
+    "name": "TIPBaseFeeBurnBlock",
+    "jsonKey": "tipBaseFeeBurnBlock",
+    "backfillSet": "builtin",
+    "xdcSpecific": true
+  },
+  {
     "name": "BerlinBlock",
     "jsonKey": "berlinBlock",
     "backfillSet": "builtin",
@@ -313,9 +319,7 @@
     "name": "TIPProportionalRewardBlock",
     "jsonKey": "tipProportionalRewardBlock",
     "backfillSet": "builtin",
-    "xdcSpecific": true,
-    "forkOrder": 35,
-    "forkOrderOptional": true
+    "xdcSpecific": true
   },
   {
     "kind": "address",

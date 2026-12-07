@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
 )
 
 // oversizedNodeDataPeer wraps a regular tester peer and pads NodeData responses
@@ -39,7 +40,9 @@ type oversizedNodeDataPeer struct {
 	unpadded atomic.Int32    // Number of requests that should have been padded but could not be
 }
 
-func (p *oversizedNodeDataPeer) RequestNodeData(hashes []common.Hash) error {
+// RequestNodeData always answers through the legacy delivery path, ignoring
+// sink, so the padded response reaches the state sync without the dispatcher.
+func (p *oversizedNodeDataPeer) RequestNodeData(hashes []common.Hash, sink chan *eth.Response) (*eth.Request, error) {
 	n := p.requests.Add(1)
 	results := p.tester.nodeData(hashes, nil)
 
@@ -63,7 +66,7 @@ func (p *oversizedNodeDataPeer) RequestNodeData(hashes []common.Hash) error {
 		}
 	}
 	go p.tester.downloader.DeliverNodeData(p.id, results)
-	return nil
+	return nil, eth.ErrLegacyRequest
 }
 
 // wrapOversizedPeer registers a peer and replaces its NodeData handler with

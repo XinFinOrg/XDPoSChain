@@ -204,6 +204,28 @@ var chainConfigForkOrderSpecialCaseRules = func() []chainConfigForkOrderSpecialC
 				return before != nil && after != nil && after.Sign() > 0
 			},
 		},
+		{
+			before:         "TIPFixedRewardBlock",
+			after:          "TIPProportionalRewardBlock",
+			shouldValidate: func(before, after *big.Int) bool { return before != nil && after != nil },
+		},
+		{
+			before:         "EIP1559Block",
+			after:          "TIPBaseFeeBurnBlock",
+			shouldValidate: func(before, after *big.Int) bool { return before != nil && after != nil },
+		},
+		{
+			before:         "TIPTRC21FeeBlock",
+			after:          "TIPBaseFeeBurnBlock",
+			shouldValidate: func(before, after *big.Int) bool { return before != nil && after != nil },
+		},
+		{
+			// Below Gas50x a sponsored transaction is priced by the legacy TRC21
+			// schedule while the reported figure counts baseFee × gasUsed.
+			before:         "Gas50xBlock",
+			after:          "TIPBaseFeeBurnBlock",
+			shouldValidate: func(before, after *big.Int) bool { return before != nil && after != nil },
+		},
 	}
 	rules := make([]chainConfigForkOrderSpecialCaseRule, 0, len(ruleDefs))
 	for _, ruleDef := range ruleDefs {
@@ -320,6 +342,8 @@ var chainConfigCompatibilityInsertionDefs = []struct {
 }{
 	{after: "ShanghaiBlock", name: "Gas50xBlock"},
 	{after: "ShanghaiBlock", name: "Gas2500xBlock"},
+	{after: "TIPFixedRewardBlock", name: "TIPProportionalRewardBlock"},
+	{after: "EIP1559Block", name: "TIPBaseFeeBurnBlock"},
 }
 
 var chainConfigCompatibilityFields = func() []chainConfigBigIntField {
@@ -751,6 +775,18 @@ func validateV2ExpTimeoutConfig(cfg *V2Config, fieldPath string) error {
 	if cfg == nil {
 		return nil
 	}
+	// timeout_period is a sibling of expTimeoutConfig, so errors about the
+	// period alone name the V2Config path instead of the timeout object.
+	cfgPath := strings.TrimSuffix(fieldPath, ".ExpTimeoutConfig")
+	if cfg.TimeoutPeriod <= 0 {
+		return fmt.Errorf("%s: timeout_period (%ds) must be positive", cfgPath, cfg.TimeoutPeriod)
+	}
+	// At maxExponent zero the exponent is always zero and math.Pow returns 1
+	// for every base, so base only matters once it can be applied. A legacy
+	// custom network that omits expTimeoutConfig carries base 0 and exponent 0.
+	if cfg.ExpTimeoutConfig.MaxExponent > 0 && cfg.ExpTimeoutConfig.Base < 1 {
+		return fmt.Errorf("%s: base (%f) must be at least 1 when max_exponent is %d", fieldPath, cfg.ExpTimeoutConfig.Base, cfg.ExpTimeoutConfig.MaxExponent)
+	}
 	if cfg.ExpTimeoutConfig.MaxExponent >= 32 {
 		return fmt.Errorf("%s: max_exponent (%d) >= max_exponent_upperbound (%d)", fieldPath, cfg.ExpTimeoutConfig.MaxExponent, 32)
 	}
@@ -764,7 +800,7 @@ func validateV2ExpTimeoutConfig(cfg *V2Config, fieldPath string) error {
 	// never fires and the pacemaker silently stops. Reject such a config at startup.
 	const maxTimeoutSeconds = math.MaxInt64 / int64(time.Second)
 	if int64(cfg.TimeoutPeriod) > maxTimeoutSeconds {
-		return fmt.Errorf("%s: timeout_period (%ds) exceeds the time.Duration range", fieldPath, cfg.TimeoutPeriod)
+		return fmt.Errorf("%s: timeout_period (%ds) exceeds the time.Duration range", cfgPath, cfg.TimeoutPeriod)
 	}
 	ns := int64(cfg.TimeoutPeriod) * int64(time.Second)
 	if multiplier := int64(power); multiplier > 0 && ns > math.MaxInt64/multiplier {
@@ -782,12 +818,11 @@ func (c *XDPoSConfig) isJSONFieldMissing(key string, fallback bool) bool {
 		return fallback
 	}
 	if key == "foundationWalletAddr" {
-		if _, ok := c.json.keys["foudationWalletAddr"]; ok {
+		if c.json.has("foudationWalletAddr") {
 			return false
 		}
 	}
-	_, ok := c.json.keys[key]
-	return !ok
+	return !c.json.has(key)
 }
 
 // isJSONFieldMissing reports whether key was omitted from the V2 JSON.
@@ -799,12 +834,11 @@ func (v2 *V2) isJSONFieldMissing(key string, fallback bool) bool {
 		return fallback
 	}
 	if key == "switchEpoch" {
-		if _, ok := v2.json.keys["SwitchEpoch"]; ok {
+		if v2.json.has("SwitchEpoch") {
 			return false
 		}
 	}
-	_, ok := v2.json.keys[key]
-	return !ok
+	return !v2.json.has(key)
 }
 
 // isJSONFieldMissing reports whether key was omitted from the V2Config JSON.
@@ -815,8 +849,7 @@ func (c *V2Config) isJSONFieldMissing(key string, fallback bool) bool {
 	if !c.json.tracked {
 		return fallback
 	}
-	_, ok := c.json.keys[key]
-	return !ok
+	return !c.json.has(key)
 }
 
 // isJSONFieldMissing reports whether key was omitted from the timeout JSON.
@@ -827,8 +860,7 @@ func (c *ExpTimeoutConfig) isJSONFieldMissing(key string, fallback bool) bool {
 	if !c.json.tracked {
 		return fallback
 	}
-	_, ok := c.json.keys[key]
-	return !ok
+	return !c.json.has(key)
 }
 
 // cloneV2ConfigMap deep-copies a V2 config map.

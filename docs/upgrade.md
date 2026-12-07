@@ -182,7 +182,7 @@ In this context, "semantically different" means the two configs differ after ign
 
 Additional notes:
 
-- For built-in networks, adding a new future fork in `params/config.go` does not automatically rewrite an existing stored built-in `ChainConfig` during an ordinary restart if runtime hydration already makes the effective config match the bundled config.
+- For built-in networks, adding a new future fork in `params/config.go` does not automatically rewrite an existing stored built-in `ChainConfig` during an ordinary restart if runtime hydration already makes the effective config match the bundled config. If the effective configs do differ, the mismatch policy decides whether the bundled config is adopted; see the built-in drift section below.
 - For same-hash custom chains, first explicit initialization can also persist a chain-config override marker for that data directory.
 
 ## Chain Config Mismatch Policy (`--chain-config-mismatch-policy`)
@@ -213,6 +213,18 @@ Set the policy with the `--chain-config-mismatch-policy` flag (or the `ChainConf
   - Writable mode: runs; mismatch recurs on next restart.
   - Readonly mode: runs read-only with no database writes.
 
+Built-in drift (same genesis hash, same chain ID):
+
+A stored built-in config that no longer equals the bundled one (for example a fork schedule from a previous release) is not a `ConfigCompatError` while every changed fork stays above the head, but the policy still applies:
+
+- `exit`: startup stops, and the error names the two ways forward. This applies when the head is above block 0 or no genesis is supplied; with the head still at block 0 and a genesis supplied (for example `XDC init` on a genesis-only data directory), the stored drift is repaired and persisted instead, because no imported block can depend on the stale schedule.
+- `rewind-and-update` / `update-config-only`: adopt the bundled config. Writable startup persists it; readonly startup uses it in memory only, because no compatibility error exists to refuse or write. No rewind happens, because no changed fork sits below the head.
+- `ignore-mismatch`: run with the bundled config but leave the stored blob untouched, so the drift is reported again on the next start. This also covers the genesis-only repair at head 0: startup adopts the bundled config in memory but does not persist it.
+
+`update-config-only` and `rewind-and-update` are per-upgrade operator decisions, not permanent settings. If either stays in `config.toml` or in the service flags, every later release whose bundled config differs above the head is adopted automatically at startup, with only a `WARN Adopted bundled built-in chain config` and without backing up the previous stored blob. The same path also replaces an unmarked same-hash custom config that still differs from the bundled one after backfill when no genesis is supplied. Keep the policy out of the permanent configuration, and back up the data directory before starting with it.
+
+`--allow-builtin-config-override` does not apply here: it keeps a same-hash custom config, it does not adopt an updated bundled one. The policy only releases the stored-versus-bundled conflict; a supplied `genesis.json` that itself differs from the bundled config remains a hard conflict. Adoption always uses the bundled config of the running binary, so never combine it with a binary that trails the network's activated schedule.
+
 Behavior change relative to older startup logic:
 
 - The previous behavior was equivalent to `rewind-and-update` and ran unconditionally on writable startup. The default is now `exit`, so an incompatible config makes the node stop and hand the decision to the operator instead of silently rewinding the chain and rewriting stored config.
@@ -223,7 +235,7 @@ Operational guidance:
 - Prefer `exit` (the default) and investigate why the resolved config disagrees with the stored config before choosing a recovery mode. A mismatch usually means the wrong `--networkid`/`--datadir`/`genesis.json` combination, not a routine upgrade.
 - Use `rewind-and-update` only when you intend to roll the head back to the fork boundary and reprocess blocks under the new rules. This is the only policy that keeps the head consistent with the new config.
 - `update-config-only` and `ignore-mismatch` are advanced escape hatches and **high-risk options**. They do **not** reprocess blocks that were already imported past the changed fork boundary, so the running head can diverge in state/consensus from a node that rewound. `update-config-only` additionally marks the mismatch as resolved on disk, so the warning will not recur even though no reprocessing happened. Treat both as `may cause state/consensus divergence; expert use only` and use them only when you fully understand the consensus implications.
-- `rewind-and-update` and `update-config-only` require a writable open. In readonly mode they refuse to start so the database is never mutated; reopen in writable mode, or use `exit`/`ignore-mismatch`, to proceed without writes.
+- `rewind-and-update` and `update-config-only` require a writable open when a `ConfigCompatError` exists (a changed fork sits at or below the head). In readonly mode they then refuse to start so the database is never mutated; reopen in writable mode, or use `exit`/`ignore-mismatch`, to proceed without writes. Built-in drift whose changed forks all sit above the head produces no `ConfigCompatError`: readonly startup adopts the bundled config in memory and leaves the stored blob untouched, so it does not repair the metadata.
 
 ## XDPoS Schedule Rule (`1 <= Gap < Epoch`)
 
@@ -269,6 +281,30 @@ Correct the schedule first, then pick the path that matches the data directory:
 
 `update-config-only` does not reprocess already-imported blocks; the consensus risk is described in the policy section above.
 
+## XDPoS v2 Exponential Timeout Lower Bounds
+
+`params.validateV2ExpTimeoutConfig` runs inside `ChainConfig.CheckConfigForkOrder`, so the bounds are judged on every path that admits a chain config: genesis load, stored-config load and the puppeth wizard. `common/countdown.checkExpParams` enforces the same bounds where the duration and the multiplier are computed.
+
+### What is refused
+
+- `timeoutPeriod <= 0`: the engine converts the period with `time.Duration(TimeoutPeriod) * time.Second`, and a non-positive duration makes `time.NewTimer` fire immediately; `startTimer` then re-arms with the same value after every timeout message.
+- `expTimeoutConfig.base < 1` while `expTimeoutConfig.maxExponent > 0`: the multiplier is `int64(math.Pow(base, exp))`, so a base below one truncates it to zero once an exponent can occur. At `maxExponent == 0` the exponent is always zero and `math.Pow(base, 0)` is 1 for every base, so `base` is not judged there. `base == 1` is legal.
+
+### Who is affected
+
+- Built-in networks (matched by genesis hash) and the Localnet chain ID (`5151`) backfill omitted `timeoutPeriod` / `expTimeoutConfig` from their bundled configs, so sparse legacy genesis files keep starting.
+- Custom/private networks receive only the narrow compatibility backfill (`BackfillCustomMigratedFieldsFrom`), which does not cover the v2 timeout fields. A custom genesis that omits `timeoutPeriod` (decoded as `0`) is refused; one that omits `expTimeoutConfig` is not, because its zero value sits below the exponent gate above.
+- `allConfigs` rounds that a built-in/Localnet backfill source does not contain are not backfilled either; the same split applies to them.
+
+### Why `--chain-config-mismatch-policy` does not cover it
+
+The policy reacts to a `ConfigCompatError`; a config rejected by `CheckConfigForkOrder` never produces one, so no policy value can start it.
+
+### Recovery
+
+- A genesis that only omits `expTimeoutConfig` needs no recovery: it starts as is.
+- A genesis whose `timeoutPeriod` is not positive must declare one. The genesis hash does not change, and a period correction is not a historical schedule change (`v2ConsensusConfigEqual` does not compare the timeout fields), so re-running `XDC init --datadir <dir> <genesis.json>` with the corrected genesis rewrites the stored config without a rewind. If a `ConfigCompatError` is reported for other reasons, follow the mismatch-policy section above; resynchronise when the correction has to change history.
+
 ## Startup API Semantics
 
 The startup helpers now have distinct writable vs. readonly roles:
@@ -278,6 +314,8 @@ The startup helpers now have distinct writable vs. readonly roles:
 | `SetupGenesisBlock`         | Writable startup and repair                                | May write the resolved `ChainConfig` and may persist the same-hash custom override marker | `(*params.ChainConfig, common.Hash, *params.ConfigCompatError, error)` | `compatErr` means the caller must decide whether to rewind/repair before continuing. The helper does not perform the rewind itself.                                |
 | `LoadChainConfigWithCompat` | Readonly startup checks                                    | No database writes                                                                        | `(*params.ChainConfig, common.Hash, *params.ConfigCompatError, error)` | Mirrors writable normalization rules, but only reports what writable startup would need to repair or rewind.                                                       |
 | `LoadChainConfig`           | Legacy readonly callers that only need the resolved config | No database writes                                                                        | `(*params.ChainConfig, common.Hash, error)`                            | Compatibility rewind metadata is intentionally discarded. Callers that need to distinguish hard failure from required repair must use `LoadChainConfigWithCompat`. |
+
+`SetupGenesisBlockWithPolicy` and `LoadChainConfigWithCompatWithPolicy` are the policy-aware variants used by node startup and by the mismatch-policy paths below; the helpers in the table above keep the default `exit` policy.
 
 Important behavior changes relative to older startup logic:
 
@@ -290,7 +328,7 @@ Important behavior changes relative to older startup logic:
 Same-hash custom chains now persist a dedicated metadata marker under the rawdb key prefix:
 
 ```text
-ethereum-cfgoverride-<genesisHash>
+xdc-cfg-override-<genesisHash>
 ```
 
 The value is a versioned payload written by `WriteChainConfigOverride` when a data directory is intentionally using a custom `ChainConfig` for a genesis hash that also matches a bundled built-in network. The current format is two bytes:
@@ -347,6 +385,13 @@ Ordinary built-in Mainnet, Testnet, or Devnet database using the bundled config
   - Can the same post-upgrade database be reopened by an older binary? Usually yes. The additive override-marker schema is not required for an ordinary built-in database, so rollback risk is much lower. Still take a backup before any downgrade.
   - Operator guidance: A normal rolling upgrade is acceptable. Keep the network selection explicit with `--mainnet`, `--testnet`, or `--devnet`.
 
+Ordinary built-in database whose stored config is a previous bundled schedule (same genesis hash and chain ID)
+
+  - First startup on the current binary: Stops with `errGenesisConfigConflict` under the default `exit` policy when every changed fork is still above the head and the head is above block 0, because no `ConfigCompatError` exists to rewind. Start with `--chain-config-mismatch-policy=update-config-only` (or `rewind-and-update`) to adopt the bundled config and persist it, or back up the data directory and delete the chain-config blob for that genesis hash (rawdb key `ethereum-config-` followed by the 32 raw hash bytes, not the hex text) so `repair_missing_chain_config` rebuilds it from the bundled genesis. `XDC init` against an existing data directory whose head is above block 0 hits the same conflict under the default policy; against a genesis-only data directory (head block 0) it repairs and persists the bundled config instead.
+  - State after successful upgrade or repair: The stored config equals the bundled one again. No `chainConfigOverride` marker is written, no block is rewound, and the head does not move.
+  - Can the same post-upgrade database be reopened by an older binary? No, not safely. The older binary bundles the previous schedule again, sees the same stored-versus-bundled drift, and refuses to start (or, under a mismatch policy, would adopt its own older schedule). Keep the upgraded binary or restore a pre-upgrade backup.
+  - Operator guidance: Prefer `update-config-only` on a synced node, but only after confirming that every changed fork sits above the head. When a changed fork is at or below the head, setup returns a `ConfigCompatError` first and `update-config-only` persists the config without rewinding, leaving already-imported blocks under the old rules. `ignore-mismatch` also starts but leaves the stored blob stale. Reserve a fresh data directory for cases where no policy path is available.
+
 Legacy pre-marker same-hash custom database on a built-in genesis hash or chain ID, with no persisted override marker yet
 
   - First startup on the current binary: Not safe as a plain restart. Readonly checks and restart attempts without the authoritative custom `genesis.json` can fail with `errGenesisConfigConflict`. The current binary does not implicitly migrate this case on a readonly path.
@@ -363,7 +408,7 @@ Already-migrated same-hash custom database on a built-in genesis hash or chain I
 
 Operational summary:
 
-- For ordinary built-in Mainnet, Testnet, and Devnet databases, upgrade is a direct binary replacement plus the matching runtime flag.
+- For ordinary built-in Mainnet, Testnet, and Devnet databases, upgrade is a direct binary replacement plus the matching runtime flag, provided the bundled fork schedule did not change between the two binaries. When it did, the stored built-in config differs from the bundled one: the default `exit` mismatch policy stops at startup; see the chain-config mismatch policy section above.
 - For same-hash custom databases that reuse a built-in identity surface, compatibility depends on whether the directory has already been migrated to the explicit override-marker schema.
 - The one-way compatibility boundary is the first successful writable migration that persists `chainConfigOverride`.
 
@@ -596,6 +641,15 @@ Use this procedure when the chain is already running and you want to add a new f
 - If the proposed config change would alter the genesis hash, treat it as a different chain and use a fresh data directory instead of trying to mutate the existing one in place.
 - If a new fork point is no longer entirely in the future, compatibility checks may return a `ConfigCompatError` and require a rewind or another migration workflow instead of an in-place update.
 
+## Testnet Fork Schedule
+
+The built-in testnet entry in `genesis/testnet.json` and `params/config_networks.go` carries the schedule the live Apothem network runs:
+
+- Prague: `84333000`, not the `87633000` an older binary schedules. The network activated it, including the Multicall3 preinstall that writes state at the activation block.
+- TIPProportionalReward: `84733000`, around 2026-10-30 at the observed block time.
+
+Prague is already behind the head the network had reached on 2026-10-27 (`84606378`), and TIPProportionalReward followed around 2026-10-30 at the observed block time, so a testnet node built from a binary that predates this schedule stops at startup: its stored chain config differs from the bundled one and the default `exit` mismatch policy refuses to start; see the chain-config mismatch policy section above. A node that already runs the schedule is unaffected and keeps restarting on its existing data directory.
+
 ## Reward Forks: TIPFixedReward and TIPProportionalReward
 
 - `tipUpgradeRewardBlock` is renamed to `tipFixedRewardBlock`. The legacy key is still accepted when a genesis file or a stored chain config is read, so testnet keeps its activation at `83600000` with no migration. A config that carries both keys with different values is rejected.
@@ -603,7 +657,8 @@ Use this procedure when the chain is already running and you want to add a new f
 - `tipProportionalRewardBlock` pays each masternode, protector and observer `perNodeReward × min(sign, signSlots) / signSlots`; the unearned share is not minted. It does not depend on `tipFixedRewardBlock`, and when both are active it takes precedence.
 - Activation boundary: the reward model is chosen at the paying checkpoint, while the rewarded epoch is two epochs earlier. The first checkpoint at or after the activation height therefore pays an epoch that lies entirely before activation under the new model. With devnet's activation at `50000` and an epoch of 900, the first affected checkpoint is `50400`, paying epoch `[48601, 49499]`. TIPFixedReward behaves the same way.
 - Devnet: `tipFixedRewardBlock` is unset and `tipProportionalRewardBlock` is `50000`. That changes the rules of a fork that existing devnet databases have already passed, so the built-in devnet direct restart described in the compatibility matrix above does not apply to this change. Opening an existing devnet database fails with `provided genesis config conflicts with built-in chain config`; start devnet nodes from a fresh data directory.
-- Mainnet, testnet and localnet leave `tipProportionalRewardBlock` unset.
+- Testnet: `tipProportionalRewardBlock` is `84733000` (around 2026-10-30). The network has already passed it, so the first paying checkpoint is `84733200` (`94148 × 900`), which pays the epoch before activation under the new model, exactly as the activation-boundary bullet above describes. Nodes that already run this schedule restart on their existing data directory; nodes whose stored chain config predates it stop at startup under the default `exit` policy — see "Testnet Fork Schedule" above.
+- Mainnet and localnet leave `tipProportionalRewardBlock` unset.
 
 ## Prague / EIP-2935
 
@@ -615,3 +670,15 @@ The history storage contract at `HistoryStorageAddress` records the hashes of th
 - A one-time catch-up runs in the same step whenever the code is missing at a block at or after activation, for example after a state restore. It fills what it can still resolve out of the last 8,191 blocks and skips the slots whose headers are pruned or unavailable. This has no counterpart upstream, where EIP-2935 never has the contract absent after activation. Upgrading to this binary does not trigger a backfill of its own, and a node that already has the code never enters the branch.
 - Two further local deviations, neither reachable today: a failed system call, or code at the address that differs from `HistoryStorageCode`, panics instead of being ignored as upstream does, and the call keeps the 30,000,000 gas limit EIP-2935 prescribes, with no counterpart to the state budget upstream adds to system calls from Amsterdam on.
 - If you maintain a custom genesis and want predeployment, add an account entry for `HistoryStorageAddress` with `Nonce: 1` and `Code: HistoryStorageCode`.
+
+## Base Fee Burn
+
+From `tipBaseFeeBurnBlock` the base fee part of an ordinary transaction fee is burned and only the tip reaches the fee recipient; an executed special transaction to the randomize contract or to the block signers credits no recipient and may carry a gas price below the base fee, so only its charge leaves circulation, while from `TIPSigning` on a block-signer transaction pays no fee and uses no gas. Above `tipTRC21FeeBlock` that recipient is the owner of the masternode that proposed the block: the registered owner keeps the whole fee, base fee included, before the fork, and only the tip from `max(tipBaseFeeBurnBlock, tipTRC21FeeBlock + 1)` on. At or below `tipTRC21FeeBlock` the recipient is the coinbase, which already receives the tip alone under EIP-1559; see [ADR-0007](adr/0007-burn-the-base-fee.md).
+
+- The rule is keyed on the new optional chain-config field `tipBaseFeeBurnBlock`. Mainnet, testnet, devnet and localnet leave it unset, so this binary does not change fee accounting on any built-in network. A custom network that schedules the field must also declare `tipTRC21FeeBlock`, `gas50xBlock` and the system contract addresses; omitted values are rejected at startup. The field is not part of the legacy narrow custom backfill, so a custom config that omits it does not inherit it; a config that reuses the Localnet chain ID takes the full Localnet defaults instead, so the declaration requirement above does not apply to it. A same-hash override on a built-in genesis with another chain ID is a custom network too: built-in hydration does not exempt it.
+- The fork requires `eip1559Block`, `tipTRC21FeeBlock` and `gas50xBlock` at or before its own height, so a sponsored transaction is priced at the tier and its charge equals the base fee. It has no ordering requirement against `osakaBlock`, so it can be scheduled independently of the upstream fork sequence. The first block whose owner branch pays only the tip is `max(tipBaseFeeBurnBlock, tipTRC21FeeBlock + 1)`; the coinbase branch already pays only the tip under EIP-1559, so a shared activation height is exact there too.
+- When a network schedules the fork, upgrade every node before that height. An unupgraded node credits the base fee to the owner and rejects blocks produced by upgraded nodes. The new height enters `GatherForks` only on the upgraded binary, so the fork filter separates the two versions once an upgraded node's head reaches that height; before then both sides announce the same checksum, and a matching checksum connects the two even when their announced next forks differ. If the burn height coincides with a fork the old binary already knows, the fork ID is unchanged and the handshake does not separate them early. A burn height of 0 falls in the same bucket for a different reason: `GatherForks` drops forks scheduled at block 0, so an upgraded node and an older one that share a genesis and the other heights have an identical fork ID and the handshake does not separate them either. The two versions then reject each other's blocks through block and state validation from the first block that pays a registered owner at or after the burn fork: the activation block itself when it already takes the owner branch, or the block after it when the burn height equals `tipTRC21FeeBlock`, because that activation block still pays the coinbase.
+- A built-in network that schedules the height later will hydrate stored configs missing the key from the built-in config. Operators must upgrade before activation; an explicit `null` in a custom config keeps the switch disabled and does not trigger the declaration check.
+- The all-forks development and test configs (`AllEthashProtocolChanges`, `AllDevChainProtocolChanges`, `AllCliqueProtocolChanges` and the `Test*` configs) set the height to 0, so the simulated backends and `--dev` burn the base fee from genesis. `cmd/evm` carries the same config, but its `run` command executes the message through `runtime.Call` or `runtime.Create`, which apply no transaction gas charge, so no base fee is burned there. Their shape stays "every fork at block 0"; only the built-in networks above leave the field unset.
+- `eth_getTokenStats` reports `v2.burned` as a checkpointed cumulative total: the value stored at an epoch's checkpoint is the previous non-zero total plus `baseFee × gasUsed` summed over the buffer epoch, from the first epoch switch to the block before the paying checkpoint. The supply tracer reports `burn.1559` as that product for the block it traces. From the burn fork on the per-block increment matches the burn for blocks at or after the fork and for transactions paid in XDC, whose block proposer owner is registered and that are not special transactions to the randomize contract or the block signers, which, when executed (a randomize transaction, or a block-signer transaction before `TIPSigning`), bypass the fee-cap check and pay a charge no account receives, so the figure matches only when their gas price equals the base fee: above it they are understated by the tip, below it they are overstated by the difference, and a zero-price one pays nothing while the figure counts the whole base fee; from `TIPSigning` on a block-signer transaction pays no fee and reports no gas used, so it moves neither figure; for the earlier blocks above `tipTRC21FeeBlock` it is nominal for ordinary transactions, because the base fee was paid out instead, while an executed special transaction is credited to no account before the fork either, so the same comparison against the base fee applies to it at every height; at or below that height the figure was already exact for ordinary transactions, because the base fee was either not yet in the header or burned through the coinbase branch — except when `eip1559Block` and `tipTRC21FeeBlock` coincide: that block already carries a base fee but still takes the coinbase branch, so a zero-price special transaction there is counted in full, the same exception the fork blocks carry. Above `tipTRC21FeeBlock`, when the owner is not registered nothing is credited back, so the whole `gasPrice × gasUsed` leaves circulation and the figure understates the burn by the tip. The base fee is the active gas tier price, so a transaction priced at that tier leaves a zero tip and pays the owner nothing; the pool's minimum tip is also zero. For TRC21-sponsored transactions no XDC gas charge is withdrawn from the sender: the charge comes out of the token's fee capacity, which block processing debits from the issuer's XDC balance. From `max(tipBaseFeeBurnBlock, tipTRC21FeeBlock + 1)` on the owner branch pays only the tip and the TRC21 gas price is the base fee of the tier, so the reported burn covers those transactions as well; when `tipBaseFeeBurnBlock` and `tipTRC21FeeBlock` share a height, that activation block still takes the coinbase branch, whose EIP-1559 tip is zero there as well, so the figure is exact there too. The cumulative `v2.burned` keeps the nominal values it recorded above `tipTRC21FeeBlock` and before the fork, so it does not become an exact actual-burn total at the fork; only its increments do, and the increment of the checkpoint that straddles activation still carries the nominal part of the blocks before the fork.
+- Once a network has passed the fork, giving the base fee back to the owner is another consensus change: it needs a new fork height and another coordinated upgrade. No chain-config value turns the rule off.

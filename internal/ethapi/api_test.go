@@ -2822,6 +2822,10 @@ func (b *receiptBackendMock) ChainDb() ethdb.Database {
 	return b.db
 }
 
+func (b *receiptBackendMock) ReadTransaction(hash common.Hash) (*types.Transaction, common.Hash, uint64, uint64) {
+	return rawdb.ReadTransaction(b.db, hash)
+}
+
 func (b *receiptBackendMock) GetReceipts(ctx context.Context, hash common.Hash) (types.Receipts, error) {
 	if b.err != nil {
 		return nil, b.err
@@ -3806,6 +3810,10 @@ func (b *txLookupBackendMock) ChainDb() ethdb.Database {
 	return b.db
 }
 
+func (b *txLookupBackendMock) ReadTransaction(hash common.Hash) (*types.Transaction, common.Hash, uint64, uint64) {
+	return rawdb.ReadTransaction(b.db, hash)
+}
+
 func (b *txLookupBackendMock) HeaderByHash(ctx context.Context, hash common.Hash) (*types.Header, error) {
 	if b.headerErr != nil {
 		return nil, b.headerErr
@@ -3948,6 +3956,10 @@ func (b *ethereumAPIBackendMock) Downloader() *downloader.Downloader {
 
 func (b *proofBackendMock) ChainDb() ethdb.Database {
 	return b.db
+}
+
+func (b *proofBackendMock) ReadTransaction(hash common.Hash) (*types.Transaction, common.Hash, uint64, uint64) {
+	return rawdb.ReadTransaction(b.db, hash)
 }
 
 func (b *proofBackendMock) GetBlock(ctx context.Context, hash common.Hash) (*types.Block, error) {
@@ -6333,6 +6345,7 @@ func TestCreateAccessListBeforeEIP1559(t *testing.T) {
 	config := params.TestChainConfig.Clone()
 	config.ChainID = big.NewInt(1338)
 	config.EIP1559Block = big.NewInt(1000)
+	config.TIPBaseFeeBurnBlock = big.NewInt(1000)
 	config.CancunBlock = big.NewInt(1000)
 	config.PragueBlock = big.NewInt(1000)
 	config.OsakaBlock = big.NewInt(1000)
@@ -6417,6 +6430,7 @@ func TestCreateAccessListBeforeEIP1559WithoutFeeFields(t *testing.T) {
 	config := params.TestChainConfig.Clone()
 	config.ChainID = big.NewInt(1338)
 	config.EIP1559Block = big.NewInt(1000)
+	config.TIPBaseFeeBurnBlock = big.NewInt(1000)
 	config.CancunBlock = big.NewInt(1000)
 	config.PragueBlock = big.NewInt(1000)
 	config.OsakaBlock = big.NewInt(1000)
@@ -6479,6 +6493,7 @@ func TestCreateAccessListRejectsCallerListBeforeEIP1559(t *testing.T) {
 	config := params.TestChainConfig.Clone()
 	config.ChainID = big.NewInt(1338)
 	config.EIP1559Block = big.NewInt(1000)
+	config.TIPBaseFeeBurnBlock = big.NewInt(1000)
 	config.CancunBlock = big.NewInt(1000)
 	config.PragueBlock = big.NewInt(1000)
 	config.OsakaBlock = big.NewInt(1000)
@@ -7922,6 +7937,7 @@ func TestSimulateV1EmptyAccessListBeforeEIP1559(t *testing.T) {
 	config := params.TestChainConfig.Clone()
 	config.ChainID = big.NewInt(1338)
 	config.EIP1559Block = big.NewInt(1000)
+	config.TIPBaseFeeBurnBlock = big.NewInt(1000)
 	config.CancunBlock = big.NewInt(1000)
 	config.PragueBlock = big.NewInt(1000)
 	config.OsakaBlock = big.NewInt(1000)
@@ -8271,4 +8287,41 @@ func TestTransferTracerReleasesRevertedIndexes(t *testing.T) {
 	require.Equal(t, uint(0), logs[0].Index)
 	require.Equal(t, uint(1), logs[1].Index, "the dropped indices are reused")
 	require.Equal(t, from, logs[1].Address, "the surviving log is the outer one")
+}
+
+// TestXDPoSOnlyRPCsRejectMissingXDPoSConfig pins the guards of the XDC-only
+// RPCs: a chain whose config has no XDPoS section must answer with an error
+// instead of dereferencing the missing config.
+func TestXDPoSOnlyRPCsRejectMissingXDPoSConfig(t *testing.T) {
+	t.Parallel()
+
+	backend := newBackendMock()
+	api := NewBlockChainAPI(backend, nil)
+	ctx := context.Background()
+
+	if _, err := api.GetCandidateStatus(ctx, common.Address{}, 1); !errors.Is(err, errXDPoSConfigMissing) {
+		t.Fatalf("GetCandidateStatus: have %v, want %v", err, errXDPoSConfigMissing)
+	}
+	if _, err := api.GetCandidates(ctx, 1); !errors.Is(err, errXDPoSConfigMissing) {
+		t.Fatalf("GetCandidates: have %v, want %v", err, errXDPoSConfigMissing)
+	}
+	if _, err := api.GetStakerROI(); !errors.Is(err, errXDPoSConfigMissing) {
+		t.Fatalf("GetStakerROI: have %v, want %v", err, errXDPoSConfigMissing)
+	}
+	if _, err := api.GetStakerROIMasternode(common.Address{}); !errors.Is(err, errXDPoSConfigMissing) {
+		t.Fatalf("GetStakerROIMasternode: have %v, want %v", err, errXDPoSConfigMissing)
+	}
+	if _, err := api.GetTokenStats(ctx, 1); !errors.Is(err, errXDPoSConfigMissing) {
+		t.Fatalf("GetTokenStats: have %v, want %v", err, errXDPoSConfigMissing)
+	}
+	if block, epoch, err := api.GetCheckpointFromEpoch(ctx, 2); block != 0 || epoch != 2 || !errors.Is(err, errXDPoSConfigMissing) {
+		t.Fatalf("GetCheckpointFromEpoch: have (%d, %d, %v), want (0, 2, %v)", block, epoch, err, errXDPoSConfigMissing)
+	}
+
+	// A config that names XDPoS keeps the helper usable: the guard must not
+	// reject it, and a non-latest epoch resolves against the configured length.
+	backend.config.XDPoS = &params.XDPoSConfig{Epoch: 900, Gap: 450}
+	if block, epoch, err := api.GetCheckpointFromEpoch(ctx, 2); block != 900 || epoch != 2 || err != nil {
+		t.Fatalf("GetCheckpointFromEpoch with XDPoS config: have (%d, %d, %v), want (900, 2, nil)", block, epoch, err)
+	}
 }

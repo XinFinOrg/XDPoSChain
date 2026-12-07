@@ -477,9 +477,9 @@ func TestWorkerCheckPreCommitXDPoSMismatch(t *testing.T) {
 			MaxMasternodesV2:     1, // required to avoid missing fork switch error
 			V2: &params.V2{
 				SwitchBlock:   big.NewInt(0),
-				CurrentConfig: &params.V2Config{MinePeriod: 2},
+				CurrentConfig: &params.V2Config{MinePeriod: 2, TimeoutPeriod: 10, ExpTimeoutConfig: params.ExpTimeoutConfig{Base: 1}},
 				AllConfigs: map[uint64]*params.V2Config{
-					0: {MinePeriod: 2},
+					0: {MinePeriod: 2, TimeoutPeriod: 10, ExpTimeoutConfig: params.ExpTimeoutConfig{Base: 1}},
 				},
 			},
 		},
@@ -669,6 +669,26 @@ func TestPendingFilterForHeaderGasLimitCapOsaka(t *testing.T) {
 	filter := pendingFilterForHeader(minGasPrice, header, cfg)
 	if filter.GasLimitCap != params.MaxTxGas {
 		t.Fatalf("unexpected gas limit cap after Osaka activation: have %v want %v", filter.GasLimitCap, params.MaxTxGas)
+	}
+}
+
+// TestPendingFilterForHeaderGasLimitCapAmsterdam tests pending filter for
+// header gas limit cap amsterdam.
+func TestPendingFilterForHeaderGasLimitCapAmsterdam(t *testing.T) {
+	header := &types.Header{
+		Number:  big.NewInt(1),
+		BaseFee: big.NewInt(12_500_000_000),
+	}
+	minGasPrice := uint256.NewInt(12_500_000_000)
+	// Amsterdam raises the cap to the EIP-8037 total, so no EIP-7825 cap is
+	// applied once it activates.
+	cfg := &params.ChainConfig{
+		OsakaBlock:     big.NewInt(1),
+		AmsterdamBlock: big.NewInt(1),
+	}
+	filter := pendingFilterForHeader(minGasPrice, header, cfg)
+	if filter.GasLimitCap != 0 {
+		t.Fatalf("unexpected gas limit cap after Amsterdam activation: have %v want %v", filter.GasLimitCap, 0)
 	}
 }
 

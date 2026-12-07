@@ -54,6 +54,9 @@ type CalculatedBlock struct {
 	// (getResultBlock) and polled by the goroutine running that calculation
 	// (ProcessBlockNoValidator), with nothing ordering the two, hence atomic.
 	stop atomic.Bool
+	// done is set when this entry's calculation returns, so a reader that already holds the
+	// entry cannot take it for one still in flight.
+	done atomic.Bool
 }
 
 // NewStateProcessor initialises a new StateProcessor.
@@ -845,7 +848,7 @@ func ProcessParentBlockHash(prevHash common.Hash, evm *vm.EVM) {
 	}
 	evm.SetTxContext(NewEVMTxContext(msg))
 	evm.StateDB.AddAddressToAccessList(params.HistoryStorageAddress)
-	_, _, err := evm.Call(msg.From, *msg.To, msg.Data, 30_000_000, common.U2560)
+	_, _, err := evm.Call(msg.From, *msg.To, msg.Data, vm.NewGasBudget(30_000_000), common.U2560)
 	if err != nil {
 		panic(err)
 	}

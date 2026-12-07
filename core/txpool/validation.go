@@ -91,8 +91,8 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 			return err
 		}
 	}
-	if rules.IsOsaka && tx.Gas() > params.MaxTxGas {
-		return fmt.Errorf("%w: cap %d, tx %d", core.ErrGasLimitTooHigh, params.MaxTxGas, tx.Gas())
+	if err := core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
+		return err
 	}
 	// Transactions can't be negative. This may never happen using RLP decoded
 	// transactions but may occur for transactions created using the RPC.
@@ -217,8 +217,6 @@ type ValidationOptionsWithState struct {
 
 	Trc21FeeCapacity map[common.Address]*big.Int
 
-	PendingNonce func(addr common.Address) uint64
-
 	CurrentNumber func() *big.Int
 }
 
@@ -251,9 +249,11 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 	if next > tx.Nonce() {
 		return fmt.Errorf("%w: next nonce %v, tx nonce %v", core.ErrNonceTooLow, next, tx.Nonce())
 	}
-	if opts.PendingNonce(from)+common.LimitThresholdNonceInQueue < tx.Nonce() {
-		return core.ErrNonceTooHigh
-	}
+	// A future nonce is not rejected here: like upstream, the pool queues it and
+	// AccountQueue / GlobalQueue bound the queue. Rejecting it would make an
+	// out-of-order delivery permanent, since the tx fetcher fetches announced
+	// hashes in random order and never offers a rejected hash again (#3056).
+	//
 	// Ensure the transaction doesn't produce a nonce gap in pools that do not
 	// support arbitrary orderings
 	if opts.FirstNonceGap != nil {

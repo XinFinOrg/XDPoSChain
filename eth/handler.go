@@ -53,10 +53,6 @@ const (
 	minBroadcastPeers = 4
 )
 
-var (
-	syncChallengeTimeout = 15 * time.Second // Time allowance for a node to reply to the DAO handshake challenge
-)
-
 // skippedProposedBlockState counts fetcher-gate skips on unexecuted state; the
 // gate ignores XDCX trading/lending completeness, so growth means a stall.
 var skippedProposedBlockState = metrics.NewRegisteredCounter("eth/skipped-proposed-block-state", nil)
@@ -350,27 +346,54 @@ func newFetcherProposedBlockHandler(pm *handler, handleProposedBlock func(*types
 	}
 }
 
-func (pm *handler) removePeer(id string) {
-	// Short circuit if the peer was already removed
+// claimRemoval returns the peer when this caller won the exclusive right to
+// remove it, or nil when it is already gone or another caller claimed it.
+func (pm *handler) claimRemoval(id string) *peer {
 	peer := pm.peers.Peer(id)
 	if peer == nil {
-		return
+		return nil
 	}
 	// Claim the removal exactly once; concurrent callers become no-ops.
 	if !peer.markRemoved() {
-		return
+		return nil
 	}
+	return peer
+}
+
+// doUnregister removes a peer from the downloader, tx fetcher and peer set. The
+// caller must have claimed the removal with claimRemoval.
+func (pm *handler) doUnregister(id string) {
 	log.Debug("Removing Ethereum peer", "peer", id)
 
-	// Unregister the peer from the downloader and Ethereum peer set
 	pm.downloader.UnregisterPeer(id)
 	pm.txFetcher.Drop(id)
 
-	// Unregister should succeed: the guard above guarantees the peer is still
-	// in the set.
+	// Unregister cannot fail: the caller claimed the removal while the peer was
+	// still in the set, and no other path unregisters it.
 	if err := pm.peers.Unregister(id); err != nil {
 		log.Debug("Peer removal failed", "peer", id, "err", err)
 	}
+}
+
+// unregisterPeer removes a peer without disconnecting it. The handler calls it
+// on exit; the p2p layer closes the connection once the protocol handler
+// returns, whether the return value is nil or an error.
+func (pm *handler) unregisterPeer(id string) {
+	if pm.claimRemoval(id) == nil {
+		return
+	}
+	pm.doUnregister(id)
+}
+
+// removePeer disconnects a peer and unregisters it. geth's removePeer only
+// requests disconnection; here the BFT broadcast paths need the peer gone from
+// the set immediately, so both happen in one call.
+func (pm *handler) removePeer(id string) {
+	peer := pm.claimRemoval(id)
+	if peer == nil {
+		return
+	}
+	pm.doUnregister(id)
 	// Hard disconnect at the networking layer
 	peer.Peer.Disconnect(p2p.DiscUselessPeer)
 }
@@ -468,7 +491,8 @@ func (pm *handler) RunPeer(p *ethproto.Peer, handler ethproto.Handler) error {
 }
 
 // handle is the callback invoked to manage the life cycle of an eth peer. When
-// this function terminates, the peer is disconnected.
+// it terminates, the peer is removed from the downloader, fetcher and peer set;
+// the p2p layer then closes the connection.
 func (pm *handler) handle(p *peer, handler ethproto.Handler) error {
 	// Ignore maxPeers if this is a trusted peer
 	if pm.peers.Len() >= pm.maxPeers && !p.Peer.Info().Network.Trusted {
@@ -493,7 +517,7 @@ func (pm *handler) handle(p *peer, handler ethproto.Handler) error {
 		p.Log().Error("Ethereum peer registration failed", "err", err)
 		return err
 	}
-	defer pm.removePeer(p.ID())
+	defer pm.unregisterPeer(p.ID())
 
 	// Register the peer in the downloader. If the downloader considers it banned, we disconnect
 	if err := pm.registerDownloaderPeer(p); err != nil {
@@ -504,25 +528,6 @@ func (pm *handler) handle(p *peer, handler ethproto.Handler) error {
 	// after this will be sent via broadcasts.
 	pm.syncTransactions(p)
 
-	// If we're DAO hard-fork aware, validate any remote peer with regard to the hard-fork
-	if daoBlock := pm.chain.Config().DAOForkBlock; daoBlock != nil {
-		// Request the peer's DAO fork header for extra-data validation
-		if err := p.RequestHeadersByNumber(daoBlock.Uint64(), 1, 0, false); err != nil {
-			return err
-		}
-		// Start a timer to disconnect if the peer doesn't reply in time
-		p.forkDrop = time.AfterFunc(syncChallengeTimeout, func() {
-			p.Log().Debug("Timed out DAO fork-check, dropping")
-			pm.removePeer(p.ID())
-		})
-		// Make sure it's cleaned up if the peer dies off
-		defer func() {
-			if p.forkDrop != nil {
-				p.forkDrop.Stop()
-				p.forkDrop = nil
-			}
-		}()
-	}
 	// Hand the peer over to the wire layer's inbound message loop
 	return handler(p.Peer)
 }

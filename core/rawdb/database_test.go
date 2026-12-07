@@ -17,11 +17,14 @@
 package rawdb
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 )
 
 // captureStdout runs fn with os.Stdout redirected to a pipe and returns whatever
@@ -107,7 +110,9 @@ func TestInspectDatabaseIteratorError(t *testing.T) {
 	var totals int
 	for _, line := range strings.Split(report, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 4 || !strings.EqualFold(fields[1], "TOTAL") {
+		// The stub renderer keeps the footer's empty first cell, so "Total"
+		// sits behind the leading border and that empty cell.
+		if len(fields) < 4 || !strings.EqualFold(fields[2], "TOTAL") {
 			continue
 		}
 		totals++
@@ -126,3 +131,155 @@ func TestInspectDatabaseIteratorError(t *testing.T) {
 // The fixtures failingIterator, failingIterStore and writeOrphanHeaders that
 // this test uses live in accessors_chain_test.go, next to the other tests that
 // need them.
+
+func TestSafeDeleteRangeHashMode(t *testing.T) {
+	t.Run("trie node survives", func(t *testing.T) {
+		db := NewMemoryDatabase()
+		value := []byte("trie node")
+		key := crypto.Keccak256(value)
+		if err := db.Put(key, value); err != nil {
+			t.Fatalf("failed to write trie node: %v", err)
+		}
+		end := append(bytes.Clone(key), 0x00)
+		if err := SafeDeleteRange(db, key, end, true, func(bool) bool { return false }); err != nil {
+			t.Fatalf("failed to delete range: %v", err)
+		}
+		if has, err := db.Has(key); err != nil || !has {
+			t.Fatalf("trie node deleted (has=%v, err=%v)", has, err)
+		}
+	})
+
+	t.Run("non-matching 32-byte key deleted", func(t *testing.T) {
+		db := NewMemoryDatabase()
+		key := bytes.Repeat([]byte{0x11}, 32)
+		if err := db.Put(key, []byte("not a trie node")); err != nil {
+			t.Fatalf("failed to write key: %v", err)
+		}
+		end := append(bytes.Clone(key), 0x00)
+		if err := SafeDeleteRange(db, key, end, true, func(bool) bool { return false }); err != nil {
+			t.Fatalf("failed to delete range: %v", err)
+		}
+		if has, err := db.Has(key); err != nil || has {
+			t.Fatalf("non-matching 32-byte key not deleted (has=%v, err=%v)", has, err)
+		}
+	})
+
+	t.Run("exclusive end", func(t *testing.T) {
+		db := NewMemoryDatabase()
+		for _, key := range [][]byte{{0x01}, {0x02}} {
+			if err := db.Put(key, []byte{0x01}); err != nil {
+				t.Fatalf("failed to write key: %v", err)
+			}
+		}
+		if err := SafeDeleteRange(db, []byte{0x01}, []byte{0x02}, true, func(bool) bool { return false }); err != nil {
+			t.Fatalf("failed to delete range: %v", err)
+		}
+		if has, _ := db.Has([]byte{0x01}); has {
+			t.Fatal("key inside the range was not deleted")
+		}
+		if has, _ := db.Has([]byte{0x02}); !has {
+			t.Fatal("key at the exclusive end was deleted")
+		}
+	})
+
+	// 10050 keys exceed the batch size of 10000, so the delete resumes from a
+	// fresh iterator after the first write.
+	t.Run("batch boundary", func(t *testing.T) {
+		db := NewMemoryDatabase()
+		for i := 0; i < 10050; i++ {
+			key := []byte{0xf1, byte(i >> 8), byte(i)}
+			if err := db.Put(key, []byte{0x01}); err != nil {
+				t.Fatalf("failed to write key: %v", err)
+			}
+		}
+		if err := SafeDeleteRange(db, []byte{0xf1}, []byte{0xf2}, true, func(bool) bool { return false }); err != nil {
+			t.Fatalf("failed to delete range: %v", err)
+		}
+		it := db.NewIterator([]byte{0xf1}, nil)
+		defer it.Release()
+		if it.Next() {
+			t.Fatalf("key left behind after range delete: %x", it.Key())
+		}
+		if err := it.Error(); err != nil {
+			t.Fatalf("iterator error: %v", err)
+		}
+	})
+
+	t.Run("interrupted", func(t *testing.T) {
+		db := NewMemoryDatabase()
+		for i := 0; i < 10050; i++ {
+			key := []byte{0xf1, byte(i >> 8), byte(i)}
+			if err := db.Put(key, []byte{0x01}); err != nil {
+				t.Fatalf("failed to write key: %v", err)
+			}
+		}
+		calls := 0
+		err := SafeDeleteRange(db, []byte{0xf1}, []byte{0xf2}, true, func(deleted bool) bool {
+			calls++
+			if !deleted {
+				t.Error("callback called without any deletion")
+			}
+			return true
+		})
+		if !errors.Is(err, ErrDeleteRangeInterrupted) {
+			t.Fatalf("wrong error: have %v, want %v", err, ErrDeleteRangeInterrupted)
+		}
+		if calls != 1 {
+			t.Fatalf("callback called %d times, want 1", calls)
+		}
+		it := db.NewIterator([]byte{0xf1}, nil)
+		defer it.Release()
+		left := 0
+		for it.Next() {
+			left++
+		}
+		if left != 49 {
+			t.Fatalf("%d keys left after interruption, want 49", left)
+		}
+	})
+
+	// A nil end means "after all keys" in ethdb.KeyValueRangeDeleter; comparing
+	// the bound directly used to turn the iterator loop into a silent no-op.
+	t.Run("nil end", func(t *testing.T) {
+		for _, hashScheme := range []bool{true, false} {
+			db := NewMemoryDatabase()
+			for _, key := range [][]byte{{0x01}, {0x02}, {0x03}} {
+				if err := db.Put(key, []byte{0x01}); err != nil {
+					t.Fatalf("failed to write key: %v", err)
+				}
+			}
+			if err := SafeDeleteRange(db, []byte{0x02}, nil, hashScheme, func(bool) bool { return false }); err != nil {
+				t.Fatalf("failed to delete range (hashScheme=%v): %v", hashScheme, err)
+			}
+			if has, _ := db.Has([]byte{0x01}); !has {
+				t.Fatalf("key before start deleted (hashScheme=%v)", hashScheme)
+			}
+			for _, key := range [][]byte{{0x02}, {0x03}} {
+				if has, _ := db.Has(key); has {
+					t.Fatalf("key %x at or after start survived (hashScheme=%v)", key, hashScheme)
+				}
+			}
+		}
+	})
+
+	t.Run("nil end skips trie nodes", func(t *testing.T) {
+		db := NewMemoryDatabase()
+		value := []byte("trie node")
+		key := crypto.Keccak256(value)
+		if err := db.Put(key, value); err != nil {
+			t.Fatalf("failed to write trie node: %v", err)
+		}
+		if err := db.Put([]byte{0x01}, []byte{0x01}); err != nil {
+			t.Fatalf("failed to write key: %v", err)
+		}
+		if err := SafeDeleteRange(db, nil, nil, true, func(bool) bool { return false }); err != nil {
+			t.Fatalf("failed to delete range: %v", err)
+		}
+		if has, err := db.Has(key); err != nil || !has {
+			t.Fatalf("trie node deleted (has=%v, err=%v)", has, err)
+		}
+		if has, _ := db.Has([]byte{0x01}); has {
+			t.Fatal("non-trie key survived an unbounded delete")
+		}
+	})
+}
