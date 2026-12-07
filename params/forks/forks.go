@@ -25,12 +25,14 @@ type Fork int
 // it carries no consensus meaning. The order CheckConfigForkOrder enforces is
 // chainConfigForkOrderFields in params/config_backfill.go, plus the extra
 // pairings in chainConfigForkOrderSpecialCaseRules: the Gas50x and Gas2500x
-// placements, which have no linear slot there, and the tipFixedReward ->
-// tipProportionalReward -> tipFoundationWallet chain. The standard fork sequence
-// scan keeps Amsterdam off a schedule that never switches Osaka on. Both chain
-// config renderings follow that order for every field that has a linear slot;
-// tipProportionalRewardBlock and tipFoundationWalletBlock have none, so their
-// rendering positions are free.
+// placements, which have no linear slot there, the tipFixedReward ->
+// tipProportionalReward -> tipFoundationWallet chain, and the
+// EIP1559/tipTRC21Fee -> tipBaseFeeBurn prerequisites. The standard fork
+// sequence scan keeps Amsterdam off a schedule that never switches Osaka on.
+// Both chain config renderings follow that order for every field that has a
+// linear slot; tipProportionalRewardBlock, tipFoundationWalletBlock and
+// tipBaseFeeBurnBlock have none, so their rendering positions are free (the
+// burn switch is rendered next to TIPTRC21Fee by convention).
 const (
 	Frontier Fork = iota
 	FrontierThawing
@@ -73,6 +75,7 @@ const (
 	Osaka
 	Amsterdam
 	Gas2500x
+	TIPBaseFeeBurn
 	TIPFoundationWallet
 
 	// lastFork is a sentinel marking the end of the enum, not a real fork.
@@ -131,5 +134,6 @@ var forkToString = map[Fork]string{
 	Osaka:                  "Osaka",
 	Amsterdam:              "Amsterdam",
 	Gas2500x:               "Gas2500x",
+	TIPBaseFeeBurn:         "TIPBaseFeeBurn",
 	TIPFoundationWallet:    "TIPFoundationWallet",
 }

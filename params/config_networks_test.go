@@ -297,6 +297,7 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 			assertBlock(t, "TIPUpgradePenalty", test.config.TIPUpgradePenaltyBlock, test.tipUpgradePenaltyBlock)
 			assertBlock(t, "TIPEpochHalving", test.config.TIPEpochHalvingBlock, test.tipEpochHalvingBlock)
 			assertBlock(t, "TIPProportionalReward", test.config.TIPProportionalRewardBlock, test.tipProportionalRewardBlock)
+			assert.Nil(t, test.config.TIPBaseFeeBurnBlock, "%s TIPBaseFeeBurnBlock must stay nil", test.name)
 
 			// For the built-in networks, declaring the trio changes what is
 			// reported, not what executes: ActiveForks gains
@@ -315,6 +316,25 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 				assert.Contains(t, active, "Constantinople")
 			}
 		})
+	}
+}
+
+func TestAllProtocolChangesActivateBaseFeeBurn(t *testing.T) {
+	configs := map[string]*ChainConfig{
+		"AllEthashProtocolChanges":   AllEthashProtocolChanges,
+		"AllDevChainProtocolChanges": AllDevChainProtocolChanges,
+		"AllCliqueProtocolChanges":   AllCliqueProtocolChanges,
+		"TestXDPoSMockChainConfig":   TestXDPoSMockChainConfig,
+		"TestChainConfig":            TestChainConfig,
+		"MergedTestChainConfig":      MergedTestChainConfig,
+	}
+	for name, config := range configs {
+		if config.TIPBaseFeeBurnBlock == nil || config.TIPBaseFeeBurnBlock.Sign() != 0 {
+			t.Fatalf("%s TIPBaseFeeBurnBlock must be 0, have %v", name, config.TIPBaseFeeBurnBlock)
+		}
+		if !config.IsTIPBaseFeeBurn(big.NewInt(0)) {
+			t.Fatalf("%s burn fork must be active from genesis", name)
+		}
 	}
 }
 
