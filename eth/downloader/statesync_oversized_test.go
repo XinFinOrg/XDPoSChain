@@ -138,9 +138,10 @@ func testOversizedNodeDataResponseDropsPeer(t *testing.T, protocol uint) {
 // TestLargerThanRequestedNodeDataIsProcessed checks that a response larger than
 // its request but within MaxStateFetch is processed rather than discarded: the
 // requested items are kept, the extra blobs are counted as unexpected, and the
-// peer is not penalised. Every response is padded, so if such responses were
-// discarded the same items would be requested from the peer forever and the
-// sync would never complete.
+// peer is not penalised. Every response that can be padded within MaxStateFetch
+// is padded (a request already at MaxStateFetch is served unpadded), so if such
+// responses were discarded the same items would be requested from the peer
+// forever and the sync would never complete.
 func TestLargerThanRequestedNodeDataIsProcessed100(t *testing.T) {
 	testLargerThanRequestedNodeDataIsProcessed(t, xdc100)
 }
