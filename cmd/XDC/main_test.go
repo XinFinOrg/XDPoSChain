@@ -151,6 +151,20 @@ URL = "mynode:STATS-SECRET-9@10.0.0.1:8080"
 	}
 	wantAbsent = []string{influxUser, influxPass, influxToken, endpointUser, endpointPass, "STATS-FLAG-SECRET-7"}
 	checkDumpConfigCredentials(t, "flags", groups[1], wantAbsent, ethstats, "10.0.0.8:8086")
+
+	// A scheme-less endpoint is not a valid target for the metrics client, but
+	// its userinfo must not leak either.
+	XDC = runXDC(t,
+		"--metrics-influxdb.endpoint", endpointUser+":"+endpointPass+"@10.0.0.10:8086",
+		"--ethstats", "mynode:STATS-SCHEMELESS-SECRET-5@10.0.0.1:8080",
+		"dumpconfig")
+	_, groups = XDC.ExpectRegexp(`(?s)(.*)`)
+	XDC.ExpectExit()
+	if have, want := XDC.ExitStatus(), 0; have != want {
+		t.Fatalf("scheme-less endpoint: exit status %d, want %d\nstderr:\n%s", have, want, XDC.StderrText())
+	}
+	wantAbsent = []string{endpointUser, endpointPass, "STATS-SCHEMELESS-SECRET-5"}
+	checkDumpConfigCredentials(t, "scheme-less endpoint", groups[1], wantAbsent, ethstats, "10.0.0.10:8086")
 }
 
 // This test checks that dumpconfig only announces an omitted ethstats secret
@@ -179,7 +193,7 @@ func TestDumpConfigEthstatsNoteOnlyWhenSecret(t *testing.T) {
 func TestStripEthstatsSecret(t *testing.T) {
 	tests := []struct{ url, want string }{
 		{"node:secret@10.0.0.1:8080", "node@10.0.0.1:8080"},
-		{"node:se:cret@10.0.0.1:8080", "node:se@10.0.0.1:8080"},
+		{"node:se:cret@10.0.0.1:8080", "node:se:@10.0.0.1:8080"},
 		{"node:sec@ret@10.0.0.1:8080", "node@10.0.0.1:8080"},
 		{"node@10.0.0.1:8080", "node@10.0.0.1:8080"},
 		{"node:@10.0.0.1:8080", "node@10.0.0.1:8080"},
@@ -190,6 +204,26 @@ func TestStripEthstatsSecret(t *testing.T) {
 	for _, test := range tests {
 		if have := stripEthstatsSecret(test.url); have != test.want {
 			t.Errorf("stripEthstatsSecret(%q) = %q, want %q", test.url, have, test.want)
+		}
+	}
+}
+
+// This test checks the endpoint stripping against the forms url.Parse sees
+// with and without a scheme.
+func TestStripEndpointCredentials(t *testing.T) {
+	tests := []struct{ endpoint, want string }{
+		{"http://user:pass@10.0.0.9:8086", "http://10.0.0.9:8086"},
+		{"https://user:pass@10.0.0.9:8086/path", "https://10.0.0.9:8086/path"},
+		{"http://user@10.0.0.9:8086", "http://10.0.0.9:8086"},
+		{"user:pass@10.0.0.9:8086", "10.0.0.9:8086"},
+		{"user:pass@10.0.0.9:8086/path", "10.0.0.9:8086/path"},
+		{"http://10.0.0.9:8086", "http://10.0.0.9:8086"},
+		{"10.0.0.9:8086", "10.0.0.9:8086"},
+		{"", ""},
+	}
+	for _, test := range tests {
+		if have := stripEndpointCredentials(test.endpoint); have != test.want {
+			t.Errorf("stripEndpointCredentials(%q) = %q, want %q", test.endpoint, have, test.want)
 		}
 	}
 }

@@ -261,9 +261,8 @@ func dumpConfig(ctx *cli.Context) error {
 		cfg.Metrics.InfluxDBToken = ""
 		comment += "# Note: this config doesn't contain the metrics InfluxDB credentials.\n\n"
 	}
-	if endpoint, err := url.Parse(cfg.Metrics.InfluxDBEndpoint); err == nil && endpoint.User != nil {
-		endpoint.User = nil
-		cfg.Metrics.InfluxDBEndpoint = endpoint.String()
+	if stripped := stripEndpointCredentials(cfg.Metrics.InfluxDBEndpoint); stripped != cfg.Metrics.InfluxDBEndpoint {
+		cfg.Metrics.InfluxDBEndpoint = stripped
 		comment += "# Note: this config doesn't contain the credentials embedded in the metrics InfluxDB endpoint.\n\n"
 	}
 	if stripped := stripEthstatsSecret(cfg.Ethstats.URL); stripped != cfg.Ethstats.URL {
@@ -280,6 +279,29 @@ func dumpConfig(ctx *cli.Context) error {
 	return nil
 }
 
+// stripEndpointCredentials removes the userinfo from an InfluxDB endpoint of
+// the form <scheme>://user:pass@host:port, keeping the scheme, host and port.
+// Scheme-less endpoints are parsed as an authority too, so user:pass@host:port
+// becomes host:port, which url.Parse alone would read as the scheme "user".
+func stripEndpointCredentials(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return endpoint
+	}
+	if u.User == nil {
+		if strings.Contains(endpoint, "://") {
+			return endpoint
+		}
+		if u, err = url.Parse("//" + endpoint); err != nil || u.User == nil {
+			return endpoint
+		}
+		u.User = nil
+		return strings.TrimPrefix(u.String(), "//")
+	}
+	u.User = nil
+	return u.String()
+}
+
 // stripEthstatsSecret removes the secret from an ethstats URL of the form
 // <nodename:secret@host:port>, keeping the node name and the host address.
 // It splits the URL the same way as ethstats.parseEthstatsURL, so the removed
@@ -292,6 +314,12 @@ func stripEthstatsSecret(url string) string {
 	nodename := url[:hostIndex]
 	if passIndex := strings.LastIndex(nodename, ":"); passIndex != -1 {
 		nodename = nodename[:passIndex]
+		// parseEthstatsURL reads everything before the last colon as the
+		// node name, so a node name that still contains one needs an empty
+		// secret delimiter to survive a dump and reload.
+		if strings.Contains(nodename, ":") {
+			nodename += ":"
+		}
 	}
 	return nodename + url[hostIndex:]
 }
