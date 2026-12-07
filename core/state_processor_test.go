@@ -81,6 +81,7 @@ func (noopConsensusEngine) CalcDifficulty(chain consensus.ChainReader, time uint
 	return common.Big0
 }
 func (noopConsensusEngine) APIs(chain consensus.ChainReader) []rpc.API { return nil }
+func (noopConsensusEngine) Close() error                               { return nil }
 
 // TestStateProcessorErrors tests the output from the 'core' errors
 // as defined in core/error.go. These errors are generated when the
