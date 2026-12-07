@@ -231,3 +231,44 @@ func TestVotedRoundWrittenBeforeVote(t *testing.T) {
 		assert.Equal(t, uint64(6), stored, "the voted round must be stored before the vote is signed")
 	})
 }
+
+// TestVotedRoundKeptWhenSigningFails checks that once the voted round is
+// recorded, the in-memory round advances with it even if signing the vote then
+// fails: memory and disk agree, and the node forfeits its vote in that round
+// rather than signing in it later.
+func TestVotedRoundKeptWhenSigningFails(t *testing.T) {
+	t.Parallel()
+	config := params.TestXDPoSMockChainConfig
+	blockchain, _, currentBlock, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 906, config, nil)
+
+	engine := XDPoS.NewFaker(blockchain.ChainDb(), config)
+	signErr := errors.New("signer unavailable")
+	var failSigning sync.Mutex // guards failing
+	failing := true
+	engine.Authorize(signer, func(account accounts.Account, hash []byte) ([]byte, error) {
+		failSigning.Lock()
+		defer failSigning.Unlock()
+		if failing {
+			return nil, signErr
+		}
+		return signFn(account, hash)
+	})
+	engineV2 := engine.EngineV2
+
+	engineV2.SetNewRoundFaker(blockchain, types.Round(5), false)
+	require.ErrorContains(t, engineV2.ProposedBlockHandler(blockchain, currentBlock.Header()), signErr.Error())
+	expectNoVote(t, engineV2.BroadcastCh, time.Second)
+
+	round, err := rawdb.ReadXdposV2HighestVotedRound(blockchain.ChainDb())
+	require.NoError(t, err)
+	assert.Equal(t, uint64(6), round, "the round is recorded before signing")
+	_, _, _, _, highestVotedRound, _ := engineV2.GetPropertiesFaker()
+	assert.Equal(t, types.Round(6), highestVotedRound, "memory must agree with the record")
+
+	// With the signer back, the same round still gets no vote.
+	failSigning.Lock()
+	failing = false
+	failSigning.Unlock()
+	require.NoError(t, engineV2.ProposedBlockHandler(blockchain, currentBlock.Header()))
+	expectNoVote(t, engineV2.BroadcastCh, time.Second)
+}

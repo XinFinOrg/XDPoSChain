@@ -63,6 +63,10 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
 		log.Error("Failed to record the voted round, not voting", "round", x.currentRound, "BlockInfoHash", blockInfo.Hash, "Error", err)
 		return nil
 	}
+	// Advance the in-memory round together with the record, so that memory
+	// and disk agree. If signing then fails, this node forfeits its vote in
+	// this round: it will not try again until the next round.
+	x.highestVotedRound = x.currentRound
 	signedHash, err := x.signSignature(types.VoteSigHash(&types.VoteForSign{
 		ProposedBlockInfo: blockInfo,
 		GapNumber:         gapNumber,
@@ -72,7 +76,6 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
 		return err
 	}
 
-	x.highestVotedRound = x.currentRound
 	voteMsg := &types.Vote{
 		ProposedBlockInfo: blockInfo,
 		Signature:         signedHash,
