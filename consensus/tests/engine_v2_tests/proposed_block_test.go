@@ -184,7 +184,7 @@ func TestShouldNotCommitIfRoundsNotContinousFor3Rounds(t *testing.T) {
 
 func TestProposedBlockMessageHandlerSuccessfullyGenerateVote(t *testing.T) {
 	t.Parallel()
-	blockchain, _, currentBlock, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, nil)
+	blockchain, _, currentBlock, signer, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, nil)
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
 
 	// Set current round to 5
@@ -203,6 +203,12 @@ func TestProposedBlockMessageHandlerSuccessfullyGenerateVote(t *testing.T) {
 
 	voteMsg := expectVote(t, engineV2.BroadcastCh, 5*time.Second)
 	assert.Equal(t, currentBlock.Hash(), voteMsg.ProposedBlockInfo.Hash)
+	// The own vote is pooled under the signing key, so it takes its per-round slot.
+	pooled := engineV2.ReceivedVotes()[voteMsg.PoolKey()]
+	assert.Equal(t, 1, len(pooled))
+	for _, obj := range pooled {
+		assert.Equal(t, signer, obj.GetSigner())
+	}
 
 	round, _, highestQC, _, _, _ := engineV2.GetPropertiesFaker()
 	// Shoud trigger setNewRound

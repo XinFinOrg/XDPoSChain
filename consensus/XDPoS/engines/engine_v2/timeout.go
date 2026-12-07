@@ -17,6 +17,9 @@ import (
 
 func (x *XDPoS_v2) timeoutHandler(blockChainReader consensus.ChainReader, timeout *types.Timeout) error {
 	// checkRoundNumber
+	if timeout.Round == x.currentRound+1 && timeout.GetSigner() != (common.Address{}) {
+		return x.bufferFutureTimeout(timeout)
+	}
 	if timeout.Round != x.currentRound {
 		return &utils.ErrIncomingMessageRoundNotEqualCurrentRound{
 			Type:          "timeout",
@@ -33,6 +36,13 @@ func (x *XDPoS_v2) timeoutHandler(blockChainReader consensus.ChainReader, timeou
 	}
 	log.Debug("[timeoutHandler] collect timeout", "number", numberOfTimeoutsInPool)
 
+	return x.checkTimeoutThreshold(blockChainReader, numberOfTimeoutsInPool, pooledTimeouts, timeout)
+}
+
+// checkTimeoutThreshold generates the TC for timeout's round and gap number
+// when pooledTimeouts, the pool entries under timeout's pool key, reach the
+// certificate threshold. The caller holds x.lock.
+func (x *XDPoS_v2) checkTimeoutThreshold(blockChainReader consensus.ChainReader, numberOfTimeoutsInPool int, pooledTimeouts map[common.Hash]utils.PoolObj, timeout *types.Timeout) error {
 	epochInfo, err := x.getEpochSwitchInfo(blockChainReader, []*types.Header{blockChainReader.CurrentHeader()}, blockChainReader.CurrentHeader().Hash())
 	if err != nil {
 		log.Error("[timeoutHandler] Error when getting epoch switch Info", "error", err)
@@ -50,6 +60,79 @@ func (x *XDPoS_v2) timeoutHandler(blockChainReader consensus.ChainReader, timeou
 		}
 	}
 	return nil
+}
+
+// bufferFutureTimeout keeps a verified timeout for currentRound+1 until this
+// node reaches that round. A node one round behind would otherwise drop it,
+// and the hash is already marked known, so a resend would not get it into
+// the pool once the node catches up. Relay is decided apart, by RelayTimeout.
+//
+// It returns nil when the timeout is stored, or is the one already stored for
+// its signer. A different timeout from a signer already held returns
+// ErrDuplicatePoolSigner. The caller holds x.lock.
+func (x *XDPoS_v2) bufferFutureTimeout(timeout *types.Timeout) error {
+	if x.futureTimeouts == nil || x.futureTimeoutRound != timeout.Round {
+		x.futureTimeouts = make(map[common.Address]*types.Timeout)
+		x.futureTimeoutRound = timeout.Round
+	}
+	signer := timeout.GetSigner()
+	if held, ok := x.futureTimeouts[signer]; ok {
+		if held.Hash() == timeout.Hash() {
+			return nil
+		}
+		log.Debug("[bufferFutureTimeout] duplicate signer, timeout not buffered", "signer", signer.Hex(), "round", timeout.Round, "gapNumber", timeout.GapNumber)
+		return utils.ErrDuplicatePoolSigner
+	}
+	x.futureTimeouts[signer] = timeout
+	log.Debug("[bufferFutureTimeout] buffered timeout for the next round", "signer", signer.Hex(), "round", timeout.Round, "currentRound", x.currentRound, "buffered", len(x.futureTimeouts))
+	return nil
+}
+
+// replayFutureTimeouts moves the timeouts buffered for round into the timeout
+// pool and empties the buffer. Timeouts for any other round are dropped. The
+// caller holds x.lock.
+//
+// The threshold is checked by checkReplayedTimeouts once the caller releases
+// the lock, not here: setNewRound often runs inside processTC, and generating
+// a TC from here would re-enter it. Without that check the node would wait
+// for the next timeout it handles, at worst its own countdown a whole timeout
+// period after the round started.
+func (x *XDPoS_v2) replayFutureTimeouts(blockChainReader consensus.ChainReader, round types.Round) {
+	buffered, bufferedRound := x.futureTimeouts, x.futureTimeoutRound
+	x.futureTimeouts = nil
+	if len(buffered) == 0 || bufferedRound != round {
+		return
+	}
+	for _, timeout := range buffered {
+		x.timeoutPool.Add(timeout)
+	}
+	log.Debug("[replayFutureTimeouts] pooled timeouts buffered for this round", "round", round, "count", len(buffered))
+	go x.checkReplayedTimeouts(blockChainReader, round)
+}
+
+// checkReplayedTimeouts generates the TC for round from the pool if the
+// replayed timeouts reach the threshold. It takes x.lock, so it runs once the
+// round change that replayed them has finished, and does nothing if the node
+// has left round by then.
+func (x *XDPoS_v2) checkReplayedTimeouts(blockChainReader consensus.ChainReader, round types.Round) {
+	x.lock.Lock()
+	defer x.lock.Unlock()
+	for _, pooled := range x.timeoutPool.Get() {
+		if x.currentRound != round {
+			return
+		}
+		var sample *types.Timeout
+		for _, obj := range pooled {
+			sample = obj.(*types.Timeout)
+			break
+		}
+		if sample == nil || sample.Round != round {
+			continue
+		}
+		if err := x.checkTimeoutThreshold(blockChainReader, len(pooled), pooled, sample); err != nil {
+			log.Warn("[checkReplayedTimeouts] threshold check on replayed timeouts failed", "round", round, "gapNumber", sample.GapNumber, "error", err)
+		}
+	}
 }
 
 /*
@@ -272,7 +355,7 @@ func (x *XDPoS_v2) sendTimeout(chain consensus.ChainReader) error {
 		log.Debug("[sendTimeout] non-epoch-switch block found its epoch block and calculated the gapNumber", "epochSwitchInfo.EpochSwitchBlockInfo.Number", epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64(), "gapNumber", gapNumber)
 	}
 
-	signedHash, err := x.signSignature(types.TimeoutSigHash(&types.TimeoutForSign{
+	signer, signedHash, err := x.signSignature(types.TimeoutSigHash(&types.TimeoutForSign{
 		Round:     x.currentRound,
 		GapNumber: gapNumber,
 	}))
@@ -286,7 +369,7 @@ func (x *XDPoS_v2) sendTimeout(chain consensus.ChainReader) error {
 		GapNumber: gapNumber,
 	}
 
-	timeoutMsg.SetSigner(x.signer)
+	timeoutMsg.SetSigner(signer)
 	log.Warn("[sendTimeout] Timeout message generated, ready to send!", "timeoutMsgRound", timeoutMsg.Round, "timeoutMsgGapNumber", timeoutMsg.GapNumber, "whosTurn", x.whosTurn)
 	err = x.timeoutHandler(chain, timeoutMsg)
 	// Resend a duplicate so a stuck round still reaches TimeoutSyncThreshold.

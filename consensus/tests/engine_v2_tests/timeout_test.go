@@ -14,6 +14,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/internal/testshort"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
@@ -504,4 +505,147 @@ func TestTimeoutHandlerRejectsSignatureVariantsAndAcceptsResend(t *testing.T) {
 	}
 	assert.Equal(t, 1, pooledTimeoutsBy(engineV2.ReceivedTimeouts(), signer))
 	assert.Equal(t, types.Round(6), engineV2.GetCurrentRoundFaker())
+}
+
+// TestTimeoutForNextRoundIsBufferedAndPooledOnNewRound covers a node one round
+// behind: a verified timeout for currentRound+1 is held, once per signer, and
+// moved into the timeout pool when the node reaches that round. Before, it was
+// dropped, and its hash was already known, so the node never pooled it later.
+func TestTimeoutForNextRoundIsBufferedAndPooledOnNewRound(t *testing.T) {
+	t.Parallel()
+	blockchain, _, _, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 905, params.TestXDPoSMockChainConfig, nil)
+	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+	engineV2.SetNewRoundFaker(blockchain, types.Round(5), false)
+
+	verified := func(round types.Round, sig []byte) *types.Timeout {
+		timeoutMsg := &types.Timeout{Round: round, GapNumber: 450, Signature: sig}
+		ok, err := engineV2.VerifyTimeoutMessage(blockchain, timeoutMsg)
+		assert.Nil(t, err)
+		assert.True(t, ok)
+		return timeoutMsg
+	}
+	nextHash := types.TimeoutSigHash(&types.TimeoutForSign{Round: types.Round(6), GapNumber: 450}).Bytes()
+
+	// Round 6 at round 5: held, not pooled yet.
+	acc1Next := SignHashByPK(acc1Key, nextHash)
+	assert.Nil(t, engineV2.TimeoutHandler(blockchain, verified(6, acc1Next)))
+	assert.Nil(t, engineV2.TimeoutHandler(blockchain, verified(6, SignHashByPK(acc2Key, nextHash))))
+	assert.Equal(t, 0, pooledTimeoutsBy(engineV2.ReceivedTimeouts(), acc1Addr))
+	assert.Equal(t, 0, pooledTimeoutsBy(engineV2.ReceivedTimeouts(), acc2Addr))
+
+	// The identical timeout again is accepted; a re-signed copy is not.
+	assert.Nil(t, engineV2.TimeoutHandler(blockchain, verified(6, acc1Next)))
+	for i := 0; i < 10; i++ {
+		err := engineV2.TimeoutHandler(blockchain, verified(6, signVariant(t, acc1Key, nextHash)))
+		assert.True(t, errors.Is(err, utils.ErrDuplicatePoolSigner), "copy %d: %v", i, err)
+	}
+
+	// Two rounds ahead is still rejected.
+	farHash := types.TimeoutSigHash(&types.TimeoutForSign{Round: types.Round(7), GapNumber: 450}).Bytes()
+	var roundErr *utils.ErrIncomingMessageRoundNotEqualCurrentRound
+	assert.ErrorAs(t, engineV2.TimeoutHandler(blockchain, verified(7, SignHashByPK(acc3Key, farHash))), &roundErr)
+
+	// Form the round-5 TC: the node moves to round 6 and pools what it held.
+	curHash := types.TimeoutSigHash(&types.TimeoutForSign{Round: types.Round(5), GapNumber: 450}).Bytes()
+	sigSigner, err := signFn(accounts.Account{Address: signer}, curHash)
+	assert.Nil(t, err)
+	for _, tc := range []struct {
+		addr common.Address
+		sig  []byte
+	}{
+		{signer, sigSigner},
+		{acc1Addr, SignHashByPK(acc1Key, curHash)},
+		{acc2Addr, SignHashByPK(acc2Key, curHash)},
+		{acc3Addr, SignHashByPK(acc3Key, curHash)},
+	} {
+		timeoutMsg := &types.Timeout{Round: types.Round(5), Signature: tc.sig, GapNumber: 450}
+		timeoutMsg.SetSigner(tc.addr)
+		assert.Nil(t, engineV2.TimeoutHandler(blockchain, timeoutMsg))
+	}
+	assert.Equal(t, types.Round(6), engineV2.GetCurrentRoundFaker())
+
+	pooled := engineV2.ReceivedTimeouts()
+	assert.Equal(t, 1, pooledTimeoutsBy(pooled, acc1Addr))
+	assert.Equal(t, 1, pooledTimeoutsBy(pooled, acc2Addr))
+	assert.Equal(t, 0, pooledTimeoutsBy(pooled, acc3Addr), "round-7 timeout must not be held")
+	assert.Equal(t, 2, len(pooled["6:450"]))
+	for _, obj := range pooled["6:450"] {
+		assert.Equal(t, types.Round(6), obj.(*types.Timeout).Round)
+	}
+
+	// Once pooled, the round-6 slot is taken: a re-signed copy is still refused.
+	err = engineV2.TimeoutHandler(blockchain, verified(6, signVariant(t, acc1Key, nextHash)))
+	assert.True(t, errors.Is(err, utils.ErrDuplicatePoolSigner), "%v", err)
+}
+
+// TestSendTimeoutPoolsUnderSigningKey checks that the node's own timeout is
+// pooled under the address of the key that signed it.
+func TestSendTimeoutPoolsUnderSigningKey(t *testing.T) {
+	t.Parallel()
+	blockchain, _, _, signer, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 905, params.TestXDPoSMockChainConfig, nil)
+	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+	engineV2.SetNewRoundFaker(blockchain, types.Round(6), false)
+
+	assert.Nil(t, engineV2.OnCountdownTimeout(time.Now(), blockchain))
+	pooled := engineV2.ReceivedTimeouts()["6:450"]
+	assert.Equal(t, 1, len(pooled))
+	for _, obj := range pooled {
+		timeoutMsg := obj.(*types.Timeout)
+		assert.Equal(t, signer, timeoutMsg.GetSigner())
+		hash := types.TimeoutSigHash(&types.TimeoutForSign{Round: timeoutMsg.Round, GapNumber: timeoutMsg.GapNumber})
+		pub, err := crypto.SigToPub(hash.Bytes(), timeoutMsg.Signature)
+		assert.Nil(t, err)
+		assert.Equal(t, signer, crypto.PubkeyToAddress(*pub))
+	}
+}
+
+// TestReplayedTimeoutsFormTCWithoutCountdown checks that timeouts held for the
+// next round produce its TC as soon as the node reaches that round, when they
+// already reach the threshold. Before, the node waited for the next timeout it
+// handled, at worst its own countdown a whole timeout period later.
+func TestReplayedTimeoutsFormTCWithoutCountdown(t *testing.T) {
+	t.Parallel()
+	blockchain, _, _, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 905, params.TestXDPoSMockChainConfig, nil)
+	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+	engineV2.SetNewRoundFaker(blockchain, types.Round(5), false)
+
+	type signed struct {
+		addr common.Address
+		sign func([]byte) []byte
+	}
+	signers := []signed{
+		{signer, func(h []byte) []byte {
+			sig, err := signFn(accounts.Account{Address: signer}, h)
+			assert.Nil(t, err)
+			return sig
+		}},
+		{acc1Addr, func(h []byte) []byte { return SignHashByPK(acc1Key, h) }},
+		{acc2Addr, func(h []byte) []byte { return SignHashByPK(acc2Key, h) }},
+		{acc3Addr, func(h []byte) []byte { return SignHashByPK(acc3Key, h) }},
+	}
+	send := func(round types.Round) {
+		hash := types.TimeoutSigHash(&types.TimeoutForSign{Round: round, GapNumber: 450}).Bytes()
+		for _, s := range signers {
+			timeoutMsg := &types.Timeout{Round: round, Signature: s.sign(hash), GapNumber: 450}
+			timeoutMsg.SetSigner(s.addr)
+			assert.Nil(t, engineV2.TimeoutHandler(blockchain, timeoutMsg))
+		}
+	}
+
+	// At round 5, a threshold of round-6 timeouts is held, not pooled.
+	send(6)
+	assert.Equal(t, types.Round(5), engineV2.GetCurrentRoundFaker())
+
+	// The round-5 TC moves the node to round 6; the held timeouts then give
+	// the round-6 TC well inside the 1s countdown of this chain, which would
+	// otherwise produce it.
+	start := time.Now()
+	send(5)
+	assert.Eventually(t, func() bool {
+		return engineV2.GetCurrentRoundFaker() == types.Round(7)
+	}, 500*time.Millisecond, 5*time.Millisecond, "round-6 TC from replayed timeouts")
+	_, _, _, highestTC, _, _ := engineV2.GetPropertiesFaker()
+	assert.Equal(t, types.Round(6), highestTC.Round)
+	assert.Len(t, highestTC.Signatures, 4)
+	t.Logf("round 7 reached %v after the round-5 TC", time.Since(start))
 }

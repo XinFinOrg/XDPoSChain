@@ -20,6 +20,7 @@ func (x *XDPoS_v2) SetNewRoundFaker(blockChainReader consensus.ChainReader, newR
 		x.timeoutWorker.Reset(blockChainReader, 0, 0)
 	}
 	x.currentRound = newRound
+	x.relayRound.Store(uint64(newRound))
 }
 
 // for test only

@@ -35,9 +35,11 @@ type Bfter struct {
 
 type ConsensusFns struct {
 	verifyVote  func(consensus.ChainReader, *types.Vote) (bool, error)
+	relayVote   func(*types.Vote) bool
 	voteHandler func(consensus.ChainReader, *types.Vote) error
 
 	verifyTimeout  func(consensus.ChainReader, *types.Timeout) (bool, error)
+	relayTimeout   func(*types.Timeout) bool
 	timeoutHandler func(consensus.ChainReader, *types.Timeout) error
 
 	verifySyncInfo  func(consensus.ChainReader, *types.SyncInfo) (bool, error)
@@ -73,6 +75,9 @@ func (b *Bfter) SetConsensusFuns(engine consensus.Engine) {
 		verifySyncInfo: e.EngineV2.VerifySyncInfoMessage,
 		verifyVote:     e.EngineV2.VerifyVoteMessage,
 		verifyTimeout:  e.EngineV2.VerifyTimeoutMessage,
+
+		relayVote:    e.EngineV2.RelayVote,
+		relayTimeout: e.EngineV2.RelayTimeout,
 
 		voteHandler:     e.EngineV2.VoteHandler,
 		timeoutHandler:  e.EngineV2.TimeoutHandler,
@@ -136,21 +141,26 @@ func (b *Bfter) Vote(peer string, vote *types.Vote) error {
 	}
 
 	if verified {
-		// Relay only a vote the engine pooled. A repeat signer, or a round the
-		// pool does not hold, takes no per-signer slot, so relaying it would let
-		// one signer flood the network with copies.
+		// Relay before handling: the relay check takes no engine lock, so
+		// relaying does not wait on block or QC processing. It passes one vote
+		// per signer and round, for rounds a little ahead of this node too, so
+		// a node behind its peers still relays and one signer cannot flood.
+		if b.consensus.relayVote(vote) {
+			if !b.enqueueForBroadcast(vote) {
+				return nil
+			}
+		} else {
+			log.Debug("[Vote] not forwarding: repeat signer or round out of relay range", "peer", peer, "signer", vote.GetSigner().Hex(), "round", vote.ProposedBlockInfo.Round, "vote", vote.Hash())
+		}
 		err = b.consensus.voteHandler(b.blockChainReader, vote)
 		if errors.Is(err, utils.ErrDuplicatePoolSigner) {
-			log.Debug("[Vote] duplicate signer, not forwarding", "peer", peer, "signer", vote.GetSigner().Hex(), "vote", vote.Hash())
+			log.Debug("[Vote] duplicate signer, not pooled", "peer", peer, "signer", vote.GetSigner().Hex(), "vote", vote.Hash())
 			return nil
 		}
 		var roundErr *utils.ErrIncomingMessageRoundTooFarFromCurrentRound
 		if errors.As(err, &roundErr) {
-			log.Debug("[Vote] Vote round not equal, not forwarding", "error", err, "vote", vote.Hash())
+			log.Debug("[Vote] Vote round not equal", "error", err, "vote", vote.Hash())
 			return err
-		}
-		if !b.enqueueForBroadcast(vote) {
-			return nil
 		}
 		if err != nil {
 			if _, ok := err.(*utils.ErrIncomingMessageBlockNotFound); ok {
@@ -181,19 +191,23 @@ func (b *Bfter) Timeout(peer string, timeout *types.Timeout) error {
 	log.Debug("[Timeout] Received Timeout", "gap", gapNum, "hash", timeout.Hash().Hex(), "round", timeout.Round, "signer", timeout.GetSigner().Hex()) //get signer after verifyTimeout
 
 	if verified {
-		// Relay only a timeout the engine pooled; see Vote.
+		// Relay before handling; see Vote.
+		if b.consensus.relayTimeout(timeout) {
+			if !b.enqueueForBroadcast(timeout) {
+				return nil
+			}
+		} else {
+			log.Debug("[Timeout] not forwarding: repeat signer or round out of relay range", "peer", peer, "signer", timeout.GetSigner().Hex(), "round", timeout.Round)
+		}
 		err = b.consensus.timeoutHandler(b.blockChainReader, timeout)
 		if errors.Is(err, utils.ErrDuplicatePoolSigner) {
-			log.Debug("[Timeout] duplicate signer, not forwarding", "peer", peer, "signer", timeout.GetSigner().Hex(), "round", timeout.Round)
+			log.Debug("[Timeout] duplicate signer, not pooled", "peer", peer, "signer", timeout.GetSigner().Hex(), "round", timeout.Round)
 			return nil
 		}
 		var roundErr *utils.ErrIncomingMessageRoundNotEqualCurrentRound
 		if errors.As(err, &roundErr) {
-			log.Debug("[Timeout] Timeout round not equal, not forwarding", "error", err)
+			log.Debug("[Timeout] Timeout round not equal", "error", err)
 			return err
-		}
-		if !b.enqueueForBroadcast(timeout) {
-			return nil
 		}
 		if err != nil {
 			log.Error("[Timeout] Handle BFT Timeout", "error", err)

@@ -30,7 +30,7 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
 	}
 	epochSwitchNumber := epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()
 	gapNumber, _ := x.config.GapBlockNumber(epochSwitchNumber)
-	signedHash, err := x.signSignature(types.VoteSigHash(&types.VoteForSign{
+	signer, signedHash, err := x.signSignature(types.VoteSigHash(&types.VoteForSign{
 		ProposedBlockInfo: blockInfo,
 		GapNumber:         gapNumber,
 	}))
@@ -45,6 +45,9 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
 		Signature:         signedHash,
 		GapNumber:         gapNumber,
 	}
+	// Pool the own vote under its signer, as a network vote is, so it takes
+	// its per-round slot and verifyVotes need not recover it.
+	voteMsg.SetSigner(signer)
 
 	err = x.voteHandler(chainReader, voteMsg)
 	if err != nil {

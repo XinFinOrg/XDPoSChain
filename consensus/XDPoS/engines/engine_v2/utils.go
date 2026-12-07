@@ -165,20 +165,23 @@ func RecoverUniqueSigners(signedHash common.Hash, signatureList []types.Signatur
 	return uniqueSigners, duplicates, nil
 }
 
-func (x *XDPoS_v2) signSignature(signingHash common.Hash) (types.Signature, error) {
+// signSignature signs signingHash and returns the signature with the address
+// of the key that made it. Callers set that address as the message signer: the
+// pools trust it, and Authorize may change x.signer once the lock is released.
+func (x *XDPoS_v2) signSignature(signingHash common.Hash) (common.Address, types.Signature, error) {
 	// Don't hold the signFn for the whole signing operation
 	x.signLock.RLock()
 	signer, signFn := x.signer, x.signFn
 	x.signLock.RUnlock()
 
 	if signFn == nil {
-		return nil, errors.New("signFn is nil")
+		return common.Address{}, nil, errors.New("signFn is nil")
 	}
 	signedHash, err := signFn(accounts.Account{Address: signer}, signingHash.Bytes())
 	if err != nil {
-		return nil, fmt.Errorf("error %v while signing hash", err)
+		return common.Address{}, nil, fmt.Errorf("error %v while signing hash", err)
 	}
-	return signedHash, nil
+	return signer, signedHash, nil
 }
 
 // pooledSignatures returns, for a QC or TC, one signature per signer of pooled

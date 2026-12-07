@@ -2,6 +2,7 @@ package engine_v2_tests
 
 import (
 	"math/big"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -76,12 +77,13 @@ func TestBfterRelaysOneCopyPerSigner(t *testing.T) {
 	assert.Equal(t, 1, pooledTimeoutsBy(engineV2.ReceivedTimeouts(), acc1Addr))
 }
 
-// TestBfterDoesNotRelayFutureRounds checks that one masternode cannot use
-// rounds the pools do not hold to get copies relayed. VerifyVoteMessage and
-// VerifyTimeoutMessage accept any round from the current one up, but the vote
-// pool holds only the current and next round and the timeout pool only the
-// current one: anything further ahead is not pooled, so it is not relayed.
-func TestBfterDoesNotRelayFutureRounds(t *testing.T) {
+// TestBfterRelaysFutureRoundsInWindow checks how far ahead a node relays.
+// VerifyVoteMessage and VerifyTimeoutMessage accept any round from the current
+// one up. A node behind its peers relays their votes and timeouts for up to 10
+// rounds ahead, once per signer and round, even for rounds its pools do not
+// hold; beyond that it relays nothing, so one masternode cannot get a message
+// for every round it cares to sign relayed.
+func TestBfterRelaysFutureRoundsInWindow(t *testing.T) {
 	t.Parallel()
 	blockchain, _, currentBlock, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 905, params.TestXDPoSMockChainConfig, nil)
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
@@ -106,45 +108,51 @@ func TestBfterDoesNotRelayFutureRounds(t *testing.T) {
 	bfter.Start()
 	defer bfter.Stop()
 
-	voteFor := func(round types.Round, sig func([]byte) []byte) *types.Vote {
+	voteFor := func(round types.Round) *types.Vote {
 		blockInfo := &types.BlockInfo{Hash: currentBlock.Hash(), Round: round, Number: big.NewInt(905)}
 		hash := types.VoteSigHash(&types.VoteForSign{ProposedBlockInfo: blockInfo, GapNumber: 450}).Bytes()
-		return &types.Vote{ProposedBlockInfo: blockInfo, Signature: sig(hash), GapNumber: 450}
+		return &types.Vote{ProposedBlockInfo: blockInfo, Signature: signVariant(t, acc1Key, hash), GapNumber: 450}
 	}
-	timeoutFor := func(round types.Round, sig func([]byte) []byte) *types.Timeout {
+	timeoutFor := func(round types.Round) *types.Timeout {
 		hash := types.TimeoutSigHash(&types.TimeoutForSign{Round: round, GapNumber: 450}).Bytes()
-		return &types.Timeout{Round: round, GapNumber: 450, Signature: sig(hash)}
+		return &types.Timeout{Round: round, GapNumber: 450, Signature: signVariant(t, acc1Key, hash)}
 	}
-	variant := func(hash []byte) []byte { return signVariant(t, acc1Key, hash) }
 
-	// Future rounds: votes from currentRound+2 and timeouts from currentRound+1,
-	// each round several times over with fresh signatures. All verify.
-	for round := types.Round(6); round < 26; round++ {
-		for i := 0; i < 5; i++ {
-			if round >= 7 {
-				vote := voteFor(round, variant)
-				ok, err := engineV2.VerifyVoteMessage(blockchain, vote)
-				assert.True(t, ok)
-				assert.Nil(t, err)
-				assert.Error(t, bfter.Vote("peer", vote))
-			}
-			timeout := timeoutFor(round, variant)
-			ok, err := engineV2.VerifyTimeoutMessage(blockchain, timeout)
+	// Rounds 5 to 15: each signed three times over, each copy verifies; one
+	// vote and one timeout per round is relayed. Rounds 16 to 25: none.
+	for round := types.Round(5); round < 26; round++ {
+		for i := 0; i < 3; i++ {
+			vote := voteFor(round)
+			ok, err := engineV2.VerifyVoteMessage(blockchain, vote)
 			assert.True(t, ok)
 			assert.Nil(t, err)
-			assert.Error(t, bfter.Timeout("peer", timeout))
+			_ = bfter.Vote("peer", vote)
+			timeout := timeoutFor(round)
+			ok, err = engineV2.VerifyTimeoutMessage(blockchain, timeout)
+			assert.True(t, ok)
+			assert.Nil(t, err)
+			_ = bfter.Timeout("peer", timeout)
 		}
 	}
-	time.Sleep(200 * time.Millisecond)
-	assert.Equal(t, int32(0), relayedVotes.Load(), "future-round votes relayed")
-	assert.Equal(t, int32(0), relayedTimeouts.Load(), "future-round timeouts relayed")
-	assert.Equal(t, 0, len(engineV2.ReceivedVotes()))
-
-	// Control: rounds the pools hold are still relayed, once per signer.
-	signed := func(hash []byte) []byte { return SignHashByPK(acc1Key, hash) }
-	assert.Nil(t, bfter.Vote("peer", voteFor(6, signed)))
-	assert.Nil(t, bfter.Timeout("peer", timeoutFor(5, signed)))
 	assert.Eventually(t, func() bool {
-		return relayedVotes.Load() == 1 && relayedTimeouts.Load() == 1
+		return relayedVotes.Load() == 11 && relayedTimeouts.Load() == 11
+	}, 5*time.Second, 10*time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
+	assert.Equal(t, int32(11), relayedVotes.Load(), "relayed votes, one per round 5..15")
+	assert.Equal(t, int32(11), relayedTimeouts.Load(), "relayed timeouts, one per round 5..15")
+
+	// Relaying does not pool: the vote pool holds rounds 5 and 6 only, the
+	// timeout pool round 5 only.
+	for key := range engineV2.ReceivedVotes() {
+		assert.True(t, strings.HasPrefix(key, "5:") || strings.HasPrefix(key, "6:"), "vote pool key %s", key)
+	}
+	assert.Equal(t, 1, pooledTimeoutsBy(engineV2.ReceivedTimeouts(), acc1Addr))
+
+	// The window moves with the round: at round 10, round 20 is relayed.
+	engineV2.SetNewRoundFaker(blockchain, types.Round(10), false)
+	_ = bfter.Vote("peer", voteFor(20))
+	_ = bfter.Timeout("peer", timeoutFor(20))
+	assert.Eventually(t, func() bool {
+		return relayedVotes.Load() == 12 && relayedTimeouts.Load() == 12
 	}, 5*time.Second, 10*time.Millisecond)
 }
