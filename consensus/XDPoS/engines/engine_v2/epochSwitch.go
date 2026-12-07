@@ -71,15 +71,23 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 
 		penalties := common.ExtractAddressFromBytes(h.Penalties)
 		standbynodes := []common.Address{}
-		snap, err := x.getSnapshot(chain, h.Number.Uint64(), false)
-		if err != nil {
+		var (
+			snap    *SnapshotV2
+			snapErr error
+		)
+		if x.config.IsSubnet {
+			snap, snapErr = x.subnetGapSnapshotForEpochSwitch(chain, h.Number.Uint64(), h.ParentHash, headers)
+		} else {
+			snap, snapErr = x.getSnapshot(chain, h.Number.Uint64(), false)
+		}
+		if snapErr != nil {
 			// While syncing, snapshots for old blocks may not be built yet, so
 			// standbynodes can't be derived — expected and benign, log at Debug.
 			// At a synced head a missing snapshot is unexpected, so Warn instead.
 			if x.HookSyncing != nil && x.HookSyncing() {
-				log.Debug("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes, fast syncing", "err", err)
+				log.Debug("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes, fast syncing", "err", snapErr)
 			} else {
-				log.Warn("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes", "err", err)
+				log.Warn("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes", "err", snapErr)
 			}
 		} else {
 			candidates := snap.NextEpochCandidates
@@ -126,6 +134,10 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 
 // IsEpochSwitchAtRound() is used by miner to check whether it mines a block in the same epoch with parent
 func (x *XDPoS_v2) isEpochSwitchAtRound(round types.Round, parentHeader *types.Header) (bool, uint64, error) {
+	if x.config.IsSubnet {
+		isSwitch, epochNum := x.subnetIsEpochSwitch(parentHeader.Number.Uint64() + 1)
+		return isSwitch, epochNum, nil
+	}
 	epochNum := x.config.V2.SwitchEpoch + uint64(round)/x.config.Epoch
 	// if parent is last v1 block and this is first v2 block, this is treated as epoch switch
 	if parentHeader.Number.Cmp(x.config.V2.SwitchBlock) == 0 {
@@ -158,11 +170,15 @@ func (x *XDPoS_v2) GetCurrentEpochSwitchBlock(chain consensus.ChainReader, block
 	}
 
 	currentCheckpointNumber := epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()
-	epochNum := x.config.V2.SwitchEpoch + uint64(epochSwitchInfo.EpochSwitchBlockInfo.Round)/x.config.Epoch
+	epochNum := x.EpochNumber(currentCheckpointNumber, epochSwitchInfo.EpochSwitchBlockInfo.Round)
 	return currentCheckpointNumber, epochNum, nil
 }
 
 func (x *XDPoS_v2) IsEpochSwitch(header *types.Header) (bool, uint64, error) {
+	if x.config.IsSubnet {
+		isSwitch, epochNum := x.subnetIsEpochSwitch(header.Number.Uint64())
+		return isSwitch, epochNum, nil
+	}
 	// Return true directly if we are examing the last v1 block. This could happen if the calling function is examing parent block
 	if header.Number.Cmp(x.config.V2.SwitchBlock) == 0 {
 		log.Info("[IsEpochSwitch] examing last v1 block")

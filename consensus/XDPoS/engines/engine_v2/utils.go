@@ -437,6 +437,9 @@ func (x *XDPoS_v2) binarySearchBlockByEpochNumber(chain consensus.ChainReader, t
 }
 
 func (x *XDPoS_v2) GetBlockByEpochNumber(chain consensus.ChainReader, targetEpochNum uint64) (*types.BlockInfo, error) {
+	if x.config.IsSubnet {
+		return x.subnetGetBlockByEpochNumber(chain, targetEpochNum)
+	}
 	currentHeader := chain.CurrentHeader()
 	if currentHeader == nil {
 		return nil, errors.New("current header is nil")

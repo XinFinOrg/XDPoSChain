@@ -133,11 +133,13 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 		if len(header.Validators)%common.AddressLength != 0 {
 			return utils.ErrInvalidCheckpointSigners
 		}
+		if x.config.IsSubnet && len(header.Penalties)%common.AddressLength != 0 {
+			return utils.ErrInvalidCheckpointSigners
+		}
 
 		// if fullVerify, verify masternodes and penalties; else use them inside header
 		if fullVerify {
 			localMasterNodes, localPenalties, err := x.calcMasternodes(chain, header.Number, header.ParentHash, round)
-			masterNodes = localMasterNodes
 			if err != nil {
 				log.Error("[verifyHeader] Fail to calculate master nodes list with penalty", "Number", header.Number, "Hash", header.Hash())
 				return err
@@ -152,6 +154,15 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 					log.Warn("[verifyHeader] validatorsAddress", "i", i, "addr", addr.Hex())
 				}
 				return utils.ErrValidatorsNotLegit
+			}
+			// On a subnet, use the validated header.Validators order for the
+			// leader check so fullVerify=true matches fullVerify=false and
+			// subsequent blocks in the epoch. Non-subnet chains keep the
+			// computed localMasterNodes order.
+			if x.config.IsSubnet {
+				masterNodes = validatorsAddress
+			} else {
+				masterNodes = localMasterNodes
 			}
 
 			penaltiesAddress := common.ExtractAddressFromBytes(header.Penalties)
