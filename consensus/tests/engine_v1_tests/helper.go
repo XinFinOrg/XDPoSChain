@@ -24,7 +24,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
-	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/trie"
 )
@@ -316,12 +315,6 @@ func PrepareXDCTestBlockChain(t *testing.T, numOfBlocks int, chainConfig *params
 	blockchain.Engine().(*XDPoS.XDPoS).Authorize(signer, signFn)
 
 	currentBlock := blockchain.Genesis()
-
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V1] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
 
 	// Insert initial blocks
 	for i := 1; i <= numOfBlocks; i++ {

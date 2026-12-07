@@ -26,7 +26,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
-	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/trie"
 	"github.com/stretchr/testify/assert"
@@ -587,12 +586,6 @@ func PrepareXDCTestBlockChainForV2Engine(t *testing.T, numOfBlocks int, chainCon
 
 	var currentForkBlock *types.Block
 
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
-
 	// Insert initial blocks
 	for i := 1; i <= numOfBlocks; i++ {
 		blockCoinBase := fmt.Sprintf("0x111000000000000000000000000000000%03d", i)
@@ -666,12 +659,6 @@ func PrepareXDCTestBlockChainWithPenaltyForV2Engine(t *testing.T, numOfBlocks in
 
 	currentBlock := blockchain.Genesis()
 
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
-
 	// Insert initial blocks
 	for i := 1; i <= numOfBlocks; i++ {
 		blockCoinBase := fmt.Sprintf("0x111000000000000000000000000000000%03d", i)
@@ -713,12 +700,6 @@ func PrepareXDCTestBlockChainWithPenaltyCustomized(t *testing.T, numOfBlocks int
 	blockchain.Engine().(*XDPoS.XDPoS).Authorize(signer, signFn)
 
 	currentBlock := blockchain.Genesis()
-
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
 
 	penaltyCnt := 0
 	// Insert initial blocks
@@ -771,12 +752,6 @@ func PrepareXDCTestBlockChainWith128Candidates(t *testing.T, numOfBlocks int, ch
 
 	currentBlock := blockchain.Genesis()
 
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
-
 	// Insert initial blocks
 	for i := 1; i <= numOfBlocks; i++ {
 		blockCoinBase := fmt.Sprintf("0x111000000000000000000000000000000%03d", i)
@@ -826,12 +801,6 @@ func PrepareXDCTestBlockChainWithProtectorObserver(t *testing.T, numOfBlocks int
 	engine.Authorize(signer, signFn)
 
 	currentBlock := blockchain.Genesis()
-
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
 
 	// Insert initial blocks
 	for i := 1; i <= numOfBlocks; i++ {
