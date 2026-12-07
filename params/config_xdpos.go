@@ -140,7 +140,7 @@ type V2Config struct {
 
 	MinimumMinerBlockPerEpoch int `json:"minimumMinerBlockPerEpoch"` // Minimum block per epoch for a miner to not be penalized
 	LimitPenaltyEpoch         int `json:"limitPenaltyEpoch"`         // Epochs in a row that a penalty node needs to be penalized
-	MinimumSigningTx          int `json:"minimumSigningTx"`          // Signing txs that a node needs to produce to get out of penalty, after `LimitPenaltyEpoch`
+	MinimumSigningTx          int `json:"minimumSigningTx"`          // Distinct merge-sign blocks a node needs to sign in the epoch before a switch to get out of penalty, after `LimitPenaltyEpoch`
 
 	ExpTimeoutConfig ExpTimeoutConfig `json:"expTimeoutConfig"`
 
