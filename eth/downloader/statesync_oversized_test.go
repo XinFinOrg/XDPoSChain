@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
@@ -134,46 +135,53 @@ func testOversizedNodeDataResponseDropsPeer(t *testing.T, protocol uint) {
 	}
 }
 
-// TestLargerThanRequestedNodeDataIsDiscarded checks that a response larger than
-// its request but within MaxStateFetch is discarded without hashing and without
-// penalising the peer. Responses are matched to requests by peer id only, so
-// such a response may be an honest late reply to an earlier, larger request
-// that timed out. The sync must then retry the items and complete.
-func TestLargerThanRequestedNodeDataIsDiscarded100(t *testing.T) {
-	testLargerThanRequestedNodeDataIsDiscarded(t, xdc100)
+// TestLargerThanRequestedNodeDataIsProcessed checks that a response larger than
+// its request but within MaxStateFetch is processed rather than discarded: the
+// requested items are kept, the extra blobs are counted as unexpected, and the
+// peer is not penalised. Every response is padded, so if such responses were
+// discarded the same items would be requested from the peer forever and the
+// sync would never complete.
+func TestLargerThanRequestedNodeDataIsProcessed100(t *testing.T) {
+	testLargerThanRequestedNodeDataIsProcessed(t, xdc100)
 }
-func TestLargerThanRequestedNodeDataIsDiscarded164(t *testing.T) {
-	testLargerThanRequestedNodeDataIsDiscarded(t, xdc164)
+func TestLargerThanRequestedNodeDataIsProcessed164(t *testing.T) {
+	testLargerThanRequestedNodeDataIsProcessed(t, xdc164)
 }
-func TestLargerThanRequestedNodeDataIsDiscarded165(t *testing.T) {
-	testLargerThanRequestedNodeDataIsDiscarded(t, xdc165)
+func TestLargerThanRequestedNodeDataIsProcessed165(t *testing.T) {
+	testLargerThanRequestedNodeDataIsProcessed(t, xdc165)
 }
-func TestLargerThanRequestedNodeDataIsDiscarded166(t *testing.T) {
-	testLargerThanRequestedNodeDataIsDiscarded(t, xdc166)
+func TestLargerThanRequestedNodeDataIsProcessed166(t *testing.T) {
+	testLargerThanRequestedNodeDataIsProcessed(t, xdc166)
 }
 
-func testLargerThanRequestedNodeDataIsDiscarded(t *testing.T, protocol uint) {
+func testLargerThanRequestedNodeDataIsProcessed(t *testing.T, protocol uint) {
 	t.Parallel()
 
 	tester := newTester()
 	defer tester.terminate()
 
-	// Only the first few responses are padded, so the sync can still complete
-	// once the discarded items are requested again.
 	chain := testChainBase.shorten(blockCacheMaxItems - 15)
-	peer := wrapOversizedPeer(t, tester, "peer", protocol, chain, false, 3)
+	peer := wrapOversizedPeer(t, tester, "peer", protocol, chain, false, 0)
 
-	if err := tester.sync("peer", nil, FastSync); err != nil {
-		t.Fatalf("sync failed: %v", err)
+	// A stalled sync never returns, so bound it: the test must fail rather
+	// than hang the package until the go test timeout.
+	done := make(chan error, 1)
+	go func() { done <- tester.sync("peer", nil, FastSync) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("sync failed: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		tester.downloader.Cancel()
+		<-done
+		t.Fatalf("sync stalled: %d NodeData requests served, %d padded", peer.requests.Load(), peer.padded.Load())
 	}
 	if peer.padded.Load() == 0 {
 		t.Fatal("precondition failed: no NodeData response was padded")
 	}
-	if n := peer.unpadded.Load(); n != 0 {
-		t.Fatalf("precondition failed: %d NodeData requests were too large to pad within MaxStateFetch", n)
-	}
-	if n := unexpectedNodeData(tester); n != 0 {
-		t.Errorf("larger-than-requested response was processed: %d unrequested blobs hashed (of %d injected)", n, peer.junk.Load())
+	if n, junk := unexpectedNodeData(tester), uint64(peer.junk.Load()); n != junk {
+		t.Errorf("unexpected blob count mismatch: have %d, want %d (the injected junk)", n, junk)
 	}
 	if tester.downloader.peers.Peer("peer") == nil {
 		t.Error("peer sending a larger-than-requested NodeData response was dropped")
@@ -276,5 +284,77 @@ func TestStateSyncIgnoresDepartedPeerAttempts(t *testing.T) {
 	}
 	if s.codeTasks[codeHash] != code {
 		t.Error("code task was not put back on the retry queue")
+	}
+}
+
+// TestStateSyncExhaustsTaskTriedByAllLivePeers checks the end state of a peer
+// leaving while process runs: "a" is the only connected peer and has tried the
+// item, and "departed" tried it too before disconnecting. No connected peer can
+// take the item any more, so process must report it exhausted instead of
+// requeueing it, which would stall the sync with nothing left to assign.
+func TestStateSyncExhaustsTaskTriedByAllLivePeers(t *testing.T) {
+	t.Parallel()
+
+	tester := newTester()
+	defer tester.terminate()
+
+	if err := tester.newPeer("a", xdc166, testChainBase.shorten(1)); err != nil {
+		t.Fatalf("failed to register peer: %v", err)
+	}
+	s := newStateSync(tester.downloader, common.Hash{})
+
+	for _, kind := range []string{"trie", "code"} {
+		req := &stateReq{
+			nItems:    2,
+			trieTasks: map[string]*trieTask{},
+			codeTasks: map[common.Hash]*codeTask{},
+			peer:      &peerConnection{id: "a"},
+			response:  [][]byte{}, // Empty, not timed out: attempts are kept
+		}
+		attempts := map[string]struct{}{"a": {}, "departed": {}}
+		if kind == "trie" {
+			req.trieTasks["path"] = &trieTask{hash: common.HexToHash("0x01"), attempts: attempts}
+		} else {
+			req.codeTasks[common.HexToHash("0x02")] = &codeTask{attempts: attempts}
+		}
+		if _, err := s.process(req); err == nil {
+			t.Errorf("%s task tried by every connected peer was requeued instead of exhausted", kind)
+		}
+	}
+}
+
+// TestLiveAttempts checks that attempts are counted against the given peer
+// snapshot only, so the count and the peer total always describe the same set.
+func TestLiveAttempts(t *testing.T) {
+	t.Parallel()
+
+	set := func(ids ...string) map[string]struct{} {
+		m := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			m[id] = struct{}{}
+		}
+		return m
+	}
+	tests := []struct {
+		name      string
+		attempts  map[string]struct{}
+		live      map[string]struct{}
+		tries     int
+		exhausted bool
+	}{
+		{name: "every live peer tried", attempts: set("a", "b"), live: set("a", "b"), tries: 2, exhausted: true},
+		{name: "departed peer not counted", attempts: set("a", "b"), live: set("a"), tries: 1, exhausted: true},
+		{name: "untried live peer left", attempts: set("a", "departed"), live: set("a", "master"), tries: 1, exhausted: false},
+		{name: "no attempts", attempts: set(), live: set("a"), tries: 0, exhausted: false},
+		{name: "no live peers", attempts: set("a"), live: set(), tries: 0, exhausted: true},
+	}
+	for _, test := range tests {
+		tries := liveAttempts(test.attempts, test.live)
+		if tries != test.tries {
+			t.Errorf("%s: tries = %d, want %d", test.name, tries, test.tries)
+		}
+		if exhausted := tries >= len(test.live); exhausted != test.exhausted {
+			t.Errorf("%s: exhausted = %v, want %v", test.name, exhausted, test.exhausted)
+		}
 	}
 }
