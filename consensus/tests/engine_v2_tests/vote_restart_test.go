@@ -272,3 +272,53 @@ func TestVotedRoundKeptWhenSigningFails(t *testing.T) {
 	require.NoError(t, engineV2.ProposedBlockHandler(blockchain, currentBlock.Header()))
 	expectNoVote(t, engineV2.BroadcastCh, time.Second)
 }
+
+// TestResetHighestVotedRound checks that ResetHighestVotedRound, which the
+// --set-head rollback calls, forgets the voted round on disk and in memory,
+// including a record the engine could not read, so the node votes again in a
+// round it voted in before.
+func TestResetHighestVotedRound(t *testing.T) {
+	t.Parallel()
+	config := params.TestXDPoSMockChainConfig
+	blockchain, _, currentBlock, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 906, config, nil)
+	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+	key := votedRoundKey(t)
+
+	// Vote for block 906 in round 6, which records round 6.
+	engineV2.SetNewRoundFaker(blockchain, types.Round(5), false)
+	require.NoError(t, engineV2.ProposedBlockHandler(blockchain, currentBlock.Header()))
+	vote := expectVote(t, engineV2.BroadcastCh, 5*time.Second)
+	require.Equal(t, types.Round(6), vote.ProposedBlockInfo.Round)
+
+	// expectVoteAfterReset restarts an engine on the chain database, resets
+	// it, and checks that it votes in round 6 again.
+	expectVoteAfterReset := func(t *testing.T) {
+		restarted := XDPoS.NewFaker(blockchain.ChainDb(), config)
+		restarted.Authorize(signer, signFn)
+		restartedV2 := restarted.EngineV2
+
+		require.NoError(t, restartedV2.ResetHighestVotedRound())
+		has, err := blockchain.ChainDb().Has(key)
+		require.NoError(t, err)
+		assert.False(t, has, "the record must be removed")
+		_, _, _, _, highestVotedRound, _ := restartedV2.GetPropertiesFaker()
+		assert.Equal(t, types.Round(0), highestVotedRound, "the in-memory round must be cleared")
+
+		restartedV2.SetNewRoundFaker(blockchain, types.Round(5), false)
+		require.NoError(t, restartedV2.ProposedBlockHandler(blockchain, currentBlock.Header()))
+		vote := expectVote(t, restartedV2.BroadcastCh, 5*time.Second)
+		require.Equal(t, types.Round(6), vote.ProposedBlockInfo.Round)
+	}
+
+	t.Run("readable record", func(t *testing.T) {
+		round, err := rawdb.ReadXdposV2HighestVotedRound(blockchain.ChainDb())
+		require.NoError(t, err)
+		require.Equal(t, uint64(6), round)
+		expectVoteAfterReset(t)
+	})
+
+	t.Run("malformed record", func(t *testing.T) {
+		require.NoError(t, blockchain.ChainDb().Put(key, []byte{1, 2, 3}))
+		expectVoteAfterReset(t)
+	})
+}

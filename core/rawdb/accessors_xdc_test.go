@@ -37,6 +37,12 @@ func TestXdposV2HighestVotedRound(t *testing.T) {
 			t.Fatalf("have (%d, %v), want (%d, nil)", got, err, round)
 		}
 	}
+	if err := DeleteXdposV2HighestVotedRound(db); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if got, err := ReadXdposV2HighestVotedRound(db); got != 0 || err != nil {
+		t.Fatalf("after delete: have (%d, %v), want (0, nil)", got, err)
+	}
 	// The key must stay outside the snapshot prefixes.
 	if bytes.HasPrefix(xdposV2HighestVotedRoundKey, xdposV1Prefix) || bytes.HasPrefix(xdposV2HighestVotedRoundKey, xdposV2Prefix) {
 		t.Fatalf("key %q shares a snapshot prefix", xdposV2HighestVotedRoundKey)

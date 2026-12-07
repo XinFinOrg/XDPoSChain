@@ -243,6 +243,26 @@ func (x *XDPoS_v2) Initial(chain consensus.ChainReader, header *types.Header) er
 	return nil
 }
 
+// ResetHighestVotedRound forgets the highest round this node has voted in, on
+// disk and in memory, including a record that could not be read. Only the
+// operator rollback at startup (--set-head) calls it: after a coordinated
+// rollback the network votes again in rounds this node may already have voted
+// in, and a kept record would refuse those votes until the rounds catch up.
+// Automatic rewinds must not call it, since the rounds this node voted in are
+// still live for the rest of the network.
+func (x *XDPoS_v2) ResetHighestVotedRound() error {
+	x.lock.Lock()
+	defer x.lock.Unlock()
+
+	if err := rawdb.DeleteXdposV2HighestVotedRound(x.db); err != nil {
+		return err
+	}
+	log.Warn("Cleared the highest voted round", "previous", x.highestVotedRound, "unreadable", x.votedRoundErr != nil)
+	x.highestVotedRound = 0
+	x.votedRoundErr = nil
+	return nil
+}
+
 // initial sets the v2 parameters from the chain. It must only be called while
 // holding x.lock, from either the startup path (Initial) or header verification.
 // The startup-only gap snapshot repair is deliberately kept in Initial, not here.

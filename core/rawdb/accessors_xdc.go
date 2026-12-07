@@ -95,6 +95,12 @@ func WriteXdposV2HighestVotedRound(db ethdb.KeyValueWriter, round uint64) error 
 	return db.Put(xdposV2HighestVotedRoundKey, encodeBlockNumber(round))
 }
 
+// DeleteXdposV2HighestVotedRound removes the highest voted round record, so
+// that the next read reports a node that has never voted.
+func DeleteXdposV2HighestVotedRound(db ethdb.KeyValueWriter) error {
+	return db.Delete(xdposV2HighestVotedRoundKey)
+}
+
 // DeleteXdposSnapshot removes the snapshot entry for a block hash.
 func DeleteXdposSnapshot(db ethdb.KeyValueWriter, hash common.Hash) {
 	if err := db.Delete(xdposV2Key(hash)); err != nil {
