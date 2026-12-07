@@ -486,6 +486,20 @@ func (statelessBlockChain) StateAt(common.Hash) (*state.StateDB, error) {
 	return nil, errors.New("missing state")
 }
 
+// missingBlockChain wraps a BlockChain and has no block for one hash, so a reset
+// whose new head is that block aborts before opening any state.
+type missingBlockChain struct {
+	BlockChain
+	missing common.Hash
+}
+
+func (bc missingBlockChain) GetBlock(hash common.Hash, number uint64) *types.Block {
+	if hash == bc.missing {
+		return nil
+	}
+	return bc.BlockChain.GetBlock(hash, number)
+}
+
 // TestSweepUnderpricedAfterAbortedReset verifies that the fork is still caught by
 // the reset that follows an aborted one, even though the head it is asked to move
 // from is already past the fork: the pool never got there, so its transactions
@@ -538,12 +552,31 @@ func TestSweepUnderpricedAfterAbortedReset(t *testing.T) {
 	}
 }
 
-// TestAbortedResetKeepsPoolOnPreviousHead verifies that a reset which cannot
-// open the requested head's state leaves the pool exactly on its previous head:
-// no repricing for the requested head and no pending set changes.
+// TestAbortedResetKeepsPoolOnPreviousHead verifies that a reset aborted because
+// the requested head's state cannot be opened, or because the new head block is
+// missing, leaves the pool exactly on its previous head: no repricing for the
+// requested head and no pending set changes.
 func TestAbortedResetKeepsPoolOnPreviousHead(t *testing.T) {
 	t.Parallel()
 
+	tests := []struct {
+		name  string
+		abort func(BlockChain) BlockChain
+	}{
+		{"state unavailable", func(bc BlockChain) BlockChain { return statelessBlockChain{bc} }},
+		{"new head missing", func(bc BlockChain) BlockChain {
+			return missingBlockChain{bc, newTestHeader(199).Hash()}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			testAbortedResetKeepsPoolOnPreviousHead(t, tt.abort)
+		})
+	}
+}
+
+func testAbortedResetKeepsPoolOnPreviousHead(t *testing.T, abort func(BlockChain) BlockChain) {
 	config := gasTierTestConfig()
 	config.EIP1559Block = common.Big0
 	pool, key := setupPoolWithConfig(config)
@@ -575,7 +608,7 @@ func TestAbortedResetKeepsPoolOnPreviousHead(t *testing.T) {
 
 	pool.mu.Lock()
 	chain := pool.chain
-	pool.chain = statelessBlockChain{chain}
+	pool.chain = abort(chain)
 	pool.mu.Unlock()
 
 	<-pool.requestReset(newTestHeader(198), newTestHeader(199))
