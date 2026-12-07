@@ -2915,11 +2915,11 @@ func TestFutureNonceQueued(t *testing.T) {
 	}
 }
 
-// TestOutOfOrderDeliveryPromotesAll pins the #3056 scenario: the tx fetcher
-// fetches announced hashes in random order and never offers a rejected one
-// again, so a burst from one sender must end up pending whatever order it
-// arrives in. With the old 10-nonce window, the highest nonces were rejected
-// for good and left a permanent gap.
+// TestOutOfOrderDeliveryPromotesAll pins the #3056 scenario: propagation is
+// announce-once and a rejected hash is never offered again, so a burst from
+// one sender must end up pending whatever order it arrives in. With the old
+// 10-nonce window, the highest nonces were rejected for good and left a
+// permanent gap.
 func TestOutOfOrderDeliveryPromotesAll(t *testing.T) {
 	t.Parallel()
 
