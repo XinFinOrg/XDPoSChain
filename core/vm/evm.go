@@ -417,13 +417,12 @@ func (evm *EVM) StaticCall(caller common.Address, addr common.Address, input []b
 	// future scenarios.
 	//
 	// XDPoSChain historically gated StaticCall touch and readOnly enforcement on
-	// TIPXDCXCancellationFeeBlock (which equals IstanbulBlock on Mainnet/Testnet/Devnet
-	// and activates IsIstanbul on Localnet) to preserve pre-Istanbul Mainnet replay.
-	// Use IsIstanbul (TIPXDCXCancellationFeeBlock || IstanbulBlock) || IsSubnet so
-	// subnets and configs declaring IstanbulBlock without TIPXDCXCancellationFeeBlock
-	// enforce EIP-161 empty-account pruning and EIP-214 write protection in lockstep
-	// with Nethermind.
-	enableStaticCallSemantics := evm.ChainConfig().IsIstanbul(evm.Context.BlockNumber) || evm.ChainConfig().IsSubnet()
+	// TIPXDCXCancellationFeeBlock to preserve pre-Istanbul Mainnet replay and
+	// existing non-subnet custom configs. Subnets omit TIPXDCXCancellationFeeBlock
+	// in their genesis configs, so enable EIP-161 empty-account pruning and EIP-214
+	// write protection whenever IsSubnet is active to stay in lockstep with
+	// Nethermind and legacy XDC-Subnet.
+	enableStaticCallSemantics := evm.ChainConfig().IsTIPXDCXCancellationFee(evm.Context.BlockNumber) || evm.ChainConfig().IsSubnet()
 	if enableStaticCallSemantics {
 		evm.StateDB.AddBalance(addr, big0, tracing.BalanceChangeTouchAccount)
 	}

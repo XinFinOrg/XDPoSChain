@@ -54,6 +54,7 @@ func TestSubnetConfigValidation(t *testing.T) {
 		{"gap of one", func(c *ChainConfig) { c.XDPoS.Gap = 1 }},
 		{"gap equals epoch minus one", func(c *ChainConfig) { c.XDPoS.Gap = c.XDPoS.Epoch - 1 }},
 		{"eip1559", func(c *ChainConfig) { c.EIP1559Block = big.NewInt(0) }},
+		{"base fee burn", func(c *ChainConfig) { c.TIPBaseFeeBurnBlock = big.NewInt(0) }},
 		{"cancun", func(c *ChainConfig) { c.CancunBlock = big.NewInt(0) }},
 		{"prague", func(c *ChainConfig) { c.PragueBlock = big.NewInt(0) }},
 		{"osaka", func(c *ChainConfig) { c.OsakaBlock = big.NewInt(0) }},
@@ -77,7 +78,7 @@ func TestSubnetConfigValidation(t *testing.T) {
 			err := cfg.CheckConfigForkOrder()
 			// Moving a fork block can trip the fork order check before the
 			// subnet rules; every other case is a subnet rule.
-			forkOrder := tt.name == "eip1559" || tt.name == "cancun" || tt.name == "prague" || tt.name == "osaka" || tt.name == "amsterdam" || tt.name == "late no-halving"
+			forkOrder := tt.name == "eip1559" || tt.name == "base fee burn" || tt.name == "cancun" || tt.name == "prague" || tt.name == "osaka" || tt.name == "amsterdam" || tt.name == "late no-halving"
 			if err == nil || (!forkOrder && !errors.Is(err, ErrInvalidSubnetConfig)) {
 				t.Fatalf("got %v, want a subnet config error", err)
 			}

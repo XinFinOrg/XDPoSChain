@@ -68,6 +68,7 @@ func (c *ChainConfig) checkSubnetConfig() error {
 		block *big.Int
 	}{
 		{"EIP1559Block", c.EIP1559Block},
+		{"TIPBaseFeeBurnBlock", c.TIPBaseFeeBurnBlock},
 		{"CancunBlock", c.CancunBlock},
 		{"PragueBlock", c.PragueBlock},
 		{"OsakaBlock", c.OsakaBlock},

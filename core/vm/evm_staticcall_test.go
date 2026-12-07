@@ -15,9 +15,8 @@ import (
 // TestStaticCallTouchAndWriteProtection verifies that StaticCall triggers the
 // EIP-161 empty-account touch (pruning genesis-allocated empty precompiles such
 // as 0x01/ecrecover on first call) and enforces EIP-214 readOnly write
-// protection on subnets and Istanbul-enabled configs even when
-// TIPXDCXCancellationFeeBlock is nil, while preserving pre-Istanbul Mainnet
-// replay semantics.
+// protection on subnets even when TIPXDCXCancellationFeeBlock is nil, while
+// preserving the historical TIPXDCXCancellationFee gate on non-subnet configs.
 func TestStaticCallTouchAndWriteProtection(t *testing.T) {
 	var (
 		caller        = common.HexToAddress("0x1000")
@@ -69,6 +68,24 @@ func TestStaticCallTouchAndWriteProtection(t *testing.T) {
 			blockNum:         big.NewInt(10),
 			wantPruned0x01:   true,
 			wantWriteProtect: true,
+		},
+		{
+			name: "non-subnet custom config with Istanbul=0 and nil TIPXDCXCancellationFeeBlock preserves historical gate",
+			cfg: &params.ChainConfig{
+				ChainID:                     big.NewInt(99999),
+				HomesteadBlock:              big.NewInt(0),
+				EIP150Block:                 big.NewInt(0),
+				EIP155Block:                 big.NewInt(0),
+				EIP158Block:                 big.NewInt(0),
+				ByzantiumBlock:              big.NewInt(0),
+				ConstantinopleBlock:         big.NewInt(0),
+				PetersburgBlock:             big.NewInt(0),
+				IstanbulBlock:               big.NewInt(0),
+				TIPXDCXCancellationFeeBlock: nil,
+			},
+			blockNum:         big.NewInt(154),
+			wantPruned0x01:   false,
+			wantWriteProtect: false,
 		},
 		{
 			name:             "pre-Istanbul XDC mainnet preserves historical replay",
