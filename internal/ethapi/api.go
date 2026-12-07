@@ -2520,7 +2520,19 @@ func GetSignersFromBlocks(b Backend, blockNumber uint64, blockHash common.Hash, 
 			if txHash := types.DeriveSha(blockData.Transactions(), trie.NewStackTrie(nil)); txHash != blockData.TxHash() {
 				return addrs, fmt.Errorf("block %d body does not match its transaction root: have %x, want %x", i, txHash, blockData.TxHash())
 			}
-			signTxs := engine.CacheSigningTxs(blockData.Hash(), blockData.Transactions())
+			var signTxs []*types.Transaction
+			if b.ChainConfig().IsTIPSigning(blockData.Number()) {
+				signTxs = engine.CacheSigningTxs(blockData.Hash(), blockData.Transactions())
+			} else {
+				// Before TIPSigning, import and the reward hook cache only the signing
+				// txs that succeeded (CacheNoneTIPSigningTxs). Leave that entry alone
+				// rather than overwrite it with the unfiltered list.
+				for _, tx := range blockData.Transactions() {
+					if tx.IsSigningTransaction() {
+						signTxs = append(signTxs, tx)
+					}
+				}
+			}
 			for _, signtx := range signTxs {
 				blkHash := common.BytesToHash(signtx.Data()[len(signtx.Data())-32:])
 				from, _ := types.Sender(signer, signtx)

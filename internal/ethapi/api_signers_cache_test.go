@@ -136,3 +136,46 @@ func TestGetSignersFromBlocksRejectsMismatchedBody(t *testing.T) {
 		t.Fatalf("cached %d signing txs from a block whose body does not match its transaction root", len(txs))
 	}
 }
+
+// TestGetSignersFromBlocksKeepsPreTIPSigningCache checks that the finality RPC
+// does not overwrite the cached signing txs of a block before TIPSigning. Import
+// and the reward hook cache only the signing txs that succeeded for those blocks,
+// so an unfiltered list written here would change the rewards a syncing node
+// computes for that checkpoint.
+func TestGetSignersFromBlocksKeepsPreTIPSigningCache(t *testing.T) {
+	config := params.TestXDPoSMockChainConfig.Clone()
+	config.TIPSigningBlock = big.NewInt(100)
+	engine := XDPoS.NewFaker(rawdb.NewMemoryDatabase(), config)
+
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+	signer := crypto.PubkeyToAddress(key.PublicKey)
+	target := &types.Header{Number: big.NewInt(1), Extra: []byte("target")}
+	block := types.NewBlock(&types.Header{Number: big.NewInt(2), ParentHash: target.Hash()},
+		&types.Body{Transactions: types.Transactions{signingTxFor(t, config, key, target)}}, nil, trie.NewStackTrie(nil))
+
+	// Import cached the block with its signing tx filtered out, as it does when
+	// the tx failed.
+	engine.CacheNoneTIPSigningTxs(block.Header(), block.Transactions(), nil)
+
+	backend := &signersBackend{
+		blockLookupBackendMock: &blockLookupBackendMock{
+			backendMock:    &backendMock{config: config, engine: engine},
+			blocksByNumber: map[rpc.BlockNumber]*types.Block{2: block},
+		},
+		head: block.Header(),
+	}
+	signers, err := GetSignersFromBlocks(backend, target.Number.Uint64(), target.Hash(), []common.Address{signer})
+	if err != nil {
+		t.Fatalf("GetSignersFromBlocks failed: %v", err)
+	}
+	if len(signers) != 1 || signers[0] != signer {
+		t.Fatalf("signers %v, want [%v]", signers, signer)
+	}
+	txs, ok := engine.GetCachedSigningTxs(block.Hash())
+	if !ok || len(txs) != 0 {
+		t.Fatalf("cached signing txs of a pre-TIPSigning block were replaced: ok %v, %d txs, want the filtered empty list", ok, len(txs))
+	}
+}
