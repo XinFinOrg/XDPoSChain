@@ -172,10 +172,11 @@ func TestUnknownVotedRoundRefusesToVote(t *testing.T) {
 
 // TestVotedRoundWrittenBeforeVote checks that sendVote stores the voted round
 // before it signs the vote, and that a node whose write fails neither signs,
-// keeps nor broadcasts a vote. The failing case runs first, while the shared
-// chain database holds no voted round.
+// keeps nor broadcasts a vote, yet handles the proposal without an error so
+// that the block is still relayed. The failing case runs first, while the
+// shared chain database holds no voted round. Not parallel: it compares the
+// consensus/voted-round-unavailable counter.
 func TestVotedRoundWrittenBeforeVote(t *testing.T) {
-	t.Parallel()
 	config := params.TestXDPoSMockChainConfig
 	blockchain, _, currentBlock, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 906, config, nil)
 
@@ -202,8 +203,10 @@ func TestVotedRoundWrittenBeforeVote(t *testing.T) {
 		engine, storedAtSign, mu := newEngine(db)
 		engineV2 := engine.EngineV2
 		engineV2.SetNewRoundFaker(blockchain, types.Round(5), false)
-		require.Error(t, engineV2.ProposedBlockHandler(blockchain, currentBlock.Header()), "a vote whose round cannot be stored must fail")
+		before := votedRoundUnavailableCount(t)
+		require.NoError(t, engineV2.ProposedBlockHandler(blockchain, currentBlock.Header()), "a failed write must not fail the handler, or the block is not relayed")
 		expectNoVote(t, engineV2.BroadcastCh, time.Second)
+		assert.Equal(t, before+1, votedRoundUnavailableCount(t), "a failed write must be counted")
 		_, _, _, _, highestVotedRound, _ := engineV2.GetPropertiesFaker()
 		assert.Equal(t, types.Round(0), highestVotedRound, "a failed vote must not advance the voted round")
 		mu.Lock()
