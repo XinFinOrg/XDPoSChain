@@ -346,41 +346,73 @@ func newFetcherProposedBlockHandler(pm *handler, handleProposedBlock func(*types
 	}
 }
 
-// removePeer removes whichever connection is currently registered under id.
-// Callers that hold a specific connection use removeConn instead.
-func (pm *handler) removePeer(id string) {
-	if peer := pm.peers.Peer(id); peer != nil {
-		pm.removeConn(peer)
-	}
+// claimConn reports whether this caller won the exclusive right to remove p. It
+// fails when p is no longer the connection registered under its ID or another
+// caller already claimed it. A broadcast snapshot can outlive its connection, so
+// a new one may already be registered once the server has freed the node ID;
+// handle's defer runs inside the old protocol goroutine and still sees p or an
+// empty entry.
+func (pm *handler) claimConn(p *peer) bool {
+	// Claim the removal exactly once; concurrent callers become no-ops.
+	return pm.peers.Peer(p.ID()) == p && p.markRemoved()
 }
 
-// removeConn removes p only if p itself is still registered under its ID. A
-// broadcast snapshot can outlive that connection, so a new one may already be
-// registered once the server has freed the node ID. handle's defer runs inside
-// the old protocol goroutine and still sees p or an empty entry.
-func (pm *handler) removeConn(p *peer) {
-	// Short circuit if p is no longer the registered connection, and claim the
-	// removal exactly once; concurrent callers become no-ops.
-	if pm.peers.Peer(p.ID()) != p || !p.markRemoved() {
-		return
-	}
+// doUnregister removes p from the downloader, tx fetcher and peer set. The
+// caller must have claimed the removal with claimConn.
+func (pm *handler) doUnregister(p *peer) {
 	id := p.ID()
 	log.Debug("Removing Ethereum peer", "peer", id)
 
 	// A connection leaves the peer set only through a removal that wins
-	// markRemoved, and this call just won it for p. So p still holds its ID in
+	// markRemoved, and the caller just won it for p. So p still holds its ID in
 	// the set, no other connection can register under that ID until p is
 	// unregistered below, and the ID-keyed cleanups here can only reach p. Keep
 	// them ahead of the peer set unregister.
 	pm.downloader.UnregisterPeer(id)
 	pm.txFetcher.Drop(id)
 
-	// Unregister should succeed by the same argument; it removes only p.
+	// Unregister cannot fail by the same argument; it removes only p.
 	if err := pm.peers.UnregisterConn(p); err != nil {
 		log.Debug("Peer removal failed", "peer", id, "err", err)
 	}
+}
+
+// unregisterConn removes p without disconnecting it. The handler calls it on
+// exit; the p2p layer closes the connection once the protocol handler returns,
+// whether the return value is nil or an error.
+func (pm *handler) unregisterConn(p *peer) {
+	if pm.claimConn(p) {
+		pm.doUnregister(p)
+	}
+}
+
+// unregisterPeer removes whichever connection is currently registered under id,
+// without disconnecting it.
+func (pm *handler) unregisterPeer(id string) {
+	if peer := pm.peers.Peer(id); peer != nil {
+		pm.unregisterConn(peer)
+	}
+}
+
+// removeConn disconnects p and unregisters it. geth's removePeer only requests
+// disconnection; here the BFT broadcast paths need the peer gone from the set
+// immediately, so both happen in one call.
+func (pm *handler) removeConn(p *peer) {
+	if !pm.claimConn(p) {
+		return
+	}
+	pm.doUnregister(p)
 	// Hard disconnect at the networking layer
 	p.Peer.Disconnect(p2p.DiscUselessPeer)
+}
+
+// removePeer disconnects and unregisters whichever connection is currently
+// registered under id. Callers that hold a specific connection use removeConn
+// instead.
+func (pm *handler) removePeer(id string) {
+	if peer := pm.peers.Peer(id); peer != nil {
+		pm.removeConn(peer)
+	}
 }
 
 // registerDownloaderPeer registers the peer with the downloader, undoing the
@@ -476,7 +508,8 @@ func (pm *handler) RunPeer(p *ethproto.Peer, handler ethproto.Handler) error {
 }
 
 // handle is the callback invoked to manage the life cycle of an eth peer. When
-// this function terminates, the peer is disconnected.
+// it terminates, the peer is removed from the downloader, fetcher and peer set;
+// the p2p layer then closes the connection.
 func (pm *handler) handle(p *peer, handler ethproto.Handler) error {
 	// Ignore maxPeers if this is a trusted peer
 	if pm.peers.Len() >= pm.maxPeers && !p.Peer.Info().Network.Trusted {
@@ -501,7 +534,9 @@ func (pm *handler) handle(p *peer, handler ethproto.Handler) error {
 		p.Log().Error("Ethereum peer registration failed", "err", err)
 		return err
 	}
-	defer pm.removeConn(p)
+	// Unregister this connection only: the p2p layer disconnects once handle
+	// returns, and a newer connection under the same ID must stay registered.
+	defer pm.unregisterConn(p)
 
 	// Register the peer in the downloader. If the downloader considers it banned, we disconnect
 	if err := pm.registerDownloaderPeer(p); err != nil {

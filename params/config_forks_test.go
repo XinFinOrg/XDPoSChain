@@ -50,6 +50,7 @@ func TestForkActivationIgnoresCommonFallbacks(t *testing.T) {
 	assert.False(t, config.IsPrague(big.NewInt(math.MaxInt64)))
 	assert.False(t, config.IsOsaka(big.NewInt(math.MaxInt64)))
 	assert.False(t, config.IsAmsterdam(big.NewInt(math.MaxInt64)))
+	assert.False(t, config.IsTIPBaseFeeBurn(big.NewInt(math.MaxInt64)))
 	assert.False(t, config.IsDynamicGasLimit(big.NewInt(math.MaxInt64)))
 	assert.False(t, config.IsTIPFixedReward(big.NewInt(math.MaxInt64)))
 	assert.False(t, config.IsTIPUpgradePenalty(big.NewInt(math.MaxInt64)))
@@ -89,6 +90,7 @@ func TestForkActivationIgnoresCommonFallbacks(t *testing.T) {
 	assertDescriptionLineValue(t, "Prague:", "<nil>")
 	assertDescriptionLineValue(t, "Osaka:", "<nil>")
 	assertDescriptionLineValue(t, "Amsterdam:", "<nil>")
+	assertDescriptionLineValue(t, "TIPBaseFeeBurn:", "<nil>")
 	assertDescriptionLineValue(t, "DynamicGasLimit:", "<nil>")
 	assertDescriptionLineValue(t, "TIPFixedReward:", "<nil>")
 	assertDescriptionLineValue(t, "TIPUpgradePenalty:", "<nil>")
@@ -98,6 +100,15 @@ func TestForkActivationIgnoresCommonFallbacks(t *testing.T) {
 	assertDescriptionLineValue(t, "XDCXListingSMC:", zeroAddress0x)
 	assertDescriptionLineValue(t, "RelayerRegistrationSMC:", zeroAddress0x)
 	assertDescriptionLineValue(t, "LendingRegistrationSMC:", zeroAddress0x)
+}
+
+func TestBaseFeeBurnForkActivation(t *testing.T) {
+	cfg := &ChainConfig{TIPBaseFeeBurnBlock: big.NewInt(10)}
+	assert.False(t, cfg.IsTIPBaseFeeBurn(big.NewInt(9)))
+	assert.True(t, cfg.IsTIPBaseFeeBurn(big.NewInt(10)))
+	assert.True(t, cfg.IsTIPBaseFeeBurn(big.NewInt(11)))
+	assert.True(t, cfg.Rules(big.NewInt(10)).IsTIPBaseFeeBurn)
+	assert.False(t, cfg.Rules(big.NewInt(9)).IsTIPBaseFeeBurn)
 }
 
 // TestTIPRewardForksAreIndependent checks that the fixed and proportional reward

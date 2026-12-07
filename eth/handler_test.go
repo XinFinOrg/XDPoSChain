@@ -512,9 +512,10 @@ func TestHandlerRemovePeerConcurrent(t *testing.T) {
 }
 
 // TestRemoveConnSkipsReplacedConnection checks that removing a stale connection,
-// as a broadcast's failed send or handle()'s deferred cleanup does, leaves the
-// newer connection registered under the same node ID in the peer set and the
-// downloader, and that the registered connection itself is still removed.
+// as a broadcast's failed send (removeConn) or handle()'s deferred cleanup
+// (unregisterConn) does, leaves the newer connection registered under the same
+// node ID in the peer set and the downloader, and that the registered
+// connection itself is still removed.
 func TestRemoveConnSkipsReplacedConnection(t *testing.T) {
 	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
 	defer pm.Stop()
@@ -538,15 +539,20 @@ func TestRemoveConnSkipsReplacedConnection(t *testing.T) {
 		t.Fatalf("failed to register current connection with the downloader: %v", err)
 	}
 
-	pm.removeConn(stale)
-	if pm.peers.Peer(current.ID()) != current {
-		t.Fatal("removing a stale connection dropped the registered one")
-	}
-	if current.removed.Load() {
-		t.Fatal("removing a stale connection claimed the registered one's removal")
-	}
-	if err := pm.downloader.RegisterPeer(current.ID(), current.Version(), current); err == nil {
-		t.Fatal("removing a stale connection unregistered the current one from the downloader")
+	for name, remove := range map[string]func(*peer){
+		"removeConn":     pm.removeConn,
+		"unregisterConn": pm.unregisterConn,
+	} {
+		remove(stale)
+		if pm.peers.Peer(current.ID()) != current {
+			t.Fatalf("%s of a stale connection dropped the registered one", name)
+		}
+		if current.removed.Load() {
+			t.Fatalf("%s of a stale connection claimed the registered one's removal", name)
+		}
+		if err := pm.downloader.RegisterPeer(current.ID(), current.Version(), current); err == nil {
+			t.Fatalf("%s of a stale connection unregistered the current one from the downloader", name)
+		}
 	}
 
 	pm.removeConn(current)
@@ -558,6 +564,223 @@ func TestRemoveConnSkipsReplacedConnection(t *testing.T) {
 		t.Fatalf("downloader kept the removed connection: %v", err)
 	}
 	pm.downloader.UnregisterPeer(current.ID())
+}
+
+// TestHandlerUnregisterPeerCleanup verifies that unregisterPeer removes the peer
+// from every set and is idempotent.
+func TestHandlerUnregisterPeerCleanup(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	defer pm.Stop()
+
+	tp, errc := newTestPeer("test-peer", int(ethproto.XDC165), pm, true)
+	defer tp.peer.Close()
+	defer tp.close()
+	defer tp.app.Close()
+	defer func() {
+		select {
+		case <-errc:
+		default:
+		}
+	}()
+	waitForPeerRegistration(t, pm, tp.ID())
+
+	pm.unregisterPeer(tp.ID())
+	if pm.peers.Peer(tp.ID()) != nil {
+		t.Fatal("peer still registered after unregisterPeer")
+	}
+	if pm.peers.Len() != 0 {
+		t.Fatalf("peer set size mismatch: got %d want 0", pm.peers.Len())
+	}
+	// Re-registering the same id succeeds only when the downloader kept no
+	// stale entry for it. Retry until the deadline: waitForPeerRegistration
+	// only waits for the peer set, so unregisterPeer can land between the
+	// handler's peers.Register and its downloader registration, and
+	// registerDownloaderPeer undoes that registration a moment later.
+	deadline := time.After(2 * time.Second)
+	for {
+		err := pm.downloader.RegisterPeer(tp.ID(), tp.Version(), tp)
+		if err == nil {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("stale downloader entry: %v", err)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	pm.downloader.UnregisterPeer(tp.ID())
+
+	// A second call must be harmless: no panic, and the set stays empty.
+	// Repeated cleanup itself is not observable here, because UnregisterPeer
+	// and peers.Unregister are no-ops for an unregistered id.
+	pm.unregisterPeer(tp.ID())
+	if pm.peers.Len() != 0 {
+		t.Fatalf("peer set size mismatch after second unregisterPeer: got %d want 0", pm.peers.Len())
+	}
+}
+
+// TestHandlerUnregisterAfterRemoveIsNoop verifies that a late unregisterPeer
+// after removePeer claimed the removal is harmless: it must not panic and must
+// leave the peer set empty. Repeated cleanup itself is not observable here, for
+// the same reason as in TestHandlerUnregisterPeerCleanup.
+func TestHandlerUnregisterAfterRemoveIsNoop(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	defer pm.Stop()
+
+	tp, errc := newTestPeer("test-peer", int(ethproto.XDC165), pm, true)
+	defer tp.peer.Close()
+	defer tp.close()
+	defer tp.app.Close()
+	defer func() {
+		select {
+		case <-errc:
+		default:
+		}
+	}()
+	waitForPeerRegistration(t, pm, tp.ID())
+
+	pm.removePeer(tp.ID())
+	if pm.peers.Peer(tp.ID()) != nil {
+		t.Fatal("peer still registered after removePeer")
+	}
+	pm.unregisterPeer(tp.ID())
+	if pm.peers.Len() != 0 {
+		t.Fatalf("peer set size mismatch after unregisterPeer: got %d want 0", pm.peers.Len())
+	}
+}
+
+// TestHandlerDeferOnlyUnregisters verifies that the handler exit path cleans up
+// the peer without disconnecting it. The p2p layer closes the connection when
+// the handler returns, so an extra Disconnect would be redundant.
+func TestHandlerDeferOnlyUnregisters(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	defer pm.Stop()
+
+	tp, errc := newTestPeerPipe("test-peer", int(ethproto.XDC165), pm, true)
+	defer tp.close()
+	waitForPeerRegistration(t, pm, tp.ID())
+
+	// An unknown message code makes the wire handler return an error, so the
+	// handler exits through its defer without anything closing the pipe first.
+	if err := p2p.Send(tp.app, 0xffff, "invalid"); err != nil {
+		t.Fatalf("send invalid message: %v", err)
+	}
+	select {
+	case <-errc:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not exit")
+	}
+
+	// The defer must leave the pipe open. If it disconnected the peer, the
+	// attached test pipe would be closed and ReadMsg would return immediately.
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := tp.app.ReadMsg()
+		readErr <- err
+	}()
+	select {
+	case err := <-readErr:
+		if err == p2p.ErrPipeClosed {
+			t.Fatal("handler exit disconnected the peer")
+		}
+		t.Fatalf("unexpected read error: %v", err)
+	case <-time.After(200 * time.Millisecond):
+		// Pipe still open, as expected.
+	}
+}
+
+// TestHandlerRemovePeerDisconnects verifies that removePeer still disconnects
+// the peer: the BFT broadcast paths need a failed peer gone from the set and
+// the connection at once, unlike the handler exit path.
+func TestHandlerRemovePeerDisconnects(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	defer pm.Stop()
+
+	tp, _ := newTestPeerPipe("test-peer", int(ethproto.XDC165), pm, true)
+	defer tp.close()
+	waitForPeerRegistration(t, pm, tp.ID())
+
+	pm.removePeer(tp.ID())
+	if pm.peers.Peer(tp.ID()) != nil {
+		t.Fatal("peer still registered after removePeer")
+	}
+	// Disconnect closes the attached test pipe, so ReadMsg returns ErrPipeClosed.
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := tp.app.ReadMsg()
+		readErr <- err
+	}()
+	select {
+	case err := <-readErr:
+		if err != p2p.ErrPipeClosed {
+			t.Fatalf("unexpected read error: %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("removePeer did not disconnect the peer")
+	}
+}
+
+// TestBroadcastVoteRemovesPeerWithFullQueue checks that BroadcastVote drops a
+// peer whose vote queue is full: the peer leaves the peer set and is
+// disconnected, since it is not reading as fast as consensus produces votes.
+func TestBroadcastVoteRemovesPeerWithFullQueue(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	defer pm.Stop()
+
+	tp, _ := newTestPeerPipe("slow-peer", int(ethproto.XDC165), pm, true)
+	defer tp.close()
+	waitForPeerRegistration(t, pm, tp.ID())
+
+	// The app side never reads, so the broadcast loop blocks on its first write
+	// and the queue fills. Stop at the first rejected vote; the bound keeps a
+	// broken queue cap from looping forever.
+	full := false
+	for i := range 1 << 16 {
+		vote := &types.Vote{
+			ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0x01}, Round: types.Round(i), Number: big.NewInt(int64(i))},
+			GapNumber:         uint64(i),
+		}
+		if !tp.peer.AsyncSendVote(vote) {
+			full = true
+			break
+		}
+	}
+	if !full {
+		t.Fatal("vote queue never filled")
+	}
+	if pm.peers.Peer(tp.ID()) != tp.peer {
+		t.Fatal("filling the queue removed the peer before the broadcast")
+	}
+
+	// A vote the peer has not seen, so PeersWithoutVote selects it.
+	pm.BroadcastVote(&types.Vote{
+		ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0x02}, Round: 1 << 20, Number: big.NewInt(1 << 20)},
+		Signature:         types.Signature{0x02},
+	})
+	if pm.peers.Peer(tp.ID()) != nil {
+		t.Fatal("peer with a full vote queue is still registered after BroadcastVote")
+	}
+	// Disconnect closes the attached test pipe, so ReadMsg returns ErrPipeClosed
+	// once the message the blocked broadcast loop is writing has been drained.
+	readErr := make(chan error, 1)
+	go func() {
+		for {
+			msg, err := tp.app.ReadMsg()
+			if err != nil {
+				readErr <- err
+				return
+			}
+			_ = msg.Discard()
+		}
+	}()
+	select {
+	case err := <-readErr:
+		if err != p2p.ErrPipeClosed {
+			t.Fatalf("unexpected read error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("BroadcastVote did not disconnect the peer with a full queue")
+	}
 }
 
 // TestRegisterDownloaderPeerUndoesRacedRemoval reproduces the window in handle()
@@ -779,5 +1002,28 @@ func TestProposedBlockStateReady(t *testing.T) {
 	// The sign hook passes block.Header(), but neither nil shape may panic.
 	if pm.proposedBlockStateReady(nil) || pm.proposedBlockStateReady(&types.Header{}) {
 		t.Fatal("a nil header or a header without a number must not be ready")
+	}
+}
+
+// Direct calls with an incomplete vote must not crash the known-vote log line
+func TestHandleVoteToleratesIncompleteVote(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	defer pm.Stop()
+
+	incomplete := &types.Vote{Signature: make([]byte, 65)}
+	known := incomplete.Hash()
+	pm.knownVotes.Add(known, struct{}{}) // take the only dereference: the log line
+
+	for _, tc := range []struct {
+		name string
+		vote *types.Vote
+		hash common.Hash
+	}{
+		{"nil vote", nil, common.Hash{}},
+		{"missing proposed block info", incomplete, known},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pm.handleVote("peer", tc.vote, tc.hash)
+		})
 	}
 }

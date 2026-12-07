@@ -60,6 +60,12 @@ type SortedMap struct {
 	index   *nonceHeap                    // Heap of nonces of all the stored transactions (non-strict mode)
 	cache   types.Transactions            // Cache of the transactions already sorted
 	cacheMu sync.Mutex                    // Mutex covering the cache
+
+	// Cached run for RunLength: extended by an insertion right above it,
+	// invalidated by a removal inside it.
+	runBase  uint64
+	runLen   uint64
+	runValid bool
 }
 
 // NewSortedMap creates a new nonce-sorted transaction map.
@@ -68,6 +74,21 @@ func NewSortedMap() *SortedMap {
 		items: make(map[uint64]*types.Transaction),
 		index: new(nonceHeap),
 	}
+}
+
+// RunLength returns the length of the run of consecutive nonces starting at
+// base. The run is cached and extended in place by an insertion right above
+// it, so consecutive insertions do not rescan the prefix each time.
+func (m *SortedMap) RunLength(base uint64) uint64 {
+	if m.runValid && m.runBase == base {
+		return m.runLen
+	}
+	var run uint64
+	for m.items[base+run] != nil {
+		run++
+	}
+	m.runBase, m.runLen, m.runValid = base, run, true
+	return run
 }
 
 // Get retrieves the current transactions associated with the given nonce.
@@ -81,6 +102,12 @@ func (m *SortedMap) Put(tx *types.Transaction) {
 	nonce := tx.Nonce()
 	if m.items[nonce] == nil {
 		heap.Push(m.index, nonce)
+		if m.runValid && nonce == m.runBase+m.runLen {
+			m.runLen++
+			for m.items[m.runBase+m.runLen] != nil {
+				m.runLen++
+			}
+		}
 	}
 	m.cacheMu.Lock()
 	m.items[nonce], m.cache = tx, nil
@@ -98,6 +125,9 @@ func (m *SortedMap) Forward(threshold uint64) types.Transactions {
 		nonce := heap.Pop(m.index).(uint64)
 		removed = append(removed, m.items[nonce])
 		delete(m.items, nonce)
+	}
+	if len(removed) > 0 {
+		m.runValid = false
 	}
 	// If we had a cached order, shift the front
 	m.cacheMu.Lock()
@@ -146,6 +176,7 @@ func (m *SortedMap) filter(filterFunc func(*types.Transaction) bool) types.Trans
 		}
 	}
 	if len(removed) > 0 {
+		m.runValid = false
 		m.cacheMu.Lock()
 		m.cache = nil
 		m.cacheMu.Unlock()
@@ -169,6 +200,9 @@ func (m *SortedMap) Cap(threshold int) types.Transactions {
 		delete(m.items, (*m.index)[size-1])
 	}
 	*m.index = (*m.index)[:threshold]
+	if len(drops) > 0 {
+		m.runValid = false
+	}
 	// The sorted m.index slice is still a valid heap, so there is no need to
 	// reheap after deleting tail items.
 
@@ -197,6 +231,18 @@ func (m *SortedMap) Remove(nonce uint64) bool {
 		}
 	}
 	delete(m.items, nonce)
+	if m.runValid {
+		switch {
+		case nonce == m.runBase && m.runLen > 0:
+			// Removing the run head leaves the rest contiguous: advance the
+			// cache instead of dropping it, so successive head removals do not
+			// rescan the remaining suffix.
+			m.runBase++
+			m.runLen--
+		case nonce-m.runBase < m.runLen:
+			m.runValid = false
+		}
+	}
 	m.cacheMu.Lock()
 	m.cache = nil
 	m.cacheMu.Unlock()
@@ -222,6 +268,9 @@ func (m *SortedMap) Ready(start uint64) types.Transactions {
 		ready = append(ready, m.items[next])
 		delete(m.items, next)
 		heap.Pop(m.index)
+	}
+	if len(ready) > 0 {
+		m.runValid = false
 	}
 	m.cacheMu.Lock()
 	m.cache = nil
@@ -513,6 +562,27 @@ func (l *list) Remove(tx *types.Transaction) (bool, types.Transactions) {
 		return true, txs
 	}
 	return true, nil
+}
+
+// RemoveBatch deletes the given transactions from the maintained list in one
+// pass, rebuilding the nonce heap once instead of scanning it per transaction.
+// Only transactions that are actually present are removed. The future queue is
+// non-strict, which is the only caller.
+func (l *list) RemoveBatch(txs types.Transactions) types.Transactions {
+	if len(txs) == 0 {
+		return nil
+	}
+	hashes := make(map[common.Hash]struct{}, len(txs))
+	for _, tx := range txs {
+		hashes[tx.Hash()] = struct{}{}
+	}
+	removed := l.txs.Filter(func(tx *types.Transaction) bool {
+		_, ok := hashes[tx.Hash()]
+		return ok
+	})
+	l.removeTxReceivers(removed)
+	l.subTotalCost(removed)
+	return removed
 }
 
 // Ready retrieves a sequentially increasing list of transactions starting at the

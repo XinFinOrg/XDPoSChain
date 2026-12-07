@@ -121,6 +121,10 @@ func (c *ChainConfig) IsTIPTRC21Fee(num *big.Int) bool {
 	return isForked(c.TIPTRC21FeeBlock, num)
 }
 
+func (c *ChainConfig) IsTIPBaseFeeBurn(num *big.Int) bool {
+	return isForked(c.TIPBaseFeeBurnBlock, num)
+}
+
 // IsBerlin returns whether num is either equal to the Berlin fork block or greater.
 func (c *ChainConfig) IsBerlin(num *big.Int) bool {
 	return isForked(c.BerlinBlock, num)
@@ -273,6 +277,7 @@ type Rules struct {
 	IsShanghai       bool
 	IsXDCxDisable    bool
 	IsEIP1559        bool
+	IsTIPBaseFeeBurn bool
 	IsCancun         bool
 	IsPrague         bool
 	IsOsaka          bool
@@ -310,6 +315,7 @@ func (c *ChainConfig) Rules(num *big.Int) Rules {
 		IsShanghai:       c.IsShanghai(num),
 		IsXDCxDisable:    c.IsXDCxDisable(num),
 		IsEIP1559:        c.IsEIP1559(num),
+		IsTIPBaseFeeBurn: c.IsTIPBaseFeeBurn(num),
 		IsCancun:         c.IsCancun(num),
 		IsPrague:         c.IsPrague(num),
 		IsOsaka:          c.IsOsaka(num),

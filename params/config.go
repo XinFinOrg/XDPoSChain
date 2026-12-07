@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"strings"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 )
@@ -94,6 +95,7 @@ type ChainConfig struct {
 	TIPXDCXLendingBlock         *big.Int `json:"tipXDCXLendingBlock,omitempty"`
 	TIPXDCXCancellationFeeBlock *big.Int `json:"tipXDCXCancellationFeeBlock,omitempty"`
 	TIPTRC21FeeBlock            *big.Int `json:"tipTRC21FeeBlock,omitempty"`
+	TIPBaseFeeBurnBlock         *big.Int `json:"tipBaseFeeBurnBlock,omitempty"`
 	Gas50xBlock                 *big.Int `json:"gas50xBlock,omitempty"`
 	Gas2500xBlock               *big.Int `json:"gas2500xBlock,omitempty"`
 	TIPXDCXMinerDisableBlock    *big.Int `json:"tipXDCXMinerDisableBlock,omitempty"`
@@ -209,8 +211,24 @@ func (p *jsonFieldPresence) isMissing(key string, fallback bool) bool {
 	if p == nil || !p.tracked {
 		return fallback
 	}
-	_, ok := p.keys[key]
-	return !ok
+	return !p.has(key)
+}
+
+// has reports whether key was present in the decoded JSON; encoding/json matches
+// object keys to field names case-insensitively, so another spelling still counts.
+func (p *jsonFieldPresence) has(key string) bool {
+	if p == nil || !p.tracked {
+		return false
+	}
+	if _, ok := p.keys[key]; ok {
+		return true
+	}
+	for stored := range p.keys {
+		if strings.EqualFold(stored, key) {
+			return true
+		}
+	}
+	return false
 }
 
 // EthashConfig is the consensus engine configs for proof-of-work based sealing.
@@ -315,18 +333,29 @@ func (c *ChainConfig) MarshalJSON() ([]byte, error) {
 		fieldValues[field.jsonKey] = field.marshalValue(c)
 	}
 	for key := range c.runtime.json.keys {
-		if _, ok := raw[key]; ok {
-			continue
-		}
+		canonical := key
 		value, ok := fieldValues[key]
 		if !ok {
+			// Emit a declaration tracked under another spelling under the canonical
+			// key, otherwise an explicit null would be dropped on the next write.
+			for _, field := range chainConfigTopLevelFields {
+				if strings.EqualFold(field.jsonKey, key) {
+					canonical, value, ok = field.jsonKey, field.marshalValue(c), true
+					break
+				}
+			}
+		}
+		if !ok {
+			continue
+		}
+		if _, ok := raw[canonical]; ok {
 			continue
 		}
 		encoded, err := json.Marshal(value)
 		if err != nil {
-			return nil, fmt.Errorf("failed to marshal chain config field %s: %w", key, err)
+			return nil, fmt.Errorf("failed to marshal chain config field %s: %w", canonical, err)
 		}
-		raw[key] = encoded
+		raw[canonical] = encoded
 	}
 	return json.Marshal(raw)
 }
@@ -637,6 +666,9 @@ func (c *ChainConfig) checkConfigForkOrder(withHints, skipXDPoSSchedule bool) er
 			}
 		}
 	}
+	if c.TIPBaseFeeBurnBlock != nil && c.EIP1559Block == nil {
+		return forkSequenceError("EIP1559Block", "TIPBaseFeeBurnBlock", c.TIPBaseFeeBurnBlock)
+	}
 	// A slot is only offered as droppable when its removal leaves a config that
 	// validates. The mandatory XDC fork fields are never offered: the shape
 	// requires them even though the sequence scan can pass without them.
@@ -800,6 +832,37 @@ func (c *ChainConfig) checkConfigForkOrder(withHints, skipXDPoSSchedule bool) er
 	return nil
 }
 
+// CheckBaseFeeBurnConfigDeclaration requires the XDC fork shape to be declared
+// explicitly when TIPBaseFeeBurnBlock is scheduled, instead of relying on the
+// legacy custom-network backfill. JSON configs are judged by tracked key presence,
+// CloneForBackfill infers it for programmatic ones; untracked configs fall to
+// CheckConfigForkOrder, which judges resolved values.
+func (c *ChainConfig) CheckBaseFeeBurnConfigDeclaration() error {
+	if c == nil || c.TIPBaseFeeBurnBlock == nil || !c.runtime.json.hasTracking() {
+		return nil
+	}
+	// A Localnet chain ID takes the built-in defaults, which already carry the
+	// full XDC fork shape; the declaration check only guards the legacy backfill.
+	if c.ChainID != nil && c.ChainID.Cmp(LocalnetChainConfig.ChainID) == 0 {
+		return nil
+	}
+	for _, name := range chainConfigMandatoryXDCForkFields {
+		field, ok := chainConfigForkBlockFieldByName(name)
+		if !ok {
+			panic("chain config mandatory fork field is not a known fork field: " + name)
+		}
+		if c.runtime.json.isMissing(field.jsonKey, false) {
+			return fmt.Errorf("invalid chain config: %w: %s must be declared explicitly when %w", ErrMissingForkSwitch, field.jsonKey, ErrBaseFeeBurnScheduled)
+		}
+	}
+	for _, field := range chainConfigXDCSystemContractFields {
+		if c.runtime.json.isMissing(field.jsonKey, false) {
+			return fmt.Errorf("invalid chain config: %w: %s must be declared explicitly when %w", ErrMissingForkSwitch, field.jsonKey, ErrBaseFeeBurnScheduled)
+		}
+	}
+	return nil
+}
+
 // String implements the fmt.Stringer interface, returning a string representation
 // of ChainConfig.
 func (c *ChainConfig) String() string {
@@ -863,6 +926,9 @@ func (c *ChainConfig) String() string {
 	}
 	if c.TIPTRC21FeeBlock != nil {
 		result += fmt.Sprintf(", TIPTRC21Fee: %v", c.TIPTRC21FeeBlock)
+	}
+	if c.TIPBaseFeeBurnBlock != nil {
+		result += fmt.Sprintf(", TIPBaseFeeBurn: %v", c.TIPBaseFeeBurnBlock)
 	}
 	if c.BerlinBlock != nil {
 		result += fmt.Sprintf(", Berlin: %v", c.BerlinBlock)
@@ -980,6 +1046,7 @@ func (c *ChainConfig) Description() string {
 	banner += fmt.Sprintf("  - Petersburg:                  %-8v\n", c.PetersburgBlock)
 	banner += fmt.Sprintf("  - Istanbul:                    %-8v\n", c.IstanbulBlock)
 	banner += fmt.Sprintf("  - TIPTRC21Fee:                 %-8v\n", c.TIPTRC21FeeBlock)
+	banner += fmt.Sprintf("  - TIPBaseFeeBurn:              %-8v\n", c.TIPBaseFeeBurnBlock)
 	banner += fmt.Sprintf("  - Berlin:                      %-8v\n", c.BerlinBlock)
 	banner += fmt.Sprintf("  - London:                      %-8v\n", c.LondonBlock)
 	banner += fmt.Sprintf("  - Merge:                       %-8v\n", c.MergeBlock)
@@ -1100,6 +1167,9 @@ func (c *ChainConfig) ActiveForks(block *big.Int) []string {
 	}
 	if c.IsTIP2019(block) {
 		activeForks = append(activeForks, "TIP2019")
+	}
+	if c.IsTIPBaseFeeBurn(block) {
+		activeForks = append(activeForks, "TIPBaseFeeBurn")
 	}
 	if c.IsTIPEpochHalving(block) {
 		activeForks = append(activeForks, "TIPEpochHalving")

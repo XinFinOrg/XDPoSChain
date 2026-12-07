@@ -143,6 +143,7 @@ func TestIntermediateRootsMatchesBlockProcessingAtTIPSigningActivation(t *testin
 	config.MergeBlock = one()
 	config.ShanghaiBlock = one()
 	config.EIP1559Block = one()
+	config.TIPBaseFeeBurnBlock = one()
 	config.CancunBlock = one()
 	config.PragueBlock = one()
 	config.OsakaBlock = one()
