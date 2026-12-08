@@ -824,6 +824,7 @@ func TestLiveTracerDeduplicatesConcurrentTrace(t *testing.T) {
 	var (
 		starts        atomic.Int32
 		ends          atomic.Int32
+		txEnds        atomic.Int32
 		singleStarted = make(chan struct{})
 		singleRelease = make(chan struct{})
 		batchAtGate   = make(chan struct{})
@@ -841,6 +842,7 @@ func TestLiveTracerDeduplicatesConcurrentTrace(t *testing.T) {
 				<-singleRelease
 			})
 		},
+		OnTxEnd:    func(*types.Receipt, error) { txEnds.Add(1) },
 		OnBlockEnd: func(error) { ends.Add(1) },
 	}
 	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{Tracer: hooks})
@@ -896,6 +898,9 @@ func TestLiveTracerDeduplicatesConcurrentTrace(t *testing.T) {
 	if !chain.HasExecutedBlock(blocks[0].Hash(), blocks[0].NumberU64()) {
 		t.Fatal("batch import returned without storing the block")
 	}
+	if got := txEnds.Load(); got != 0 {
+		t.Fatalf("refused batch emitted %d transaction callback(s), want 0", got)
+	}
 	releaseOnce()
 	waitImport(t, "single-block", singleDone)
 	if got := starts.Load(); got != 1 {
@@ -903,6 +908,9 @@ func TestLiveTracerDeduplicatesConcurrentTrace(t *testing.T) {
 	}
 	if got := ends.Load(); got != 1 {
 		t.Fatalf("OnBlockEnd called %d time(s) for one block, want 1", got)
+	}
+	if got := txEnds.Load(); got != 1 {
+		t.Fatalf("OnTxEnd called %d time(s) for one block, want 1", got)
 	}
 }
 
@@ -1323,5 +1331,272 @@ func TestLiveTracerKeepsClaimUntilWrite(t *testing.T) {
 	}
 	if got := ends.Load(); got != 1 {
 		t.Fatalf("OnBlockEnd called %d time(s) for one block, want 1", got)
+	}
+}
+
+// TestLiveTracerTracesBlockStoredBeforeStop covers a batch that stores the
+// claimed block while the single-block import is between tracer admission and
+// its first stop check. The batch ran untraced because of the claim; if Stop
+// then interrupts the claim owner before OnBlockStart, the stored block would
+// have no lifecycle at all and a later delivery would adopt it untraced. The
+// claim owner must trace the stored block even though the chain is stopping.
+func TestLiveTracerTracesBlockStoredBeforeStop(t *testing.T) {
+	var (
+		key, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr   = crypto.PubkeyToAddress(key.PublicKey)
+		to     = common.HexToAddress("0x000000000000000000000000000000000000aaaa")
+		config = params.AllEthashProtocolChanges.Clone()
+		gspec  = &Genesis{
+			Config:  config,
+			BaseFee: big.NewInt(params.InitialBaseFee),
+			Alloc: types.GenesisAlloc{
+				addr: {Balance: big.NewInt(params.Ether)},
+			},
+		}
+	)
+	signer := types.LatestSigner(gspec.Config)
+	_, blocks, _ := GenerateChainWithGenesis(gspec, ethash.NewFaker(), 1, func(i int, b *BlockGen) {
+		b.SetCoinbase(common.Address{1})
+		b.AddTx(types.MustSignNewTx(key, signer, &types.LegacyTx{
+			Nonce:    0,
+			To:       &to,
+			Gas:      params.TxGas,
+			GasPrice: new(big.Int).Mul(big.NewInt(100), big.NewInt(params.GWei)),
+			Value:    big.NewInt(1),
+		}))
+	})
+	var (
+		starts      atomic.Int32
+		ends        atomic.Int32
+		mu          sync.Mutex
+		endErrs     []error
+		atAdmission = make(chan struct{})
+		release     = make(chan struct{})
+		once        sync.Once
+	)
+	hooks := &tracing.Hooks{
+		OnBlockStart: func(tracing.BlockEvent) { starts.Add(1) },
+		OnBlockEnd: func(err error) {
+			ends.Add(1)
+			mu.Lock()
+			endErrs = append(endErrs, err)
+			mu.Unlock()
+		},
+	}
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{Tracer: hooks})
+	if err != nil {
+		t.Fatalf("failed to create the blockchain: %v", err)
+	}
+	defer stopChainBounded(t, chain)
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	defer releaseOnce()
+	admissionHook := func(bc *BlockChain) {
+		if bc != chain {
+			return
+		}
+		once.Do(func() {
+			close(atAdmission)
+			<-release
+		})
+	}
+	testHookAfterSingleBlockAdmission.Store(&admissionHook)
+	defer testHookAfterSingleBlockAdmission.Store(nil)
+
+	singleDone := make(chan error, 1)
+	go func() { singleDone <- chain.InsertBlock(blocks[0]) }()
+	select {
+	case <-atAdmission:
+	case <-time.After(10 * time.Second):
+		t.Fatal("single-block import never claimed the block")
+	}
+	// The batch runs untraced because the single-block call holds the claim, and
+	// stores the block the claim owner is about to trace.
+	if _, err := chain.InsertChain(blocks); err != nil {
+		t.Fatalf("batch import failed: %v", err)
+	}
+	if !chain.HasExecutedBlock(blocks[0].Hash(), blocks[0].NumberU64()) {
+		t.Fatal("batch import returned without storing the block")
+	}
+	chain.InterruptInsert(true)
+	defer chain.InterruptInsert(false)
+	releaseOnce()
+
+	select {
+	case err := <-singleDone:
+		if !errors.Is(err, ErrInsertionInterrupted) {
+			t.Fatalf("single-block import error = %v, want %v", err, ErrInsertionInterrupted)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("single-block import did not finish")
+	}
+	if got := starts.Load(); got != 1 {
+		t.Fatalf("OnBlockStart called %d time(s) for the stored block, want 1", got)
+	}
+	if got := ends.Load(); got != 1 {
+		t.Fatalf("OnBlockEnd called %d time(s) for the stored block, want 1", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(endErrs) != 1 || endErrs[0] != nil {
+		t.Fatalf("OnBlockEnd errors = %v, want a single nil for the stored block", endErrs)
+	}
+}
+
+// TestLiveTracerRetriesBlockRemovedAfterAdoption covers the sentinel path when
+// the stored copy is removed between tracer admission and adoption: a rewind
+// can win that race with SetHead. The single-block import has to recompute the
+// block from the current parent state and store it, not hand the internal
+// "block stored during tracing" sentinel to the fetcher.
+func TestLiveTracerRetriesBlockRemovedAfterAdoption(t *testing.T) {
+	var (
+		key, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr   = crypto.PubkeyToAddress(key.PublicKey)
+		to     = common.HexToAddress("0x000000000000000000000000000000000000aaaa")
+		config = params.AllEthashProtocolChanges.Clone()
+		gspec  = &Genesis{
+			Config:  config,
+			BaseFee: big.NewInt(params.InitialBaseFee),
+			Alloc: types.GenesisAlloc{
+				addr: {Balance: big.NewInt(params.Ether)},
+			},
+		}
+	)
+	signer := types.LatestSigner(gspec.Config)
+	_, blocks, _ := GenerateChainWithGenesis(gspec, ethash.NewFaker(), 1, func(i int, b *BlockGen) {
+		b.SetCoinbase(common.Address{1})
+		b.AddTx(types.MustSignNewTx(key, signer, &types.LegacyTx{
+			Nonce:    0,
+			To:       &to,
+			Gas:      params.TxGas,
+			GasPrice: new(big.Int).Mul(big.NewInt(100), big.NewInt(params.GWei)),
+			Value:    big.NewInt(1),
+		}))
+	})
+	var (
+		starts     atomic.Int32
+		ends       atomic.Int32
+		beforeOnce sync.Once
+		admitOnce  sync.Once
+		beforeAt   = make(chan struct{})
+		beforeGo   = make(chan struct{})
+		admitAt    = make(chan struct{})
+		admitGo    = make(chan struct{})
+	)
+	hooks := &tracing.Hooks{
+		OnBlockStart: func(tracing.BlockEvent) { starts.Add(1) },
+		OnBlockEnd:   func(error) { ends.Add(1) },
+	}
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{Tracer: hooks})
+	if err != nil {
+		t.Fatalf("failed to create the blockchain: %v", err)
+	}
+	defer stopChainBounded(t, chain)
+	beforeHook := func(bc *BlockChain) {
+		if bc != chain {
+			return
+		}
+		beforeOnce.Do(func() {
+			close(beforeAt)
+			<-beforeGo
+		})
+	}
+	admitHook := func(bc *BlockChain) {
+		if bc != chain {
+			return
+		}
+		admitOnce.Do(func() {
+			close(admitAt)
+			<-admitGo
+		})
+	}
+	testHookBeforeSingleBlockTracing.Store(&beforeHook)
+	testHookAfterSingleBlockAdmission.Store(&admitHook)
+	defer testHookBeforeSingleBlockTracing.Store(nil)
+	defer testHookAfterSingleBlockAdmission.Store(nil)
+	beforeGoOnce := sync.OnceFunc(func() { close(beforeGo) })
+	admitGoOnce := sync.OnceFunc(func() { close(admitGo) })
+	defer beforeGoOnce()
+	defer admitGoOnce()
+
+	singleDone := make(chan error, 1)
+	go func() { singleDone <- chain.InsertBlock(blocks[0]) }()
+	select {
+	case <-beforeAt:
+	case <-time.After(10 * time.Second):
+		t.Fatal("single-block import never reached tracer admission")
+	}
+	// Store the block before the claim is taken, so admission answers adopt=true.
+	if _, err := chain.InsertChain(blocks); err != nil {
+		t.Fatalf("batch import failed: %v", err)
+	}
+	beforeGoOnce()
+	select {
+	case <-admitAt:
+	case <-time.After(10 * time.Second):
+		t.Fatal("single-block import never reached the stored-copy path")
+	}
+	// A rewind removes the stored copy before the claim owner adopts it.
+	if err := chain.SetHead(0); err != nil {
+		t.Fatalf("SetHead(0) failed: %v", err)
+	}
+	if chain.HasExecutedBlock(blocks[0].Hash(), blocks[0].NumberU64()) {
+		t.Fatal("precondition: SetHead(0) left the block on disk")
+	}
+	admitGoOnce()
+
+	select {
+	case err := <-singleDone:
+		if err != nil {
+			t.Fatalf("single-block import was not retried: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("single-block import did not finish")
+	}
+	if !chain.HasExecutedBlock(blocks[0].Hash(), blocks[0].NumberU64()) {
+		t.Fatal("the retried single-block import did not store the block")
+	}
+	if got := chain.CurrentBlock().Hash(); got != blocks[0].Hash() {
+		t.Fatalf("chain head = %s, want %s", got, blocks[0].Hash())
+	}
+	// One lifecycle belongs to the batch that stored the block before the claim;
+	// the retried single-block import adds the second. A third would mean the
+	// failed adoption was traced again instead of the block being recomputed.
+	if got := starts.Load(); got != 2 {
+		t.Fatalf("OnBlockStart called %d time(s), want 2", got)
+	}
+	if got := ends.Load(); got != 2 {
+		t.Fatalf("OnBlockEnd called %d time(s), want 2", got)
+	}
+}
+
+// TestBlockEndErrorKeepsPersistedBlock pins the live-tracer outcome of a write
+// that fails after the block, its state and the executed marker are on disk: the
+// per-block trace is complete and must be published, not discarded as a partial
+// execution.
+func TestBlockEndErrorKeepsPersistedBlock(t *testing.T) {
+	var (
+		key, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr   = crypto.PubkeyToAddress(key.PublicKey)
+		gspec  = &Genesis{
+			Config:  params.AllEthashProtocolChanges.Clone(),
+			BaseFee: big.NewInt(params.InitialBaseFee),
+			Alloc:   types.GenesisAlloc{addr: {Balance: big.NewInt(params.Ether)}},
+		}
+	)
+	_, blocks, _ := GenerateChainWithGenesis(gspec, ethash.NewFaker(), 2, nil)
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create the blockchain: %v", err)
+	}
+	defer stopChainBounded(t, chain)
+	if n, err := chain.InsertChain(blocks[:1]); err != nil {
+		t.Fatalf("block %d: failed to insert: %v", n, err)
+	}
+	adoptionErr := errors.New("adoption failed after persistence")
+	if got := chain.blockEndError(blocks[0], adoptionErr); got != nil {
+		t.Fatalf("executed block reported error %v, want nil", got)
+	}
+	if got := chain.blockEndError(blocks[1], adoptionErr); !errors.Is(got, adoptionErr) {
+		t.Fatalf("unstored block reported %v, want %v", got, adoptionErr)
 	}
 }

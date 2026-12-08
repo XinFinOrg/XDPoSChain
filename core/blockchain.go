@@ -1191,7 +1191,13 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64) error {
 		}
 		// Todo(rjl493456442) txlookup, bloombits, etc
 	}
+	// A receipt batch decides whether a lookup names a canonical height under
+	// txLookupLock. Hold it across the rewind as well, so the canonical markers
+	// this call deletes cannot vanish between that decision and the lookup write.
+	// Every writer takes chainmu first, so the order stays chainmu then lookup lock.
+	bc.txLookupLock.Lock()
 	bc.hc.SetHead(head, updateFn, delFn)
+	bc.txLookupLock.Unlock()
 
 	// Clear out any stale content from the caches
 	bc.bodyCache.Purge()
@@ -2023,6 +2029,25 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 		lookups       []receiptLookup
 		stagedLookups int
 	)
+	// flush commits the batch and the lookups it carries. upTo is the last block
+	// whose components are in the batch, so an interruption reports it as written
+	// only when it really is.
+	flush := func(upTo int) error {
+		if hook := testHookBeforeReceiptBatch.Load(); hook != nil {
+			(*hook)()
+		}
+		if err := bc.commitReceiptBatch(batch, lookups); err != nil {
+			// A write the database refused is this node's condition, not the peer's:
+			// it must not become the errInvalidChain the downloader drops the peer with.
+			return wrapLocalCondition(err)
+		}
+		bytes += batch.ValueSize()
+		batch.Reset()
+		lookups = lookups[:0]
+		stagedLookups = 0
+		firstPending = upTo + 1
+		return nil
+	}
 	for i, block := range blockChain {
 		receipts := receiptChain[i]
 		// Short circuit insertion if shutting down or processing failed.
@@ -2062,8 +2087,32 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 			for i, tx := range txs {
 				entry.txs[i] = tx.Hash()
 			}
-			lookups = append(lookups, entry)
-			stagedLookups += len(txs)
+			// A complete block only repairs lookups: its body and receipts are
+			// already on disk, so its lookups can be committed in chunks that fit
+			// the lock bound. A block whose body or receipts this batch writes
+			// keeps them together as the documented block-sized exception.
+			for {
+				chunk := entry
+				if complete && len(entry.txs) > receiptLookupBatchSize {
+					chunk.txs = entry.txs[:receiptLookupBatchSize]
+				}
+				if stagedLookups > 0 && stagedLookups+len(chunk.txs) > receiptLookupBatchSize {
+					if err := flush(i - 1); err != nil {
+						return 0, err
+					}
+				}
+				lookups = append(lookups, chunk)
+				stagedLookups += len(chunk.txs)
+				if !complete || len(entry.txs) <= receiptLookupBatchSize {
+					break
+				}
+				entry.txs = entry.txs[len(chunk.txs):]
+				if stagedLookups >= receiptLookupBatchSize {
+					if err := flush(i); err != nil {
+						return 0, err
+					}
+				}
+			}
 		}
 		if complete {
 			// The block is on disk, so it belongs to the prefix firstPending describes - but
@@ -2090,20 +2139,9 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 		// which adds no batch bytes but still resolves every lookup under
 		// txLookupLock.
 		if batch.ValueSize() >= ethdb.IdealBatchSize || stagedLookups >= receiptLookupBatchSize {
-			if hook := testHookBeforeReceiptBatch.Load(); hook != nil {
-				(*hook)()
+			if err := flush(i); err != nil {
+				return 0, err
 			}
-			if err := bc.commitReceiptBatch(batch, lookups); err != nil {
-				// A write the database refused is this node's condition, not the peer's:
-				// it must not become the errInvalidChain the downloader drops the peer with.
-				return 0, wrapLocalCondition(err)
-			}
-			bytes += batch.ValueSize()
-			batch.Reset()
-			lookups = lookups[:0]
-			stagedLookups = 0
-			// Everything up to this block went to disk with the batch that just went out.
-			firstPending = i + 1
 		}
 	}
 	// Write everything belongs to the blocks into the database. So that
@@ -2112,13 +2150,8 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 	// skipped: that is where a completed block repairs a lookup a header-only
 	// reorg invalidated.
 	if batch.ValueSize() > 0 || len(lookups) > 0 {
-		bytes += batch.ValueSize()
-		if hook := testHookBeforeReceiptBatch.Load(); hook != nil {
-			(*hook)()
-		}
-		if err := bc.commitReceiptBatch(batch, lookups); err != nil {
-			// Same as above: the refusal is this node's, not the peer's.
-			return 0, wrapLocalCondition(err)
+		if err := flush(len(blockChain) - 1); err != nil {
+			return 0, err
 		}
 	}
 
@@ -2256,16 +2289,33 @@ func (bc *BlockChain) commitReceiptBatch(batch ethdb.Batch, lookups []receiptLoo
 	// one chain cannot repeat an ordinary transaction, but the empty-route
 	// system transactions do not take a nonce.
 	stagedCanonical := make(map[common.Hash]uint64)
+	// stagedInert holds the lookups this batch wrote only as inert side-block
+	// repairs. A later stored side block must not repoint one of them: neither
+	// height is canonical yet, and the earlier one may be the branch a
+	// header-only reorg promotes.
+	stagedInert := make(map[common.Hash]struct{})
 	for i, block := range lookups {
 		if block.stored {
 			// The body was already on disk and this batch only adds its receipts.
-			// Only a canonical block is repaired here: a header-only reorg can have
-			// invalidated its lookup, and redelivery is the only receipt import
-			// left to put it back. A stored side block writes nothing, exactly as
-			// the base revision that skipped it left the lookup alone: the only
-			// lookup it could repoint is another inert one, and the height it
-			// replaces may be the one a later header-only reorg promotes.
+			// A header-only reorg can promote a side block without touching the
+			// lookups, so a completed side block with no lookup at all gets an
+			// inert one at its own height; the promotion then resolves it. An
+			// existing lookup - canonical or inert - is preserved: a different
+			// height alone does not make it stale.
 			if !canonical[i] {
+				for _, hash := range block.txs {
+					if _, ok := stagedCanonical[hash]; ok {
+						continue
+					}
+					if _, ok := stagedInert[hash]; ok {
+						continue
+					}
+					if rawdb.ReadTxLookupEntry(bc.db, hash) != nil {
+						continue
+					}
+					rawdb.WriteTxLookupEntry(batch, hash, block.number)
+					stagedInert[hash] = struct{}{}
+				}
 				continue
 			}
 			for _, hash := range block.txs {
@@ -2308,6 +2358,11 @@ func (bc *BlockChain) commitReceiptBatch(batch ethdb.Batch, lookups []receiptLoo
 			if _, ok := stagedCanonical[hash]; ok {
 				continue
 			}
+			// Nor one this batch already wrote as an inert side-block repair;
+			// neither height is canonical, and the first may be the promoted one.
+			if _, ok := stagedInert[hash]; ok {
+				continue
+			}
 			// A side block must not repoint a transaction the canonical chain
 			// still serves.
 			if number := rawdb.ReadTxLookupEntry(bc.db, hash); number != nil {
@@ -2316,6 +2371,7 @@ func (bc *BlockChain) commitReceiptBatch(batch ethdb.Batch, lookups []receiptLoo
 				}
 			}
 			rawdb.WriteTxLookupEntry(batch, hash, block.number)
+			stagedInert[hash] = struct{}{}
 		}
 	}
 	// A redelivery of complete blocks whose lookups all resolve stages no write.
@@ -3639,6 +3695,17 @@ type blockProcessingResult struct {
 	logs     []*types.Log
 }
 
+// blockEndError reports err as the live-tracer outcome of block. An error that
+// left the block executed on disk (a commit after the block was written refused)
+// still leaves a complete per-block trace, so the lifecycle must publish it
+// instead of discarding the record as a partial execution.
+func (bc *BlockChain) blockEndError(block *types.Block, err error) error {
+	if err != nil && bc.HasExecutedBlock(block.Hash(), block.NumberU64()) {
+		return nil
+	}
+	return err
+}
+
 // processBlock executes and validates the given block. If there was no error
 // it writes the block and associated state to database.
 func (bc *BlockChain) processBlock(block *types.Block, parent *types.Header, statedb *state.StateDB) (_ *blockProcessingResult, blockEndErr error) {
@@ -3690,7 +3757,7 @@ func (bc *BlockChain) processBlock(block *types.Block, parent *types.Header, sta
 	}
 	if traced && bc.logger.OnBlockEnd != nil {
 		defer func() {
-			bc.logger.OnBlockEnd(blockEndErr)
+			bc.logger.OnBlockEnd(bc.blockEndError(block, blockEndErr))
 		}()
 	}
 
@@ -4414,9 +4481,11 @@ func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 b
 			if hook := testHookAfterSingleBlockAdmission.Load(); hook != nil {
 				(*hook)(bc)
 			}
-			// A stop that lands before the lifecycle starts must not fire callbacks. One
-			// that lands later is discarded by the supply tracer through blockEndErr.
-			if bc.insertStopped() {
+			// A stop that lands before the lifecycle starts must not fire callbacks,
+			// unless a batch this claim kept untraced stored the block in the
+			// meantime: that batch ran without a lifecycle, so this one has to run
+			// even though the chain is stopping.
+			if bc.insertStopped() && !bc.blockAlreadyImported(block) {
 				return nil, nestedEvents, nestedLogs, false, ErrInsertionInterrupted
 			}
 			// The block was on disk before this call claimed it, so the import that wrote
@@ -4442,7 +4511,9 @@ func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 b
 				})
 			}
 			if bc.logger.OnBlockEnd != nil {
-				defer func() { bc.logger.OnBlockEnd(blockEndErr) }()
+				defer func() {
+					bc.logger.OnBlockEnd(bc.blockEndError(block, blockEndErr))
+				}()
 			}
 		} else {
 			// No tracer configured, or shutdown closed admission: the execution must not
@@ -4467,8 +4538,11 @@ func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 b
 		return nil, nestedEvents, nestedLogs, false, err
 	}
 	// A stop after the execution must reach the tracer as an error, so an aborted attempt
-	// does not publish a successful record for a block this call will not store.
-	if admitted && bc.insertStopped() {
+	// does not publish a successful record for a block this call will not store. A block a
+	// batch already stored under this claim is the exception: the execution is complete and
+	// the block is on disk, so the lifecycle ends with a successful record while insertBlock
+	// reports the interrupted write.
+	if admitted && bc.insertStopped() && !bc.blockAlreadyImported(block) {
 		return nil, nestedEvents, nestedLogs, false, ErrInsertionInterrupted
 	}
 	proctime := time.Since(bstart)
@@ -4588,12 +4662,10 @@ func (bc *BlockChain) FirstMissingImportedBlock(blocks []*types.Block) int {
 // insertChain will execute the actual chain insertion and event aggregation. The
 // only reason this method exists as a separate one is to make locking cleaner
 // with deferred statements.
-func (bc *BlockChain) insertBlock(block *types.Block) ([]interface{}, []*types.Log, error) {
-	var (
-		stats         = insertStats{startTime: mclock.Now()}
-		events        = make([]interface{}, 0, 1)
-		coalescedLogs []*types.Log
-	)
+func (bc *BlockChain) insertBlock(block *types.Block) (events []interface{}, coalescedLogs []*types.Log, err error) {
+	var stats = insertStats{startTime: mclock.Now()}
+	events = make([]interface{}, 0, 1)
+
 	if _, ok := bc.downloadingBlock.Get(block.Hash()); ok {
 		log.Debug("Stop fetcher a block because downloading", "number", block.NumberU64(), "hash", block.Hash())
 		return events, coalescedLogs, nil
@@ -4632,114 +4704,126 @@ func (bc *BlockChain) insertBlock(block *types.Block) ([]interface{}, []*types.L
 			return events, coalescedLogs, nil
 		}
 	}
-	result, blockEvents, blockLogs, claimed, err := bc.getResultBlockWithTracing(block, true, false, true)
-	if claimed {
-		// The lifecycle has ended, but this call still has to take chainmu to write or
-		// adopt the block. A batch import that accepted the same block while this call
-		// was tracing holds chainmu and can reach its own admission in that gap. The
-		// claim keeps it untraced until this call is done with the block.
-		defer bc.traceGate.unclaim(block.Hash())
-	}
-	if hook := testHookAfterSingleBlockTrace.Load(); hook != nil {
-		(*hook)(bc)
-	}
-	// The events of the pruned ancestors that had to be re-imported belong to this call too,
-	// and are posted on the failing path as well: a segment that promoted a stored ancestor
-	// to the head before failing has moved the head.
-	events = append(events, blockEvents...)
-	coalescedLogs = append(coalescedLogs, blockLogs...)
-	if err != nil {
-		if !errors.Is(err, errBlockStoredDuringTracing) {
-			return events, coalescedLogs, err
+	// The lifecycle getResultBlockWithTracing admitted ends with that call; the claim
+	// outlives it to keep a batch from tracing or storing the block until the write or
+	// adoption below has finished.
+	var claimed bool
+	defer func() {
+		if claimed {
+			bc.traceGate.unclaim(block.Hash())
 		}
-		// The traced execution found the block stored by a concurrent import after the
-		// look above. That copy already ran its own tracer lifecycle, so this call adopts
-		// it instead of running a second one.
-		hit, adoptErr := adoptExecuted()
-		if adoptErr != nil {
-			return events, coalescedLogs, adoptErr
+	}()
+
+	for {
+		var (
+			result      *ResultProcessBlock
+			blockEvents []interface{}
+			blockLogs   []*types.Log
+		)
+		result, blockEvents, blockLogs, claimed, err = bc.getResultBlockWithTracing(block, true, false, true)
+		if hook := testHookAfterSingleBlockTrace.Load(); hook != nil {
+			(*hook)(bc)
 		}
-		if hit {
-			return events, coalescedLogs, nil
-		}
-		return events, coalescedLogs, err
-	}
-	defer bc.resultProcess.Remove(block.HashNoValidator())
-	bc.wg.Add(1)
-	defer bc.wg.Done()
-	// Write the block to the chain and get the status.
-	if !bc.chainmu.TryLock() {
-		// A closed mutex means Stop, and the rebuild above may have moved the head: the
-		// events go back like they do on the interrupted branch below.
-		return events, coalescedLogs, ErrChainStopped
-	}
-	defer bc.chainmu.Unlock()
-	// An interrupted chain does not adopt either: without this the window between
-	// getResultBlock's own insertStopped check and the lock would write a head the batch path
-	// refuses to write.
-	if bc.insertStopped() {
-		return events, coalescedLogs, ErrInsertionInterrupted
-	}
-	// There is still a head to move: this entry point is the one the fetcher uses for a
-	// propagated block and it never goes through insertChain, so the adoption that path
-	// performs for a known block is repeated here.
-	//
-	// The look above answers the rollback or the crash that left the block and its state on
-	// disk with the head still below them. This second one covers a writer that does not go
-	// through the import paths either: the miner commits its block with WriteBlockWithState,
-	// which takes the same chain mutex but not this call's place in it, so it can write this
-	// very block while this call is inside getResultBlock. Adopting it here is what keeps
-	// that block from being run again and written below.
-	if bc.blockAlreadyImported(block) {
-		adopted, promoted, adoptErr := bc.writeKnownBlock(block)
-		if adoptErr != nil {
-			return events, coalescedLogs, adoptErr
-		}
-		if adopted == nil {
-			// The block is executed and on disk, this node simply does not adopt this
-			// branch - the same answer writeKnownBlock gives the batch path.
-			return events, coalescedLogs, nil
-		}
-		blockEvents, blockLogs := bc.announceKnownBlock(adopted, promoted)
+		// The events of the pruned ancestors that had to be re-imported belong to this call
+		// too, and are posted on the failing path as well: a segment that promoted a stored
+		// ancestor to the head before failing has moved the head.
 		events = append(events, blockEvents...)
-		// The batch path raises the head event once for the highest block that moved
-		// the head; here the adopted block is that block.
-		events = append(events, ChainHeadEvent{adopted})
 		coalescedLogs = append(coalescedLogs, blockLogs...)
+		if err != nil {
+			if !errors.Is(err, errBlockStoredDuringTracing) {
+				return events, coalescedLogs, err
+			}
+			// The traced execution found the block stored by a concurrent import after the
+			// look above. That copy already ran its own tracer lifecycle, so this call
+			// adopts it instead of running a second one.
+			hit, adoptErr := adoptExecuted()
+			if adoptErr != nil {
+				return events, coalescedLogs, adoptErr
+			}
+			if hit {
+				return events, coalescedLogs, nil
+			}
+			// The stored copy was removed again before adoption - a rewind raced the
+			// claim - so the block has to be recomputed from the parent state the chain
+			// serves now instead of handing the internal sentinel to the fetcher.
+			continue
+		}
+		defer bc.resultProcess.Remove(block.HashNoValidator())
+		bc.wg.Add(1)
+		defer bc.wg.Done()
+		// Write the block to the chain and get the status.
+		if !bc.chainmu.TryLock() {
+			// A closed mutex means Stop, and the rebuild above may have moved the head: the
+			// events go back like they do on the interrupted branch below.
+			return events, coalescedLogs, ErrChainStopped
+		}
+		defer bc.chainmu.Unlock()
+		// An interrupted chain does not adopt either: without this the window between
+		// getResultBlock's own insertStopped check and the lock would write a head the batch
+		// path refuses to write.
+		if bc.insertStopped() {
+			return events, coalescedLogs, ErrInsertionInterrupted
+		}
+		// There is still a head to move: this entry point is the one the fetcher uses for a
+		// propagated block and it never goes through insertChain, so the adoption that path
+		// performs for a known block is repeated here.
+		//
+		// The look above answers the rollback or the crash that left the block and its state
+		// on disk with the head still below them. This second one covers a writer that does
+		// not go through the import paths either: the miner commits its block with
+		// WriteBlockWithState, which takes the same chain mutex but not this call's place in
+		// it, so it can write this very block while this call is inside getResultBlock.
+		// Adopting it here is what keeps that block from being run again and written below.
+		if bc.blockAlreadyImported(block) {
+			adopted, promoted, adoptErr := bc.writeKnownBlock(block)
+			if adoptErr != nil {
+				return events, coalescedLogs, adoptErr
+			}
+			if adopted == nil {
+				// The block is executed and on disk, this node simply does not adopt this
+				// branch - the same answer writeKnownBlock gives the batch path.
+				return events, coalescedLogs, nil
+			}
+			blockEvents, blockLogs := bc.announceKnownBlock(adopted, promoted)
+			events = append(events, blockEvents...)
+			// The batch path raises the head event once for the highest block that moved
+			// the head; here the adopted block is that block.
+			events = append(events, ChainHeadEvent{adopted})
+			coalescedLogs = append(coalescedLogs, blockLogs...)
+			return events, coalescedLogs, nil
+		}
+		status, writeErr := bc.writeBlockWithState(block, result.receipts, result.state, result.tradingState, result.lendingState)
+		if writeErr != nil {
+			return events, coalescedLogs, writeErr
+		}
+		switch status {
+		case CanonStatTy:
+			log.Debug("Inserted new block from fetcher", "number", block.Number(), "hash", block.Hash(), "uncles", len(block.Uncles()),
+				"txs", len(block.Transactions()), "gas", block.GasUsed(), "elapsed", common.PrettyDuration(time.Since(block.ReceivedAt)))
+			coalescedLogs = append(coalescedLogs, result.logs...)
+			events = append(events, ChainEvent{block, block.Hash(), result.logs})
+			// Only count canonical blocks for GC processing time
+			bc.gcproc += result.proctime
+			bc.UpdateBlocksHashCache(block)
+		case SideStatTy:
+			log.Debug("Inserted forked block from fetcher", "number", block.Number(), "hash", block.Hash(), "diff", block.Difficulty(), "elapsed",
+				common.PrettyDuration(time.Since(block.ReceivedAt)), "txs", len(block.Transactions()), "gas", block.GasUsed(), "uncles", len(block.Uncles()))
+			blockInsertTimer.Update(result.proctime)
+			events = append(events, ChainSideEvent{block})
+			bc.UpdateBlocksHashCache(block)
+		}
+		stats.processed++
+		stats.usedGas += result.usedGas
+		dirty, _ := bc.triedb.Size()
+		stats.report(types.Blocks{block}, 0, dirty)
+		bc.notifyEpochSwitchBlock(block)
+		// Append a single chain head event if we've progressed the chain
+		if status == CanonStatTy && bc.CurrentBlock().Hash() == block.Hash() {
+			events = append(events, ChainHeadEvent{block})
+			log.Debug("New ChainHeadEvent from fetcher ", "number", block.NumberU64(), "hash", block.Hash())
+		}
 		return events, coalescedLogs, nil
 	}
-	status, err := bc.writeBlockWithState(block, result.receipts, result.state, result.tradingState, result.lendingState)
-
-	if err != nil {
-		return events, coalescedLogs, err
-	}
-	switch status {
-	case CanonStatTy:
-		log.Debug("Inserted new block from fetcher", "number", block.Number(), "hash", block.Hash(), "uncles", len(block.Uncles()),
-			"txs", len(block.Transactions()), "gas", block.GasUsed(), "elapsed", common.PrettyDuration(time.Since(block.ReceivedAt)))
-		coalescedLogs = append(coalescedLogs, result.logs...)
-		events = append(events, ChainEvent{block, block.Hash(), result.logs})
-		// Only count canonical blocks for GC processing time
-		bc.gcproc += result.proctime
-		bc.UpdateBlocksHashCache(block)
-	case SideStatTy:
-		log.Debug("Inserted forked block from fetcher", "number", block.Number(), "hash", block.Hash(), "diff", block.Difficulty(), "elapsed",
-			common.PrettyDuration(time.Since(block.ReceivedAt)), "txs", len(block.Transactions()), "gas", block.GasUsed(), "uncles", len(block.Uncles()))
-		blockInsertTimer.Update(result.proctime)
-		events = append(events, ChainSideEvent{block})
-		bc.UpdateBlocksHashCache(block)
-	}
-	stats.processed++
-	stats.usedGas += result.usedGas
-	dirty, _ := bc.triedb.Size()
-	stats.report(types.Blocks{block}, 0, dirty)
-	bc.notifyEpochSwitchBlock(block)
-	// Append a single chain head event if we've progressed the chain
-	if status == CanonStatTy && bc.CurrentBlock().Hash() == block.Hash() {
-		events = append(events, ChainHeadEvent{block})
-		log.Debug("New ChainHeadEvent from fetcher ", "number", block.NumberU64(), "hash", block.Hash())
-	}
-	return events, coalescedLogs, nil
 }
 
 // adoptExecutedBlock adopts block as the chain head when this node already executed it, and

@@ -1659,3 +1659,260 @@ func TestInsertReceiptChainFlushesStagedLookups(t *testing.T) {
 		}
 	}
 }
+
+// TestInsertReceiptChainBoundsLookupsAcrossBlocks pins that the staged lookups
+// are committed before a later block can push the batch past the limit. Two
+// complete blocks with one and two transactions, under a limit of two, must not
+// commit three lookups in one lock hold.
+func TestInsertReceiptChainBoundsLookupsAcrossBlocks(t *testing.T) {
+	var (
+		key, _  = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		address = crypto.PubkeyToAddress(key.PublicKey)
+		gspec   = &Genesis{
+			Alloc:   types.GenesisAlloc{address: {Balance: big.NewInt(1000000000000000000)}},
+			BaseFee: big.NewInt(params.InitialBaseFee),
+			Config:  params.TestChainConfig,
+		}
+		signer = types.LatestSigner(gspec.Config)
+	)
+	counts := []int{1, 2, 1}
+	_, blocks, receipts := GenerateChainWithGenesis(gspec, ethash.NewFaker(), len(counts), func(i int, block *BlockGen) {
+		for j := 0; j < counts[i]; j++ {
+			tx, err := types.SignTx(types.NewTransaction(block.TxNonce(address), common.Address{0x00}, big.NewInt(1), 21000, big.NewInt(100_000_000_000), nil), signer, key)
+			if err != nil {
+				t.Fatalf("block %d: failed to sign transaction %d: %v", i, j, err)
+			}
+			block.AddTx(tx)
+		}
+	})
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create chain: %v", err)
+	}
+	defer chain.Stop()
+	headers := make([]*types.Header, len(blocks))
+	for i, block := range blocks {
+		headers[i] = block.Header()
+	}
+	if n, err := chain.InsertHeaderChain(headers, 1); err != nil {
+		t.Fatalf("header %d: failed to insert headers: %v", n, err)
+	}
+	for i, block := range blocks {
+		rawdb.WriteBody(chain.db, block.Hash(), block.NumberU64(), block.Body())
+		rawdb.WriteReceipts(chain.db, block.Hash(), block.NumberU64(), receipts[i])
+	}
+	oldLimit := receiptLookupBatchSize
+	receiptLookupBatchSize = 2
+	defer func() { receiptLookupBatchSize = oldLimit }()
+	var commits atomic.Int32
+	hook := func() { commits.Add(1) }
+	testHookBeforeReceiptBatch.Store(&hook)
+	defer testHookBeforeReceiptBatch.Store(nil)
+
+	if n, err := chain.InsertReceiptChain(blocks, receipts); err != nil {
+		t.Fatalf("index %d: failed to import the receipts: %v", n, err)
+	}
+	// The three transactions are committed as 1+2+1, not 1+3.
+	if got := commits.Load(); got != 3 {
+		t.Fatalf("receipt commits = %d, want 3 (the 1-tx block is flushed before the 2-tx block)", got)
+	}
+	for _, block := range blocks {
+		for _, tx := range block.Transactions() {
+			if number := rawdb.ReadTxLookupEntry(chain.db, tx.Hash()); number == nil || *number != block.NumberU64() {
+				t.Fatalf("block %d: lookup of %s is %v", block.NumberU64(), tx.Hash(), number)
+			}
+		}
+	}
+}
+
+// TestInsertReceiptChainCreatesLookupForStoredSideBlock pins that completing a
+// stored side block with no lookup at all writes an inert one at its height. A
+// later header-only reorg can promote the block without touching the lookups,
+// and without this entry its transactions stay unreadable.
+func TestInsertReceiptChainCreatesLookupForStoredSideBlock(t *testing.T) {
+	var (
+		key, _  = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		address = crypto.PubkeyToAddress(key.PublicKey)
+		gspec   = &Genesis{
+			Alloc:   types.GenesisAlloc{address: {Balance: big.NewInt(1000000000000000000)}},
+			BaseFee: big.NewInt(params.InitialBaseFee),
+			Config:  params.TestChainConfig,
+		}
+		signer = types.LatestSigner(gspec.Config)
+	)
+	tx, err := types.SignTx(types.NewTransaction(0, common.Address{0x00}, big.NewInt(1), 21000, big.NewInt(100_000_000_000), nil), signer, key)
+	if err != nil {
+		t.Fatalf("failed to sign the transaction: %v", err)
+	}
+	// C: the canonical chain, no transaction.
+	genDb, canonical, _ := GenerateChainWithGenesis(gspec, ethash.NewFaker(), 6, nil)
+	// B: the side branch, with the transaction at #3.
+	b, bReceipts := GenerateChain(gspec.Config, gspec.ToBlock(), ethash.NewFaker(), genDb, 4, func(i int, block *BlockGen) {
+		if i == 2 {
+			block.AddTx(tx)
+		}
+	})
+	// B4: extends B above C's head, so a header-only import promotes B.
+	b4, _ := GenerateChain(gspec.Config, b[3], ethash.NewFaker(), genDb, 4, nil)
+
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), &CacheConfig{TrieDirtyDisabled: true}, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create chain: %v", err)
+	}
+	defer chain.Stop()
+	if n, err := chain.InsertChain(canonical); err != nil {
+		t.Fatalf("block %d: failed to insert the canonical chain: %v", n, err)
+	}
+	bHeaders := make([]*types.Header, len(b))
+	for i, block := range b {
+		bHeaders[i] = block.Header()
+	}
+	if n, err := chain.InsertHeaderChain(bHeaders, 1); err != nil {
+		t.Fatalf("header %d: failed to insert the side headers: %v", n, err)
+	}
+	bBlock := b[2]
+	if err := chain.writeBlockWithoutState(bBlock, chain.GetTd(bBlock.Hash(), bBlock.NumberU64())); err != nil {
+		t.Fatalf("failed to store the side block: %v", err)
+	}
+	if number := rawdb.ReadTxLookupEntry(chain.db, tx.Hash()); number != nil {
+		t.Fatalf("precondition: lookup already present at %d", *number)
+	}
+	if n, err := chain.InsertReceiptChain([]*types.Block{bBlock}, []types.Receipts{bReceipts[2]}); err != nil {
+		t.Fatalf("index %d: failed to import the receipts: %v", n, err)
+	}
+	if number := rawdb.ReadTxLookupEntry(chain.db, tx.Hash()); number == nil || *number != bBlock.NumberU64() {
+		t.Fatalf("lookup of the completed side block: have %v want %d", number, bBlock.NumberU64())
+	}
+	// The lookup is inert while C is canonical: C's #3 does not carry the tx.
+	if got, _, _, _ := rawdb.ReadTransaction(chain.db, tx.Hash()); got != nil {
+		t.Fatal("the inert side lookup already resolves")
+	}
+	b4Headers := make([]*types.Header, len(b4))
+	for i, block := range b4 {
+		b4Headers[i] = block.Header()
+	}
+	if n, err := chain.InsertHeaderChain(b4Headers, 1); err != nil {
+		t.Fatalf("header %d: failed to promote the side branch: %v", n, err)
+	}
+	if hash := rawdb.ReadCanonicalHash(chain.db, bBlock.NumberU64()); hash != bBlock.Hash() {
+		t.Fatalf("precondition: #%d is not the completed side block: have %s want %s", bBlock.NumberU64(), hash, bBlock.Hash())
+	}
+	if got, blockHash, number, _ := rawdb.ReadTransaction(chain.db, tx.Hash()); got == nil || blockHash != bBlock.Hash() || number != bBlock.NumberU64() {
+		t.Fatalf("canonical transaction unreadable after the header reorg: tx %v block %s number %d", got != nil, blockHash, number)
+	}
+}
+
+// TestSetHeadWaitsForLookupLock pins that a rewind deletes its canonical markers
+// under txLookupLock, the same lock a receipt batch holds across its canonicality
+// decision and lookup write.
+func TestSetHeadWaitsForLookupLock(t *testing.T) {
+	var (
+		key, _  = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		address = crypto.PubkeyToAddress(key.PublicKey)
+		gspec   = &Genesis{
+			Alloc:   types.GenesisAlloc{address: {Balance: big.NewInt(1)}},
+			BaseFee: big.NewInt(params.InitialBaseFee),
+			Config:  params.TestChainConfig,
+		}
+	)
+	db := &blockingBatchDB{
+		Database:     rawdb.NewMemoryDatabase(),
+		blockAt:      1,
+		writeStarted: make(chan struct{}),
+		writeRelease: make(chan struct{}),
+	}
+	_, blocks, _ := GenerateChainWithGenesis(gspec, ethash.NewFaker(), 3, nil)
+	chain, err := NewBlockChain(db, nil, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create chain: %v", err)
+	}
+	defer chain.Stop()
+	release := sync.OnceFunc(func() { close(db.writeRelease) })
+	defer release()
+	if n, err := chain.InsertChain(blocks); err != nil {
+		t.Fatalf("block %d: failed to insert into chain: %v", n, err)
+	}
+	db.armed.Store(true)
+	done := make(chan error, 1)
+	go func() { done <- chain.SetHead(1) }()
+	select {
+	case <-db.writeStarted:
+	case err := <-done:
+		t.Fatalf("SetHead finished before writing to the database: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("SetHead did not reach the database")
+	}
+	if chain.txLookupLock.TryLock() {
+		chain.txLookupLock.Unlock()
+		release()
+		<-done
+		t.Fatal("SetHead rewound without holding txLookupLock")
+	}
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("SetHead failed after the write was released: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("SetHead did not finish after the write was released")
+	}
+	if got := chain.CurrentBlock().Number.Uint64(); got != 1 {
+		t.Fatalf("chain head after SetHead(1) = %d, want 1", got)
+	}
+}
+
+// TestInsertReceiptChainChunksCompletedBlockLookups pins that a completed block
+// with more transactions than the lookup limit is committed in chunks: the block
+// writes no body or receipts, so the block-sized exception does not apply to its
+// lookup-only repair.
+func TestInsertReceiptChainChunksCompletedBlockLookups(t *testing.T) {
+	var (
+		key, _  = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		address = crypto.PubkeyToAddress(key.PublicKey)
+		gspec   = &Genesis{
+			Alloc:   types.GenesisAlloc{address: {Balance: big.NewInt(1000000000000000000)}},
+			BaseFee: big.NewInt(params.InitialBaseFee),
+			Config:  params.TestChainConfig,
+		}
+		signer = types.LatestSigner(gspec.Config)
+	)
+	_, blocks, receipts := GenerateChainWithGenesis(gspec, ethash.NewFaker(), 1, func(i int, block *BlockGen) {
+		for j := 0; j < 3; j++ {
+			tx, err := types.SignTx(types.NewTransaction(block.TxNonce(address), common.Address{0x00}, big.NewInt(1), 21000, big.NewInt(100_000_000_000), nil), signer, key)
+			if err != nil {
+				t.Fatalf("failed to sign transaction %d: %v", j, err)
+			}
+			block.AddTx(tx)
+		}
+	})
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create chain: %v", err)
+	}
+	defer chain.Stop()
+	if n, err := chain.InsertHeaderChain([]*types.Header{blocks[0].Header()}, 1); err != nil {
+		t.Fatalf("header %d: failed to insert header: %v", n, err)
+	}
+	rawdb.WriteBody(chain.db, blocks[0].Hash(), blocks[0].NumberU64(), blocks[0].Body())
+	rawdb.WriteReceipts(chain.db, blocks[0].Hash(), blocks[0].NumberU64(), receipts[0])
+	oldLimit := receiptLookupBatchSize
+	receiptLookupBatchSize = 2
+	defer func() { receiptLookupBatchSize = oldLimit }()
+	var commits atomic.Int32
+	hook := func() { commits.Add(1) }
+	testHookBeforeReceiptBatch.Store(&hook)
+	defer testHookBeforeReceiptBatch.Store(nil)
+
+	if n, err := chain.InsertReceiptChain(blocks, receipts); err != nil {
+		t.Fatalf("index %d: failed to import the receipts: %v", n, err)
+	}
+	if got := commits.Load(); got != 2 {
+		t.Fatalf("receipt commits = %d, want 2 (two lookups, then one)", got)
+	}
+	for _, tx := range blocks[0].Transactions() {
+		if number := rawdb.ReadTxLookupEntry(chain.db, tx.Hash()); number == nil || *number != blocks[0].NumberU64() {
+			t.Fatalf("lookup of %s is %v", tx.Hash(), number)
+		}
+	}
+}
