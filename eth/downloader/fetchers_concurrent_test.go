@@ -89,6 +89,13 @@ func (p *gatedBodyPeer) RequestBodies(hashes []common.Hash, sink chan *eth.Respo
 		case <-res.Done:
 			atomic.AddInt32(&p.acked, 1)
 		case <-cancel:
+			// Both channels can be ready when the sync completes; count a
+			// verdict that was already buffered before giving up.
+			select {
+			case <-res.Done:
+				atomic.AddInt32(&p.acked, 1)
+			default:
+			}
 		}
 	}()
 	return req, nil
@@ -452,7 +459,11 @@ func TestConcurrentFetchDropWithFullEventFeed(t *testing.T) {
 		rttConfidence: 1000000,
 		cancelCh:      make(chan struct{}),
 	}
-	d.dropPeer = func(id string, _ Peer) { d.peers.Unregister(id) }
+	dropped := make(chan string, 1)
+	d.dropPeer = func(id string, _ Peer) {
+		d.peers.Unregister(id)
+		dropped <- id
+	}
 	d.cancelPeer = "master"
 
 	if err := d.peers.Register(newPeerConnection("master", eth.XDC166, nil, log.New(), nil, nil)); err != nil {
@@ -489,9 +500,17 @@ func TestConcurrentFetchDropWithFullEventFeed(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("concurrent fetch deadlocked dropping a peer with a full lifecycle feed")
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for d.peers.Peer("master") != nil && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	// The detached drop must finish even with the lifecycle feed full.
+	select {
+	case id := <-dropped:
+		if id != "master" {
+			t.Fatalf("dropped peer %q, want master", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("detached peer drop did not finish")
+	}
+	if d.peers.Peer("master") != nil {
+		t.Fatal("master peer still registered after the detached drop")
 	}
 }
 
@@ -659,6 +678,18 @@ type leaveRequest struct {
 	sink chan *eth.Response
 }
 
+// sendLeaveResponse injects a response without letting a fetcher that already
+// exited strand the test on the unbuffered sink.
+func sendLeaveResponse(t *testing.T, sink chan *eth.Response, res *eth.Response) {
+	t.Helper()
+
+	select {
+	case sink <- res:
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent fetch did not consume the injected response")
+	}
+}
+
 func (q *staleLeaveQueue) waker() chan bool                            { return q.wakerCh }
 func (q *staleLeaveQueue) pending() int                                { return int(atomic.LoadInt32(&q.pendingCount)) }
 func (q *staleLeaveQueue) capacity(*peerConnection, time.Duration) int { return 1 }
@@ -725,14 +756,19 @@ func TestConcurrentFetchLeaveKeepsReplacementRequest(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- d.concurrentFetch(queue) }()
 
-	first := <-queue.requests
+	var first *leaveRequest
+	select {
+	case first = <-queue.requests:
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer never received a request")
+	}
 	select {
 	case <-queue.firstStale:
 	case <-time.After(5 * time.Second):
 		t.Fatal("first request never timed out")
 	}
 	// The late reply frees the id for the replacement.
-	first.sink <- &eth.Response{Req: first.req, Done: make(chan error, 1)}
+	sendLeaveResponse(t, first.sink, &eth.Response{Req: first.req, Done: make(chan error, 1)})
 
 	var second *leaveRequest
 	select {
@@ -753,8 +789,8 @@ func TestConcurrentFetchLeaveKeepsReplacementRequest(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("marker peer never received a request")
 	}
-	second.sink <- &eth.Response{Req: second.req, Done: make(chan error, 1)}
-	third.sink <- &eth.Response{Req: third.req, Done: make(chan error, 1)}
+	sendLeaveResponse(t, second.sink, &eth.Response{Req: second.req, Done: make(chan error, 1)})
+	sendLeaveResponse(t, third.sink, &eth.Response{Req: third.req, Done: make(chan error, 1)})
 	queue.wakerCh <- false
 
 	select {
@@ -769,5 +805,240 @@ func TestConcurrentFetchLeaveKeepsReplacementRequest(t *testing.T) {
 	// connection's departure must not unreserve the replacement's request.
 	if got := atomic.LoadInt32(&queue.unreserves); got != 1 {
 		t.Fatalf("unreserved %d times, want only the timed-out request", got)
+	}
+}
+
+// staggeredTimerQueue hands one request to each peer and records timeouts in
+// the order they fire. The first request has a longer TTL than the second.
+type staggeredTimerQueue struct {
+	d            *Downloader
+	wakerCh      chan bool
+	pendingCount int32
+	unreserved   chan string
+}
+
+func (q *staggeredTimerQueue) waker() chan bool { return q.wakerCh }
+func (q *staggeredTimerQueue) pending() int     { return int(atomic.LoadInt32(&q.pendingCount)) }
+
+func (q *staggeredTimerQueue) capacity(peer *peerConnection, _ time.Duration) int {
+	if peer.id == "slow" {
+		return 2
+	}
+	return 1
+}
+func (q *staggeredTimerQueue) updateCapacity(*peerConnection, int, time.Duration) {}
+
+func (q *staggeredTimerQueue) reserve(p *peerConnection, _ int) (*fetchRequest, bool, bool) {
+	if atomic.AddInt32(&q.pendingCount, -1) < 0 {
+		return nil, false, false
+	}
+	return &fetchRequest{Peer: p, Time: time.Now()}, false, false
+}
+
+func (q *staggeredTimerQueue) unreserve(peer string) int {
+	q.unreserved <- peer
+	return 3 // Keep the peer; this test only observes timeout ordering.
+}
+
+func (q *staggeredTimerQueue) request(peer *peerConnection, _ *fetchRequest, _ chan *eth.Response) (*eth.Request, error) {
+	switch peer.id {
+	case "slow":
+		atomic.StoreUint64(&q.d.rttEstimate, uint64(time.Second))
+	case "fast":
+		atomic.StoreUint64(&q.d.rttEstimate, uint64(500*time.Millisecond))
+	}
+	return &eth.Request{Peer: peer.id, Sent: time.Now()}, nil
+}
+
+func (q *staggeredTimerQueue) deliver(*peerConnection, *eth.Response) (int, error) {
+	panic("no responses are delivered")
+}
+
+func TestConcurrentFetchRearmsForShorterTimeout(t *testing.T) {
+	t.Parallel()
+
+	d := &Downloader{
+		peers:         newPeerSet(),
+		cancelCh:      make(chan struct{}),
+		rttConfidence: 1000000,
+	}
+	defer func() {
+		select {
+		case <-d.cancelCh:
+		default:
+			close(d.cancelCh)
+		}
+	}()
+	for _, id := range []string{"slow", "fast"} {
+		peer := &downloadTesterPeer{id: id}
+		if err := d.peers.Register(newPeerConnection(id, eth.XDC166, peer, log.New(), nil, nil)); err != nil {
+			t.Fatalf("failed to register %s: %v", id, err)
+		}
+	}
+	queue := &staggeredTimerQueue{
+		d:            d,
+		wakerCh:      make(chan bool),
+		pendingCount: 2,
+		unreserved:   make(chan string, 2),
+	}
+	done := make(chan error, 1)
+	go func() { done <- d.concurrentFetch(queue) }()
+
+	// The slow request was inserted first with a 3s TTL, the fast one second
+	// with a 1.5s TTL. Without rearming on the new heap root, the fetcher only
+	// wakes for the slow request and the fast one waits an extra 1.5s.
+	select {
+	case peer := <-queue.unreserved:
+		if peer != "fast" {
+			t.Fatalf("first timeout for %q, want fast", peer)
+		}
+	case <-time.After(2500 * time.Millisecond):
+		t.Fatal("shorter timeout did not fire before the first request's timer")
+	}
+	close(d.cancelCh)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, errCanceled) {
+			t.Fatalf("concurrent fetch returned %v, want %v", err, errCanceled)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent fetch did not stop after cancellation")
+	}
+}
+
+// orphanResponseQueue keeps one request pending until a response is delivered.
+type orphanResponseQueue struct {
+	wakerCh      chan bool
+	pendingCount int32
+	requests     chan *leaveRequest
+	delivered    int32
+}
+
+func (q *orphanResponseQueue) waker() chan bool { return q.wakerCh }
+func (q *orphanResponseQueue) pending() int     { return int(atomic.LoadInt32(&q.pendingCount)) }
+
+func (q *orphanResponseQueue) capacity(peer *peerConnection, _ time.Duration) int {
+	if peer.id == "peer" {
+		return 2
+	}
+	return 1
+}
+func (q *orphanResponseQueue) updateCapacity(*peerConnection, int, time.Duration) {}
+
+func (q *orphanResponseQueue) reserve(p *peerConnection, _ int) (*fetchRequest, bool, bool) {
+	if atomic.AddInt32(&q.pendingCount, -1) < 0 {
+		return nil, false, false
+	}
+	return &fetchRequest{Peer: p, Time: time.Now()}, false, false
+}
+
+func (q *orphanResponseQueue) unreserve(string) int { return 0 }
+
+func (q *orphanResponseQueue) request(peer *peerConnection, _ *fetchRequest, sink chan *eth.Response) (*eth.Request, error) {
+	req := &eth.Request{Peer: peer.id, Sent: time.Now()}
+	q.requests <- &leaveRequest{req: req, sink: sink}
+	return req, nil
+}
+
+func (q *orphanResponseQueue) deliver(*peerConnection, *eth.Response) (int, error) {
+	atomic.AddInt32(&q.delivered, 1)
+	atomic.StoreInt32(&q.pendingCount, 0)
+	q.wakerCh <- false
+	return 1, nil
+}
+
+func TestConcurrentFetchDeliversAfterUnregister(t *testing.T) {
+	t.Parallel()
+
+	d := &Downloader{
+		peers:         newPeerSet(),
+		rttEstimate:   uint64(10 * time.Second),
+		rttConfidence: 1000000,
+		cancelCh:      make(chan struct{}),
+	}
+	defer func() {
+		select {
+		case <-d.cancelCh:
+		default:
+			close(d.cancelCh)
+		}
+	}()
+	for _, id := range []string{"peer", "keeper"} {
+		peer := &downloadTesterPeer{id: id}
+		if err := d.peers.Register(newPeerConnection(id, eth.XDC166, peer, log.New(), nil, nil)); err != nil {
+			t.Fatalf("failed to register %s: %v", id, err)
+		}
+	}
+	queue := &orphanResponseQueue{
+		wakerCh:      make(chan bool, 1),
+		pendingCount: 1,
+		requests:     make(chan *leaveRequest, 2),
+	}
+	done := make(chan error, 1)
+	go func() { done <- d.concurrentFetch(queue) }()
+
+	var first *leaveRequest
+	select {
+	case first = <-queue.requests:
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer never received a request")
+	}
+	// UnregisterPeer removes the peer from the set before Revoke requeues its
+	// reservation. A response landing in that window must still be delivered.
+	d.peers.lock.Lock()
+	delete(d.peers.peers, "peer")
+	d.peers.lock.Unlock()
+
+	sendLeaveResponse(t, first.sink, &eth.Response{Req: first.req, Time: 1, Done: make(chan error, 1)})
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("concurrent fetch failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("response from the unregistered peer was not delivered")
+	}
+	if got := atomic.LoadInt32(&queue.delivered); got != 1 {
+		t.Fatalf("delivered %d responses, want 1", got)
+	}
+}
+
+// withholdingHeaderPeer serves the skeleton but withholds direct replies above
+// a configured height, as if it advertised more headers than it delivers.
+type withholdingHeaderPeer struct {
+	*downloadTesterPeer
+
+	last uint64
+}
+
+func (p *withholdingHeaderPeer) RequestHeadersByNumber(from uint64, amount int, skip int, reverse bool, sink chan *eth.Response) (*eth.Request, error) {
+	if skip == 0 && from > p.last {
+		return p.replyHeaders(nil, sink)
+	}
+	return p.downloadTesterPeer.RequestHeadersByNumber(from, amount, skip, reverse, sink)
+}
+
+func TestConcurrentFetchWithheldDirectHeaders(t *testing.T) {
+	t.Parallel()
+
+	tester := newTester()
+	defer tester.terminate()
+
+	chain := testChainBase.shorten(200)
+	peer := &withholdingHeaderPeer{
+		downloadTesterPeer: &downloadTesterPeer{dl: tester, id: "peer", chain: chain, sink: true},
+		last:               192,
+	}
+	tester.lock.Lock()
+	tester.peers["peer"] = peer.downloadTesterPeer
+	tester.lock.Unlock()
+	if err := tester.downloader.RegisterPeer("peer", xdc166, peer); err != nil {
+		t.Fatalf("failed to register peer: %v", err)
+	}
+
+	if err := tester.sync("peer", nil, FullSync); !errors.Is(err, errStallingPeer) {
+		t.Fatalf("sync error mismatch: have %v, want %v", err, errStallingPeer)
 	}
 }

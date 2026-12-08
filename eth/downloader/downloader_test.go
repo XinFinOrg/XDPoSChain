@@ -38,6 +38,7 @@ import (
 	eth "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/event"
+	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/trie"
 )
@@ -156,7 +157,7 @@ func (dl *downloadTester) sync(id string, td *big.Int, mode SyncMode) error {
 	dl.lock.RUnlock()
 
 	// Synchronise with the chosen peer and ensure proper cleanup afterwards
-	err := dl.downloader.synchronise(id, hash, td, mode)
+	_, err := dl.downloader.synchronise(id, hash, td, mode)
 	select {
 	case <-dl.downloader.cancelCh:
 		// Ok, downloader fully cancelled after sync cycle
@@ -2180,6 +2181,59 @@ func testBlockHeaderAttackerDropping(t *testing.T, protocol uint) {
 		if _, ok := tester.peers[id]; !ok != tt.drop {
 			t.Errorf("test %d: peer drop mismatch for %v: have %v, want %v", i, tt.result, !ok, tt.drop)
 		}
+	}
+}
+
+// Tests that Synchronise drops the connection selected at sync start, and does
+// not fall back to an id lookup that a reconnect may have taken over.
+func TestSynchroniseDropsSelectedPeer(t *testing.T) {
+	t.Parallel()
+
+	for _, reconnect := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reconnect=%v", reconnect), func(t *testing.T) {
+			oldPeer := &downloadTesterPeer{id: "old"}
+			newPeer := &downloadTesterPeer{id: "new"}
+			oldConn := newPeerConnection("peer", eth.XDC166, oldPeer, log.New(), nil, nil)
+			newConn := newPeerConnection("peer", eth.XDC166, newPeer, log.New(), nil, nil)
+
+			d := &Downloader{peers: newPeerSet()}
+			if err := d.peers.Register(oldConn); err != nil {
+				t.Fatalf("failed to register peer: %v", err)
+			}
+			d.synchroniseMock = func(string, common.Hash) error {
+				if reconnect {
+					if err := d.peers.Unregister("peer"); err != nil {
+						t.Fatalf("failed to unregister old peer: %v", err)
+					}
+					if err := d.peers.Register(newConn); err != nil {
+						t.Fatalf("failed to register reconnect: %v", err)
+					}
+				}
+				return errTimeout
+			}
+			dropped := make(chan Peer, 1)
+			d.dropPeer = func(_ string, peer Peer) { dropped <- peer }
+
+			if err := d.Synchronise("peer", common.Hash{}, big.NewInt(1), FullSync); !errors.Is(err, errTimeout) {
+				t.Fatalf("Synchronise returned %v, want %v", err, errTimeout)
+			}
+			if reconnect {
+				select {
+				case peer := <-dropped:
+					t.Fatalf("dropped reconnected peer %p, want no drop", peer)
+				default:
+				}
+				return
+			}
+			select {
+			case peer := <-dropped:
+				if peer != Peer(oldPeer) {
+					t.Fatalf("dropped %p, want the selected peer %p", peer, oldPeer)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("selected peer was not dropped")
+			}
+		})
 	}
 }
 

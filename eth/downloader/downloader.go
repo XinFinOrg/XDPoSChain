@@ -463,7 +463,7 @@ func (d *Downloader) UnregisterPeer(id string) error {
 // Synchronise tries to sync up our local block chain with a remote peer, both
 // adding various sanity checks as well as wrapping it with various log entries.
 func (d *Downloader) Synchronise(id string, head common.Hash, td *big.Int, mode SyncMode) error {
-	err := d.synchronise(id, head, td, mode)
+	peer, err := d.synchronise(id, head, td, mode)
 
 	switch err {
 	case nil, errBusy, errCanceled:
@@ -479,8 +479,10 @@ func (d *Downloader) Synchronise(id string, head common.Hash, td *big.Int, mode 
 			// The dropPeer method is nil when `--copydb` is used for a local copy.
 			// Timeouts can occur if e.g. compaction hits at the wrong time, and can be ignored
 			logger.Warn("Downloader wants to drop peer, but peerdrop-function is not set")
-		} else if p := d.peers.Peer(id); p != nil {
-			d.dropPeer(id, p.peer)
+		} else if peer != nil && d.peers.Peer(id) == peer {
+			// Only drop the connection the sync selected. The id may have been
+			// reused by a reconnect while the sync was running.
+			d.dropPeer(id, peer.peer)
 		}
 		return err
 	}
@@ -491,14 +493,17 @@ func (d *Downloader) Synchronise(id string, head common.Hash, td *big.Int, mode 
 // synchronise will select the peer and use it for synchronising. If an empty string is given
 // it will use the best peer possible and synchronize if its TD is higher than our own. If any of the
 // checks fail an error will be returned. This method is synchronous
-func (d *Downloader) synchronise(id string, hash common.Hash, td *big.Int, mode SyncMode) error {
+//
+// It also returns the selected connection, which a reconnect may have replaced
+// by the time the sync returns.
+func (d *Downloader) synchronise(id string, hash common.Hash, td *big.Int, mode SyncMode) (*peerConnection, error) {
 	// Mock out the synchronisation if testing
 	if d.synchroniseMock != nil {
-		return d.synchroniseMock(id, hash)
+		return d.peers.Peer(id), d.synchroniseMock(id, hash)
 	}
 	// Make sure only one goroutine is ever allowed past this point at once
 	if !atomic.CompareAndSwapInt32(&d.synchronising, 0, 1) {
-		return errBusy
+		return nil, errBusy
 	}
 	defer atomic.StoreInt32(&d.synchronising, 0)
 
@@ -547,9 +552,9 @@ func (d *Downloader) synchronise(id string, hash common.Hash, td *big.Int, mode 
 	// Retrieve the origin peer and initiate the downloading process
 	p := d.peers.Peer(id)
 	if p == nil {
-		return errUnknownPeer
+		return nil, errUnknownPeer
 	}
-	return d.syncWithPeer(p, hash, td, cancelCh)
+	return p, d.syncWithPeer(p, hash, td, cancelCh)
 }
 
 func (d *Downloader) getMode() SyncMode {
@@ -1337,6 +1342,12 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 			continue
 		}
 		if len(headers) == 0 {
+			// A direct request below the advertised head must return at least
+			// one header; an empty reply is withholding, not the end of sync.
+			if !skeleton && from <= head {
+				p.log.Warn("Peer withheld direct headers", "advertised", head, "from", from)
+				return fmt.Errorf("%w: withheld direct headers: advertised %d, from %d", errStallingPeer, head, from)
+			}
 			if atomic.LoadInt32(&d.committed) == 0 && pivot <= from {
 				p.log.Debug("No headers, waiting for pivot commit")
 				select {

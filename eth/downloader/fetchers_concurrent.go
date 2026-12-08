@@ -174,12 +174,20 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 				pending[peer.id] = req
 				requestPeers[req] = peer
 
-				ttl := d.requestTTL()
-				ordering[req] = timeouts.Size()
+				deadline := time.Now().Add(d.requestTTL())
 
-				timeouts.Push(req, -time.Now().Add(ttl).UnixNano())
-				if timeouts.Size() == 1 {
-					timeout.Reset(ttl)
+				timeouts.Push(req, -deadline.UnixNano())
+				if ordering[req] == 0 {
+					// The new request may expire before the current heap root,
+					// e.g. when the QoS tuner lowered the TTL since the root was
+					// inserted. Rearm for the earliest deadline.
+					if !timeout.Stop() {
+						select {
+						case <-timeout.C:
+						default:
+						}
+					}
+					timeout.Reset(time.Until(deadline))
 				}
 			}
 			// A reservation pass can consume the last empty bodies or receipts
@@ -322,6 +330,9 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 				}
 				delete(ordering, res.Req)
 			}
+			// Keep the connection that sent the request: the peer set may already
+			// have dropped it, but its reservation is still revoked separately.
+			peer := requestPeers[res.Req]
 			delete(pending, res.Req.Peer)
 			delete(stales, res.Req.Peer)
 			delete(dropping, res.Req.Peer)
@@ -331,7 +342,7 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 			res.Done <- nil
 			res.Req.Close()
 
-			if peer := d.peers.Peer(res.Req.Peer); peer != nil {
+			if peer != nil {
 				accepted, err := queue.deliver(peer, res)
 				if errors.Is(err, errInvalidChain) {
 					return err
