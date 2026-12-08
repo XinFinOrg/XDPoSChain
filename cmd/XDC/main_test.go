@@ -179,6 +179,21 @@ URL = "mynode:STATS-SECRET-9@10.0.0.1:8080"
 	}
 	wantAbsent = []string{endpointUser, endpointPass, "STATS-MALFORMED-SECRET-6"}
 	checkDumpConfigCredentials(t, "malformed endpoint", groups[1], wantAbsent, ethstats, "10.0.0.11:8086/%zz")
+
+	// A "://" in the query of a scheme-less endpoint must not hide the
+	// userinfo from the malformed-endpoint fallback.
+	XDC = runXDC(t,
+		"--metrics-influxdb.password", influxPass,
+		"--metrics-influxdb.endpoint", endpointUser+":"+endpointPass+"@10.0.0.12:8086/%zz?next=http://example.com",
+		"--ethstats", "mynode:STATS-QUERY-SECRET-8@10.0.0.1:8080",
+		"dumpconfig")
+	_, groups = XDC.ExpectRegexp(`(?s)(.*)`)
+	XDC.ExpectExit()
+	if have, want := XDC.ExitStatus(), 0; have != want {
+		t.Fatalf("scheme-less endpoint with query scheme: exit status %d, want %d\nstderr:\n%s", have, want, XDC.StderrText())
+	}
+	wantAbsent = []string{influxPass, endpointUser, endpointPass, "STATS-QUERY-SECRET-8"}
+	checkDumpConfigCredentials(t, "scheme-less endpoint with query scheme", groups[1], wantAbsent, ethstats, "10.0.0.12:8086/%zz?next=http://example.com")
 }
 
 // This test checks that dumpconfig only announces an omitted ethstats secret
@@ -236,6 +251,8 @@ func TestStripEndpointCredentials(t *testing.T) {
 		{"http://user:pass@10.0.0.9:8086/%zz", "http://10.0.0.9:8086/%zz"},
 		{"user:pass@10.0.0.9:8086/%zz", "10.0.0.9:8086/%zz"},
 		{"http://user:pass@10.0.0.9:8086?x=http://10.0.0.8/%zz", "http://10.0.0.9:8086?x=http://10.0.0.8/%zz"},
+		{"user:pass@10.0.0.9:8086?next=http://example.com", "10.0.0.9:8086?next=http://example.com"},
+		{"user:pass@10.0.0.9:8086/%zz?next=http://example.com", "10.0.0.9:8086/%zz?next=http://example.com"},
 		{"http://10.0.0.9:8086/%zz", "http://10.0.0.9:8086/%zz"},
 		{"", ""},
 	}

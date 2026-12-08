@@ -289,7 +289,10 @@ func stripEndpointCredentials(endpoint string) string {
 		return stripEndpointUserinfo(endpoint)
 	}
 	if u.User == nil {
-		if strings.Contains(endpoint, "://") {
+		// url.Parse reads a scheme-less endpoint as an opaque URL, so only a
+		// "://" before the authority marks a scheme; one in the path or query
+		// does not, and the endpoint still needs its userinfo stripped.
+		if i := strings.Index(endpoint, "://"); i != -1 && !strings.ContainsAny(endpoint[:i], "/?#@") {
 			return endpoint
 		}
 		if u, err = url.Parse("//" + endpoint); err != nil {
