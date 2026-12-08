@@ -187,8 +187,11 @@ func isLoopbackHost(host string) bool {
 }
 
 // hasModuleOutside reports whether modules enables a namespace that the safe
-// flag default does not.
+// flag default does not. An empty list enables every namespace.
 func hasModuleOutside(modules []string, safe string) bool {
+	if len(modules) == 0 {
+		return true
+	}
 	allowed := utils.SplitAndTrim(safe)
 	for _, module := range modules {
 		if !slices.Contains(allowed, module) {

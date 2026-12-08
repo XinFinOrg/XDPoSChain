@@ -69,12 +69,15 @@ func legacyKeysContext(t *testing.T, set map[string]string) *cli.Context {
 }
 
 func TestPinnedLegacyRPCKeys(t *testing.T) {
+	modules := defaultNodeConfig().HTTPModules
 	pinned := node.Config{
 		HTTPHost:         "0.0.0.0",
 		HTTPCors:         []string{"*"},
 		HTTPVirtualHosts: []string{"*"},
+		HTTPModules:      modules,
 		WSHost:           "0.0.0.0",
 		WSOrigins:        []string{"*"},
+		WSModules:        modules,
 	}
 	tests := []struct {
 		name string
@@ -86,16 +89,18 @@ func TestPinnedLegacyRPCKeys(t *testing.T) {
 		{"flags override two", pinned, map[string]string{"http": "true", "http-addr": "1.2.3.4", "http-corsdomain": "a.example"}, []string{"HTTPVirtualHosts", "WSHost", "WSOrigins"}},
 		{"address flags without the servers", pinned, map[string]string{"http-addr": "1.2.3.4", "ws-addr": "1.2.3.4"}, []string{"HTTPHost", "HTTPCors", "HTTPVirtualHosts", "WSHost", "WSOrigins"}},
 		{"enabled servers apply the address flags", pinned, map[string]string{"http": "true", "http-addr": "1.2.3.4", "ws": "true", "ws-addr": "1.2.3.4"}, []string{"HTTPCors", "HTTPVirtualHosts", "WSOrigins"}},
-		{"safe config", node.Config{HTTPHost: "127.0.0.1", HTTPVirtualHosts: []string{"localhost"}}, nil, nil},
+		{"safe config", node.Config{HTTPHost: "127.0.0.1", HTTPVirtualHosts: []string{"localhost"}, HTTPModules: modules, WSModules: modules}, nil, nil},
 		{"http server off hides cors and vhosts", node.Config{HTTPCors: []string{"*"}, HTTPVirtualHosts: []string{"*"}}, nil, nil},
 		{"ws server off hides origins", node.Config{WSOrigins: []string{"*"}}, nil, nil},
-		{"non-loopback ipv4 host", node.Config{HTTPHost: "10.0.0.2"}, nil, []string{"HTTPHost"}},
-		{"ipv6 unspecified host", node.Config{WSHost: "::"}, nil, []string{"WSHost"}},
-		{"loopback ipv6 host", node.Config{HTTPHost: "::1"}, nil, nil},
-		{"localhost name", node.Config{WSHost: "localhost"}, nil, nil},
+		{"non-loopback ipv4 host", node.Config{HTTPHost: "10.0.0.2", HTTPModules: modules}, nil, []string{"HTTPHost"}},
+		{"ipv6 unspecified host", node.Config{WSHost: "::", WSModules: modules}, nil, []string{"WSHost"}},
+		{"loopback ipv6 host", node.Config{HTTPHost: "::1", HTTPModules: modules}, nil, nil},
+		{"localhost name", node.Config{WSHost: "localhost", WSModules: modules}, nil, nil},
 		{"extra http module", node.Config{HTTPHost: "127.0.0.1", HTTPModules: []string{"eth", "admin"}}, nil, []string{"HTTPModules"}},
 		{"extra ws module", node.Config{WSHost: "127.0.0.1", WSModules: []string{"personal"}}, nil, []string{"WSModules"}},
-		{"default modules", node.Config{HTTPHost: "127.0.0.1", HTTPModules: []string{"eth", "net", "txpool", "web3", "XDPoS"}}, nil, nil},
+		{"default modules", node.Config{HTTPHost: "127.0.0.1", HTTPModules: modules}, nil, nil},
+		{"nil http modules", node.Config{HTTPHost: "127.0.0.1"}, nil, []string{"HTTPModules"}},
+		{"empty ws modules", node.Config{WSHost: "127.0.0.1", WSModules: []string{}}, nil, []string{"WSModules"}},
 		{"explicit module flag", node.Config{HTTPHost: "127.0.0.1", HTTPModules: []string{"admin"}}, map[string]string{"http-api": "admin"}, nil},
 		{"modules with server off", node.Config{HTTPModules: []string{"admin"}}, nil, nil},
 	}
@@ -193,6 +198,16 @@ HTTPHost = "127.0.0.1"
 HTTPVirtualHosts = ["localhost"]
 WSHost = "127.0.0.1"
 `
+	const emptyHTTPModules = `
+[Node]
+HTTPHost = "127.0.0.1"
+HTTPModules = []
+`
+	const emptyWSModules = `
+[Node]
+WSHost = "127.0.0.1"
+WSModules = []
+`
 	tests := []struct {
 		name         string
 		toml         string
@@ -206,6 +221,8 @@ WSHost = "127.0.0.1"
 		{"address flag without the server", legacy, []string{"--http-addr=127.0.0.1"}, []string{"HTTPHost", "HTTPCors", "HTTPVirtualHosts", "WSHost", "WSOrigins"}, "0.0.0.0"},
 		{"enabled server applies the address", legacy, []string{"--http", "--http-addr=127.0.0.1", "--ws", "--ws-addr=127.0.0.1"}, []string{"HTTPCors", "HTTPVirtualHosts", "WSOrigins"}, "127.0.0.1"},
 		{"safe config", safe, nil, nil, "127.0.0.1"},
+		{"empty http modules", emptyHTTPModules, nil, []string{"HTTPModules"}, "127.0.0.1"},
+		{"empty ws modules", emptyWSModules, nil, []string{"WSModules"}, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

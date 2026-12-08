@@ -709,7 +709,7 @@ Two details matter when remote access is re-enabled:
 - The virtual-host check only covers host names: a request whose `Host` header is an IP address is always served. Reaching RPC by domain therefore needs that domain in `--http-vhosts`, and binding to `0.0.0.0` also exposes the IP form.
 - Browser WebSocket clients from an origin other than `localhost` or the node hostname must be listed in `--ws-origins`; otherwise the handshake is rejected.
 
-Explicit CLI flags, environment variables (`XDC_HTTP_ADDR`, ...) and TOML values now take precedence over the flag defaults; a TOML `HTTPHost`, `HTTPCors`, `HTTPVirtualHosts`, `HTTPModules`, `WSHost`, `WSOrigins` or `WSModules` value is no longer overwritten when the corresponding flag is absent. A TOML module list that enables a namespace outside the default `eth,net,txpool,web3,XDPoS` set — `admin` or `personal`, for example — now exposes that namespace. The startup warning names such a list unless the corresponding `--http-api` or `--ws-api` flag is set.
+Explicit CLI flags, environment variables (`XDC_HTTP_ADDR`, ...) and TOML values now take precedence over the flag defaults; a TOML `HTTPHost`, `HTTPCors`, `HTTPVirtualHosts`, `HTTPModules`, `WSHost`, `WSOrigins` or `WSModules` value is no longer overwritten when the corresponding flag is absent. A TOML module list that enables a namespace outside the default `eth,net,txpool,web3,XDPoS` set — `admin` or `personal`, for example — now exposes that namespace. An empty module list is treated as every namespace, so it is reported too. The startup warning names such a list unless the corresponding `--http-api` or `--ws-api` flag is set.
 
 ### Configuration Files Written By Older Releases
 
