@@ -1278,9 +1278,10 @@ func (x *XDPoS_v2) commitBlocks(blockChainReader consensus.ChainReader, proposed
 // A block counts as certified only when its child's QC names it: ParentHash alone is no proof,
 // because verifyHeader ties the QC to the parent only within a batch, so a header verified on
 // its own may carry a valid QC for another block.
-// It is bounded by one epoch; a chain with no 3-chain over a whole epoch leaves the value nil,
-// and the gate keeps today's behaviour. It does not run the forensics monitor that commitBlocks
-// starts, because no new QC is being processed. The caller holds x.lock.
+// It walks at most Epoch blocks, a count of blocks rather than rounds; a chain with no 3-chain
+// in that many blocks leaves the value nil, and the gate keeps today's behaviour. It does not
+// run the forensics monitor that commitBlocks starts, because no new QC is being processed.
+// The caller holds x.lock.
 func (x *XDPoS_v2) restoreCommittedBlock(chain consensus.ChainReader, head *types.Header) {
 	if x.highestCommitBlock != nil || head.Number.Sign() == 0 {
 		return
