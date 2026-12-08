@@ -639,6 +639,99 @@ func testAbortedResetKeepsPoolOnPreviousHead(t *testing.T, abort func(BlockChain
 	}
 }
 
+// TestResetAnnouncesQueuedReplacement verifies that a pending transaction
+// replacement queued for the same reorg run as a reset is announced whether the
+// reset moves the pool or aborts: an aborted reset leaves the pool's nonces as
+// they were, so they must not be used to discard the queued announcements.
+func TestResetAnnouncesQueuedReplacement(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		abort func(BlockChain) BlockChain // nil keeps the reset successful
+	}{
+		{"successful reset", nil},
+		{"state unavailable", func(bc BlockChain) BlockChain { return statelessBlockChain{bc} }},
+		{"new head missing", func(bc BlockChain) BlockChain {
+			return missingBlockChain{bc, newTestHeader(2).Hash()}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			testResetAnnouncesQueuedReplacement(t, tt.abort)
+		})
+	}
+}
+
+func testResetAnnouncesQueuedReplacement(t *testing.T, abort func(BlockChain) BlockChain) {
+	pool, key := setupPool()
+	defer pool.Close()
+
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	testAddBalance(pool, addr, big.NewInt(1000000000000000000))
+	<-pool.requestReset(nil, newTestHeader(1))
+
+	events := make(chan core.NewTxsEvent, 32)
+	sub := pool.txFeed.Subscribe(events)
+	defer sub.Unsubscribe()
+
+	original := pricedTransaction(0, 100000, big.NewInt(250000000), key)
+	if err := pool.addRemoteSync(original); err != nil {
+		t.Fatalf("failed to add transaction: %v", err)
+	}
+	if err := validateEvents(events, 1); err != nil {
+		t.Fatalf("original announcement: %v", err)
+	}
+	// Replace the pending transaction without requesting a reorg of its own, so
+	// its announcement waits for the reset below, as when a new head arrives
+	// together with the replacement.
+	replacement := pricedTransaction(0, 100000, big.NewInt(300000000), key)
+	pool.mu.Lock()
+	if _, err := pool.add(replacement); err != nil {
+		pool.mu.Unlock()
+		t.Fatalf("failed to replace transaction: %v", err)
+	}
+	chain := pool.chain
+	if abort != nil {
+		pool.chain = abort(chain)
+	}
+	pool.mu.Unlock()
+
+	<-pool.requestReset(newTestHeader(1), newTestHeader(2))
+
+	wantHead := uint64(2)
+	if abort != nil {
+		wantHead = 1
+	}
+	if head := pool.currentHead.Load(); head.Number.Uint64() != wantHead {
+		t.Fatalf("head after the reset: have %d want %d", head.Number, wantHead)
+	}
+	select {
+	case ev := <-events:
+		if len(ev.Txs) != 1 || ev.Txs[0].Hash() != replacement.Hash() {
+			t.Fatalf("announced %d transactions, want only the replacement %x", len(ev.Txs), replacement.Hash())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("replacement was not announced")
+	}
+	if err := validateEvents(events, 0); err != nil {
+		t.Fatalf("extra announcements: %v", err)
+	}
+	if pool.all.Get(replacement.Hash()) == nil || pool.all.Get(original.Hash()) != nil {
+		t.Fatal("pool does not hold the replacement in place of the original")
+	}
+	if pending, queued := pool.Stats(); pending != 1 || queued != 0 {
+		t.Fatalf("pool status after the reset: have %d pending %d queued, want 1 and 0", pending, queued)
+	}
+	pool.mu.Lock()
+	pool.chain = chain
+	pool.mu.Unlock()
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatalf("pool internal state corrupted: %v", err)
+	}
+}
+
 // TestSweepUnderpricedSuppressesStaleAnnouncements verifies that a queued
 // transaction the sweep removes before promotion never makes it into the
 // announcements of the reorg that crosses the gas schedule fork.
