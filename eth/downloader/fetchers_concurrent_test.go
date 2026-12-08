@@ -843,7 +843,7 @@ func (q *staggeredTimerQueue) unreserve(peer string) int {
 func (q *staggeredTimerQueue) request(peer *peerConnection, _ *fetchRequest, _ chan *eth.Response) (*eth.Request, error) {
 	switch peer.id {
 	case "slow":
-		atomic.StoreUint64(&q.d.rttEstimate, uint64(time.Second))
+		atomic.StoreUint64(&q.d.rttEstimate, uint64(2*time.Second))
 	case "fast":
 		atomic.StoreUint64(&q.d.rttEstimate, uint64(500*time.Millisecond))
 	}
@@ -884,15 +884,15 @@ func TestConcurrentFetchRearmsForShorterTimeout(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- d.concurrentFetch(queue) }()
 
-	// The slow request was inserted first with a 3s TTL, the fast one second
+	// The slow request was inserted first with a 6s TTL, the fast one second
 	// with a 1.5s TTL. Without rearming on the new heap root, the fetcher only
-	// wakes for the slow request and the fast one waits an extra 1.5s.
+	// wakes for the slow request and the fast one waits an extra 4.5s.
 	select {
 	case peer := <-queue.unreserved:
 		if peer != "fast" {
 			t.Fatalf("first timeout for %q, want fast", peer)
 		}
-	case <-time.After(2500 * time.Millisecond):
+	case <-time.After(4 * time.Second):
 		t.Fatal("shorter timeout did not fire before the first request's timer")
 	}
 	close(d.cancelCh)
