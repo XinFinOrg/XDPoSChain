@@ -286,13 +286,16 @@ func dumpConfig(ctx *cli.Context) error {
 func stripEndpointCredentials(endpoint string) string {
 	u, err := url.Parse(endpoint)
 	if err != nil {
-		return endpoint
+		return stripEndpointUserinfo(endpoint)
 	}
 	if u.User == nil {
 		if strings.Contains(endpoint, "://") {
 			return endpoint
 		}
-		if u, err = url.Parse("//" + endpoint); err != nil || u.User == nil {
+		if u, err = url.Parse("//" + endpoint); err != nil {
+			return stripEndpointUserinfo(endpoint)
+		}
+		if u.User == nil {
 			return endpoint
 		}
 		u.User = nil
@@ -300,6 +303,26 @@ func stripEndpointCredentials(endpoint string) string {
 	}
 	u.User = nil
 	return u.String()
+}
+
+// stripEndpointUserinfo removes the userinfo from an endpoint that url.Parse
+// rejected, so a malformed endpoint cannot carry credentials into the dump.
+// The authority ends at the first '/', '?' or '#' after the scheme, and the
+// last '@' in it separates the userinfo from the host, as in url.Parse.
+func stripEndpointUserinfo(endpoint string) string {
+	rest := endpoint
+	prefix := ""
+	if i := strings.Index(endpoint, "://"); i != -1 && !strings.ContainsAny(endpoint[:i], "/?#@") {
+		prefix, rest = endpoint[:i+3], endpoint[i+3:]
+	}
+	authority, suffix := rest, ""
+	if i := strings.IndexAny(authority, "/?#"); i != -1 {
+		authority, suffix = authority[:i], authority[i:]
+	}
+	if at := strings.LastIndex(authority, "@"); at != -1 {
+		authority = authority[at+1:]
+	}
+	return prefix + authority + suffix
 }
 
 // stripEthstatsSecret removes the secret from an ethstats URL of the form

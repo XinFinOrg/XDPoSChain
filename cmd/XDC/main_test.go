@@ -165,6 +165,20 @@ URL = "mynode:STATS-SECRET-9@10.0.0.1:8080"
 	}
 	wantAbsent = []string{endpointUser, endpointPass, "STATS-SCHEMELESS-SECRET-5"}
 	checkDumpConfigCredentials(t, "scheme-less endpoint", groups[1], wantAbsent, ethstats, "10.0.0.10:8086")
+
+	// A malformed escape makes url.Parse reject the endpoint, but its userinfo
+	// must still be stripped without losing the rest of the endpoint.
+	XDC = runXDC(t,
+		"--metrics-influxdb.endpoint", "http://"+endpointUser+":"+endpointPass+"@10.0.0.11:8086/%zz",
+		"--ethstats", "mynode:STATS-MALFORMED-SECRET-6@10.0.0.1:8080",
+		"dumpconfig")
+	_, groups = XDC.ExpectRegexp(`(?s)(.*)`)
+	XDC.ExpectExit()
+	if have, want := XDC.ExitStatus(), 0; have != want {
+		t.Fatalf("malformed endpoint: exit status %d, want %d\nstderr:\n%s", have, want, XDC.StderrText())
+	}
+	wantAbsent = []string{endpointUser, endpointPass, "STATS-MALFORMED-SECRET-6"}
+	checkDumpConfigCredentials(t, "malformed endpoint", groups[1], wantAbsent, ethstats, "10.0.0.11:8086/%zz")
 }
 
 // This test checks that dumpconfig only announces an omitted ethstats secret
@@ -219,6 +233,10 @@ func TestStripEndpointCredentials(t *testing.T) {
 		{"user:pass@10.0.0.9:8086/path", "10.0.0.9:8086/path"},
 		{"http://10.0.0.9:8086", "http://10.0.0.9:8086"},
 		{"10.0.0.9:8086", "10.0.0.9:8086"},
+		{"http://user:pass@10.0.0.9:8086/%zz", "http://10.0.0.9:8086/%zz"},
+		{"user:pass@10.0.0.9:8086/%zz", "10.0.0.9:8086/%zz"},
+		{"http://user:pass@10.0.0.9:8086?x=http://10.0.0.8/%zz", "http://10.0.0.9:8086?x=http://10.0.0.8/%zz"},
+		{"http://10.0.0.9:8086/%zz", "http://10.0.0.9:8086/%zz"},
 		{"", ""},
 	}
 	for _, test := range tests {
