@@ -1296,13 +1296,17 @@ func (d *Downloader) fetchHeaders(p *peerConnection, from uint64, pivot uint64) 
 // fetchHeaders166 is the xdc/166 counterpart of fetchHeaders. Requests block
 // until reply, cancellation, teardown or timeout, and never use the legacy
 // delivery channel. headHash is the head fetched at sync start, used to tell
-// withholding from a head change on an empty direct reply.
+// withholding from a head change on a short or empty header reply.
 func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint64, head uint64, headHash common.Hash) error {
 	p.log.Debug("Directing header downloads", "origin", from)
 	defer p.log.Debug("Header download terminated")
 
 	skeleton := true
 	mode := d.getMode()
+	sameHead := func() bool {
+		hash, _ := p.peer.Head()
+		return hash == headHash
+	}
 
 	getHeaders := func(from uint64) ([]*types.Header, error) {
 		if skeleton {
@@ -1340,8 +1344,10 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 			return fmt.Errorf("%w: header request failed: %v", errBadPeer, err)
 		}
 		if skeleton && len(headers) == 0 {
-			// A malicious peer may withhold advertised headers indefinitely.
-			if from+uint64(MaxHeaderFetch)-1 <= head {
+			// A malicious peer may withhold advertised headers indefinitely. If
+			// the advertised head changed, the short skeleton may be a reorg
+			// instead, so fall back to direct requests without dropping.
+			if from+uint64(MaxHeaderFetch)-1 <= head && sameHead() {
 				p.log.Warn("Peer withheld skeleton headers", "advertised", head, "withheld", from+uint64(MaxHeaderFetch)-1)
 				return fmt.Errorf("%w: withheld skeleton headers: advertised %d, withheld #%d", errStallingPeer, head, from+uint64(MaxHeaderFetch)-1)
 			}
@@ -1356,7 +1362,7 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 			// A changed head may mean the canonical chain moved below the old
 			// target, so don't drop an honest peer for the short reply.
 			if !skeleton && from <= head {
-				if hash, _ := p.peer.Head(); hash == headHash {
+				if sameHead() {
 					p.log.Warn("Peer withheld direct headers", "advertised", head, "from", from)
 					return fmt.Errorf("%w: withheld direct headers: advertised %d, from %d", errStallingPeer, head, from)
 				}
@@ -1388,8 +1394,10 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 			headers = filled[proced:]
 			from += uint64(proced)
 		} else {
-			// A malicious peer may withhold advertised headers indefinitely.
-			if n := len(headers); n < MaxHeaderFetch && headers[n-1].Number.Uint64() < head {
+			// A malicious peer may withhold advertised headers indefinitely. A
+			// short reply is only withholding while the peer still advertises
+			// the head fetched at sync start; a changed head may be a reorg.
+			if n := len(headers); n < MaxHeaderFetch && headers[n-1].Number.Uint64() < head && sameHead() {
 				p.log.Warn("Peer withheld headers", "advertised", head, "delivered", headers[n-1].Number.Uint64())
 				return fmt.Errorf("%w: withheld headers: advertised %d, delivered %d", errStallingPeer, head, headers[n-1].Number.Uint64())
 			}

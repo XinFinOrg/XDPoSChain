@@ -416,6 +416,65 @@ func TestConcurrentFetchReservationOnlyCompletion(t *testing.T) {
 	}
 }
 
+// localProgressQueue reports no work until the first select, then keeps one
+// unservable task. Its first reservation makes local-only progress; the second
+// observes the same task with no progress.
+type localProgressQueue struct {
+	wakerCh      chan bool
+	pendingCalls int32
+	reserves     int32
+}
+
+func (q *localProgressQueue) waker() chan bool { return q.wakerCh }
+func (q *localProgressQueue) pending() int {
+	if atomic.AddInt32(&q.pendingCalls, 1) == 1 {
+		return 0
+	}
+	return 1
+}
+func (q *localProgressQueue) capacity(*peerConnection, time.Duration) int        { return 1 }
+func (q *localProgressQueue) updateCapacity(*peerConnection, int, time.Duration) {}
+
+func (q *localProgressQueue) reserve(*peerConnection, int) (*fetchRequest, bool, bool) {
+	return nil, atomic.AddInt32(&q.reserves, 1) == 1, false
+}
+
+func (q *localProgressQueue) unreserve(string) int { return 0 }
+
+func (q *localProgressQueue) request(*peerConnection, *fetchRequest, chan *eth.Response) (*eth.Request, error) {
+	panic("local-only progress must not send a request")
+}
+
+func (q *localProgressQueue) deliver(*peerConnection, *eth.Response) (int, error) {
+	panic("local-only progress must not deliver a response")
+}
+
+func TestConcurrentFetchLocalProgressRetries(t *testing.T) {
+	t.Parallel()
+
+	d := &Downloader{
+		peers:    newPeerSet(),
+		cancelCh: make(chan struct{}),
+	}
+	if err := d.peers.Register(newPeerConnection("peer", eth.XDC166, nil, log.New(), nil, nil)); err != nil {
+		t.Fatalf("failed to register peer: %v", err)
+	}
+	queue := &localProgressQueue{wakerCh: make(chan bool, 1)}
+	queue.wakerCh <- false // mark the header fetcher finished before the pass
+
+	done := make(chan error, 1)
+	go func() { done <- d.concurrentFetch(queue) }()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, errPeersUnavailable) {
+			t.Fatalf("concurrent fetch returned %v, want %v", err, errPeersUnavailable)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent fetch slept with work remaining after local-only progress")
+	}
+}
+
 // stallingQueue holds the fetcher in unreserve until the lifecycle feed is full.
 type stallingQueue struct {
 	wakerCh      chan bool
@@ -1013,6 +1072,11 @@ type withholdingHeaderPeer struct {
 
 	last    uint64
 	reorged bool
+	short   bool
+	// skeletonOnce makes the peer answer only the first skeleton request with
+	// one anchor, then withhold further skeleton batches.
+	skeletonOnce   bool
+	skeletonServed bool
 }
 
 func (p *withholdingHeaderPeer) Head() (common.Hash, *big.Int) {
@@ -1024,8 +1088,24 @@ func (p *withholdingHeaderPeer) Head() (common.Hash, *big.Int) {
 }
 
 func (p *withholdingHeaderPeer) RequestHeadersByNumber(from uint64, amount int, skip int, reverse bool, sink chan *eth.Response) (*eth.Request, error) {
-	if skip == 0 && from > p.last {
-		return p.replyHeaders(nil, sink)
+	if skip > 0 && p.skeletonOnce {
+		if p.skeletonServed {
+			return p.replyHeaders(nil, sink)
+		}
+		p.skeletonServed = true
+		amount = 1 // Return a single anchor so the next skeleton range is withheld.
+	}
+	if skip == 0 {
+		if from > p.last {
+			return p.replyHeaders(nil, sink)
+		}
+		if p.short {
+			result := p.chain.headersByNumber(from, amount, skip)
+			if limit := int(p.last - from + 1); len(result) > limit {
+				result = result[:limit]
+			}
+			return p.replyHeaders(result, sink)
+		}
 	}
 	return p.downloadTesterPeer.RequestHeadersByNumber(from, amount, skip, reverse, sink)
 }
@@ -1074,6 +1154,123 @@ func TestConcurrentFetchHeadChangeEndsWithoutDrop(t *testing.T) {
 
 	// The short reply is consistent with the peer's advertised head moving
 	// below the old target, so it must not be classified as withholding.
+	if err := tester.sync("peer", nil, FullSync); err != nil {
+		t.Fatalf("sync failed after the peer head changed: %v", err)
+	}
+	tester.lock.RLock()
+	_, registered := tester.peers["peer"]
+	tester.lock.RUnlock()
+	if !registered {
+		t.Fatal("peer was dropped after its advertised head changed")
+	}
+}
+
+func TestConcurrentFetchShortReplyStalls(t *testing.T) {
+	t.Parallel()
+
+	tester := newTester()
+	defer tester.terminate()
+
+	chain := testChainBase.shorten(200)
+	peer := &withholdingHeaderPeer{
+		downloadTesterPeer: &downloadTesterPeer{dl: tester, id: "peer", chain: chain, sink: true},
+		last:               195,
+		short:              true,
+	}
+	tester.lock.Lock()
+	tester.peers["peer"] = peer.downloadTesterPeer
+	tester.lock.Unlock()
+	if err := tester.downloader.RegisterPeer("peer", xdc166, peer); err != nil {
+		t.Fatalf("failed to register peer: %v", err)
+	}
+
+	// A short reply below an unchanged advertised head is still withholding.
+	if err := tester.sync("peer", nil, FullSync); !errors.Is(err, errStallingPeer) {
+		t.Fatalf("sync error mismatch: have %v, want %v", err, errStallingPeer)
+	}
+}
+
+func TestConcurrentFetchShortReplyWithChangedHeadEnds(t *testing.T) {
+	t.Parallel()
+
+	tester := newTester()
+	defer tester.terminate()
+
+	chain := testChainBase.shorten(200)
+	peer := &withholdingHeaderPeer{
+		downloadTesterPeer: &downloadTesterPeer{dl: tester, id: "peer", chain: chain, sink: true},
+		last:               195,
+		reorged:            true,
+		short:              true,
+	}
+	tester.lock.Lock()
+	tester.peers["peer"] = peer.downloadTesterPeer
+	tester.lock.Unlock()
+	if err := tester.downloader.RegisterPeer("peer", xdc166, peer); err != nil {
+		t.Fatalf("failed to register peer: %v", err)
+	}
+
+	// The short reply is consistent with the advertised head moving below the
+	// old target, so it must not be classified as withholding.
+	if err := tester.sync("peer", nil, FullSync); err != nil {
+		t.Fatalf("sync failed after the peer head changed: %v", err)
+	}
+	tester.lock.RLock()
+	_, registered := tester.peers["peer"]
+	tester.lock.RUnlock()
+	if !registered {
+		t.Fatal("peer was dropped after its advertised head changed")
+	}
+}
+
+func TestConcurrentFetchWithheldSkeletonStalls(t *testing.T) {
+	t.Parallel()
+
+	tester := newTester()
+	defer tester.terminate()
+
+	chain := testChainBase.shorten(600)
+	peer := &withholdingHeaderPeer{
+		downloadTesterPeer: &downloadTesterPeer{dl: tester, id: "peer", chain: chain, sink: true},
+		last:               uint64(chain.len()),
+		skeletonOnce:       true,
+	}
+	tester.lock.Lock()
+	tester.peers["peer"] = peer.downloadTesterPeer
+	tester.lock.Unlock()
+	if err := tester.downloader.RegisterPeer("peer", xdc166, peer); err != nil {
+		t.Fatalf("failed to register peer: %v", err)
+	}
+
+	// Withholding the second skeleton batch below an unchanged advertised head
+	// must still drop the peer.
+	if err := tester.sync("peer", nil, FullSync); !errors.Is(err, errStallingPeer) {
+		t.Fatalf("sync error mismatch: have %v, want %v", err, errStallingPeer)
+	}
+}
+
+func TestConcurrentFetchHeadChangeSkeletonDoesNotStall(t *testing.T) {
+	t.Parallel()
+
+	tester := newTester()
+	defer tester.terminate()
+
+	chain := testChainBase.shorten(600)
+	peer := &withholdingHeaderPeer{
+		downloadTesterPeer: &downloadTesterPeer{dl: tester, id: "peer", chain: chain, sink: true},
+		last:               uint64(chain.len()),
+		reorged:            true,
+		skeletonOnce:       true,
+	}
+	tester.lock.Lock()
+	tester.peers["peer"] = peer.downloadTesterPeer
+	tester.lock.Unlock()
+	if err := tester.downloader.RegisterPeer("peer", xdc166, peer); err != nil {
+		t.Fatalf("failed to register peer: %v", err)
+	}
+
+	// The missing second skeleton batch is consistent with a shorter chain
+	// after a reorg, so the peer must not be dropped.
 	if err := tester.sync("peer", nil, FullSync); err != nil {
 		t.Fatalf("sync failed after the peer head changed: %v", err)
 	}

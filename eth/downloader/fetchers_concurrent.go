@@ -195,6 +195,13 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 			if queue.pending() == 0 && len(pending) == 0 && finished {
 				return nil
 			}
+			// Local-only progress (empty or already delivered tasks) can hide
+			// that every remaining task is unavailable to the idle peers. Run
+			// another pass so it observes no progress and reports the peers as
+			// unavailable instead of sleeping without a request timer.
+			if progressed && len(pending) == 0 && !throttled && queue.pending() > 0 {
+				continue
+			}
 			if !progressed && !throttled && len(pending) == 0 && len(idles) == len(peers) && queued > 0 {
 				return errPeersUnavailable
 			}
