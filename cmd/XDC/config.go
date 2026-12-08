@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"reflect"
@@ -126,10 +127,78 @@ func defaultNodeConfig() node.Config {
 	cfg := node.DefaultConfig
 	cfg.Name = clientIdentifier
 	cfg.Version = version.WithCommit(git.Commit, git.Date)
-	cfg.HTTPModules = append(cfg.HTTPModules, "eth")
-	cfg.WSModules = append(cfg.WSModules, "eth")
+	cfg.HTTPModules = []string{"eth", "net", "txpool", "web3", "XDPoS"}
+	cfg.WSModules = []string{"eth", "net", "txpool", "web3", "XDPoS"}
 	cfg.IPCPath = "XDC.ipc"
 	return cfg
+}
+
+// pinnedLegacyRPCKeys returns the wide RPC settings that the config file
+// overrides the safe defaults with and that still take effect because their
+// flag is not set. The flag defaults themselves are safe, so a match can only
+// come from the file. The cross-origin, module and virtual-host settings only
+// matter once the corresponding server starts, which node.New decides on a
+// non-empty host.
+func pinnedLegacyRPCKeys(ctx *cli.Context, cfg *node.Config) []string {
+	httpServing := cfg.HTTPHost != ""
+	wsServing := cfg.WSHost != ""
+
+	// setHTTP and setWS only apply the address flags when the corresponding
+	// server is enabled. Without --http or --ws, an address flag is ignored and
+	// the host from the config file still starts the wide listener, so it must
+	// stay in the warning.
+	httpAddrApplied := ctx.Bool(utils.HTTPEnabledFlag.Name) && ctx.IsSet(utils.HTTPListenAddrFlag.Name)
+	wsAddrApplied := ctx.Bool(utils.WSEnabledFlag.Name) && ctx.IsSet(utils.WSListenAddrFlag.Name)
+
+	var keys []string
+	if !httpAddrApplied && cfg.HTTPHost != "" && !isLoopbackHost(cfg.HTTPHost) {
+		keys = append(keys, "HTTPHost")
+	}
+	if httpServing && !ctx.IsSet(utils.HTTPCORSDomainFlag.Name) && slices.Contains(cfg.HTTPCors, "*") {
+		keys = append(keys, "HTTPCors")
+	}
+	if httpServing && !ctx.IsSet(utils.HTTPApiFlag.Name) && hasModuleOutside(cfg.HTTPModules, utils.HTTPApiFlag.Value) {
+		keys = append(keys, "HTTPModules")
+	}
+	if httpServing && !ctx.IsSet(utils.HTTPVirtualHostsFlag.Name) && slices.Contains(cfg.HTTPVirtualHosts, "*") {
+		keys = append(keys, "HTTPVirtualHosts")
+	}
+	if !wsAddrApplied && cfg.WSHost != "" && !isLoopbackHost(cfg.WSHost) {
+		keys = append(keys, "WSHost")
+	}
+	if wsServing && !ctx.IsSet(utils.WSAllowedOriginsFlag.Name) && slices.Contains(cfg.WSOrigins, "*") {
+		keys = append(keys, "WSOrigins")
+	}
+	if wsServing && !ctx.IsSet(utils.WSApiFlag.Name) && hasModuleOutside(cfg.WSModules, utils.WSApiFlag.Value) {
+		keys = append(keys, "WSModules")
+	}
+	return keys
+}
+
+// isLoopbackHost reports whether host binds the loopback interface. The safe
+// defaults only listen on loopback, so any other pinned host widens the
+// listener.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// hasModuleOutside reports whether modules enables a namespace that the safe
+// flag default does not. An empty list enables every namespace.
+func hasModuleOutside(modules []string, safe string) bool {
+	if len(modules) == 0 {
+		return true
+	}
+	allowed := utils.SplitAndTrim(safe)
+	for _, module := range modules {
+		if !slices.Contains(allowed, module) {
+			return true
+		}
+	}
+	return false
 }
 
 // loadBaseConfig loads the gethConfig based on the given command line
@@ -166,6 +235,13 @@ func loadBaseConfig(ctx *cli.Context) XDCConfig {
 
 	// Apply flags.
 	utils.SetNodeConfig(ctx, &cfg.Node)
+
+	if file := ctx.String(configFileFlag.Name); file != "" {
+		if keys := pinnedLegacyRPCKeys(ctx, &cfg.Node); len(keys) > 0 {
+			log.Warn("Config file sets RPC values that bypass the safe defaults",
+				"file", file, "keys", keys, "docs", "docs/upgrade.md")
+		}
+	}
 	return cfg
 }
 
