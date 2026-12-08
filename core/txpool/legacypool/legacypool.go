@@ -1559,11 +1559,15 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 				log.Info("Dropped transactions below raised gas price floor", "dropped", dropped, "floor", floor, "previous", previous)
 			}
 		}
-		// Nonces were reset, discard any events that became stale
-		for addr := range events {
-			events[addr].Forward(pool.pendingNonces.get(addr))
-			if events[addr].Len() == 0 {
-				delete(events, addr)
+		// Nonces were reset, discard any events that became stale. Skip it when
+		// the reset was aborted: pendingNonces still holds the pool's virtual
+		// nonces, so pruning would drop events for pending replacements.
+		if moved {
+			for addr := range events {
+				events[addr].Forward(pool.pendingNonces.get(addr))
+				if events[addr].Len() == 0 {
+					delete(events, addr)
+				}
 			}
 		}
 		// Reset needs promote for all addresses
