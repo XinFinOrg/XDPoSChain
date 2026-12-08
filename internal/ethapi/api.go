@@ -2547,9 +2547,12 @@ func epochsPerYear(epochDuration *big.Int) uint64 {
 	return 365 * 86400 / duration.Uint64()
 }
 
-// GetStakerROI Estimate ROI for stakers using the last epoc reward
-// then multiple by epoch per year, if the address is not masternode of last epoch - return 0
-// Formular:
+// GetStakerROI estimates the annualised ROI for stakers from the latest epoch
+// reward and the number of epochs per year.
+// The result is an estimate, not the on-chain payout: it assumes half of the
+// masternode reward is shared with voters, ignores reward inflation, and
+// includes the stake of standby candidates in the denominator.
+// Formula:
 //
 //	ROI = average_latest_epoch_reward_for_voters*number_of_epoch_per_year/latest_total_cap*100
 func (api *BlockChainAPI) GetStakerROI() (float64, error) {
@@ -2582,9 +2585,11 @@ func (api *BlockChainAPI) GetStakerROI() (float64, error) {
 	return stakerROI(voterRewardAYear, totalCap), nil
 }
 
-// GetStakerROIMasternode Estimate ROI for stakers of a specific masternode using the last epoc reward
-// then multiple by epoch per year, if the address is not masternode of last epoch - return 0
-// Formular:
+// GetStakerROIMasternode estimates the annualised ROI for the voters of one
+// masternode from the latest epoch reward and the number of epochs per year.
+// The result assumes half of the masternode reward is shared with its voters,
+// so it is an estimate rather than the on-chain payout.
+// Formula:
 //
 //	ROI = latest_epoch_reward_for_voters*number_of_epoch_per_year/latest_total_cap*100
 func (api *BlockChainAPI) GetStakerROIMasternode(masternode common.Address) (float64, error) {
