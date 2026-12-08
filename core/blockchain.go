@@ -1739,6 +1739,25 @@ func (bc *BlockChain) Rollback(chain []common.Hash) {
 	// TODO: Truncate ancient data which exceeds the current header.
 }
 
+// receiptLookup is the set of transaction lookups of a block carried by a
+// receipt batch, whether the batch completes the block or finds it complete on
+// disk. Both the canonicality decision and the writes are deferred to the batch
+// commit, under txLookupLock, so a reorg or canonical head write that lands
+// while the batch is being built is observed instead of overwritten.
+type receiptLookup struct {
+	hash     common.Hash // block hash
+	number   uint64      // block number
+	txs      []common.Hash
+	complete bool // body and receipts were already on disk
+	stored   bool // body was already on disk; complete implies stored
+}
+
+// receiptLookupBatchSize bounds how many transaction lookups one commit resolves under
+// txLookupLock. A redelivery of complete blocks writes no batch data, so the size check
+// alone would let its staged lookups grow the lock hold without bound. It is a variable so
+// a test can lower it without building thousands of blocks.
+var receiptLookupBatchSize = 1024
+
 // InsertReceiptChain attempts to complete an already existing header chain with
 // transaction and receipt data.
 //
@@ -1776,6 +1795,10 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 		// The first block the database does not hold. Everything below it is on disk;
 		// every block walked since is pending in the batch or not walked yet.
 		firstPending = 0
+		// Lookups waiting for the next batch commit, where they are resolved
+		// under txLookupLock.
+		lookups       []receiptLookup
+		stagedLookups int
 	)
 	for i, block := range blockChain {
 		receipts := receiptChain[i]
@@ -1793,8 +1816,33 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 		if !bc.HasHeader(blockHash, blockNumber) {
 			return i, fmt.Errorf("containing header #%d [%x..] unknown", blockNumber, blockHash.Bytes()[:4])
 		}
-		// Skip if the entire data is already known
-		if bc.HasBlock(blockHash, blockNumber) {
+		// Skip only if the body and the receipts are both on disk. A body on its
+		// own is not enough: writeBlockWithoutState leaves side-chain blocks
+		// without receipts, and an Amsterdam epoch switch needs the receipts of
+		// every block it rewards to compute the burnt base fee.
+		complete := bc.HasFastBlock(blockHash, blockNumber)
+		// A stored body means the block was on disk before this import, which only
+		// adds its receipts. Its lookups are handled like a completed block's: a
+		// side block among them is not repointed. The base revision skipped these
+		// blocks entirely, and the lookup a stored side block would replace may be
+		// the inert one a later header-only reorg promotes.
+		stored := complete || bc.HasBlock(blockHash, blockNumber)
+		// Defer the lookups to the commit: a reorg or canonical head write can
+		// land while the batch is being built, so canonicality has to be decided
+		// with txLookupLock held. A complete block still contributes them: a
+		// header-only reorg rewrites canonical mappings without touching lookups,
+		// so a lookup this block wrote when it was completed can be stale by the
+		// time the block is delivered again, and the commit is the only receipt
+		// import that can put it back.
+		if txs := block.Transactions(); len(txs) > 0 {
+			entry := receiptLookup{hash: blockHash, number: blockNumber, txs: make([]common.Hash, len(txs)), complete: complete, stored: stored}
+			for i, tx := range txs {
+				entry.txs[i] = tx.Hash()
+			}
+			lookups = append(lookups, entry)
+			stagedLookups += len(txs)
+		}
+		if complete {
 			// The block is on disk, so it belongs to the prefix firstPending describes - but
 			// only while nothing is pending: a batch already holding writes would reach the
 			// database after this block, and counting this one would claim that batch too.
@@ -1803,39 +1851,49 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 				firstPending = i + 1
 			}
 			stats.ignored++
-			continue
+		} else {
+			// Compute all the non-consensus fields of the receipts
+			if err := receipts.DeriveFields(bc.chainConfig, blockHash, blockNumber, block.BaseFee(), block.Transactions()); err != nil {
+				return i, fmt.Errorf("failed to derive receipts data: %v", err)
+			}
+			// Write all the data out into the database
+			rawdb.WriteBody(batch, blockHash, blockNumber, block.Body())
+			rawdb.WriteReceipts(batch, blockHash, blockNumber, receipts)
+			stats.processed++
 		}
-		// Compute all the non-consensus fields of the receipts
-		if err := receipts.DeriveFields(bc.chainConfig, blockHash, blockNumber, block.BaseFee(), block.Transactions()); err != nil {
-			return i, fmt.Errorf("failed to derive receipts data: %v", err)
-		}
-		// Write all the data out into the database
-		rawdb.WriteBody(batch, blockHash, blockNumber, block.Body())
-		rawdb.WriteReceipts(batch, blockHash, blockNumber, receipts)
-		rawdb.WriteTxLookupEntriesByBlock(batch, block)
-
 		// Write everything belongs to the blocks into the database. So that
 		// we can ensure all components of body is completed(body, receipts,
-		// tx indexes)
-		if batch.ValueSize() >= ethdb.IdealBatchSize {
-			if err := batch.Write(); err != nil {
+		// tx indexes). The lookup count bounds a redelivery of complete blocks,
+		// which adds no batch bytes but still resolves every lookup under
+		// txLookupLock.
+		if batch.ValueSize() >= ethdb.IdealBatchSize || stagedLookups >= receiptLookupBatchSize {
+			if hook := testHookBeforeReceiptBatch.Load(); hook != nil {
+				(*hook)()
+			}
+			if err := bc.commitReceiptBatch(batch, lookups); err != nil {
 				// A write the database refused is this node's condition, not the peer's:
 				// it must not become the errInvalidChain the downloader drops the peer with.
 				return 0, wrapLocalCondition(err)
 			}
 			bytes += batch.ValueSize()
 			batch.Reset()
+			lookups = lookups[:0]
+			stagedLookups = 0
 			// Everything up to this block went to disk with the batch that just went out.
 			firstPending = i + 1
 		}
-		stats.processed++
 	}
 	// Write everything belongs to the blocks into the database. So that
 	// we can ensure all components of body is completed(body, receipts,
-	// tx indexes)
-	if batch.ValueSize() > 0 {
+	// tx indexes). The lookups are committed even when every block was
+	// skipped: that is where a completed block repairs a lookup a header-only
+	// reorg invalidated.
+	if batch.ValueSize() > 0 || len(lookups) > 0 {
 		bytes += batch.ValueSize()
-		if err := batch.Write(); err != nil {
+		if hook := testHookBeforeReceiptBatch.Load(); hook != nil {
+			(*hook)()
+		}
+		if err := bc.commitReceiptBatch(batch, lookups); err != nil {
 			// Same as above: the refusal is this node's, not the peer's.
 			return 0, wrapLocalCondition(err)
 		}
@@ -1879,6 +1937,171 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 	log.Info("Imported new block receipts", context...)
 
 	return 0, nil
+}
+
+// commitReceiptBatch writes a receipt batch together with the transaction
+// lookups of the blocks it carries. Canonicality is decided here, not while the
+// batch is built, and txLookupLock is held across the decision and the write:
+// a reorg or canonical head write (writeHeadBlock, and through it InsertChain)
+// that landed in the meantime is seen and wins, instead of being overwritten by
+// a stale lookup naming a height whose canonical block does not contain the
+// transaction.
+func (bc *BlockChain) commitReceiptBatch(batch ethdb.Batch, lookups []receiptLookup) error {
+	bc.txLookupLock.Lock()
+	defer bc.txLookupLock.Unlock()
+
+	// A lookup a stored canonical block or a side block wants to verify names a
+	// height in bc.db; the transaction is only there if the canonical block at
+	// that height carries it. Resolving the referenced heights in one pass keeps
+	// only the candidate hashes instead of the transaction set of every
+	// referenced canonical block: a batch of side blocks can otherwise retain
+	// millions of hashes while txLookupLock is held.
+	//
+	// canonical records the canonicality decided under the lock, so the write
+	// pass below resolves the same chain state the candidate pass saw.
+	canonical := make([]bool, len(lookups))
+	// batchReceipts holds the hashes whose receipts this batch writes. A lookup at
+	// one of them can serve a receipt before the batch is on disk; a complete entry
+	// already has its receipts there. The hash, not the height, is what identifies
+	// the block whose receipts the batch writes: a side block at the same height
+	// must not make the canonical block receipt-capable.
+	batchReceipts := make(map[common.Hash]struct{})
+	for _, block := range lookups {
+		if !block.complete {
+			batchReceipts[block.hash] = struct{}{}
+		}
+	}
+	type lookupKey struct {
+		number uint64
+		hash   common.Hash
+	}
+	// resolves holds the lookups whose transaction is in the canonical block at
+	// the named height, and receiptHeights those of them that can also serve a
+	// receipt: on disk already, or written by this batch.
+	resolves := make(map[lookupKey]struct{})
+	receiptHeights := make(map[uint64]struct{})
+	referenced := make(map[uint64]map[common.Hash]struct{})
+	for i, block := range lookups {
+		canonical[i] = rawdb.ReadCanonicalHash(bc.db, block.number) == block.hash
+		// A fresh canonical block supersedes the current entry, and a stored
+		// side block writes nothing; only a fresh side block and a stored
+		// canonical block need the entry resolved.
+		if !block.stored && canonical[i] || block.stored && !canonical[i] {
+			continue
+		}
+		for _, hash := range block.txs {
+			number := rawdb.ReadTxLookupEntry(bc.db, hash)
+			if number == nil {
+				continue
+			}
+			// A stored canonical lookup that names its own height is resolved by the
+			// staged block itself: no body read is needed, and the block has its
+			// receipts on disk or in this batch.
+			if block.stored && canonical[i] && *number == block.number {
+				resolves[lookupKey{number: *number, hash: hash}] = struct{}{}
+				receiptHeights[*number] = struct{}{}
+				continue
+			}
+			set := referenced[*number]
+			if set == nil {
+				set = make(map[common.Hash]struct{})
+				referenced[*number] = set
+			}
+			set[hash] = struct{}{}
+		}
+	}
+	for number, candidates := range referenced {
+		block := bc.GetBlockByNumber(number)
+		if block == nil {
+			continue
+		}
+		if _, ok := batchReceipts[block.Hash()]; ok || rawdb.HasReceipts(bc.db, block.Hash(), number) {
+			receiptHeights[number] = struct{}{}
+		}
+		for _, tx := range block.Transactions() {
+			hash := tx.Hash()
+			if _, ok := candidates[hash]; ok {
+				resolves[lookupKey{number: number, hash: hash}] = struct{}{}
+			}
+		}
+	}
+
+	// stagedCanonical holds the lookups this batch already wrote for canonical
+	// blocks, with the height they name. bc.db does not show them until
+	// batch.Write, so without the set a later stored block or side block sharing
+	// a transaction would overwrite one of them. An ancestor and a descendant of
+	// one chain cannot repeat an ordinary transaction, but the empty-route
+	// system transactions do not take a nonce.
+	stagedCanonical := make(map[common.Hash]uint64)
+	for i, block := range lookups {
+		if block.stored {
+			// The body was already on disk and this batch only adds its receipts.
+			// Only a canonical block is repaired here: a header-only reorg can have
+			// invalidated its lookup, and redelivery is the only receipt import
+			// left to put it back. A stored side block writes nothing, exactly as
+			// the base revision that skipped it left the lookup alone: the only
+			// lookup it could repoint is another inert one, and the height it
+			// replaces may be the one a later header-only reorg promotes.
+			if !canonical[i] {
+				continue
+			}
+			for _, hash := range block.txs {
+				// The effective lookup is the one already staged in this batch,
+				// and it names a canonical block that carries the transaction.
+				if _, ok := stagedCanonical[hash]; ok {
+					continue
+				}
+				// Repair only a lookup that no longer resolves on the canonical
+				// chain. Completing an earlier block must not repoint a transaction
+				// the canonical chain still serves at another height: empty-route
+				// system transactions can repeat within one canonical chain. The
+				// other occurrence also has to serve a receipt, or the repointed
+				// lookup would keep eth_getTransactionReceipt returning nil.
+				if number := rawdb.ReadTxLookupEntry(bc.db, hash); number != nil {
+					if *number == block.number {
+						continue
+					}
+					if _, ok := resolves[lookupKey{number: *number, hash: hash}]; ok {
+						if _, ok := receiptHeights[*number]; ok {
+							continue
+						}
+					}
+				}
+				rawdb.WriteTxLookupEntry(batch, hash, block.number)
+				stagedCanonical[hash] = block.number
+			}
+			continue
+		}
+		for _, hash := range block.txs {
+			if canonical[i] {
+				// The block is canonical at its height, so it is the canonical
+				// location of every transaction it carries.
+				rawdb.WriteTxLookupEntry(batch, hash, block.number)
+				stagedCanonical[hash] = block.number
+				continue
+			}
+			// A side block must not repoint a lookup this batch wrote for a
+			// canonical block: the entry is not visible in bc.db yet.
+			if _, ok := stagedCanonical[hash]; ok {
+				continue
+			}
+			// A side block must not repoint a transaction the canonical chain
+			// still serves.
+			if number := rawdb.ReadTxLookupEntry(bc.db, hash); number != nil {
+				if _, ok := resolves[lookupKey{number: *number, hash: hash}]; ok {
+					continue
+				}
+			}
+			rawdb.WriteTxLookupEntry(batch, hash, block.number)
+		}
+	}
+	// A redelivery of complete blocks whose lookups all resolve stages no write.
+	// Skipping the empty batch keeps it from failing on a database that refuses
+	// writes while it has nothing to write.
+	if batch.ValueSize() == 0 {
+		return nil
+	}
+	return batch.Write()
 }
 
 // writeBlockWithoutState writes only the block and its metadata to the database,
@@ -2034,6 +2257,11 @@ func (bc *BlockChain) cacheSigningTxs(block *types.Block) {
 // reading it.
 var testHookAfterReorg atomic.Pointer[func()]
 
+// testHookBeforeReceiptBatch runs before a receipt batch and the transaction lookups it
+// carries are committed. Tests use it to drive a canonical import into the window between
+// the batch being built and its write; it is nil in production.
+var testHookBeforeReceiptBatch atomic.Pointer[func()]
+
 // adoptHead writes block as the canonical head, reorganising the chain first when block does
 // not sit directly on top of current. reorg deliberately leaves the new head to its caller, so
 // this is the single place that writes the head after a reorg.
@@ -2080,7 +2308,13 @@ func (bc *BlockChain) adoptHead(block *types.Block, current *types.Header, snap 
 		bc.writeHeadBlock(block, snap)
 		bc.txLookupLock.Unlock()
 	} else {
+		// The head write carries the lookups of the new head's transactions. Take
+		// the same lock the reorg path takes: a receipt import resolving a
+		// side-block lookup must not interleave between this block's lookup write
+		// and the canonical markers it belongs to.
+		bc.txLookupLock.Lock()
 		bc.writeHeadBlock(block, snap)
+		bc.txLookupLock.Unlock()
 	}
 	// The events announce the rewrite, so they go out only once the head they describe is
 	// the one the node serves: a subscriber that queries on the event must not read the
@@ -4652,6 +4886,12 @@ func (bc *BlockChain) InsertHeaderChain(chain []*types.Header, checkFreq int) (i
 	defer bc.chainmu.Unlock()
 
 	whFunc := func(header *types.Header) error {
+		// The canonical mapping decides which height a receipt batch may point a
+		// lookup at, and commitReceiptBatch holds txLookupLock across that
+		// decision and its write. Take it for the header write too, so a
+		// header-only reorg cannot land in between.
+		bc.txLookupLock.Lock()
+		defer bc.txLookupLock.Unlock()
 		_, err := bc.hc.WriteHeader(header)
 		return err
 	}
