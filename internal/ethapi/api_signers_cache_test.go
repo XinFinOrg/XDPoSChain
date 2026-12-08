@@ -160,10 +160,13 @@ func TestGetSignersFromBlocksKeepsPreTIPSigningCache(t *testing.T) {
 	// the tx failed.
 	engine.CacheNoneTIPSigningTxs(block.Header(), block.Transactions(), nil)
 
+	// The header lookup is served too, so a version that reads the header and the
+	// body separately also gets as far as the cache check.
 	backend := &signersBackend{
 		blockLookupBackendMock: &blockLookupBackendMock{
-			backendMock:    &backendMock{config: config, engine: engine},
-			blocksByNumber: map[rpc.BlockNumber]*types.Block{2: block},
+			backendMock:     &backendMock{config: config, engine: engine},
+			headersByNumber: map[rpc.BlockNumber]*types.Header{2: block.Header()},
+			blocksByNumber:  map[rpc.BlockNumber]*types.Block{2: block},
 		},
 		head: block.Header(),
 	}
