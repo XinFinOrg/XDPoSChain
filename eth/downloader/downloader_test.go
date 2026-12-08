@@ -2968,7 +2968,12 @@ func testReorgProtectionDoesNotStallSync(t *testing.T, protocol uint, mode SyncM
 			var firstHookDone uint32
 			tester.downloader.chainInsertHook = func(_ []*fetchResult) {
 				if atomic.CompareAndSwapUint32(&firstHookDone, 0, 1) {
-					<-release
+					// Also exit on cancellation: a failing fetcher makes
+					// d.Cancel() wait on cancelWg, which includes this insert.
+					select {
+					case <-release:
+					case <-tester.downloader.cancelSignal():
+					}
 				}
 			}
 
@@ -3003,6 +3008,14 @@ func testReorgProtectionDoesNotStallSync(t *testing.T, protocol uint, mode SyncM
 					t.Fatalf("sync did not finish within %v after insertion was released (gap=%d, mode=%v)",
 						stallTimeout, gap, mode)
 				}
+			case err := <-done:
+				unblock()
+				if err != nil {
+					t.Fatalf("sync failed before requesting the block past the peer's head (gap=%d, mode=%v): %v",
+						gap, mode, err)
+				}
+				t.Fatalf("sync finished before requesting the block past the peer's head (gap=%d, mode=%v)",
+					gap, mode)
 			case <-time.After(stallTimeout):
 				unblock()
 				t.Fatalf("no progress for %v (gap=%d, mode=%v): "+
