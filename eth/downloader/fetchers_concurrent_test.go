@@ -19,6 +19,7 @@ package downloader
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1010,7 +1011,16 @@ func TestConcurrentFetchDeliversAfterUnregister(t *testing.T) {
 type withholdingHeaderPeer struct {
 	*downloadTesterPeer
 
-	last uint64
+	last    uint64
+	reorged bool
+}
+
+func (p *withholdingHeaderPeer) Head() (common.Hash, *big.Int) {
+	hash, td := p.downloadTesterPeer.Head()
+	if p.reorged {
+		hash = common.Hash{0x01}
+	}
+	return hash, td
 }
 
 func (p *withholdingHeaderPeer) RequestHeadersByNumber(from uint64, amount int, skip int, reverse bool, sink chan *eth.Response) (*eth.Request, error) {
@@ -1040,5 +1050,37 @@ func TestConcurrentFetchWithheldDirectHeaders(t *testing.T) {
 
 	if err := tester.sync("peer", nil, FullSync); !errors.Is(err, errStallingPeer) {
 		t.Fatalf("sync error mismatch: have %v, want %v", err, errStallingPeer)
+	}
+}
+
+func TestConcurrentFetchHeadChangeEndsWithoutDrop(t *testing.T) {
+	t.Parallel()
+
+	tester := newTester()
+	defer tester.terminate()
+
+	chain := testChainBase.shorten(200)
+	peer := &withholdingHeaderPeer{
+		downloadTesterPeer: &downloadTesterPeer{dl: tester, id: "peer", chain: chain, sink: true},
+		last:               192,
+		reorged:            true,
+	}
+	tester.lock.Lock()
+	tester.peers["peer"] = peer.downloadTesterPeer
+	tester.lock.Unlock()
+	if err := tester.downloader.RegisterPeer("peer", xdc166, peer); err != nil {
+		t.Fatalf("failed to register peer: %v", err)
+	}
+
+	// The short reply is consistent with the peer's advertised head moving
+	// below the old target, so it must not be classified as withholding.
+	if err := tester.sync("peer", nil, FullSync); err != nil {
+		t.Fatalf("sync failed after the peer head changed: %v", err)
+	}
+	tester.lock.RLock()
+	_, registered := tester.peers["peer"]
+	tester.lock.RUnlock()
+	if !registered {
+		t.Fatal("peer was dropped after its advertised head changed")
 	}
 }

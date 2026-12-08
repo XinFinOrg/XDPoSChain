@@ -634,10 +634,17 @@ func (d *Downloader) syncWithPeer(p *peerConnection, hash common.Hash, td *big.I
 	// Older protocols have no request ids and keep the sequential path.
 	concurrent := p.version >= eth.XDC166
 
+	// With a 166 origin the whole sync uses the request-sink fetchers, which
+	// only reserve 166 peers. A legacy peer that holds an outstanding body or
+	// receipt is not tried in this sync; if the 166 set cannot serve it, the
+	// fetcher returns errPeersUnavailable and the origin is dropped. Falling
+	// back would require running the legacy delivery path alongside the
+	// request-sink fetchers.
+
 	fetchers := []func() error{
 		func() error {
 			if concurrent {
-				return d.fetchHeaders166(p, origin+1, pivot, height)
+				return d.fetchHeaders166(p, origin+1, pivot, height, latest.Hash())
 			}
 			return d.fetchHeaders(p, origin+1, pivot)
 		},
@@ -1288,8 +1295,9 @@ func (d *Downloader) fetchHeaders(p *peerConnection, from uint64, pivot uint64) 
 
 // fetchHeaders166 is the xdc/166 counterpart of fetchHeaders. Requests block
 // until reply, cancellation, teardown or timeout, and never use the legacy
-// delivery channel.
-func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint64, head uint64) error {
+// delivery channel. headHash is the head fetched at sync start, used to tell
+// withholding from a head change on an empty direct reply.
+func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint64, head uint64, headHash common.Hash) error {
 	p.log.Debug("Directing header downloads", "origin", from)
 	defer p.log.Debug("Header download terminated")
 
@@ -1343,10 +1351,16 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 		}
 		if len(headers) == 0 {
 			// A direct request below the advertised head must return at least
-			// one header; an empty reply is withholding, not the end of sync.
+			// one header. If the peer still advertises the head we fetched at
+			// sync start, an empty reply is withholding, not the end of sync.
+			// A changed head may mean the canonical chain moved below the old
+			// target, so don't drop an honest peer for the short reply.
 			if !skeleton && from <= head {
-				p.log.Warn("Peer withheld direct headers", "advertised", head, "from", from)
-				return fmt.Errorf("%w: withheld direct headers: advertised %d, from %d", errStallingPeer, head, from)
+				if hash, _ := p.peer.Head(); hash == headHash {
+					p.log.Warn("Peer withheld direct headers", "advertised", head, "from", from)
+					return fmt.Errorf("%w: withheld direct headers: advertised %d, from %d", errStallingPeer, head, from)
+				}
+				p.log.Debug("Peer head changed during sync, accepting short reply", "advertised", head, "from", from)
 			}
 			if atomic.LoadInt32(&d.committed) == 0 && pivot <= from {
 				p.log.Debug("No headers, waiting for pivot commit")
