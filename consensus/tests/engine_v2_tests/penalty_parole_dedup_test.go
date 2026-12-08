@@ -58,7 +58,7 @@ func newParoleFixture(t *testing.T) *paroleFixture {
 	assert.Nil(t, err)
 	minSigning := adaptor.EngineV2.Config(uint64(extraField.Round)).MinimumSigningTx
 	if minSigning < 2 {
-		t.Fatalf("test needs a parole threshold of at least 2 signing txs, have %d", minSigning)
+		t.Fatalf("test needs a parole threshold of at least 2 signed blocks, have %d", minSigning)
 	}
 
 	f := &paroleFixture{
@@ -136,9 +136,9 @@ func TestHookPenaltyParoleCreditsEachSigner(t *testing.T) {
 }
 
 // TestHookPenaltyParoleCountsDuplicateInLaterBlock is the chain-shaped variant
-// of the test above: a signing tx is included in a block after the one it
-// signs, and the repeated signature of the same block lands in a later block
-// than the first one.
+// of TestHookPenaltyParoleCountsDistinctSignedBlocks: a signing tx is included
+// in a block after the one it signs, and the repeated signature of the same
+// block lands in a later block than the first one.
 func TestHookPenaltyParoleCountsDuplicateInLaterBlock(t *testing.T) {
 	t.Parallel()
 	testshort.Skip(t)
