@@ -20,6 +20,7 @@ import (
 	"context"
 	crand "crypto/rand"
 	"errors"
+	"fmt"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -241,5 +242,192 @@ func TestMatcherCancelWhileWaitingForIndexLock(t *testing.T) {
 	}
 	if logs := backend.servedLogs.Load(); logs != 0 {
 		t.Fatalf("Cancelled search looked up %d logs after the index lock was released", logs)
+	}
+}
+
+func TestMatcherPartialRangeEndPointer(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(100, 10, 10, 4, true)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+
+	// Stop the indexer before mutating the range; the indexer loop reads the
+	// range without the index lock while waiting for a new head.
+	fm := ts.fm
+	ts.fm = nil // ts.close must not stop the indexer twice
+	fm.Stop()
+
+	// Find a log in the last full block below the head. The following block is
+	// then the partially indexed block of the simulated temporary range, and its
+	// start pointer is already stored by the full index.
+	var (
+		logBlock uint64
+		logAddr  common.Address
+	)
+	for b := fm.indexedRange.blocks.Last() - 1; b > 0; b-- {
+		for _, receipt := range ts.chain.receipts[ts.chain.canonical[b]] {
+			if len(receipt.Logs) > 0 {
+				logBlock, logAddr = b, receipt.Logs[0].Address
+				break
+			}
+		}
+		if logBlock != 0 {
+			break
+		}
+	}
+	if logBlock == 0 {
+		t.Fatal("test chain has no log below the head")
+	}
+	partialBlock := logBlock + 1
+
+	mb := fm.NewMatcherBackend()
+	defer mb.Close()
+
+	// Model the temporary range committed while a rewrite is in progress:
+	// [0, partialBlock) is fully indexed and partialBlock is the partially
+	// indexed block. The full index above already stored its start pointer.
+	fm.indexLock.Lock()
+	oldRange := fm.indexedRange.blocks
+	oldHeadIndexed := fm.indexedRange.headIndexed
+	fm.indexedRange.blocks = common.NewRange(uint64(0), partialBlock)
+	fm.indexedRange.headIndexed = false
+	fm.indexLock.Unlock()
+	defer func() {
+		fm.indexLock.Lock()
+		fm.indexedRange.blocks = oldRange
+		fm.indexedRange.headIndexed = oldHeadIndexed
+		fm.indexLock.Unlock()
+	}()
+
+	ctx := context.Background()
+	want, err := fm.getBlockLvPointer(partialBlock)
+	if err != nil {
+		t.Fatalf("failed to read start pointer of partial block %d: %v", partialBlock, err)
+	}
+	got, err := mb.GetBlockLvPointer(ctx, partialBlock)
+	if err != nil {
+		t.Fatalf("GetBlockLvPointer(%d) failed: %v", partialBlock, err)
+	}
+	if got != want {
+		t.Fatalf("GetBlockLvPointer(%d) = %d, want %d (start of the partial block)", partialBlock, got, want)
+	}
+	// A request past the partially indexed block is clamped to its start
+	// pointer, the exclusive end of the fully indexed range.
+	got, err = mb.GetBlockLvPointer(ctx, partialBlock+1)
+	if err != nil {
+		t.Fatalf("GetBlockLvPointer(%d) failed: %v", partialBlock+1, err)
+	}
+	if got != want {
+		t.Fatalf("GetBlockLvPointer(%d) = %d, want %d (clamped to the start of the partial block)", partialBlock+1, got, want)
+	}
+
+	logs, err := GetPotentialMatches(ctx, mb, 0, logBlock, []common.Address{logAddr}, nil)
+	if err != nil {
+		t.Fatalf("log search failed: %v", err)
+	}
+	for _, log := range logs {
+		if log.BlockNumber == logBlock && log.Address == logAddr {
+			return
+		}
+	}
+	t.Fatalf("log search ending at block %d omitted a log from that block", logBlock)
+}
+
+// TestMatcherIntermediateBatchEndPointer checks the partial-head endpoint while
+// the renderer has published a temporary range between write batches. The
+// renderer is paused after an intermediate commit, so the test sees the same
+// range a crash or a concurrent matcher read would see.
+func TestMatcherIntermediateBatchEndPointer(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(100, 5, 2, 4, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+
+	// Force multi-batch writes so the temporary range is published while the
+	// rewrite is still in progress.
+	fm := ts.fm
+	fm.testRowsPerBatch = 4
+
+	var (
+		checked  bool
+		checkErr error
+	)
+	fm.testProcessEventsHook = func() {
+		if checked || !fm.hasTempRange || fm.indexedRange.blocks.IsEmpty() {
+			return
+		}
+		checked = true
+
+		blocks := fm.indexedRange.blocks
+		lastFull, partial := blocks.Last(), blocks.AfterLast()
+		if partial != lastFull+1 {
+			checkErr = fmt.Errorf("temporary range is not contiguous: last full block %d, partial block %d", lastFull, partial)
+			return
+		}
+		mb := fm.NewMatcherBackend()
+		defer mb.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+
+		got, err := mb.GetBlockLvPointer(ctx, partial)
+		if err != nil {
+			checkErr = fmt.Errorf("failed to read the partial block pointer: %w", err)
+			return
+		}
+		want, err := fm.getBlockLvPointer(partial)
+		if err != nil {
+			checkErr = fmt.Errorf("failed to read the partial block pointer directly: %w", err)
+			return
+		}
+		if got != want {
+			checkErr = fmt.Errorf("GetBlockLvPointer(%d) = %d, want %d (start of the partial block)", partial, got, want)
+			return
+		}
+		wrong, err := fm.getBlockLvPointer(lastFull)
+		if err != nil {
+			checkErr = fmt.Errorf("failed to read the last full block pointer: %w", err)
+			return
+		}
+		if got == wrong {
+			checkErr = fmt.Errorf("GetBlockLvPointer(%d) returned the start of the last full block", partial)
+			return
+		}
+		// A search ending at the last fully indexed block must still return
+		// its logs while the rewrite is between batches.
+		hash := ts.chain.GetCanonicalHash(lastFull)
+		for _, receipt := range ts.chain.GetReceiptsByHash(hash) {
+			if len(receipt.Logs) == 0 {
+				continue
+			}
+			addr := receipt.Logs[0].Address
+			logs, err := GetPotentialMatches(ctx, mb, 0, lastFull, []common.Address{addr}, nil)
+			if err != nil {
+				checkErr = fmt.Errorf("log search failed: %w", err)
+				return
+			}
+			for _, log := range logs {
+				if log.BlockNumber == lastFull && log.Address == addr {
+					return
+				}
+			}
+			checkErr = fmt.Errorf("log search ending at block %d omitted its log", lastFull)
+			return
+		}
+		checkErr = fmt.Errorf("block %d has no receipt log to search", lastFull)
+	}
+
+	// Extend the chain to trigger a head rewrite with multiple write batches.
+	ts.chain.addBlocks(50, 5, 2, 4, false)
+	ts.fm.WaitIdle()
+
+	if !checked {
+		t.Fatal("rewrite never published a temporary range")
+	}
+	if checkErr != nil {
+		t.Fatal(checkErr)
 	}
 }
