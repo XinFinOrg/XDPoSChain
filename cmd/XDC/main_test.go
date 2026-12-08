@@ -155,6 +155,7 @@ URL = "mynode:STATS-SECRET-9@10.0.0.1:8080"
 	// A scheme-less endpoint is not a valid target for the metrics client, but
 	// its userinfo must not leak either.
 	XDC = runXDC(t,
+		"--metrics-influxdb.password", influxPass,
 		"--metrics-influxdb.endpoint", endpointUser+":"+endpointPass+"@10.0.0.10:8086",
 		"--ethstats", "mynode:STATS-SCHEMELESS-SECRET-5@10.0.0.1:8080",
 		"dumpconfig")
@@ -163,12 +164,13 @@ URL = "mynode:STATS-SECRET-9@10.0.0.1:8080"
 	if have, want := XDC.ExitStatus(), 0; have != want {
 		t.Fatalf("scheme-less endpoint: exit status %d, want %d\nstderr:\n%s", have, want, XDC.StderrText())
 	}
-	wantAbsent = []string{endpointUser, endpointPass, "STATS-SCHEMELESS-SECRET-5"}
+	wantAbsent = []string{influxPass, endpointUser, endpointPass, "STATS-SCHEMELESS-SECRET-5"}
 	checkDumpConfigCredentials(t, "scheme-less endpoint", groups[1], wantAbsent, ethstats, "10.0.0.10:8086")
 
 	// A malformed escape makes url.Parse reject the endpoint, but its userinfo
 	// must still be stripped without losing the rest of the endpoint.
 	XDC = runXDC(t,
+		"--metrics-influxdb.password", influxPass,
 		"--metrics-influxdb.endpoint", "http://"+endpointUser+":"+endpointPass+"@10.0.0.11:8086/%zz",
 		"--ethstats", "mynode:STATS-MALFORMED-SECRET-6@10.0.0.1:8080",
 		"dumpconfig")
@@ -177,7 +179,7 @@ URL = "mynode:STATS-SECRET-9@10.0.0.1:8080"
 	if have, want := XDC.ExitStatus(), 0; have != want {
 		t.Fatalf("malformed endpoint: exit status %d, want %d\nstderr:\n%s", have, want, XDC.StderrText())
 	}
-	wantAbsent = []string{endpointUser, endpointPass, "STATS-MALFORMED-SECRET-6"}
+	wantAbsent = []string{influxPass, endpointUser, endpointPass, "STATS-MALFORMED-SECRET-6"}
 	checkDumpConfigCredentials(t, "malformed endpoint", groups[1], wantAbsent, ethstats, "10.0.0.11:8086/%zz")
 
 	// A "://" in the query of a scheme-less endpoint must not hide the
@@ -196,9 +198,10 @@ URL = "mynode:STATS-SECRET-9@10.0.0.1:8080"
 	checkDumpConfigCredentials(t, "scheme-less endpoint with query scheme", groups[1], wantAbsent, ethstats, "10.0.0.12:8086/%zz?next=http://example.com")
 }
 
-// This test checks that dumpconfig only announces an omitted ethstats secret
-// when the configured URL carried one, and prints a secret-less URL unchanged.
-func TestDumpConfigEthstatsNoteOnlyWhenSecret(t *testing.T) {
+// This test checks that dumpconfig announces a removed ethstats secret only
+// when the configured URL carried one, and does not announce the default
+// InfluxDB credentials on every dump.
+func TestDumpConfigNotesOnlyForRemovedSecrets(t *testing.T) {
 	XDC := runXDC(t, "--ethstats", "mynode@10.0.0.1:8080", "dumpconfig")
 	_, groups := XDC.ExpectRegexp(`(?s)(.*)`)
 	XDC.ExpectExit()
@@ -212,8 +215,13 @@ func TestDumpConfigEthstatsNoteOnlyWhenSecret(t *testing.T) {
 	if strings.Contains(out, dumpConfigEthstatsNote) {
 		t.Errorf("dumpconfig announces an omitted ethstats secret for a URL without one:\n%s", out)
 	}
-	if !strings.Contains(out, dumpConfigMetricsNote) {
-		t.Errorf("dumpconfig does not announce the omitted default InfluxDB credentials:\n%s", out)
+	if strings.Contains(out, dumpConfigMetricsNote) {
+		t.Errorf("dumpconfig announces the omitted default InfluxDB credentials:\n%s", out)
+	}
+	for _, field := range []string{"InfluxDBUsername", "InfluxDBPassword", "InfluxDBToken"} {
+		if strings.Contains(out, field) {
+			t.Errorf("dumpconfig kept the default %s field:\n%s", field, out)
+		}
 	}
 }
 

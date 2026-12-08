@@ -255,12 +255,14 @@ func dumpConfig(ctx *cli.Context) error {
 		cfg.Eth.Genesis = nil
 		comment += "# Note: this config doesn't contain the genesis block.\n\n"
 	}
-	if cfg.Metrics.InfluxDBUsername != "" || cfg.Metrics.InfluxDBPassword != "" || cfg.Metrics.InfluxDBToken != "" {
-		cfg.Metrics.InfluxDBUsername = ""
-		cfg.Metrics.InfluxDBPassword = ""
-		cfg.Metrics.InfluxDBToken = ""
+	// The default credentials are public, so only non-default values are worth
+	// a note; the fields are cleared either way so the dump carries none.
+	if hasNonDefaultInfluxDBCredentials(cfg.Metrics) {
 		comment += "# Note: this config doesn't contain the metrics InfluxDB credentials.\n\n"
 	}
+	cfg.Metrics.InfluxDBUsername = ""
+	cfg.Metrics.InfluxDBPassword = ""
+	cfg.Metrics.InfluxDBToken = ""
 	if stripped := stripEndpointCredentials(cfg.Metrics.InfluxDBEndpoint); stripped != cfg.Metrics.InfluxDBEndpoint {
 		cfg.Metrics.InfluxDBEndpoint = stripped
 		comment += "# Note: this config doesn't contain the credentials embedded in the metrics InfluxDB endpoint.\n\n"
@@ -277,6 +279,15 @@ func dumpConfig(ctx *cli.Context) error {
 	io.WriteString(os.Stdout, comment)
 	os.Stdout.Write(out)
 	return nil
+}
+
+// hasNonDefaultInfluxDBCredentials reports whether cfg carries InfluxDB
+// credentials other than the public defaults, which are not secrets and would
+// otherwise make every dump print the omission note.
+func hasNonDefaultInfluxDBCredentials(cfg metrics.Config) bool {
+	return (cfg.InfluxDBUsername != "" && cfg.InfluxDBUsername != metrics.DefaultConfig.InfluxDBUsername) ||
+		(cfg.InfluxDBPassword != "" && cfg.InfluxDBPassword != metrics.DefaultConfig.InfluxDBPassword) ||
+		(cfg.InfluxDBToken != "" && cfg.InfluxDBToken != metrics.DefaultConfig.InfluxDBToken)
 }
 
 // stripEndpointCredentials removes the userinfo from an InfluxDB endpoint of
