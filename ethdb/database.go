@@ -55,6 +55,11 @@ type KeyValueWriter interface {
 // number of keys deleted in a single call.
 var ErrTooManyKeys = errors.New("too many keys in deleted range")
 
+// ErrNotFound is returned by Get when the requested key is not present in the
+// data store. Callers that treat a missing key as empty data should check for
+// it with errors.Is.
+var ErrNotFound = errors.New("not found")
+
 // KeyValueRangeDeleter wraps the DeleteRange method of a backing data store.
 type KeyValueRangeDeleter interface {
 	// DeleteRange deletes all of the keys (and values) in the range [start,end)

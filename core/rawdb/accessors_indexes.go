@@ -212,15 +212,12 @@ func ReadFilterMapExtRow(db ethdb.KeyValueReader, mapRowIndex uint64, bitLength 
 	if int(bitLength) != byteLength*8 || byteLength < 1 || byteLength > 4 {
 		panic("invalid bit length")
 	}
-	key := filterMapRowKey(mapRowIndex, false)
-	has, err := db.Has(key)
-	if err != nil {
-		return nil, err
-	}
-	if !has {
+	// A missing key is an empty row. The row is read with a single Get so a
+	// concurrent range delete cannot fail the read between a Has and a Get.
+	encRow, err := db.Get(filterMapRowKey(mapRowIndex, false))
+	if errors.Is(err, ethdb.ErrNotFound) {
 		return nil, nil
 	}
-	encRow, err := db.Get(key)
 	if err != nil {
 		return nil, err
 	}
@@ -241,16 +238,12 @@ func ReadFilterMapBaseRows(db ethdb.KeyValueReader, mapRowIndex uint64, rowCount
 	if int(bitLength) != byteLength*8 || byteLength < 1 || byteLength > 4 {
 		panic("invalid bit length")
 	}
-	key := filterMapRowKey(mapRowIndex, true)
-	has, err := db.Has(key)
-	if err != nil {
-		return nil, err
-	}
 	rows := make([][]uint32, rowCount)
-	if !has {
+	// A missing key is a group of empty rows.
+	encRows, err := db.Get(filterMapRowKey(mapRowIndex, true))
+	if errors.Is(err, ethdb.ErrNotFound) {
 		return rows, nil
 	}
-	encRows, err := db.Get(key)
 	if err != nil {
 		return nil, err
 	}

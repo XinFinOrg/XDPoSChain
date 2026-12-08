@@ -132,6 +132,7 @@ type FilterMaps struct {
 
 	// test hooks
 	testDisableSnapshots, testSnapshotUsed bool
+	testRowsPerBatch                       int
 	testProcessEventsHook                  func()
 }
 
