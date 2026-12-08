@@ -19,6 +19,7 @@ package live
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -179,4 +180,23 @@ func readSupply(t *testing.T, dir string) supplyInfo {
 		t.Fatalf("failed to decode the supply log: %v", err)
 	}
 	return info
+}
+
+// TestSupplyAbortedBlockWritesNothing pins that an aborted block attempt does not publish
+// a record: its per-transaction deltas are incomplete, and the node does not store the
+// block the record would describe.
+func TestSupplyAbortedBlockWritesNothing(t *testing.T) {
+	dir := t.TempDir()
+	hooks, err := newSupply(json.RawMessage(fmt.Sprintf(`{"path":%q}`, dir)))
+	if err != nil {
+		t.Fatalf("failed to create the supply tracer: %v", err)
+	}
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1)})
+	hooks.OnBlockStart(tracing.BlockEvent{Block: block})
+	hooks.OnBlockEnd(errors.New("aborted"))
+	hooks.OnClose()
+
+	if _, err := os.Stat(filepath.Join(dir, "supply.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("aborted block wrote a supply record: %v", err)
+	}
 }

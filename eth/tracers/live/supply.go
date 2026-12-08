@@ -161,6 +161,12 @@ func (s *supply) OnTxEnd(receipt *types.Receipt, err error) {
 }
 
 func (s *supply) OnBlockEnd(err error) {
+	// An aborted attempt did not produce the block: its per-transaction deltas are partial,
+	// and publishing them would leave a record for a block the node does not store. The
+	// next attempt traces the block from the start and writes the complete record.
+	if err != nil {
+		return
+	}
 	s.write(s.delta)
 }
 

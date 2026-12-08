@@ -54,6 +54,11 @@ type CalculatedBlock struct {
 	// (getResultBlock) and polled by the goroutine running that calculation
 	// (ProcessBlockNoValidator), with nothing ordering the two, hence atomic.
 	stop atomic.Bool
+	// tracing is set under the tracer gate when this calculation commits to the live-tracer
+	// lifecycle. A committed calculation must not be canceled: the import that would cancel
+	// it is kept untraced by its claim, so canceling would leave the stored block with no
+	// lifecycle at all.
+	tracing atomic.Bool
 	// done is set when this entry's calculation returns, so a reader that already holds the
 	// entry cannot take it for one still in flight.
 	done atomic.Bool
