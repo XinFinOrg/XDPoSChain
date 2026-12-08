@@ -21,6 +21,7 @@ import (
 	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"math/big"
 	"math/rand"
 	"sync"
@@ -188,7 +189,7 @@ func testIndexerMatcherView(t *testing.T, concurrentRead bool) {
 		}
 		ts.fm.WaitIdle()
 		forks[i] = ts.chain.getCanonicalChain()
-		hashes[i] = ts.matcherViewHash(false)
+		hashes[i] = ts.matcherViewHash()
 	}
 	fork := len(forks) - 1
 	for i := 0; i < 5000; i++ {
@@ -198,7 +199,7 @@ func testIndexerMatcherView(t *testing.T, concurrentRead bool) {
 		if concurrentRead {
 			go func() {
 				for {
-					ts.matcherViewHash(true)
+					ts.matcherViewHash()
 					select {
 					case ch := <-stopCh:
 						close(ch)
@@ -215,10 +216,65 @@ func testIndexerMatcherView(t *testing.T, concurrentRead bool) {
 			stopCh <- ch
 			<-ch
 		}
-		hash := ts.matcherViewHash(false)
+		hash := ts.matcherViewHash()
 		if hash != hashes[fork] {
 			t.Fatalf("Matcher view hash mismatch when switching from for %d to %d", oldFork, fork)
 		}
+	}
+}
+
+// TestIndexerMatcherViewTemporaryRange checks that a matcher reader can observe
+// the temporary range published between the write batches of a rewrite.
+// testRowsPerBatch lowers the batch limit so the small fixture reaches an
+// intermediate commit.
+func TestIndexerMatcherViewTemporaryRange(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(100, 5, 2, 4, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+
+	ts.fm.testRowsPerBatch = 4
+
+	startRead := make(chan struct{})
+	readDone := make(chan error, 1)
+	go func() {
+		<-startRead
+		var err error
+		func() {
+			defer func() {
+				if p := recover(); p != nil {
+					err = fmt.Errorf("matcher view read during temporary range failed: %v", p)
+				}
+			}()
+			ts.matcherViewHash()
+		}()
+		readDone <- err
+	}()
+
+	var (
+		observed bool
+		readErr  error
+	)
+	ts.fm.testProcessEventsHook = func() {
+		if observed || !ts.fm.hasTempRange || ts.fm.indexedRange.blocks.IsEmpty() {
+			return
+		}
+		observed = true
+		startRead <- struct{}{}
+		readErr = <-readDone
+	}
+
+	// Extend the chain to trigger a head rewrite with multiple write batches.
+	ts.chain.addBlocks(50, 5, 2, 4, false)
+	ts.fm.WaitIdle()
+
+	if !observed {
+		t.Fatal("rewrite never published a temporary range")
+	}
+	if readErr != nil {
+		t.Fatal(readErr)
 	}
 }
 
@@ -415,10 +471,10 @@ func (ts *testSetup) fmDbHash() common.Hash {
 	return result
 }
 
-// matcherViewHash hashes the matcher view. A concurrent read may race with the
-// indexer writing a batch, so read errors are tolerated and reported as a zero
-// hash; settled calls must succeed.
-func (ts *testSetup) matcherViewHash(concurrent bool) common.Hash {
+// matcherViewHash hashes the matcher view and panics on any read error. Reads
+// made while the indexer is writing a batch must not observe a partially
+// updated index; the matcher backend serializes them with the index lock.
+func (ts *testSetup) matcherViewHash() common.Hash {
 	mb := ts.fm.NewMatcherBackend()
 	defer mb.Close()
 
@@ -429,9 +485,6 @@ func (ts *testSetup) matcherViewHash(concurrent bool) common.Hash {
 	for b := uint64(0); ; b++ {
 		lvptr, err := mb.GetBlockLvPointer(ctx, b)
 		if err != nil {
-			if concurrent {
-				return common.Hash{}
-			}
 			panic(err)
 		}
 		if b > 0 && lvptr == headPtr {
@@ -450,9 +503,6 @@ func (ts *testSetup) matcherViewHash(concurrent bool) common.Hash {
 			binary.LittleEndian.PutUint32(enc[4:8], m)
 			rows, err := mb.GetFilterMapRows(ctx, []uint32{m}, r, false)
 			if err != nil {
-				if concurrent {
-					return common.Hash{}
-				}
 				panic(err)
 			}
 			for _, row := range rows {
@@ -471,9 +521,6 @@ func (ts *testSetup) matcherViewHash(concurrent bool) common.Hash {
 		lvptr := binary.LittleEndian.Uint64(hash[:8]) % headPtr
 		log, err := mb.GetLogByLvIndex(ctx, lvptr)
 		if err != nil {
-			if concurrent {
-				return common.Hash{}
-			}
 			panic(err)
 		}
 		if log != nil {

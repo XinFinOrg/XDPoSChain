@@ -77,6 +77,16 @@ func (fm *FilterMapsMatcherBackend) GetFilterMapRows(ctx context.Context, mapInd
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// The row readers check Has before they call Get, so they must not race
+	// with the indexer committing a batch that deletes a row group.
+	fm.f.indexLock.RLock()
+	defer fm.f.indexLock.RUnlock()
+
+	// The search might have been cancelled while waiting for the indexer to
+	// release the lock.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return fm.f.getFilterMapRows(mapIndices, rowIndex, baseLayerOnly)
 }
 
