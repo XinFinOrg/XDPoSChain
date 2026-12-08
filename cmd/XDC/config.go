@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"reflect"
 	"runtime"
@@ -254,6 +255,22 @@ func dumpConfig(ctx *cli.Context) error {
 		cfg.Eth.Genesis = nil
 		comment += "# Note: this config doesn't contain the genesis block.\n\n"
 	}
+	// The default credentials are public, so only non-default values are worth
+	// a note; the fields are cleared either way so the dump carries none.
+	if hasNonDefaultInfluxDBCredentials(cfg.Metrics) {
+		comment += "# Note: this config doesn't contain the metrics InfluxDB credentials.\n\n"
+	}
+	cfg.Metrics.InfluxDBUsername = ""
+	cfg.Metrics.InfluxDBPassword = ""
+	cfg.Metrics.InfluxDBToken = ""
+	if stripped := stripEndpointCredentials(cfg.Metrics.InfluxDBEndpoint); stripped != cfg.Metrics.InfluxDBEndpoint {
+		cfg.Metrics.InfluxDBEndpoint = stripped
+		comment += "# Note: this config doesn't contain the credentials embedded in the metrics InfluxDB endpoint.\n\n"
+	}
+	if stripped := stripEthstatsSecret(cfg.Ethstats.URL); stripped != cfg.Ethstats.URL {
+		cfg.Ethstats.URL = stripped
+		comment += "# Note: this config doesn't contain the ethstats secret.\n\n"
+	}
 
 	out, err := tomlSettings.Marshal(&cfg)
 	if err != nil {
@@ -262,6 +279,91 @@ func dumpConfig(ctx *cli.Context) error {
 	io.WriteString(os.Stdout, comment)
 	os.Stdout.Write(out)
 	return nil
+}
+
+// hasNonDefaultInfluxDBCredentials reports whether cfg carries InfluxDB
+// credentials other than the public defaults, which are not secrets and would
+// otherwise make every dump print the omission note.
+func hasNonDefaultInfluxDBCredentials(cfg metrics.Config) bool {
+	return (cfg.InfluxDBUsername != "" && cfg.InfluxDBUsername != metrics.DefaultConfig.InfluxDBUsername) ||
+		(cfg.InfluxDBPassword != "" && cfg.InfluxDBPassword != metrics.DefaultConfig.InfluxDBPassword) ||
+		(cfg.InfluxDBToken != "" && cfg.InfluxDBToken != metrics.DefaultConfig.InfluxDBToken)
+}
+
+// stripEndpointCredentials removes the userinfo from an InfluxDB endpoint of
+// the form <scheme>://user:pass@host:port, keeping the scheme, host and port.
+// Scheme-less endpoints are parsed as an authority too, so user:pass@host:port
+// becomes host:port, which url.Parse alone would read as the scheme "user".
+func stripEndpointCredentials(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return stripEndpointUserinfo(endpoint)
+	}
+	if u.User == nil {
+		// url.Parse reads a scheme-less endpoint as an opaque URL, so only a
+		// "://" before the authority marks a scheme; one in the path or query
+		// does not, and the endpoint still needs its userinfo stripped.
+		if i := strings.Index(endpoint, "://"); i != -1 && !strings.ContainsAny(endpoint[:i], "/?#@") {
+			return endpoint
+		}
+		if u, err = url.Parse("//" + endpoint); err != nil {
+			return stripEndpointUserinfo(endpoint)
+		}
+		if u.User == nil {
+			return endpoint
+		}
+		u.User = nil
+		return strings.TrimPrefix(u.String(), "//")
+	}
+	u.User = nil
+	return u.String()
+}
+
+// stripEndpointUserinfo removes the userinfo from an endpoint that url.Parse
+// rejected, so a malformed endpoint cannot carry credentials into the dump.
+// The prefix is an optional scheme and a protocol-relative "//"; the authority
+// ends at the first '/', '?' or '#' after it, and the last '@' in it separates
+// the userinfo from the host, as in url.Parse.
+func stripEndpointUserinfo(endpoint string) string {
+	rest := endpoint
+	prefix := ""
+	if i := strings.Index(endpoint, "://"); i != -1 && !strings.ContainsAny(endpoint[:i], "/?#@") {
+		prefix, rest = endpoint[:i+3], endpoint[i+3:]
+	}
+	if strings.HasPrefix(rest, "//") {
+		prefix += "//"
+		rest = rest[2:]
+	}
+	authority, suffix := rest, ""
+	if i := strings.IndexAny(authority, "/?#"); i != -1 {
+		authority, suffix = authority[:i], authority[i:]
+	}
+	if at := strings.LastIndex(authority, "@"); at != -1 {
+		authority = authority[at+1:]
+	}
+	return prefix + authority + suffix
+}
+
+// stripEthstatsSecret removes the secret from an ethstats URL of the form
+// <nodename:secret@host:port>, keeping the node name and the host address.
+// It splits the URL the same way as ethstats.parseEthstatsURL, so the removed
+// part is exactly the password that client would have used.
+func stripEthstatsSecret(url string) string {
+	hostIndex := strings.LastIndex(url, "@")
+	if hostIndex == -1 {
+		return url
+	}
+	nodename := url[:hostIndex]
+	if passIndex := strings.LastIndex(nodename, ":"); passIndex != -1 {
+		nodename = nodename[:passIndex]
+		// parseEthstatsURL reads everything before the last colon as the
+		// node name, so a node name that still contains one needs an empty
+		// secret delimiter to survive a dump and reload.
+		if strings.Contains(nodename, ":") {
+			nodename += ":"
+		}
+	}
+	return nodename + url[hostIndex:]
 }
 
 func applyMetricConfig(ctx *cli.Context, cfg *XDCConfig) {
