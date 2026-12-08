@@ -2518,44 +2518,89 @@ func GetSignersFromBlocks(b Backend, blockNumber uint64, blockHash common.Hash, 
 	return addrs, nil
 }
 
-// GetStakerROI Estimate ROI for stakers using the last epoc reward
-// then multiple by epoch per year, if the address is not masternode of last epoch - return 0
-// Formular:
+// stakerROI returns the annualised percentage return of a stake position.
+// rewardPerYear is the voter reward earned over a year and totalCap the stake
+// that earns it; a non-positive denominator has no defined ratio.
+func stakerROI(rewardPerYear, totalCap *big.Int) float64 {
+	if totalCap.Sign() <= 0 {
+		return 0
+	}
+	roi := new(big.Rat).SetFrac(new(big.Int).Mul(rewardPerYear, big.NewInt(100)), totalCap)
+	value, _ := roi.Float64()
+	if gomath.IsInf(value, 0) || gomath.IsNaN(value) {
+		return 0
+	}
+	return value
+}
+
+// epochsPerYear converts an epoch duration in seconds into epochs per year.
+// EthAPIBackend reports the duration as a signed difference, so the magnitude
+// matters; a zero or unusable duration yields 0.
+func epochsPerYear(epochDuration *big.Int) uint64 {
+	if epochDuration == nil {
+		return 0
+	}
+	duration := new(big.Int).Abs(epochDuration)
+	if !duration.IsUint64() || duration.Sign() == 0 {
+		return 0
+	}
+	return 365 * 86400 / duration.Uint64()
+}
+
+// GetStakerROI estimates the annualised ROI for stakers from the latest epoch
+// reward and the number of epochs per year.
+// The result is an estimate, not the on-chain payout: it assumes half of the
+// masternode reward is shared with voters, ignores reward inflation, and
+// includes the stake of standby candidates in the denominator.
+// Formula:
 //
 //	ROI = average_latest_epoch_reward_for_voters*number_of_epoch_per_year/latest_total_cap*100
 func (api *BlockChainAPI) GetStakerROI() (float64, error) {
-	if api.b.ChainConfig().XDPoS == nil {
+	config := api.b.ChainConfig().XDPoS
+	if config == nil {
 		return 0, errXDPoSConfigMissing
 	}
 	blockNumber := api.b.CurrentBlock().Number.Uint64()
-	lastCheckpointNumber := blockNumber - (blockNumber % api.b.ChainConfig().XDPoS.Epoch) - api.b.ChainConfig().XDPoS.Epoch // calculate for 2 epochs ago
-	totalCap := new(big.Int).SetUint64(0)
-
+	// Below one epoch the two-epoch lookback underflows uint64 and asks for a
+	// block that does not exist.
+	if config.Epoch == 0 || blockNumber < config.Epoch {
+		return 0, nil
+	}
+	lastCheckpointNumber := blockNumber - (blockNumber % config.Epoch) - config.Epoch // calculate for 2 epochs ago
 	mastersCap := api.b.GetMasternodesCap(lastCheckpointNumber)
 	if mastersCap == nil {
 		return 0, nil
 	}
 
-	masternodeReward := new(big.Int).Mul(new(big.Int).SetUint64(api.b.ChainConfig().XDPoS.Reward), new(big.Int).SetUint64(params.Ether))
-
+	masternodeReward := new(big.Int).Mul(new(big.Int).SetUint64(config.Reward), new(big.Int).SetUint64(params.Ether))
+	totalCap := new(big.Int).SetUint64(0)
 	for _, cap := range mastersCap {
-		totalCap.Add(totalCap, cap)
+		if cap != nil {
+			totalCap.Add(totalCap, cap)
+		}
 	}
 
 	holderReward := new(big.Int).Rsh(masternodeReward, 1)
-	EpochPerYear := 365 * 86400 / api.b.GetEpochDuration().Uint64()
-	voterRewardAYear := new(big.Int).Mul(holderReward, new(big.Int).SetUint64(EpochPerYear))
-	return 100.0 / float64(totalCap.Div(totalCap, voterRewardAYear).Uint64()), nil
+	voterRewardAYear := new(big.Int).Mul(holderReward, new(big.Int).SetUint64(epochsPerYear(api.b.GetEpochDuration())))
+	return stakerROI(voterRewardAYear, totalCap), nil
 }
 
-// GetStakerROIMasternode Estimate ROI for stakers of a specific masternode using the last epoc reward
-// then multiple by epoch per year, if the address is not masternode of last epoch - return 0
-// Formular:
+// GetStakerROIMasternode estimates the annualised ROI for the voters of one
+// masternode from the latest epoch reward and the number of epochs per year.
+// The result assumes half of the masternode reward is shared with its voters,
+// so it is an estimate rather than the on-chain payout.
+// Formula:
 //
 //	ROI = latest_epoch_reward_for_voters*number_of_epoch_per_year/latest_total_cap*100
 func (api *BlockChainAPI) GetStakerROIMasternode(masternode common.Address) (float64, error) {
-	if api.b.ChainConfig().XDPoS == nil {
+	config := api.b.ChainConfig().XDPoS
+	if config == nil {
 		return 0, errXDPoSConfigMissing
+	}
+	blockNumber := api.b.CurrentBlock().Number.Uint64()
+	// GetEpochDuration looks two epochs back and underflows below one epoch.
+	if config.Epoch == 0 || blockNumber < config.Epoch {
+		return 0, nil
 	}
 	votersReward := api.b.GetVotersRewards(masternode)
 	if votersReward == nil {
@@ -2565,25 +2610,27 @@ func (api *BlockChainAPI) GetStakerROIMasternode(masternode common.Address) (flo
 	masternodeReward := new(big.Int).SetUint64(0) // this includes all reward for this masternode
 	voters := []common.Address{}
 	for voter, reward := range votersReward {
+		if reward == nil {
+			continue
+		}
 		voters = append(voters, voter)
 		masternodeReward.Add(masternodeReward, reward)
 	}
 
-	blockNumber := api.b.CurrentBlock().Number.Uint64()
-	lastCheckpointNumber := blockNumber - blockNumber%api.b.ChainConfig().XDPoS.Epoch
+	lastCheckpointNumber := blockNumber - blockNumber%config.Epoch
 	totalCap := new(big.Int).SetUint64(0)
 	votersCap := api.b.GetVotersCap(new(big.Int).SetUint64(lastCheckpointNumber), masternode, voters)
 
 	for _, cap := range votersCap {
-		totalCap.Add(totalCap, cap)
+		if cap != nil {
+			totalCap.Add(totalCap, cap)
+		}
 	}
 
 	// holder reward = 50% total reward of a masternode
 	holderReward := new(big.Int).Rsh(masternodeReward, 1)
-	EpochPerYear := 365 * 86400 / api.b.GetEpochDuration().Uint64()
-	voterRewardAYear := new(big.Int).Mul(holderReward, new(big.Int).SetUint64(EpochPerYear))
-
-	return 100.0 / float64(totalCap.Div(totalCap, voterRewardAYear).Uint64()), nil
+	voterRewardAYear := new(big.Int).Mul(holderReward, new(big.Int).SetUint64(epochsPerYear(api.b.GetEpochDuration())))
+	return stakerROI(voterRewardAYear, totalCap), nil
 }
 
 type supplyV1 struct {
