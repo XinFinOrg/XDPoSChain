@@ -868,6 +868,128 @@ func TestConcurrentFetchLeaveKeepsReplacementRequest(t *testing.T) {
 	}
 }
 
+// staleResponseQueue keeps one unservable task until the second request, then
+// reports no work. The first request is retired by a leave event and replaced
+// by a request from the reconnect.
+type staleResponseQueue struct {
+	d            *Downloader
+	wakerCh      chan bool
+	pendingCount int32
+	requests     chan *leaveRequest
+
+	reserves     int32
+	unregistered int32
+	delivered    int32
+	newConn      *peerConnection
+}
+
+func (q *staleResponseQueue) waker() chan bool { return q.wakerCh }
+func (q *staleResponseQueue) pending() int     { return int(atomic.LoadInt32(&q.pendingCount)) }
+
+func (q *staleResponseQueue) capacity(*peerConnection, time.Duration) int        { return 1 }
+func (q *staleResponseQueue) updateCapacity(*peerConnection, int, time.Duration) {}
+
+func (q *staleResponseQueue) reserve(p *peerConnection, _ int) (*fetchRequest, bool, bool) {
+	if atomic.AddInt32(&q.reserves, 1) == 2 {
+		atomic.StoreInt32(&q.pendingCount, 0)
+	}
+	return &fetchRequest{Peer: p, Time: time.Now()}, false, false
+}
+
+func (q *staleResponseQueue) unreserve(string) int {
+	if atomic.AddInt32(&q.unregistered, 1) == 1 {
+		q.d.peers.lock.Lock()
+		q.d.peers.peers["peer"] = q.newConn
+		q.d.peers.lock.Unlock()
+	}
+	return 0
+}
+
+func (q *staleResponseQueue) request(peer *peerConnection, _ *fetchRequest, sink chan *eth.Response) (*eth.Request, error) {
+	req := &eth.Request{Peer: peer.id, Sent: time.Now()}
+	q.requests <- &leaveRequest{req: req, sink: sink}
+	return req, nil
+}
+
+func (q *staleResponseQueue) deliver(*peerConnection, *eth.Response) (int, error) {
+	atomic.AddInt32(&q.delivered, 1)
+	return 1, nil
+}
+
+func TestConcurrentFetchDiscardedResponseKeepsReplacement(t *testing.T) {
+	t.Parallel()
+
+	oldPeer := &downloadTesterPeer{id: "old"}
+	newPeer := &downloadTesterPeer{id: "new"}
+	oldConn := newPeerConnection("peer", eth.XDC166, oldPeer, log.New(), nil, nil)
+	newConn := newPeerConnection("peer", eth.XDC166, newPeer, log.New(), nil, nil)
+
+	d := &Downloader{
+		peers:         newPeerSet(),
+		rttEstimate:   uint64(10 * time.Second),
+		rttConfidence: 1000000,
+		cancelCh:      make(chan struct{}),
+	}
+	defer func() {
+		select {
+		case <-d.cancelCh:
+		default:
+			close(d.cancelCh)
+		}
+	}()
+	if err := d.peers.Register(oldConn); err != nil {
+		t.Fatalf("failed to register peer: %v", err)
+	}
+	queue := &staleResponseQueue{
+		d:            d,
+		wakerCh:      make(chan bool, 1),
+		pendingCount: 1,
+		requests:     make(chan *leaveRequest, 2),
+		newConn:      newConn,
+	}
+	queue.wakerCh <- false // finish header processing before the race
+	done := make(chan error, 1)
+	go func() { done <- d.concurrentFetch(queue) }()
+
+	var first *leaveRequest
+	select {
+	case first = <-queue.requests:
+	case <-time.After(5 * time.Second):
+		t.Fatal("old peer never received a request")
+	}
+	// Retire the old connection; unreserve installs the reconnect under the id.
+	if err := d.peers.Unregister("peer"); err != nil {
+		t.Fatalf("failed to unregister old peer: %v", err)
+	}
+	var second *leaveRequest
+	select {
+	case second = <-queue.requests:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconnect never received a request")
+	}
+	// The old response reaches the shared sink after the id was reused. It must
+	// not remove the replacement's pending entry.
+	sendLeaveResponse(t, first.sink, &eth.Response{Req: first.req, Done: make(chan error, 1)})
+	select {
+	case err := <-done:
+		t.Fatalf("concurrent fetch returned (%v) after a discarded old response", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	sendLeaveResponse(t, second.sink, &eth.Response{Req: second.req, Done: make(chan error, 1)})
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("concurrent fetch failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent fetch stalled after the replacement response")
+	}
+	if got := atomic.LoadInt32(&queue.delivered); got != 1 {
+		t.Fatalf("delivered %d responses, want only the replacement", got)
+	}
+}
+
 // staggeredTimerQueue hands one request to each peer and records timeouts in
 // the order they fire. The first request has a longer TTL than the second.
 type staggeredTimerQueue struct {

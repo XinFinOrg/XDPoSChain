@@ -340,16 +340,28 @@ func (d *Downloader) concurrentFetch(queue typedQueue) error {
 			// Keep the connection that sent the request: the peer set may already
 			// have dropped it, but its reservation is still revoked separately.
 			peer := requestPeers[res.Req]
-			delete(pending, res.Req.Peer)
-			delete(stales, res.Req.Peer)
-			delete(dropping, res.Req.Peer)
+			// Only clear bookkeeping that still belongs to this request. The id
+			// may have been reused by a reconnect whose request is now tracked
+			// under the same peer id.
+			peerid := res.Req.Peer
+			tracked := pending[peerid] == res.Req
+			if tracked {
+				delete(pending, peerid)
+			}
+			if stales[peerid] == res.Req {
+				delete(stales, peerid)
+				tracked = true
+			}
+			if tracked {
+				delete(dropping, peerid)
+			}
 			delete(requestPeers, res.Req)
 
 			// Acknowledge before delivery; invalid data drops the peer separately.
 			res.Done <- nil
 			res.Req.Close()
 
-			if peer != nil {
+			if tracked && peer != nil {
 				accepted, err := queue.deliver(peer, res)
 				if errors.Is(err, errInvalidChain) {
 					return err
