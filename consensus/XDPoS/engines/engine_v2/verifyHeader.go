@@ -16,7 +16,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/log"
 )
 
-// Verify individual header
+// Verify individual header. Must not be called with x.lock held: ensureInitialised takes it.
 func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
 	if err := x.ensureInitialised(chain, header); err != nil {
 		return err

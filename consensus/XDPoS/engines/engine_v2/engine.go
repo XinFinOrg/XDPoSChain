@@ -232,6 +232,7 @@ func (x *XDPoS_v2) Initial(chain consensus.ChainReader, header *types.Header) er
 // a node started below the v2 switch block meets its first v2 header in header verification or
 // in YourTurn. Both run concurrently with each other, so the flag is checked again under the
 // write lock that initial requires, and only one of them initialises.
+// Must not be called with x.lock held: RWMutex is not reentrant.
 func (x *XDPoS_v2) ensureInitialised(chain consensus.ChainReader, header *types.Header) error {
 	x.lock.RLock()
 	initialised := x.isInitilised
