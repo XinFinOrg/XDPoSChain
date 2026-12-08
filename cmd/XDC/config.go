@@ -321,13 +321,18 @@ func stripEndpointCredentials(endpoint string) string {
 
 // stripEndpointUserinfo removes the userinfo from an endpoint that url.Parse
 // rejected, so a malformed endpoint cannot carry credentials into the dump.
-// The authority ends at the first '/', '?' or '#' after the scheme, and the
-// last '@' in it separates the userinfo from the host, as in url.Parse.
+// The prefix is an optional scheme and a protocol-relative "//"; the authority
+// ends at the first '/', '?' or '#' after it, and the last '@' in it separates
+// the userinfo from the host, as in url.Parse.
 func stripEndpointUserinfo(endpoint string) string {
 	rest := endpoint
 	prefix := ""
 	if i := strings.Index(endpoint, "://"); i != -1 && !strings.ContainsAny(endpoint[:i], "/?#@") {
 		prefix, rest = endpoint[:i+3], endpoint[i+3:]
+	}
+	if strings.HasPrefix(rest, "//") {
+		prefix += "//"
+		rest = rest[2:]
 	}
 	authority, suffix := rest, ""
 	if i := strings.IndexAny(authority, "/?#"); i != -1 {

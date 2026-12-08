@@ -261,6 +261,8 @@ func TestStripEndpointCredentials(t *testing.T) {
 		{"http://user:pass@10.0.0.9:8086?x=http://10.0.0.8/%zz", "http://10.0.0.9:8086?x=http://10.0.0.8/%zz"},
 		{"user:pass@10.0.0.9:8086?next=http://example.com", "10.0.0.9:8086?next=http://example.com"},
 		{"user:pass@10.0.0.9:8086/%zz?next=http://example.com", "10.0.0.9:8086/%zz?next=http://example.com"},
+		{"//user:pass@10.0.0.9:8086", "//10.0.0.9:8086"},
+		{"//user:pass@10.0.0.9:8086/%zz", "//10.0.0.9:8086/%zz"},
 		{"http://10.0.0.9:8086/%zz", "http://10.0.0.9:8086/%zz"},
 		{"", ""},
 	}
