@@ -31,6 +31,7 @@ func TestReorgProtectionCut(t *testing.T) {
 		}
 		return headers
 	}
+	const head = 100 // local head shared by the cases below
 	tests := []struct {
 		name        string
 		head        uint64
@@ -40,50 +41,50 @@ func TestReorgProtectionCut(t *testing.T) {
 	}{
 		{
 			name: "empty batch",
-			head: 100,
+			head: head,
 		},
 		{
 			name:    "batch behind the head",
-			head:    100,
-			headers: batch(90, 5),
+			head:    head,
+			headers: batch(head-10, 5),
 		},
 		{
 			name:    "batch reaching the threshold exactly",
-			head:    100,
-			headers: batch(101, uint64(reorgProtThreshold)), // last = head+threshold
+			head:    head,
+			headers: batch(head+1, uint64(reorgProtThreshold)), // last = head+threshold
 		},
 		{
 			name:        "batch one past the threshold",
-			head:        100,
-			headers:     batch(101, uint64(reorgProtThreshold+1)),
+			head:        head,
+			headers:     batch(head+1, uint64(reorgProtThreshold+1)),
 			wantCut:     reorgProtHeaderDelay,
 			wantApplied: true,
 		},
 		{
 			name:        "full size batch",
-			head:        100,
-			headers:     batch(101, uint64(MaxHeaderFetch)),
+			head:        head,
+			headers:     batch(head+1, uint64(MaxHeaderFetch)),
 			wantCut:     reorgProtHeaderDelay,
 			wantApplied: true,
 		},
 		{
 			name:        "batch one header past the delay",
-			head:        100,
-			headers:     batch(147, uint64(reorgProtHeaderDelay+1)), // last = head+threshold+1
+			head:        head,
+			headers:     batch(uint64(head+reorgProtThreshold-reorgProtHeaderDelay+1), uint64(reorgProtHeaderDelay+1)), // last = head+threshold+1
 			wantCut:     reorgProtHeaderDelay,
 			wantApplied: true,
 		},
 		{
 			name:        "batch exactly the delay",
-			head:        100,
-			headers:     batch(148, uint64(reorgProtHeaderDelay)), // last = head+threshold+1
+			head:        head,
+			headers:     batch(uint64(head+reorgProtThreshold-reorgProtHeaderDelay+2), uint64(reorgProtHeaderDelay)), // last = head+threshold+1
 			wantCut:     0,
 			wantApplied: true,
 		},
 		{
 			name:        "single header batch",
-			head:        100,
-			headers:     batch(149, 1),
+			head:        head,
+			headers:     batch(uint64(head+reorgProtThreshold+1), 1), // last = head+threshold+1
 			wantCut:     0,
 			wantApplied: true,
 		},
