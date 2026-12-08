@@ -1,8 +1,10 @@
 package engine_v2_tests
 
 import (
+	"math/big"
 	"testing"
 
+	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/engines/engine_v2"
 	"github.com/XinFinOrg/XDPoSChain/core"
@@ -87,6 +89,47 @@ func TestInitialDoesNotCommitWithoutThreeChain(t *testing.T) {
 		}
 	}
 
+	engine := restartEngine(t, blockchain)
+	assert.Nil(t, engine.GetLatestCommittedBlockInfo())
+}
+
+// TestInitialDoesNotCommitOnUncertifiedParent covers a head that carries a valid QC for an older
+// block instead of its parent. Verified on its own, such a header passes, so the walk must not
+// take ParentHash as proof that the head's parent is certified.
+func TestInitialDoesNotCommitOnUncertifiedParent(t *testing.T) {
+	t.Parallel()
+	// Blocks 901 and 902 carry rounds 1 and 2.
+	blockchain, _, currentBlock, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 902, params.TestXDPoSMockChainConfig, nil)
+
+	// 903..906 carry rounds 4, 6, 7, 8: rounds 6, 7, 8 are consecutive, but no QC certifies 906.
+	blockCoinBase := "0x111000000000000000000000000000000123"
+	for i, round := range []int64{4, 6, 7, 8} {
+		currentBlock = CreateBlock(blockchain, params.TestXDPoSMockChainConfig, currentBlock, 903+i, round, blockCoinBase, signer, signFn, nil, nil, "")
+		if err := blockchain.InsertBlock(currentBlock); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The head 907 is a child of 906 but carries the QC of 904.
+	header := &types.Header{
+		Root:       common.HexToHash("35999dded35e8db12de7e6c1471eb9670c162eec616ecebbaf4fddd4676fb930"),
+		Number:     big.NewInt(907),
+		ParentHash: currentBlock.Hash(),
+		Coinbase:   common.HexToAddress(blockCoinBase),
+		Extra:      generateV2Extra(9, blockchain.GetBlockByNumber(904), signer, signFn, nil),
+	}
+	head, err := createBlockFromHeader(blockchain, header, nil, signer, signFn, params.TestXDPoSMockChainConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := blockchain.InsertBlock(head); err != nil {
+		t.Fatal(err)
+	}
+	if blockchain.CurrentBlock().Hash() != head.Hash() {
+		t.Fatal("precondition: the head carries the QC of 904")
+	}
+
+	// A running node never sees a QC for 906, and no QC'd block below it completes a 3-chain.
 	engine := restartEngine(t, blockchain)
 	assert.Nil(t, engine.GetLatestCommittedBlockInfo())
 }
