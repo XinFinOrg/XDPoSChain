@@ -3332,7 +3332,12 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ve
 		// adopted: refuse it before it reaches the disk. The verdict comes from this node's own
 		// finality, so it is reported as a local refusal and does not drop the peer: an honest
 		// peer may still relay a stale fork.
-		if committed, ok := bc.canonicalCommittedNumber(); ok && block.NumberU64() <= committed {
+		//
+		// A canonical block is no fork, so it is exempt at any height. The re-import check above
+		// only covers blocks up to the full head, and after a rewind the canonical chain can
+		// reach above it: such a block has to reach the ancestor reimport below.
+		if committed, ok := bc.canonicalCommittedNumber(); ok && block.NumberU64() <= committed &&
+			bc.GetCanonicalHash(block.NumberU64()) != block.Hash() {
 			log.Debug("Refused side block below finality", "number", block.NumberU64(),
 				"hash", block.Hash(), "committed", committed)
 			return it.index, nil, nil, fmt.Errorf("%w: %w", ErrLocalInsertRefused, errSideChainBelowFinality)

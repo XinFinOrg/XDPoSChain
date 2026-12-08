@@ -121,3 +121,29 @@ func TestSideChainWithoutCommittedIsStored(t *testing.T) {
 		t.Fatalf("unexpected head: have #%d want the unchanged #%d", h.Number.Uint64(), head.Number.Uint64())
 	}
 }
+
+// TestSideChainCanonicalAboveHeadPassesGate covers a canonical block above the full head, which a
+// rewind to the last block with state leaves behind: the canonical chain still reaches above the
+// head. Such a block is no fork, so the gate must let it through to the ancestor reimport even
+// when it is at or below the committed block.
+func TestSideChainCanonicalAboveHeadPassesGate(t *testing.T) {
+	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
+	t.Cleanup(chain.Stop)
+
+	blocks := makeSealedChain(t, cfg, genesis, engine, 3)
+	if n, err := chain.InsertChain(blocks); err != nil {
+		t.Fatalf("block %d: failed to insert into chain: %v", n, err)
+	}
+	top := blocks[2]
+	engine.EngineV2.SetHighestCommitBlockFaker(&types.BlockInfo{Number: top.Number(), Hash: top.Hash()})
+	// Rewind the full head to #1 the way repair does, leaving the canonical chain at #3.
+	chain.currentBlock.Store(blocks[0].Header())
+	if chain.GetCanonicalHash(top.NumberU64()) != top.Hash() {
+		t.Fatal("precondition: the block above the full head is canonical")
+	}
+
+	block, it := sidechainSegmentIterator(t, chain, types.Blocks{top})
+	if _, _, _, err := chain.insertSideChain(block, it, true); errors.Is(err, errSideChainBelowFinality) {
+		t.Fatalf("the gate refused a canonical block above the full head: %v", err)
+	}
+}
