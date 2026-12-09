@@ -17,14 +17,20 @@
 package filters
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"math/rand"
+	"net"
 	"reflect"
 	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -948,6 +954,607 @@ func TestPendingTxFilterDeadlock(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Error("Tx sending loop hangs")
+	}
+}
+
+// pendingTxsDeliveryTimeout bounds how long the tests below wait for pending
+// transactions to arrive. It only matters when delivery is broken.
+const pendingTxsDeliveryTimeout = 20 * time.Second
+
+// newPendingTxBatches returns n batches of one distinct transaction each.
+func newPendingTxBatches(n int) []*types.Transaction {
+	txs := make([]*types.Transaction, n)
+	for i := range txs {
+		txs[i] = types.NewTransaction(uint64(i), common.HexToAddress("0xb794f5ea0ba39494ce83a213fffba74279579268"), new(big.Int), 0, new(big.Int), nil)
+	}
+	return txs
+}
+
+// sendPendingTxBatches sends every transaction as its own NewTxsEvent, the way
+// the pool does at the end of a reorg. The returned channel is closed once the
+// feed has taken them all.
+func sendPendingTxBatches(backend *testBackend, txs []*types.Transaction) <-chan struct{} {
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		for _, tx := range txs {
+			backend.txFeed.Send(core.NewTxsEvent{Txs: []*types.Transaction{tx}})
+		}
+	}()
+	return sent
+}
+
+// pollPendingTxFilter polls the pending transaction filter id until it returned
+// n hashes, and fails the test if that takes longer than timeout.
+func pollPendingTxFilter(t *testing.T, api *FilterAPI, id rpc.ID, n int, timeout <-chan time.Time) []common.Hash {
+	t.Helper()
+
+	var hashes []common.Hash
+	for len(hashes) < n {
+		changes, err := api.GetFilterChanges(id)
+		if err != nil {
+			t.Fatalf("filter %s: %v", id, err)
+		}
+		got := changes.([]common.Hash)
+		hashes = append(hashes, got...)
+		if len(got) > 0 {
+			continue
+		}
+		select {
+		case <-timeout:
+			t.Fatalf("pending transaction filter returned %d of %d hashes", len(hashes), n)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	return hashes
+}
+
+// checkPendingTxHashes fails the test unless hashes are the hashes of txs, in order.
+func checkPendingTxHashes(t *testing.T, hashes []common.Hash, txs []*types.Transaction) {
+	t.Helper()
+
+	if len(hashes) != len(txs) {
+		t.Fatalf("got %d hashes, want %d", len(hashes), len(txs))
+	}
+	for i, tx := range txs {
+		if hashes[i] != tx.Hash() {
+			t.Fatalf("hash %d: got %x, want %x", i, hashes[i], tx.Hash())
+		}
+	}
+}
+
+// TestPendingTxFilterReturnsEveryBatch checks that eth_getFilterChanges returns
+// every pending transaction since the last poll, while it polls concurrently with
+// a burst of batches larger than every buffer on the way.
+func TestPendingTxFilterReturnsEveryBatch(t *testing.T) {
+	t.Parallel()
+
+	var (
+		db           = rawdb.NewMemoryDatabase()
+		backend, sys = newTestFilterSystem(t, db, Config{})
+		api          = NewFilterAPI(sys, false)
+		txs          = newPendingTxBatches(txChanSize + pendingTxsChanSize + 100)
+	)
+	id := api.NewPendingTransactionFilter()
+	defer api.UninstallFilter(id)
+
+	sent := sendPendingTxBatches(backend, txs)
+	hashes := pollPendingTxFilter(t, api, id, len(txs), time.After(pendingTxsDeliveryTimeout))
+	<-sent
+	checkPendingTxHashes(t, hashes, txs)
+}
+
+// TestPendingTxSubscriptionReceivesBurst checks that a newPendingTransactions
+// subscriber that keeps reading receives every transaction of a burst that is
+// much larger than the channel the event system delivers to.
+func TestPendingTxSubscriptionReceivesBurst(t *testing.T) {
+	t.Parallel()
+
+	var (
+		db           = rawdb.NewMemoryDatabase()
+		backend, sys = newTestFilterSystem(t, db, Config{})
+		api          = NewFilterAPI(sys, false)
+		server       = rpc.NewServer()
+		txs          = newPendingTxBatches(2000)
+	)
+	defer server.Stop()
+	if err := server.RegisterName("eth", api); err != nil {
+		t.Fatal(err)
+	}
+	client := rpc.DialInProc(server)
+	defer client.Close()
+
+	hashes := make(chan common.Hash)
+	sub, err := client.EthSubscribe(context.Background(), hashes, "newPendingTransactions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+
+	sent := sendPendingTxBatches(backend, txs)
+	timeout := time.After(pendingTxsDeliveryTimeout)
+	for i, tx := range txs {
+		select {
+		case hash := <-hashes:
+			if hash != tx.Hash() {
+				t.Fatalf("notification %d: got %x, want %x", i, hash, tx.Hash())
+			}
+		case err := <-sub.Err():
+			t.Fatalf("subscription failed after %d notifications: %v", i, err)
+		case <-timeout:
+			t.Fatalf("subscriber received %d of %d transactions", i, len(txs))
+		}
+	}
+	<-sent
+}
+
+// TestStuckPendingTxSubscriberDoesNotStallFeed checks that a
+// newPendingTransactions client that stops reading cannot block the transaction
+// feed (XDC-15): the pool sends its events synchronously at the end of every
+// reorg, so a stalled event system would stall the pool. The feed must take
+// every batch while the first notification write to the client is still
+// blocked; without the fix it waits until that write times out. The
+// transactions the client cannot take are dropped and counted, a polling filter
+// still returns every transaction, and closing the connection stops the
+// subscription.
+//
+// It is not parallel, so no other test runs subscription goroutines while it
+// checks that they exit.
+func TestStuckPendingTxSubscriberDoesNotStallFeed(t *testing.T) {
+	var (
+		db           = rawdb.NewMemoryDatabase()
+		backend, sys = newTestFilterSystem(t, db, Config{})
+		api          = NewFilterAPI(sys, false)
+		server       = rpc.NewServer()
+
+		// More batches than the event system's txsCh buffer, the subscriber's
+		// channel and its queue hold together.
+		txs = newPendingTxBatches(txChanSize + pendingTxsChanSize + pendingTxsQueueLimit + 1000)
+	)
+	defer server.Stop()
+	if err := server.RegisterName("eth", api); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subscribe over a synchronous pipe and read the response and one
+	// notification, which shows the subscription is active. Then stop
+	// reading, so the next notification write blocks.
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	go server.ServeCodec(rpc.NewCodec(serverConn), 0)
+	clientConn.SetDeadline(time.Now().Add(pendingTxsDeliveryTimeout))
+	if _, err := io.WriteString(clientConn, `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newPendingTransactions"]}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(clientConn)
+	response, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(response, `"result"`) {
+		t.Fatalf("subscribe failed: %s", response)
+	}
+	probe := types.NewTransaction(uint64(len(txs)), common.HexToAddress("0xb794f5ea0ba39494ce83a213fffba74279579268"), new(big.Int), 0, new(big.Int), nil)
+	backend.txFeed.Send(core.NewTxsEvent{Txs: []*types.Transaction{probe}})
+	notification, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(notification, probe.Hash().Hex()) {
+		t.Fatalf("unexpected notification: %s", notification)
+	}
+
+	id := api.NewPendingTransactionFilter()
+	defer api.UninstallFilter(id)
+	droppedBefore := pendingTxsDroppedCounter.Snapshot().Count()
+
+	sent := sendPendingTxBatches(backend, txs)
+	select {
+	case <-sent:
+	case <-time.After(pendingTxsDeliveryTimeout):
+		t.Fatal("transaction feed blocked by a subscriber that does not read")
+	}
+	timeout := time.After(pendingTxsDeliveryTimeout)
+	checkPendingTxHashes(t, pollPendingTxFilter(t, api, id, len(txs), timeout), txs)
+
+	// The stuck subscriber keeps a full queue and up to one batch in the
+	// blocked write, and drops the rest.
+	minDropped := int64(len(txs) - pendingTxsQueueLimit - 1)
+	maxDropped := int64(len(txs) - pendingTxsQueueLimit)
+	for {
+		dropped := pendingTxsDroppedCounter.Snapshot().Count() - droppedBefore
+		if dropped > maxDropped {
+			t.Fatalf("dropped transactions: got %d, want in [%d, %d]", dropped, minDropped, maxDropped)
+		}
+		if dropped >= minDropped {
+			break
+		}
+		select {
+		case <-timeout:
+			t.Fatalf("dropped transactions: got %d, want in [%d, %d]", dropped, minDropped, maxDropped)
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	// The first notification after the probe is still being written: nothing
+	// above waited for the client. The write would have failed if it had waited
+	// for the 10 second write timeout of the RPC connection.
+	notification, err = reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("blocked notification write did not wait for the client: %v", err)
+	}
+	if !strings.Contains(notification, txs[0].Hash().Hex()) {
+		t.Fatalf("unexpected notification: %s", notification)
+	}
+
+	// Closing the connection ends the subscription and both of its goroutines.
+	clientConn.Close()
+	for {
+		buf := make([]byte, 1<<20)
+		buf = buf[:runtime.Stack(buf, true)]
+		if !strings.Contains(string(buf), "(*FilterAPI).NewPendingTransactions.func") {
+			break
+		}
+		select {
+		case <-timeout:
+			t.Fatalf("subscription goroutines still running after the connection closed:\n%s", buf)
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+// TestPendingTxUnsubscribeUnderBacklogAndLoad checks that eth_unsubscribe on a
+// newPendingTransactions subscription with a full backlog and continuous
+// incoming transaction events terminates both subscription goroutines promptly
+// and stops delivering notifications without draining the backlog.
+//
+// It is not parallel, so no other test runs subscription goroutines while it
+// checks that they exit.
+func TestPendingTxUnsubscribeUnderBacklogAndLoad(t *testing.T) {
+	var (
+		db           = rawdb.NewMemoryDatabase()
+		backend, sys = newTestFilterSystem(t, db, Config{})
+		api          = NewFilterAPI(sys, false)
+		server       = rpc.NewServer()
+	)
+	defer server.Stop()
+	if err := server.RegisterName("eth", api); err != nil {
+		t.Fatal(err)
+	}
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	go server.ServeCodec(rpc.NewCodec(serverConn), 0)
+	clientConn.SetDeadline(time.Now().Add(pendingTxsDeliveryTimeout))
+
+	// Subscribe and wait for one probe notification to confirm the subscription is active.
+	if _, err := io.WriteString(clientConn, `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newPendingTransactions"]}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(clientConn)
+	response, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	var subResp struct {
+		Result string `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(response), &subResp); err != nil || subResp.Result == "" {
+		t.Fatalf("subscribe failed: %s (err=%v)", response, err)
+	}
+
+	probe := types.NewTransaction(0, common.HexToAddress("0xb794f5ea0ba39494ce83a213fffba74279579268"), new(big.Int), 0, new(big.Int), nil)
+	backend.txFeed.Send(core.NewTxsEvent{Txs: []*types.Transaction{probe}})
+	notification, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(notification, probe.Hash().Hex()) {
+		t.Fatalf("unexpected notification: %s", notification)
+	}
+
+	// Stop reading from clientConn and build up a full backlog: one single-tx
+	// batch to occupy the blocked write, one multi-tx batch to exercise the
+	// inner per-transaction loop, and enough single-tx batches to fill the
+	// queue and overflow into drops.
+	droppedBefore := pendingTxsDroppedCounter.Snapshot().Count()
+	backlog := newPendingTxBatches(txChanSize + pendingTxsChanSize + pendingTxsQueueLimit + 500)
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		backend.txFeed.Send(core.NewTxsEvent{Txs: backlog[0:1]})
+		backend.txFeed.Send(core.NewTxsEvent{Txs: backlog[1:501]})
+		for _, tx := range backlog[501:] {
+			backend.txFeed.Send(core.NewTxsEvent{Txs: []*types.Transaction{tx}})
+		}
+	}()
+	select {
+	case <-sent:
+	case <-time.After(pendingTxsDeliveryTimeout):
+		t.Fatal("transaction feed blocked while filling backlog")
+	}
+	fillTimeout := time.After(pendingTxsDeliveryTimeout)
+	for pendingTxsDroppedCounter.Snapshot().Count() <= droppedBefore {
+		select {
+		case <-fillTimeout:
+			t.Fatal("pending transaction queue did not fill before unsubscribe")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	// Keep streaming batches continuously while unsubscribing so an unfixed
+	// drain loop never empties the queue and starves rpcSub.Err().
+	stopFeed := make(chan struct{})
+	feedDone := make(chan struct{})
+	streamTx := types.NewTransaction(uint64(len(backlog)+1), common.HexToAddress("0xb794f5ea0ba39494ce83a213fffba74279579268"), new(big.Int), 0, new(big.Int), nil)
+	go func() {
+		defer close(feedDone)
+		for {
+			select {
+			case <-stopFeed:
+				return
+			default:
+			}
+			backend.txFeed.Send(core.NewTxsEvent{Txs: []*types.Transaction{streamTx}})
+			runtime.Gosched()
+		}
+	}()
+	defer func() {
+		close(stopFeed)
+		<-feedDone
+	}()
+
+	// Send eth_unsubscribe while the backlog is full and batches keep arriving.
+	unsubReq := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"eth_unsubscribe","params":[%q]}`+"\n", subResp.Result)
+	if _, err := io.WriteString(clientConn, unsubReq); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drain clientConn so in-flight writes and the unsubscribe response are
+	// never blocked by the pipe, counting notifications before and after the
+	// unsubscribe acknowledgment.
+	var (
+		unsubAcked             = make(chan struct{})
+		readerDone             = make(chan struct{})
+		totalNotifications     atomic.Int64
+		postUnsubNotifications atomic.Int64
+	)
+	go func() {
+		defer close(readerDone)
+		acked := false
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if !acked && strings.Contains(line, `"id":2`) && strings.Contains(line, `"result":true`) {
+				acked = true
+				close(unsubAcked)
+				continue
+			}
+			if strings.Contains(line, `"eth_subscription"`) {
+				totalNotifications.Add(1)
+				if acked {
+					postUnsubNotifications.Add(1)
+				}
+			}
+		}
+	}()
+	defer func() {
+		clientConn.Close()
+		<-readerDone
+	}()
+
+	// Both the unsubscribe response and exit of both subscription goroutines
+	// (which proves pendingTxSub was unsubscribed) must complete promptly while
+	// batches are still streaming.
+	timeout := time.After(2 * time.Second)
+	select {
+	case <-unsubAcked:
+	case <-readerDone:
+		t.Fatalf("connection closed before eth_unsubscribe response (notifications=%d)", totalNotifications.Load())
+	case <-timeout:
+		t.Fatalf("timed out waiting for eth_unsubscribe response (notifications=%d)", totalNotifications.Load())
+	}
+
+	for {
+		buf := make([]byte, 1<<20)
+		buf = buf[:runtime.Stack(buf, true)]
+		if !strings.Contains(string(buf), "(*FilterAPI).NewPendingTransactions.func") {
+			break
+		}
+		select {
+		case <-timeout:
+			t.Fatalf("subscription goroutines still running after eth_unsubscribe (totalNotifications=%d, postUnsubNotifications=%d):\n%s",
+				totalNotifications.Load(), postUnsubNotifications.Load(), buf)
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	// Close the server side so the reader drains any remaining bytes to EOF
+	// before checking notification counts.
+	server.Stop()
+	<-readerDone
+
+	// Because h.unsubscribe closes rpcSub.Err() before writing the unsubscribe
+	// response, at most one in-flight notification that passed the Err() check
+	// prior to unsubscribe can still be written afterwards.
+	if got := postUnsubNotifications.Load(); got > 1 {
+		t.Fatalf("notifications flooded after eth_unsubscribe: got %d, want <= 1", got)
+	}
+	if got := totalNotifications.Load(); got >= int64(pendingTxsQueueLimit/2) {
+		t.Fatalf("backlog drained around eth_unsubscribe: got %d notifications, want < %d", got, pendingTxsQueueLimit/2)
+	}
+}
+
+// TestPendingTxQueue checks that the queue of a newPendingTransactions
+// subscriber keeps batches in order, drops batches beyond its limit, lets a
+// batch larger than the limit into an empty queue, and ignores empty batches.
+func TestPendingTxQueue(t *testing.T) {
+	t.Parallel()
+
+	txs := newPendingTxBatches(8)
+	q := newPendingTxQueue(4)
+	assertEmptyPushNoop := func(state string) {
+		t.Helper()
+		wantBatches, wantQueued := len(q.batches), q.queued
+		for _, empty := range [][]*types.Transaction{nil, {}} {
+			if !q.push(empty) {
+				t.Fatalf("empty batch dropped on %s queue", state)
+			}
+			if len(q.batches) != wantBatches || q.queued != wantQueued {
+				t.Fatalf("empty batch changed %s queue: batches=%d queued=%d, want batches=%d queued=%d",
+					state, len(q.batches), q.queued, wantBatches, wantQueued)
+			}
+			select {
+			case <-q.ready:
+				t.Fatalf("empty batch signalled ready on %s queue", state)
+			default:
+			}
+		}
+	}
+	assertEmptyPushNoop("empty")
+
+	for i, batch := range [][]*types.Transaction{txs[0:1], txs[1:3]} {
+		if !q.push(batch) {
+			t.Fatalf("batch %d dropped from a queue with room", i)
+		}
+	}
+	if q.push(txs[3:5]) {
+		t.Fatal("batch beyond the limit queued")
+	}
+	if !q.push(txs[3:4]) {
+		t.Fatal("batch that fits the limit dropped")
+	}
+	if q.push(txs[4:5]) {
+		t.Fatal("batch queued into a full queue")
+	}
+	select {
+	case <-q.ready:
+	default:
+	}
+	assertEmptyPushNoop("full")
+
+	for _, want := range [][]*types.Transaction{txs[0:1], txs[1:3], txs[3:4]} {
+		got, ok := q.pop()
+		if !ok || !reflect.DeepEqual(got, want) {
+			t.Fatalf("pop: got %v %v, want %v", got, ok, want)
+		}
+	}
+	if _, ok := q.pop(); ok {
+		t.Fatal("pop from an empty queue")
+	}
+	if !q.push(txs[0:8]) {
+		t.Fatal("oversized batch dropped from an empty queue")
+	}
+	if q.push(txs[0:1]) {
+		t.Fatal("batch queued behind an oversized batch")
+	}
+	select {
+	case <-q.ready:
+	default:
+	}
+	assertEmptyPushNoop("oversized")
+
+	if got, ok := q.pop(); !ok || len(got) != 8 {
+		t.Fatalf("pop: got %d transactions, want 8", len(got))
+	}
+}
+
+// TestLogAndHeadSubscribersDoNotStallTxFeed checks that log and new head
+// subscribers that stop reading cannot block the transaction feed, while a
+// polling pending transaction filter still returns every transaction and live
+// log and head subscribers receive every event once the stalled subscribers go
+// away.
+func TestLogAndHeadSubscribersDoNotStallTxFeed(t *testing.T) {
+	t.Parallel()
+
+	var (
+		db           = rawdb.NewMemoryDatabase()
+		backend, sys = newTestFilterSystem(t, db, Config{})
+		api          = NewFilterAPI(sys, false)
+
+		// More batches than the event system's txsCh buffer, so the feed
+		// blocks once nothing drains it.
+		txs = newPendingTxBatches(txChanSize + 100)
+		// Fewer events than the logsCh and chainCh buffers, so their feeds
+		// never block while the stalled subscribers hold up delivery.
+		events = 3
+
+		stuckLogs    = make(chan []*types.Log)  // never read
+		stuckHeaders = make(chan *types.Header) // never read
+		liveLogs     = make(chan []*types.Log, events)
+		liveHeaders  = make(chan *types.Header, events)
+	)
+	liveLogSub, err := api.events.SubscribeLogs(ethereum.FilterQuery{}, liveLogs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer liveLogSub.Unsubscribe()
+	liveHeadSub := api.events.SubscribeNewHeads(liveHeaders)
+	defer liveHeadSub.Unsubscribe()
+	id := api.NewPendingTransactionFilter()
+	defer api.UninstallFilter(id)
+
+	stuckLogSub, err := api.events.SubscribeLogs(ethereum.FilterQuery{}, stuckLogs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stuckHeadSub := api.events.SubscribeNewHeads(stuckHeaders)
+	// Unsubscribing drains the stalled channels, which releases a blocked
+	// event loop, also when the test fails. Each Unsubscribe drains only its
+	// own channels, so both run at once.
+	unsubscribeStuck := func() {
+		var wg sync.WaitGroup
+		for _, sub := range []*Subscription{stuckLogSub, stuckHeadSub} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sub.Unsubscribe()
+			}()
+		}
+		wg.Wait()
+	}
+	defer unsubscribeStuck()
+
+	addr := common.HexToAddress("0xb794f5ea0ba39494ce83a213fffba74279579268")
+	for i := 0; i < events; i++ {
+		backend.logsFeed.Send([]*types.Log{{Address: addr, BlockNumber: uint64(i + 1)}})
+		block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(int64(i + 1))})
+		backend.chainFeed.Send(core.ChainEvent{Block: block, Hash: block.Hash()})
+	}
+
+	sent := sendPendingTxBatches(backend, txs)
+	timeout := time.After(pendingTxsDeliveryTimeout)
+	select {
+	case <-sent:
+	case <-timeout:
+		t.Fatal("transaction feed blocked by log and head subscribers that do not read")
+	}
+	checkPendingTxHashes(t, pollPendingTxFilter(t, api, id, len(txs), timeout), txs)
+
+	// Log and head delivery waits for the stalled subscribers, it does not
+	// drop events. Once they leave, the live subscribers get every event.
+	unsubscribeStuck()
+	for i := 0; i < events; i++ {
+		select {
+		case logs := <-liveLogs:
+			if len(logs) != 1 || logs[0].BlockNumber != uint64(i+1) {
+				t.Fatalf("log event %d: unexpected logs %v", i, logs)
+			}
+		case <-timeout:
+			t.Fatalf("live log subscriber received %d of %d events", i, events)
+		}
+	}
+	for i := 0; i < events; i++ {
+		select {
+		case h := <-liveHeaders:
+			if h.Number.Uint64() != uint64(i+1) {
+				t.Fatalf("head event %d: unexpected number %d", i, h.Number)
+			}
+		case <-timeout:
+			t.Fatalf("live head subscriber received %d of %d events", i, events)
+		}
 	}
 }
 
