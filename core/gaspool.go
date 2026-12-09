@@ -19,6 +19,8 @@ package core
 import (
 	"fmt"
 	"math"
+
+	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
 // GasPool tracks the amount of gas available for transaction execution
@@ -105,10 +107,23 @@ func (gp *GasPool) ChargeGasAmsterdam(txRegular, txState, receiptGasUsed uint64)
 	gp.cumulativeRegular = cumulativeRegular
 	gp.cumulativeState = cumulativeState
 	gp.cumulativeUsed += receiptGasUsed
-	// TODO(rjl, marius), the semantics of this counter is slightly different
-	// in the context of Amsterdam, the API Gas() should be reworked.
-	gp.remaining = gp.initial - gp.cumulativeRegular
 	return nil
+}
+
+// Available returns the largest gas limit a further transaction can reserve.
+// After Amsterdam (EIP-8037) the regular reservation is capped at MaxTxGas
+// while the state reservation is the full limit, so the regular dimension
+// stops binding once it holds a full cap.
+func (gp *GasPool) Available(amsterdam bool) uint64 {
+	if !amsterdam {
+		return gp.remaining
+	}
+	exec := gp.initial - gp.cumulativeRegular
+	state := gp.initial - gp.cumulativeState
+	if exec >= params.MaxTxGas {
+		return state
+	}
+	return min(exec, state)
 }
 
 // Gas returns the amount of gas remaining in the pool.
@@ -155,5 +170,9 @@ func (gp *GasPool) Set(other *GasPool) {
 }
 
 func (gp *GasPool) String() string {
+	if gp.cumulativeRegular > 0 || gp.cumulativeState > 0 {
+		return fmt.Sprintf("initial: %d, regular: %d, state: %d, cumulative used: %d",
+			gp.initial, gp.cumulativeRegular, gp.cumulativeState, gp.cumulativeUsed)
+	}
 	return fmt.Sprintf("initial: %d, remaining: %d, cumulative used: %d", gp.initial, gp.remaining, gp.cumulativeUsed)
 }

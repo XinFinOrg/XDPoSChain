@@ -1115,8 +1115,9 @@ func (w *worker) commitNewWork() {
 func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Address]*big.Int, txs *transactionsByPriceAndNonce, specialTxs types.Transactions, bc *core.BlockChain, pendingLogsFeed *event.Feed) {
 	gp := w.gasPool
 	// EIP-2780 lowers the minimal gas a transaction can carry after Amsterdam.
+	isAmsterdam := w.config.IsAmsterdam(w.header.Number)
 	minTxGas := params.TxGas
-	if w.config.IsAmsterdam(w.header.Number) {
+	if isAmsterdam {
 		minTxGas = params.TxBaseCost2780
 	}
 	balanceUpdated := map[common.Address]*big.Int{}
@@ -1166,7 +1167,7 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 		// block gas and the pool is shared across the pending-state update. Skip the
 		// unaffordable transaction and keep looking: a later sign transaction may still
 		// fit, and the per-transaction nonce and validity checks below stay in force.
-		if gp.Gas() < minTxGas && tx.Gas() > 0 && !core.IsSignTransactionRoute(w.config, w.header.Number, tx) {
+		if gp.Available(isAmsterdam) < minTxGas && tx.Gas() > 0 && !core.IsSignTransactionRoute(w.config, w.header.Number, tx) {
 			log.Trace("Not enough gas for further transactions", "hash", tx.Hash().Hex(), "tx.Gas", tx.Gas(), "gp", gp, "need", minTxGas)
 			continue
 		}
@@ -1242,12 +1243,40 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 			break
 		}
 		tx := resolvedTx
-		// An empty-route transaction takes no gas from the pool, so a pool below
-		// the minimum must not hide it. Every other transaction still ends the
-		// batch here, as before.
-		if gp.Gas() < minTxGas && !core.IsEmptyTransactionRoute(w.config, w.header.Number, tx) {
-			log.Trace("Not enough gas for further transactions", "hash", tx.Hash().Hex(), "gp", gp, "need", minTxGas)
-			break
+		from, _ := types.Sender(w.signer, tx)
+		// Check the nonce before the gas reservation: a replacement for a
+		// nonce that is already consumed must not take the whole account down
+		// with a Pop, since the next nonce may still fit.
+		nonce := w.state.GetNonce(from)
+		if nonce > tx.Nonce() {
+			// New head notification data race between the transaction pool and miner, shift
+			log.Trace("Skipping transaction with low nonce", "sender", from, "nonce", tx.Nonce())
+			txs.Shift()
+			continue
+		}
+		if nonce < tx.Nonce() {
+			// Reorg notification data race between the transaction pool and miner, skip account =
+			log.Trace("Skipping account with hight nonce", "sender", from, "nonce", tx.Nonce())
+			txs.Pop()
+			continue
+		}
+		// Drop a transaction that cannot be reserved within the remaining
+		// gas. Under Amsterdam the reservation is two-dimensional, so a
+		// transaction may fail the state dimension even when the regular
+		// dimension still has room. The nonce matches here, so the account's
+		// later transactions cannot be included without this one either; pop
+		// the account and keep scanning, because another sender's XDC native
+		// route may still fit.
+		//
+		// The empty-route XDC transactions (trading and lending) are executed
+		// without entering the EVM and consume no gas, so their gas limit says
+		// nothing about whether they fit and the check must not drop them.
+		// Block-signer transactions are special transactions and take the loop
+		// above instead.
+		if !core.IsEmptyTransactionRoute(w.config, w.header.Number, tx) && (gp.Available(isAmsterdam) < minTxGas || gp.Available(isAmsterdam) < tx.Gas()) {
+			log.Trace("Not enough gas left for transaction", "hash", tx.Hash(), "left", gp.Available(isAmsterdam), "needed", tx.Gas())
+			txs.Pop()
+			continue
 		}
 		// if inclusion of the transaction would put the block size over the
 		// maximum we allow, don't add any more txs to the payload.
@@ -1295,7 +1324,6 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 		// during transaction acceptance is the transaction pool.
 		//
 		// We use the eip155 signer regardless of the current hf.
-		from, _ := types.Sender(w.signer, tx)
 		hash := tx.Hash()
 		// Check whether the tx is replay protected. If we're not in the EIP155 hf
 		// phase, start ignoring the sender until we do.
@@ -1306,19 +1334,6 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 		}
 		// Start executing the transaction
 		w.state.SetTxContext(hash, w.tcount)
-		nonce := w.state.GetNonce(from)
-		if nonce > tx.Nonce() {
-			// New head notification data race between the transaction pool and miner, shift
-			log.Trace("Skipping transaction with low nonce", "sender", from, "nonce", tx.Nonce())
-			txs.Shift()
-			continue
-		}
-		if nonce < tx.Nonce() {
-			// Reorg notification data race between the transaction pool and miner, skip account =
-			log.Trace("Skipping account with hight nonce", "sender", from, "nonce", tx.Nonce())
-			txs.Pop()
-			continue
-		}
 		logs, tokenFeeUsed, gas, err := w.commitTransaction(balanceFee, tx, gp)
 		switch {
 		case errors.Is(err, core.ErrGasLimitReached):

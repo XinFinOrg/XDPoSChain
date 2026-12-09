@@ -19,6 +19,7 @@ package core
 import (
 	"errors"
 	"math"
+	"strings"
 	"testing"
 )
 
@@ -68,9 +69,10 @@ func TestGasPoolChargeAmsterdam(t *testing.T) {
 	if got, want := gp.Used(), uint64(60); got != want {
 		t.Fatalf("used gas mismatch: have %d, want %d", got, want)
 	}
-	// Amsterdam keeps the pre-Amsterdam budget in sync with the regular
-	// dimension.
-	if got, want := gp.Gas(), uint64(40); got != want {
+	// The pre-Amsterdam budget is not consumed by the two-dimensional
+	// accounting: Gas() stays at the block limit, Available() reports the
+	// headroom.
+	if got, want := gp.Gas(), uint64(100); got != want {
 		t.Fatalf("remaining gas mismatch: have %d, want %d", got, want)
 	}
 	if got, want := gp.CumulativeUsed(), uint64(50); got != want {
@@ -118,7 +120,43 @@ func TestGasPoolSnapshotSet(t *testing.T) {
 	if got, want := gp.CumulativeUsed(), uint64(35); got != want {
 		t.Fatalf("cumulative gas mismatch: have %d, want %d", got, want)
 	}
-	if got, want := gp.Gas(), uint64(60); got != want {
-		t.Fatalf("remaining gas mismatch: have %d, want %d", got, want)
+	if got, want := gp.Available(true), uint64(60); got != want {
+		t.Fatalf("available gas mismatch: have %d, want %d", got, want)
+	}
+}
+
+// TestGasPoolAvailable checks the headroom a further transaction can reserve:
+// before Amsterdam it is the single remaining pool, after Amsterdam both the
+// regular and the state dimension have to fit.
+func TestGasPoolAvailable(t *testing.T) {
+	t.Parallel()
+
+	gp := NewGasPool(30_000_000)
+	if got, want := gp.Available(false), gp.Gas(); got != want {
+		t.Fatalf("pre-Amsterdam available = %d, want %d", got, want)
+	}
+	// Regular headroom 29M is above MaxTxGas, so the state headroom binds.
+	if err := gp.ChargeGasAmsterdam(1_000_000, 20_000_000, 0); err != nil {
+		t.Fatalf("ChargeGasAmsterdam failed: %v", err)
+	}
+	if got, want := gp.Available(true), uint64(10_000_000); got != want {
+		t.Fatalf("Amsterdam available = %d, want %d", got, want)
+	}
+	// Amsterdam leaves the pre-Amsterdam budget untouched: Gas() stays at the
+	// block limit, and String() reports the two dimensions.
+	if got, want := gp.Gas(), uint64(30_000_000); got != want {
+		t.Fatalf("Amsterdam Gas() = %d, want %d (remaining is pre-Amsterdam only)", got, want)
+	}
+	if s := gp.String(); !strings.Contains(s, "state: 20000000") {
+		t.Fatalf("Amsterdam String() = %q, want the two-dimension form", s)
+	}
+
+	// Regular headroom below MaxTxGas is the smaller dimension.
+	gp = NewGasPool(30_000_000)
+	if err := gp.ChargeGasAmsterdam(20_000_000, 2_000_000, 0); err != nil {
+		t.Fatalf("ChargeGasAmsterdam failed: %v", err)
+	}
+	if got, want := gp.Available(true), uint64(10_000_000); got != want {
+		t.Fatalf("Amsterdam available = %d, want %d", got, want)
 	}
 }
