@@ -161,3 +161,26 @@ func TestSanitizeCallClampsToGasBudget(t *testing.T) {
 		})
 	}
 }
+
+// TestSanitizeCallDefaultsToStateHeadroom checks that under Amsterdam an
+// omitted gas defaults to the smaller of the regular and state headroom: a
+// call reserving only the regular headroom would be rejected by buyGas once
+// the state dimension is tighter.
+func TestSanitizeCallDefaultsToStateHeadroom(t *testing.T) {
+	var (
+		from  = common.HexToAddress("0x00000000000000000000000000000000000000aa")
+		to    = common.HexToAddress("0x00000000000000000000000000000000000000bb")
+		nonce = hexutil.Uint64(0)
+	)
+	gp := core.NewGasPool(30_000_000)
+	require.NoError(t, gp.ChargeGasAmsterdam(1_000_000, 20_000_000, 0))
+
+	sim := &simulator{
+		budget:      newGasBudget(30_000_000),
+		chainConfig: &params.ChainConfig{ChainID: big.NewInt(1338), AmsterdamBlock: big.NewInt(0)},
+	}
+	header := &types.Header{Number: big.NewInt(1), GasLimit: 30_000_000, BaseFee: big.NewInt(0)}
+	call := TransactionArgs{From: &from, To: &to, Nonce: &nonce}
+	require.NoError(t, sim.sanitizeCall(&call, nil, header, gp))
+	require.Equal(t, uint64(10_000_000), uint64(*call.Gas))
+}

@@ -198,6 +198,20 @@ func TestSupplyRewardsWithUncle(t *testing.T) {
 	compareAsJSON(t, expected, out[expected.Number])
 }
 
+// receiptGasUsed returns the gas the block's transactions paid for, the total
+// the supply tracer burns. From Amsterdam on it differs from the header's gas
+// used: EIP-7778 leaves the refunds in the receipt, and EIP-8037 adds the state
+// gas charged to the sender.
+func receiptGasUsed(t *testing.T, chain *core.BlockChain, head *types.Header) uint64 {
+	t.Helper()
+
+	var used uint64
+	for _, receipt := range chain.GetReceiptsByHash(head.Hash()) {
+		used += receipt.GasUsed
+	}
+	return used
+}
+
 // TestSupplyEip1559Burn checks that the base fee of a block with a dynamic fee
 // transaction is reported as burnt.
 func TestSupplyEip1559Burn(t *testing.T) {
@@ -246,7 +260,7 @@ func TestSupplyEip1559Burn(t *testing.T) {
 
 	var (
 		head     = chain.CurrentBlock()
-		burn     = new(big.Int).Mul(new(big.Int).SetUint64(head.GasUsed), head.BaseFee)
+		burn     = new(big.Int).Mul(new(big.Int).SetUint64(receiptGasUsed(t, chain, head)), head.BaseFee)
 		expected = supplyInfo{
 			Issuance: &supplyInfoIssuance{
 				Reward: (*hexutil.Big)(new(big.Int).Set(ethash.ByzantiumBlockReward)),
@@ -381,7 +395,7 @@ func TestSupplySelfdestruct(t *testing.T) {
 			Nonce:    0,
 			To:       &aa,
 			Value:    gwei5,
-			Gas:      150000,
+			Gas:      1_000_000,
 			GasPrice: gasPrice,
 		}), signer, key1)
 		if err != nil {
@@ -420,7 +434,7 @@ func TestSupplySelfdestruct(t *testing.T) {
 			Reward: (*hexutil.Big)(new(big.Int).Set(ethash.ByzantiumBlockReward)),
 		},
 		Burn: &supplyInfoBurn{
-			EIP1559: (*hexutil.Big)(new(big.Int).Mul(new(big.Int).SetUint64(head.GasUsed), head.BaseFee)),
+			EIP1559: (*hexutil.Big)(new(big.Int).Mul(new(big.Int).SetUint64(receiptGasUsed(t, chain, head)), head.BaseFee)),
 		},
 		Number:     1,
 		Hash:       head.Hash(),
@@ -559,7 +573,7 @@ func TestSupplySelfdestructItselfAndRevert(t *testing.T) {
 			Reward: (*hexutil.Big)(new(big.Int).Set(ethash.ByzantiumBlockReward)),
 		},
 		Burn: &supplyInfoBurn{
-			EIP1559: (*hexutil.Big)(new(big.Int).Mul(new(big.Int).SetUint64(head.GasUsed), head.BaseFee)),
+			EIP1559: (*hexutil.Big)(new(big.Int).Mul(new(big.Int).SetUint64(receiptGasUsed(t, chain, head)), head.BaseFee)),
 		},
 		Number:     1,
 		Hash:       head.Hash(),
@@ -651,7 +665,7 @@ func TestSupplySelfdestructCreatedInTx(t *testing.T) {
 			Reward: (*hexutil.Big)(new(big.Int).Set(ethash.ByzantiumBlockReward)),
 		},
 		Burn: &supplyInfoBurn{
-			EIP1559: (*hexutil.Big)(new(big.Int).Mul(new(big.Int).SetUint64(head.GasUsed), head.BaseFee)),
+			EIP1559: (*hexutil.Big)(new(big.Int).Mul(new(big.Int).SetUint64(receiptGasUsed(t, chain, head)), head.BaseFee)),
 			// The destruct cleared 1 ETH and the transfer afterwards added 0.5 ETH.
 			Misc: (*hexutil.Big)(new(big.Int).Add(eth1, new(big.Int).Rsh(eth1, 1))),
 		},
@@ -730,7 +744,7 @@ func TestSupplySelfdestructCreatedInTxReverted(t *testing.T) {
 			Reward: (*hexutil.Big)(new(big.Int).Set(ethash.ByzantiumBlockReward)),
 		},
 		Burn: &supplyInfoBurn{
-			EIP1559: (*hexutil.Big)(new(big.Int).Mul(new(big.Int).SetUint64(head.GasUsed), head.BaseFee)),
+			EIP1559: (*hexutil.Big)(new(big.Int).Mul(new(big.Int).SetUint64(receiptGasUsed(t, chain, head)), head.BaseFee)),
 		},
 		Number:     1,
 		Hash:       head.Hash(),

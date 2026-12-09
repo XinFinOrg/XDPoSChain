@@ -126,7 +126,7 @@ func TestSelfdestructBurnHook(t *testing.T) {
 					err error
 				)
 				if tt.preexisting {
-					tx, err = types.SignTx(types.NewTransaction(0, contract, new(big.Int), 100000, gasPrice, nil), types.LatestSigner(&config), key)
+					tx, err = types.SignTx(types.NewTransaction(0, contract, new(big.Int), 1_000_000, gasPrice, nil), types.LatestSigner(&config), key)
 				} else {
 					tx, err = types.SignTx(types.NewContractCreation(0, big.NewInt(1_000_000), 1_000_000, gasPrice, code), types.LatestSigner(&config), key)
 				}
