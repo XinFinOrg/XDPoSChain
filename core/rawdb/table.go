@@ -17,6 +17,7 @@
 package rawdb
 
 import (
+	"bytes"
 	"errors"
 
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
@@ -105,20 +106,30 @@ func (t *table) Delete(key []byte) error {
 	return t.db.Delete(append([]byte(t.prefix), key...))
 }
 
+// tableUpperBound returns the first key after every key carrying prefix, or
+// nil if the prefix has no finite successor.
+func tableUpperBound(prefix string) []byte {
+	bound := []byte(prefix)
+	for i := len(bound) - 1; i >= 0; i-- {
+		bound[i]++
+		if bound[i] != 0 {
+			return bound[:i+1]
+		}
+	}
+	return nil
+}
+
 // DeleteRange deletes all of the keys (and values) in the range [start,end)
 // (inclusive on start, exclusive on end).
 //
-// A nil end is rewritten to ethdb.MaximumKey so that adding the prefix does
-// not turn an unbounded range into an empty one. The marker has to stay
-// relative because tableBatch.Replay strips the source prefix and re-adds the
-// destination one, and a computed next-prefix bound would not survive that
-// round trip. A table-relative key at or beyond 32 0xFF bytes is therefore
-// outside the range and survives.
+// A nil end covers the whole table namespace.
 func (t *table) DeleteRange(start, end []byte) error {
 	if end == nil {
-		end = ethdb.MaximumKey
+		end = tableUpperBound(t.prefix)
+	} else {
+		end = append([]byte(t.prefix), end...)
 	}
-	return t.db.DeleteRange(append([]byte(t.prefix), start...), append([]byte(t.prefix), end...))
+	return t.db.DeleteRange(append([]byte(t.prefix), start...), end)
 }
 
 // NewIterator creates a binary-alphabetical iterator over a subset
@@ -201,14 +212,14 @@ func (b *tableBatch) Delete(key []byte) error {
 
 // DeleteRange removes all keys in the range [start, end) from the batch for later committing.
 //
-// A nil end becomes ethdb.MaximumKey before the prefix is added so the bounds
-// stay relative for replay, which leaves table-relative keys at or beyond
-// 32 0xFF bytes outside the range.
+// A nil end covers the whole table namespace.
 func (b *tableBatch) DeleteRange(start, end []byte) error {
 	if end == nil {
-		end = ethdb.MaximumKey
+		end = tableUpperBound(b.prefix)
+	} else {
+		end = append([]byte(b.prefix), end...)
 	}
-	return b.batch.DeleteRange(append([]byte(b.prefix), start...), append([]byte(b.prefix), end...))
+	return b.batch.DeleteRange(append([]byte(b.prefix), start...), end)
 }
 
 // ValueSize retrieves the amount of data queued up for writing.
@@ -255,7 +266,14 @@ func (r *tableReplayer) DeleteRange(start, end []byte) error {
 		start = start[len(r.prefix):]
 	}
 	if end != nil {
-		end = end[len(r.prefix):]
+		// An unbounded table range is represented by the source table's
+		// successor bound. Translate it back to nil so the destination
+		// resolves the bound in its own namespace.
+		if bytes.Equal(end, tableUpperBound(r.prefix)) {
+			end = nil
+		} else {
+			end = end[len(r.prefix):]
+		}
 	}
 	return w.DeleteRange(start, end)
 }
@@ -263,14 +281,14 @@ func (r *tableReplayer) DeleteRange(start, end []byte) error {
 // Replay replays the batch contents into w, stripping the table prefix from
 // keys and range bounds, so w must resolve them in its own namespace, as a
 // table does. Replaying into the underlying database instead spreads the batch
-// over that database's key space: an unbounded table range becomes
-// DeleteRange([], MaximumKey) there.
+// over that database's key space: an unbounded table range becomes an
+// unbounded range from the table start there.
 //
 // A range deletion only reaches w when the backing batch still holds it. A
-// memorydb batch keeps the range, so it is stripped and forwarded, and w
-// deletes whatever it holds in it. A leveldb batch has already expanded the
-// range into the keys committed when DeleteRange was called, so only those
-// point deletions are replayed: a range that matched nothing replays nothing.
+// memorydb batch keeps the range, so it is stripped and forwarded. A leveldb
+// batch has already expanded the range into the keys committed when
+// DeleteRange was called, so only those point deletions are replayed: a range
+// that matched nothing replays nothing.
 func (b *tableBatch) Replay(w ethdb.KeyValueWriter) error {
 	return b.batch.Replay(&tableReplayer{w: w, prefix: b.prefix})
 }
