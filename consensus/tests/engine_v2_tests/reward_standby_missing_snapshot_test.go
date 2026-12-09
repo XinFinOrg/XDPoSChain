@@ -37,8 +37,7 @@ func TestGetStandbynodesFailsWithoutGapSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, pool, "the test chain must have standby nodes for the epoch of 2700")
 
-	// Drop the snapshot of gap block 2250, which backs the epoch of 2700, as a fast
-	// sync below its pivot leaves it, and read through an engine with cold caches.
+	// A fast sync below its pivot leaves no gap snapshot; a fresh engine has cold caches.
 	gapHeader := blockchain.GetHeaderByNumber(epoch*3 - config.XDPoS.Gap)
 	require.NotNil(t, gapHeader)
 	rawdb.DeleteXdposSnapshot(blockchain.ChainDb(), gapHeader.Hash())

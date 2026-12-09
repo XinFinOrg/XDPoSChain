@@ -3085,9 +3085,7 @@ func TestSetPivotBlockGapCalculation(t *testing.T) {
 		{pivot: 1351, wantGaps: []uint64{450, 1350}},
 		{pivot: 1800, wantGaps: []uint64{450, 1350}},
 		{pivot: 2251, wantGaps: []uint64{450, 1350, 2250}},
-		// epochBase=2700, stepped back to 900, baseGap=450
 		{pivot: 2700, wantGaps: []uint64{450, 1350, 2250}},
-		// epochBase=3600, stepped back to 1800, baseGap=1350
 		{pivot: 3600, wantGaps: []uint64{1350, 2250, 3150}},
 		// Apothem pivot from the v3.0.0-testnet-2 report: the checkpoint after it
 		// (85912455) rewards the epoch of 85910668, whose gap block is 85909950.

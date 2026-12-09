@@ -325,7 +325,6 @@ func (d *Downloader) gapPivotNumbers(number uint64) []uint64 {
 	}
 	epoch, gap := cfg.Epoch, cfg.Gap
 	epochBase := number - number%epoch
-	// Step back the two epochs the reward checkpoint reaches below the pivot.
 	epochBase -= min(epochBase, 2*epoch)
 	// That epoch start anchors the list, unless it sits within the first gap of the
 	// chain: the trigger itself is then the smallest gap height. This is deliberately

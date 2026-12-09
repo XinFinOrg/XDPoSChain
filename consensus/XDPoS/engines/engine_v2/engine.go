@@ -1283,15 +1283,11 @@ func (x *XDPoS_v2) GetPenalties(chain consensus.ChainReader, header *types.Heade
 	return epochSwitchInfo.Penalties
 }
 
-// GetStandbynodes returns the standby pool of the epoch of header: the
-// candidates of the epoch's gap snapshot, less its masternodes and penalties.
-// It fails when that snapshot cannot be read rather than answering with an
-// empty pool, so callers can tell "no standby nodes" from "pool unknown". The
-// reward checkpoint pays protectors and observers from this pool, and an empty
-// answer standing in for a missing snapshot would compute a state root the
-// network does not agree with. The pool cached in the epoch switch info is not
-// used, since it is recorded empty whenever the snapshot was missing at the
-// time the info was built (e.g. below the fast-sync pivot).
+// GetStandbynodes reads the gap snapshot again instead of trusting
+// epochSwitchInfo.Standbynodes, which is cached empty when the snapshot was
+// missing (e.g. below the fast-sync pivot). A missing snapshot is an error, not
+// an empty pool: the reward checkpoint pays protectors and observers from it,
+// and paying no one would diverge from the network's state root.
 func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.Header) ([]common.Address, error) {
 	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{header}, header.Hash())
 	if err != nil {
