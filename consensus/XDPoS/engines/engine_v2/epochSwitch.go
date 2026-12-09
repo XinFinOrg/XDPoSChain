@@ -119,8 +119,6 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 	return epochSwitchInfo, nil
 }
 
-// standbynodesFromSnapshot derives the standby pool of an epoch: the candidates
-// of its gap snapshot, less the epoch's masternodes and penalties.
 func standbynodesFromSnapshot(snap *SnapshotV2, masternodes, penalties []common.Address) []common.Address {
 	candidates := snap.NextEpochCandidates
 	if len(masternodes) == len(candidates) {
