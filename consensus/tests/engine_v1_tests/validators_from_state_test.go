@@ -18,13 +18,8 @@ import (
 
 // TestHookValidatorDoesNotNeedAnIPCEndpoint pins the point of the change behind
 // getValidatorsAtNumber: the validators come off the state of the block the call
-// is pinned to, so a node with no IPC endpoint of its own can still produce them.
-//
-// The fixture points blockchain.Client at its simulated backend, which is what
-// the old implementation answered through. Clearing Client and IPCEndpoint
-// leaves the state read as the only way to the randomize values: the old
-// implementation stops on the dial to the empty endpoint, the new one returns
-// the validators.
+// is pinned to. The chain no longer carries an IPC client or an endpoint of its
+// own, so the state read is the only way to the randomize values.
 //
 // HookValidator is the entry point used here because it is the one that produces
 // the validators. HookVerifyMNs only compares a header against them, and the
@@ -85,9 +80,6 @@ func TestHookValidatorDoesNotNeedAnIPCEndpoint(t *testing.T) {
 	m2, err := contracts.GenM2FromRandomize(randoms, int64(len(masternodes)))
 	require.NoError(t, err)
 	expected := contracts.BuildValidatorFromM2(m2)
-
-	blockchain.Client = nil
-	blockchain.IPCEndpoint = ""
 
 	// One past the block carrying the values above, and that block handed over as
 	// the parent the hook is meant to read from: the values are nowhere else, so

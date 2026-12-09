@@ -699,3 +699,45 @@ From `tipBaseFeeBurnBlock` the base fee part of an ordinary transaction fee is b
 - The all-forks development and test configs (`AllEthashProtocolChanges`, `AllDevChainProtocolChanges`, `AllCliqueProtocolChanges` and the `Test*` configs) set the height to 0, so the simulated backends and `--dev` burn the base fee from genesis. `cmd/evm` carries the same config, but its `run` command executes the message through `runtime.Call` or `runtime.Create`, which apply no transaction gas charge, so no base fee is burned there. Their shape stays "every fork at block 0"; only the built-in networks above leave the field unset.
 - `eth_getTokenStats` reports `v2.burned` as a checkpointed cumulative total: the value stored at an epoch's checkpoint is the previous non-zero total plus `baseFee × gasUsed` summed over the buffer epoch, from the first epoch switch to the block before the paying checkpoint. The supply tracer reports `burn.1559` as that product for the block it traces. From the burn fork on the per-block increment matches the burn for blocks at or after the fork and for transactions paid in XDC, whose block proposer owner is registered and that are not special transactions to the randomize contract or the block signers, which, when executed (a randomize transaction, or a block-signer transaction before `TIPSigning`), bypass the fee-cap check and pay a charge no account receives, so the figure matches only when their gas price equals the base fee: above it they are understated by the tip, below it they are overstated by the difference, and a zero-price one pays nothing while the figure counts the whole base fee; from `TIPSigning` on a block-signer transaction pays no fee and reports no gas used, so it moves neither figure; for the earlier blocks above `tipTRC21FeeBlock` it is nominal for ordinary transactions, because the base fee was paid out instead, while an executed special transaction is credited to no account before the fork either, so the same comparison against the base fee applies to it at every height; at or below that height the figure was already exact for ordinary transactions, because the base fee was either not yet in the header or burned through the coinbase branch — except when `eip1559Block` and `tipTRC21FeeBlock` coincide: that block already carries a base fee but still takes the coinbase branch, so a zero-price special transaction there is counted in full, the same exception the fork blocks carry. Above `tipTRC21FeeBlock`, when the owner is not registered nothing is credited back, so the whole `gasPrice × gasUsed` leaves circulation and the figure understates the burn by the tip. The base fee is the active gas tier price, so a transaction priced at that tier leaves a zero tip and pays the owner nothing; the pool's minimum tip is also zero. For TRC21-sponsored transactions no XDC gas charge is withdrawn from the sender: the charge comes out of the token's fee capacity, which block processing debits from the issuer's XDC balance. From `max(tipBaseFeeBurnBlock, tipTRC21FeeBlock + 1)` on the owner branch pays only the tip and the TRC21 gas price is the base fee of the tier, so the reported burn covers those transactions as well; when `tipBaseFeeBurnBlock` and `tipTRC21FeeBlock` share a height, that activation block still takes the coinbase branch, whose EIP-1559 tip is zero there as well, so the figure is exact there too. The cumulative `v2.burned` keeps the nominal values it recorded above `tipTRC21FeeBlock` and before the fork, so it does not become an exact actual-burn total at the fork; only its increments do, and the increment of the checkpoint that straddles activation still carries the nominal part of the blocks before the fork.
 - Once a network has passed the fork, giving the base fee back to the owner is another consensus change: it needs a new fork height and another coordinated upgrade. No chain-config value turns the rule off.
+
+## HTTP/WS RPC Defaults
+
+The HTTP and WebSocket RPC defaults are loopback-only. A node that exposes RPC to a network must opt in explicitly.
+
+| Flag | New default | Previous default |
+| --- | --- | --- |
+| `--http-addr` | `127.0.0.1` when `--http` is given without an address | `0.0.0.0` |
+| `--http-corsdomain` | empty, so no CORS header is sent | `*` |
+| `--http-vhosts` | `localhost` | `*` |
+| `--ws-addr` | `127.0.0.1` when `--ws` is given without an address | `0.0.0.0` |
+| `--ws-origins` | empty, so only `http://localhost` and `http://<hostname>` are accepted | `*` |
+
+Deployment scripts that need a public or domain-facing endpoint must set the values explicitly, for example:
+
+```text
+--http --http-addr 0.0.0.0 --http-corsdomain "*" --http-vhosts "*"
+--ws --ws-addr 0.0.0.0 --ws-origins "https://app.example.com"
+```
+
+The legacy aliases (`--rpcaddr`, `--rpccorsdomain`, `--rpcvhosts`, `--rpcapi`, `--wsaddr`, `--wsorigins`, `--wsapi`, and `--rpc` for `--http`) keep working and count as explicitly set.
+
+Two details matter when remote access is re-enabled:
+
+- The virtual-host check only covers host names: a request whose `Host` header is an IP address is always served. Reaching RPC by domain therefore needs that domain in `--http-vhosts`, and binding to `0.0.0.0` also exposes the IP form.
+- Browser WebSocket clients from an origin other than `localhost` or the node hostname must be listed in `--ws-origins`; otherwise the handshake is rejected.
+
+Explicit CLI flags, environment variables (`XDC_HTTP_ADDR`, ...) and TOML values now take precedence over the flag defaults; a TOML `HTTPHost`, `HTTPCors`, `HTTPVirtualHosts`, `HTTPModules`, `WSHost`, `WSOrigins` or `WSModules` value is no longer overwritten when the corresponding flag is absent. A TOML module list that enables a namespace outside the default `eth,net,txpool,web3,XDPoS` set — `admin` or `personal`, for example — now exposes that namespace. An empty module list is treated as every namespace, so it is reported too. The startup warning names such a list unless the corresponding `--http-api` or `--ws-api` flag is set.
+
+### Configuration Files Written By Older Releases
+
+A TOML file produced by `XDC dumpconfig` from a release before this change carries the old defaults: `HTTPCors`, `HTTPVirtualHosts` and `WSOrigins` were always serialized, so even a dump taken without `--http` or `--ws` pins them to `["*"]`, and a dump taken with `--http` or `--ws` also pins `HTTPHost` or `WSHost` to `0.0.0.0`. Because TOML values now take precedence over the flag defaults, such a file re-enables the wide surface and the new defaults never apply. A pinned `HTTPHost` or `WSHost` also starts that server without the `--http` or `--ws` flag. `HTTPModules` and `WSModules` are always serialized too, so a hand-edited file that lists `admin` or `personal` keeps exposing them.
+
+The node warns at startup when the pinned values take effect, naming the offending keys. Any listener host other than `localhost` or a loopback IP is reported, so `0.0.0.0`, `::` and explicit external addresses or host names are covered. Repeating a value through its flag, such as `--http-addr 0.0.0.0`, acknowledges it and silences the warning.
+
+Audit the file before upgrading and remove or adjust the listed keys:
+
+```text
+grep -nE '^[[:space:]]*(HTTPHost|HTTPCors|HTTPVirtualHosts|HTTPModules|WSHost|WSOrigins|WSModules)[[:space:]]*=' <datadir>/config.toml
+```
+
+A removed `HTTPHost` falls back to `127.0.0.1` when `--http` is given, a removed `HTTPCors`, `HTTPVirtualHosts` or `WSOrigins` restores the safe defaults described above, and a removed `HTTPModules` or `WSModules` restores the default `eth,net,txpool,web3,XDPoS` set. Alternatively, regenerate the file with `XDC dumpconfig` from this release.

@@ -578,7 +578,7 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 		// Replay through the block processing entry point so routing, the coinbase owner fee
 		// and the historical balance bypass all match the block that is being traced. Every
 		// transaction gets a root, including the nonce-less ones that leave the state as is.
-		if err := core.ApplyTransactionForReplay(msg, new(core.GasPool).AddGas(msg.GasLimit), block.Number(), tx, evm, balance); err != nil {
+		if err := core.ApplyTransactionForReplay(msg, core.NewGasPool(msg.GasLimit), block.Number(), tx, evm, balance); err != nil {
 			// An EVM this replay cannot use is a problem of this caller, not of the
 			// transaction: report it as it is instead of returning a short root list. The
 			// EVM this method builds for itself (the vm.NewEVM above, vm.Config{} and a
@@ -796,7 +796,7 @@ txloop:
 			break txloop
 		}
 		statedb.SetTxContext(tx.Hash(), i)
-		if _, _, _, err := core.ApplyTransactionWithEVM(msg, new(core.GasPool).AddGas(msg.GasLimit), statedb, header.Number, header.Hash(), tx, new(uint64), evm, balance); err != nil {
+		if _, _, _, err := core.ApplyTransactionWithEVM(msg, core.NewGasPool(msg.GasLimit), statedb, header.Number, header.Hash(), tx, evm, balance); err != nil {
 			failed = err
 			break txloop
 		}
@@ -964,7 +964,6 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 	var (
 		tracer  *Tracer
 		timeout = defaultTraceTimeout
-		usedGas uint64
 	)
 	if config == nil {
 		config = &TraceConfig{}
@@ -1037,7 +1036,7 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 
 	// Call SetTxContext to clear out the statedb access list
 	statedb.SetTxContext(txctx.TxHash, txctx.TxIndex)
-	_, _, _, err = core.ApplyTransactionWithEVM(message, new(core.GasPool).AddGas(message.GasLimit), statedb, vmctx.BlockNumber, txctx.BlockHash, tx, &usedGas, evm, balance)
+	_, _, _, err = core.ApplyTransactionWithEVM(message, core.NewGasPool(message.GasLimit), statedb, vmctx.BlockNumber, txctx.BlockHash, tx, evm, balance)
 	if err != nil {
 		return nil, fmt.Errorf("tracing failed: %w", err)
 	}

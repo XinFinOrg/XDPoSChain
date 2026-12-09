@@ -1048,7 +1048,7 @@ func (s *Suite) TestWrongFirstMessageCode(t *utesting.T) {
 func (s *Suite) TestFirstMessageDisconnect(t *utesting.T) {
 	t.Log(`This test sends a disconnect as first post-RLPx message and expects disconnect handling.`)
 	s.withRLPxConn(t, func(conn *rlpx.Conn) {
-		reasonPayload, err := rlp.EncodeToBytes([1]p2p.DiscReason{p2p.DiscRequested})
+		reasonPayload, err := rlp.EncodeToBytes([]any{p2p.DiscRequested})
 		if err != nil {
 			t.Fatalf("failed to encode disconnect reason: %v", err)
 		}
@@ -1059,7 +1059,7 @@ func (s *Suite) TestFirstMessageDisconnect(t *utesting.T) {
 func (s *Suite) TestFirstMessageDisconnectInvalidPayload(t *utesting.T) {
 	t.Log(`This test sends a disconnect with invalid reason payload and expects disconnect handling.`)
 	s.withRLPxConn(t, func(conn *rlpx.Conn) {
-		// Invalid RLP for [1]DiscReason decoding path on receiver side.
+		// Invalid RLP for the disconnect-reason decoder on the receiver side.
 		s.expectDisconnectAfterMessage(t, conn, discMsg, []byte{0xff})
 	})
 }

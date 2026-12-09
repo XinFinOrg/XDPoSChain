@@ -2795,7 +2795,7 @@ func TestTransientStorageReset(t *testing.T) {
 		tx, _ := types.SignNewTx(key, signer, &types.LegacyTx{
 			Nonce:    nonce,
 			GasPrice: new(big.Int).Set(fee),
-			Gas:      100000,
+			Gas:      1_000_000,
 			Data:     initCode,
 		})
 		nonce++
@@ -2804,7 +2804,7 @@ func TestTransientStorageReset(t *testing.T) {
 		tx, _ = types.SignNewTx(key, signer, &types.LegacyTx{
 			Nonce:    nonce,
 			GasPrice: new(big.Int).Set(fee),
-			Gas:      100000,
+			Gas:      1_000_000,
 			To:       &destAddress,
 		})
 		b.AddTxWithVMConfig(tx, vmConfig)

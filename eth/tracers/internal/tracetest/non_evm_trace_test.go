@@ -126,8 +126,7 @@ func traceNonEVMTxOnce(t *testing.T, tc nonEVMRouteCase, tracerName string) (jso
 	// not the plain one behind it.
 	hookedState := state.NewHookedState(statedb, tracer.Hooks)
 	evm := vm.NewEVM(blockCtx, hookedState, nil, &config, vm.Config{Tracer: tracer.Hooks, NoBaseFee: true})
-	var usedGas uint64
-	receipt, _, _, err := core.ApplyTransactionWithEVM(msg, new(core.GasPool).AddGas(msg.GasLimit), statedb, blockNumber, common.Hash{}, tx, &usedGas, evm, nil)
+	receipt, _, _, err := core.ApplyTransactionWithEVM(msg, core.NewGasPool(msg.GasLimit), statedb, blockNumber, common.Hash{}, tx, evm, nil)
 	if err != nil {
 		t.Fatalf("%s: ApplyTransactionWithEVM failed: %v", tracerName, err)
 	}
