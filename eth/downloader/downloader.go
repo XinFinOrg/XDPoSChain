@@ -303,10 +303,17 @@ func (d *Downloader) SetPivotBlock(number uint64, hash common.Hash, root common.
 }
 
 // gapPivotNumbers returns the gap blocks below a fast sync pivot whose snapshots the
-// epoch switches after the pivot read: N - N%Epoch - Gap and every later gap block
+// blocks after the pivot read: (N - N%Epoch - 2*Epoch) - Gap and every later gap block
 // below N. Blocks below the pivot are never executed, so these snapshots have to be
 // built from state synced for them. It returns nil when XDPoS is not configured or
 // the schedule designates no gap block.
+//
+// The list starts two epochs before the pivot's epoch, not at it. An epoch switch only
+// reads the snapshot of the gap block just before it, but the reward checkpoint pays
+// the epoch two switches back and, from TIPTieredReward, reads that epoch's standby
+// pool from its own gap snapshot. For the first checkpoint after the pivot that epoch
+// switch lies below the pivot, and a v2 epoch spans at most Epoch blocks (a round per
+// block at least), so it is less than 2*Epoch blocks below N.
 func (d *Downloader) gapPivotNumbers(number uint64) []uint64 {
 	cfg := d.blockchain.Config().XDPoS
 	if cfg == nil {
@@ -318,10 +325,11 @@ func (d *Downloader) gapPivotNumbers(number uint64) []uint64 {
 	}
 	epoch, gap := cfg.Epoch, cfg.Gap
 	epochBase := number - number%epoch
-	// The epoch start anchors the list, unless it sits within the first gap of the
-	// chain: the pivot is then inside the first epoch and the trigger itself is the
-	// smallest gap height strictly below it. This is deliberately not
-	// GapBlockNumber's answer, which reports 0 for that shape; SetPivotBlock walks
+	// Step back the two epochs the reward checkpoint reaches below the pivot.
+	epochBase -= min(epochBase, 2*epoch)
+	// That epoch start anchors the list, unless it sits within the first gap of the
+	// chain: the trigger itself is then the smallest gap height. This is deliberately
+	// not GapBlockNumber's answer, which reports 0 for that shape; SetPivotBlock walks
 	// the list to sync the snapshots those heights carry, and 0 carries none.
 	baseGap := trigger
 	if epochBase >= gap {

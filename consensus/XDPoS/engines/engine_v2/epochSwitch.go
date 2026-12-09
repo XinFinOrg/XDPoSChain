@@ -82,12 +82,7 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 				log.Warn("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes", "err", err)
 			}
 		} else {
-			candidates := snap.NextEpochCandidates
-			if len(masternodes) != len(candidates) {
-				standbynodes = candidates
-				standbynodes = common.RemoveItemFromArray(standbynodes, masternodes)
-				standbynodes = common.RemoveItemFromArray(standbynodes, penalties)
-			}
+			standbynodes = standbynodesFromSnapshot(snap, masternodes, penalties)
 		}
 
 		epochSwitchInfo := &types.EpochSwitchInfo{
@@ -122,6 +117,17 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 	log.Debug("[getEpochSwitchInfo] get epoch switch info recursively", "hash", hash.Hex(), "number", h.Number.Uint64())
 	x.epochSwitches.Add(hash, epochSwitchInfo)
 	return epochSwitchInfo, nil
+}
+
+// standbynodesFromSnapshot derives the standby pool of an epoch: the candidates
+// of its gap snapshot, less the epoch's masternodes and penalties.
+func standbynodesFromSnapshot(snap *SnapshotV2, masternodes, penalties []common.Address) []common.Address {
+	candidates := snap.NextEpochCandidates
+	if len(masternodes) == len(candidates) {
+		return []common.Address{}
+	}
+	standbynodes := common.RemoveItemFromArray(candidates, masternodes)
+	return common.RemoveItemFromArray(standbynodes, penalties)
 }
 
 // IsEpochSwitchAtRound() is used by miner to check whether it mines a block in the same epoch with parent
