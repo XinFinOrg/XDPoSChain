@@ -545,11 +545,11 @@ func GetSigningTxCount(c *XDPoS.XDPoS, chain consensus.ChainReader, header *type
 				nodesToKeep[MasterNodeBeneficiary] = c.GetMasternodesFromCheckpointHeader(h)
 				// in reward upgrade, add protector and observer nodes
 				if chain.Config().IsTIPTieredReward(header.Number) {
-					// GetRewardStandbynodes derives the pool from h's own historical epoch
+					// GetStandbynodes derives the pool from h's own historical epoch
 					// snapshot: already stake-sorted and already filtered of h's
 					// masternodes/penalties, same as XDPoS_getMasternodesByNumber uses.
 					// A missing snapshot fails the block rather than paying no one.
-					standbyPool, err := c.GetRewardStandbynodes(chain, h)
+					standbyPool, err := c.GetStandbynodes(chain, h)
 					if err != nil {
 						return nil, 0, nil, err
 					}

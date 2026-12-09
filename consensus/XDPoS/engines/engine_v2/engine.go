@@ -1283,23 +1283,16 @@ func (x *XDPoS_v2) GetPenalties(chain consensus.ChainReader, header *types.Heade
 	return epochSwitchInfo.Penalties
 }
 
-func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.Header) []common.Address {
-	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{header}, header.Hash())
-	if err != nil {
-		log.Error("[GetStandbynodes] Adaptor v2 getEpochSwitchInfo has error", "err", err)
-		return []common.Address{}
-	}
-	return epochSwitchInfo.Standbynodes
-}
-
-// GetRewardStandbynodes returns the standby pool of the epoch of header like
-// GetStandbynodes, but fails when the gap snapshot it is derived from cannot be
-// read instead of answering with an empty pool. The reward checkpoint pays
-// protectors and observers from this pool, so an empty answer standing in for a
-// missing snapshot would compute a state root the network does not agree with.
-// The cached epoch switch info is not trusted for the pool, since it records an
-// empty pool whenever the snapshot was missing at the time it was built.
-func (x *XDPoS_v2) GetRewardStandbynodes(chain consensus.ChainReader, header *types.Header) ([]common.Address, error) {
+// GetStandbynodes returns the standby pool of the epoch of header: the
+// candidates of the epoch's gap snapshot, less its masternodes and penalties.
+// It fails when that snapshot cannot be read rather than answering with an
+// empty pool, so callers can tell "no standby nodes" from "pool unknown". The
+// reward checkpoint pays protectors and observers from this pool, and an empty
+// answer standing in for a missing snapshot would compute a state root the
+// network does not agree with. The pool cached in the epoch switch info is not
+// used, since it is recorded empty whenever the snapshot was missing at the
+// time the info was built (e.g. below the fast-sync pivot).
+func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.Header) ([]common.Address, error) {
 	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{header}, header.Hash())
 	if err != nil {
 		return nil, err

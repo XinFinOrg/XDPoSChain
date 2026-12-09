@@ -254,7 +254,12 @@ func (api *API) GetMasternodesByNumber(number *rpc.BlockNumber) MasternodesStatu
 	epochNum := api.XDPoS.config.V2.SwitchEpoch + uint64(round)/api.XDPoS.config.Epoch
 	masterNodes := api.XDPoS.EngineV2.GetMasternodes(api.chain, header)
 	penalties := api.XDPoS.EngineV2.GetPenalties(api.chain, header)
-	standbyPool := api.XDPoS.EngineV2.GetStandbynodes(api.chain, header)
+	standbyPool, err := api.XDPoS.EngineV2.GetStandbynodes(api.chain, header)
+	if err != nil {
+		return MasternodesStatus{
+			Error: err,
+		}
+	}
 
 	info := MasternodesStatus{
 		Epoch:           epochNum,
