@@ -229,7 +229,8 @@ func (p *peerConnection) FetchBodies(request *fetchRequest) error {
 		}
 		p.waitResponse(req, resCh, func(res *eth.Response) dataPack {
 			txs, uncles := res.Res.(*eth.BlockBodiesPacket).Unpack()
-			return &bodyPack{p.id, txs, uncles}
+			hashsets := res.Meta.([][]common.Hash)
+			return &bodyPack{p.id, txs, uncles, hashsets[0], hashsets[1]}
 		}, cancel)
 	}()
 	return nil
@@ -262,7 +263,7 @@ func (p *peerConnection) FetchReceipts(request *fetchRequest) error {
 			return
 		}
 		p.waitResponse(req, resCh, func(res *eth.Response) dataPack {
-			return &receiptPack{p.id, [][]*types.Receipt(*res.Res.(*eth.ReceiptsPacket))}
+			return &receiptPack{p.id, [][]*types.Receipt(*res.Res.(*eth.ReceiptsPacket)), res.Meta.([]common.Hash)}
 		}, cancel)
 	}()
 	return nil
@@ -330,7 +331,7 @@ func (p *peerConnection) requestHeadersByNumber(origin uint64, amount int, skip 
 
 // packHeaders converts a xdc/166 header response into a downloader packet.
 func (p *peerConnection) packHeaders(res *eth.Response) dataPack {
-	return &headerPack{p.id, []*types.Header(*res.Res.(*eth.BlockHeadersPacket))}
+	return &headerPack{p.id, []*types.Header(*res.Res.(*eth.BlockHeadersPacket)), res.Meta.([]common.Hash)}
 }
 
 // waitResponse bridges one xdc/166 request sink into the downloader. A

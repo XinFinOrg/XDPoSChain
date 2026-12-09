@@ -61,7 +61,7 @@ func (p *gatedBodyPeer) RequestBodies(hashes []common.Hash, sink chan *eth.Respo
 		packet[i] = &eth.BlockBody{Transactions: txs[i], Uncles: uncles[i]}
 	}
 	req := &eth.Request{Peer: p.id, Sent: time.Now()}
-	res := &eth.Response{Req: req, Res: &packet, Time: 1, Done: make(chan error, 1)}
+	res := &eth.Response{Req: req, Res: &packet, Meta: responseMeta(&packet), Time: 1, Done: make(chan error, 1)}
 
 	p.mu.Lock()
 	p.served++

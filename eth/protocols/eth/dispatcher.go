@@ -150,6 +150,22 @@ type cancel struct {
 	fail chan error
 }
 
+// responseLimit returns the maximum number of items the peer may answer the
+// request with, or -1 if the request does not bound the metadata. Only the bulk
+// packet types are bounded: bodies and receipts hash every item with a trie, so
+// an overlong reply would force work on data the queue does not validate.
+// Headers stay unbounded because hashing one is cheap and the queue accepts a
+// skeleton fill only at exactly MaxHeaderFetch headers.
+func (r *Request) responseLimit() int {
+	switch data := r.data.(type) {
+	case *GetBlockBodiesPacket166:
+		return len(data.GetBlockBodiesPacket)
+	case *GetReceiptsPacket166:
+		return len(data.GetReceiptsPacket)
+	}
+	return -1
+}
+
 // Response is a reply packet to a previously created request. It is delivered
 // on the channel assigned by the requester subsystem and contains the original
 // request embedded to allow uniquely matching it caller side.
@@ -160,6 +176,7 @@ type Response struct {
 
 	Req  *Request      // Original request to cross-reference with
 	Res  interface{}   // Remote response for the request query
+	Meta interface{}   // Metadata generated locally on the receiver thread
 	Time time.Duration // Time it took for the request to be served
 	Done chan error    // Mandatory verdict channel once the consumer takes the response
 
@@ -204,7 +221,7 @@ func (p *Peer) dispatchRequest(req *Request) error {
 
 // dispatchResponse fulfils a pending request and delivers it to the requested
 // sink.
-func (p *Peer) dispatchResponse(res *Response) error {
+func (p *Peer) dispatchResponse(res *Response, metadata func(*Request) interface{}) error {
 	resOp := &response{
 		res:  res,
 		fail: make(chan error, 1),
@@ -227,6 +244,11 @@ func (p *Peer) dispatchResponse(res *Response) error {
 			}
 		case <-p.term:
 			return errDisconnected
+		}
+		// Request was accepted, run any postprocessing step to generate metadata
+		// on the receiver thread, not the sink thread.
+		if metadata != nil {
+			res.Meta = metadata(res.Req)
 		}
 		// Signal the test hook once the dispatcher's acceptance is observed and
 		// the delivery select below is next.

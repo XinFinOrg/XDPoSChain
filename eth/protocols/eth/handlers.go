@@ -294,11 +294,18 @@ func handleBlockHeaders66(backend Backend, msg p2p.Msg, peer *Peer) error {
 	if err := types.SanityCheckHeaders([]*types.Header(res.BlockHeadersPacket)); err != nil {
 		return err
 	}
+	metadata := func(*Request) interface{} {
+		hashes := make([]common.Hash, len(res.BlockHeadersPacket))
+		for i, header := range res.BlockHeadersPacket {
+			hashes[i] = header.Hash()
+		}
+		return hashes
+	}
 	return peer.dispatchResponse(&Response{
 		id:   res.RequestId,
 		code: BlockHeadersMsg,
 		Res:  &res.BlockHeadersPacket,
-	})
+	}, metadata)
 }
 
 func handleGetBlockBodies(backend Backend, msg p2p.Msg, peer *Peer) error {
@@ -360,11 +367,31 @@ func handleBlockBodies66(backend Backend, msg p2p.Msg, peer *Peer) error {
 	if err := res.BlockBodiesPacket.sanityCheck(); err != nil {
 		return err
 	}
+	metadata := func(req *Request) interface{} {
+		// Hash only the prefix the request can cover: a peer may answer with a
+		// longer list, and the queue ignores everything past the reservation.
+		// Bounding here keeps an overlong body reply from forcing would-be
+		// hashing work on the whole payload.
+		limit := len(res.BlockBodiesPacket)
+		if n := req.responseLimit(); n >= 0 && n < limit {
+			limit = n
+		}
+		var (
+			txsHashes   = make([]common.Hash, limit)
+			uncleHashes = make([]common.Hash, limit)
+		)
+		hasher := trie.NewStackTrie(nil)
+		for i, body := range res.BlockBodiesPacket[:limit] {
+			txsHashes[i] = types.DeriveSha(types.Transactions(body.Transactions), hasher)
+			uncleHashes[i] = types.CalcUncleHash(body.Uncles)
+		}
+		return [][]common.Hash{txsHashes, uncleHashes}
+	}
 	return peer.dispatchResponse(&Response{
 		id:   res.RequestId,
 		code: BlockBodiesMsg,
 		Res:  &res.BlockBodiesPacket,
-	})
+	}, metadata)
 }
 
 func handleGetNodeData(backend Backend, msg p2p.Msg, peer *Peer) error {
@@ -428,7 +455,7 @@ func handleNodeData66(backend Backend, msg p2p.Msg, peer *Peer) error {
 		id:   res.RequestId,
 		code: NodeDataMsg,
 		Res:  &res.NodeDataPacket,
-	})
+	}, nil) // No post-processing, we're not using this packet anymore
 }
 
 func handleGetReceipts(backend Backend, msg p2p.Msg, peer *Peer) error {
@@ -490,11 +517,25 @@ func handleReceipts66(backend Backend, msg p2p.Msg, peer *Peer) error {
 	if err := msg.Decode(&res); err != nil {
 		return errResp(ErrDecode, "msg %v: %v", msg, err)
 	}
+	metadata := func(req *Request) interface{} {
+		// See handleBlockBodies66: only hash what the request can cover, so an
+		// overlong receipt reply cannot force hashing of the whole payload.
+		limit := len(res.ReceiptsPacket)
+		if n := req.responseLimit(); n >= 0 && n < limit {
+			limit = n
+		}
+		hasher := trie.NewStackTrie(nil)
+		hashes := make([]common.Hash, limit)
+		for i, receipt := range res.ReceiptsPacket[:limit] {
+			hashes[i] = types.DeriveSha(types.Receipts(receipt), hasher)
+		}
+		return hashes
+	}
 	return peer.dispatchResponse(&Response{
 		id:   res.RequestId,
 		code: ReceiptsMsg,
 		Res:  &res.ReceiptsPacket,
-	})
+	}, metadata)
 }
 
 func handleNewBlockHashes(backend Backend, msg p2p.Msg, peer *Peer) error {
