@@ -42,6 +42,14 @@ const (
 	newRoundChanSize    = 1
 )
 
+// BuildGapSnapshot delegates gap-block snapshot derivation to the v2 engine.
+func (x *XDPoS) BuildGapSnapshot(chain consensus.ChainReader, statedb *state.StateDB, header *types.Header) (*engine_v2.SnapshotV2, error) {
+	if x.EngineV2 == nil {
+		return nil, errors.New("XDPoS v2 engine is not initialized")
+	}
+	return x.EngineV2.BuildGapSnapshot(chain, statedb, header)
+}
+
 func (x *XDPoS) SigHash(header *types.Header) (hash common.Hash) {
 	switch x.config.BlockConsensusVersion(header.Number) {
 	case params.ConsensusEngineVersion2:
