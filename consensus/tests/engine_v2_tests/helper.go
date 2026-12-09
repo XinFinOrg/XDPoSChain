@@ -553,7 +553,6 @@ func PrepareXDCTestBlockChainForV2Engine(t *testing.T, numOfBlocks int, chainCon
 	}
 	backend := getCommonBackend(t, chainConfig)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	engine := blockchain.Engine().(*XDPoS.XDPoS)
 
@@ -637,7 +636,6 @@ func PrepareXDCTestBlockChainWithPenaltyForV2Engine(t *testing.T, numOfBlocks in
 	}
 	backend := getCommonBackend(t, chainConfig)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	// Authorise
 	blockchain.Engine().(*XDPoS.XDPoS).Authorize(signer, signFn)
@@ -686,7 +684,6 @@ func PrepareXDCTestBlockChainWithPenaltyCustomized(t *testing.T, numOfBlocks int
 	}
 	backend := getCommonBackend(t, chainConfig)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	// Authorise
 	blockchain.Engine().(*XDPoS.XDPoS).Authorize(signer, signFn)
@@ -742,7 +739,6 @@ func PrepareXDCTestBlockChainWith128Candidates(t *testing.T, numOfBlocks int, ch
 	}
 	backend := getMultiCandidatesBackend(t, chainConfig, 128)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	engine := blockchain.Engine().(*XDPoS.XDPoS)
 
@@ -799,7 +795,6 @@ func PrepareXDCTestBlockChainWithProtectorObserver(t *testing.T, numOfBlocks int
 	}
 	backend := getProtectorObserverBackend(t, chainConfig)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	engine := blockchain.Engine().(*XDPoS.XDPoS)
 
@@ -979,22 +974,21 @@ func createBlockFromHeader(bc *core.BlockChain, customHeader *types.Header, txs 
 		if err != nil {
 			return nil, fmt.Errorf("%v when get state", err)
 		}
-		gp := new(core.GasPool).AddGas(header.GasLimit)
+		gp := core.NewGasPool(header.GasLimit)
 
-		var gasUsed = new(uint64)
 		var receipts types.Receipts
 		for i, tx := range txs {
 			statedb.SetTxContext(tx.Hash(), i)
 			blockContext := core.NewEVMBlockContext(&header, bc, &header.Coinbase)
 			evm := vm.NewEVM(blockContext, statedb, nil, bc.Config(), vm.Config{})
-			receipt, _, _, err := core.ApplyTransaction(nil, evm, gp, statedb, &header, tx, gasUsed)
+			receipt, _, _, err := core.ApplyTransaction(nil, evm, gp, statedb, &header, tx)
 			if err != nil {
 				return nil, fmt.Errorf("%v when applying transaction", err)
 			}
 			receipts = append(receipts, receipt)
 		}
 
-		header.GasUsed = *gasUsed
+		header.GasUsed = gp.Used()
 
 		// Sign all the things and seal it
 		signerAddress, signerFunction := findSignerAndSignFn(bc, &header, signer, signFn, config)

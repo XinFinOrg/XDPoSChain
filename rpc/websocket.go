@@ -130,6 +130,7 @@ func (e wsHandshakeError) Unwrap() error {
 
 func originIsAllowed(allowedOrigins mapset.Set[string], browserOrigin string) bool {
 	it := allowedOrigins.Iterator()
+	defer it.Stop()
 	for origin := range it.C {
 		if ruleAllowsOrigin(origin, browserOrigin) {
 			return true

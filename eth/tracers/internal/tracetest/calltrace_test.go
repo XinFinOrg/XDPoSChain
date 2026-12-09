@@ -150,7 +150,7 @@ func testCallTracer(tracerName string, dirPath string, t *testing.T) {
 			evm := vm.NewEVM(context, logState, nil, test.Genesis.Config, vm.Config{Tracer: tracer.Hooks})
 			evm.SetTxContext(core.NewEVMTxContext(msg))
 			tracer.OnTxStart(evm.GetVMContext(), tx, msg.From)
-			vmRet, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas()), common.Address{})
+			vmRet, err := core.ApplyMessage(evm, msg, core.NewGasPool(tx.Gas()), common.Address{})
 			if err != nil {
 				t.Fatalf("failed to execute transaction: %v", err)
 			}
@@ -245,7 +245,7 @@ func benchTracer(tracerName string, test *callTracerTest, b *testing.B) {
 		if tracer.OnTxStart != nil {
 			tracer.OnTxStart(evm.GetVMContext(), tx, msg.From)
 		}
-		result, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas()), common.Address{})
+		result, err := core.ApplyMessage(evm, msg, core.NewGasPool(tx.Gas()), common.Address{})
 		if err != nil {
 			b.Fatalf("failed to execute transaction: %v", err)
 		}
@@ -397,7 +397,7 @@ func TestInternals(t *testing.T) {
 			}
 			evm.SetTxContext(core.NewEVMTxContext(msg))
 			tc.tracer.OnTxStart(evm.GetVMContext(), tx, msg.From)
-			vmRet, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas()), common.Address{})
+			vmRet, err := core.ApplyMessage(evm, msg, core.NewGasPool(tx.Gas()), common.Address{})
 			if err != nil {
 				t.Fatalf("test %v: failed to execute transaction: %v", tc.name, err)
 			}
@@ -473,7 +473,7 @@ func testContractTracer(tracerName string, dirPath string, t *testing.T) {
 			if err != nil {
 				t.Fatalf("failed to prepare transaction for tracing: %v", err)
 			}
-			_, err = core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas()), common.Address{})
+			_, err = core.ApplyMessage(evm, msg, core.NewGasPool(tx.Gas()), common.Address{})
 			if err != nil {
 				t.Fatalf("failed to execute transaction: %v", err)
 			}

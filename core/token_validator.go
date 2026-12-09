@@ -111,7 +111,7 @@ func CallContractWithState(call ethereum.CallMsg, chain consensus.ChainContext, 
 	// about the transaction and calling mechanisms.
 	evmContext := NewEVMBlockContext(chain.CurrentHeader(), chain, nil)
 	evm := vm.NewEVM(evmContext, statedb, nil, chain.Config(), vm.Config{NoBaseFee: true})
-	gaspool := new(GasPool).AddGas(1000000)
+	gaspool := NewGasPool(1000000)
 	result, err := ApplyMessage(evm, msg, gaspool, common.Address{})
 	if err != nil {
 		return nil, err

@@ -57,7 +57,7 @@ func (p *statePrefetcher) Prefetch(block *types.Block, statedb *state.StateDB, c
 	}
 	var (
 		header       = block.Header()
-		gaspool      = new(GasPool).AddGas(block.GasLimit())
+		gaspool      = NewGasPool(block.GasLimit()) // a not yet validated followup block can carry an oversized transaction
 		blockContext = NewEVMBlockContext(header, p.bc, nil)
 		evm          = vm.NewEVM(blockContext, statedb, nil, p.config, cfg)
 		signer       = types.MakeSigner(p.config, header.Number)

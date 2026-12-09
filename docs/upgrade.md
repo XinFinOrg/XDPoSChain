@@ -115,6 +115,12 @@ Presence tracking is not uniform across every field class. Use the list below wh
   - After `CloneForBackfill` on programmatic configs: partially. Non-zero values are inferrable; zero needs JSON presence.
   - Backfill meaning: without presence tracking, zero falls back to "missing".
 
+- XDPoS addresses
+  - Examples: `foundationWalletAddr`, `newFoundationWalletAddr`
+  - JSON-backed configs: yes. A JSON zero address is preserved as an explicit override, and a declared zero `newFoundationWalletAddr` is written back even though the field is otherwise omitted when zero.
+  - After `CloneForBackfill` on programmatic configs: partially. Only non-zero addresses can be inferred as present.
+  - Backfill meaning: zero address is authoritative only when JSON key presence was captured.
+
 - XDPoS boolean
   - Examples: `SkipV1Validation`
   - JSON-backed configs: yes.
@@ -146,9 +152,9 @@ The practical rule is: if a field needs to distinguish "explicit zero/false/null
 | Built-in network          | Matching bundled config for that genesis hash                            | Full missing-field backfill through `BackfillMissingFieldsFrom`. This includes all supported built-in fork fields, system-contract addresses, and XDPoS fields.                                                                                                                                                                                                                   |
 | Localnet                  | `params.LocalnetChainConfig`                                             | Full missing-field backfill through `BackfillMissingFieldsFrom`.                                                                                                                                                                                                                                                                                                                  |
 | Custom network            | `params.LocalnetChainConfig`                                             | Narrow compatibility backfill through `BackfillCustomMigratedFieldsFrom`; the fields it covers are listed below.                                                                                                                                                                                                                                                                  |
-| Same-hash custom override | Stored custom config for that data directory, using custom-network rules | The chain remains custom for restart purposes. It only receives the same narrow custom compatibility backfill as an ordinary custom network: the historical migrated custom-network fields, migrated system-contract addresses, and `XDPoS.MaxMasternodesV2`. It does not inherit new built-in fork flags automatically just because the genesis hash matches a built-in network. |
+| Same-hash custom override | Matching bundled config for that genesis hash                            | The chain remains custom for restart purposes, but backfill keys on the genesis hash, so it receives the same full `BackfillMissingFieldsFrom` hydration as the built-in network: every field its config omits is copied from the bundled config, including fork switches and XDPoS fields that a later release adds. Declare each fork switch explicitly, with `null` for one that stays off, to keep a built-in schedule out. |
 
-For ordinary custom XDPoS networks and same-hash custom override networks, the narrow backfill covers:
+For ordinary custom XDPoS networks, the narrow backfill covers:
 
 - migrated top-level XDC fork fields moved into `ChainConfig`
 - migrated system-contract addresses
@@ -660,6 +666,27 @@ Prague is already behind the head the network had reached on 2026-10-27 (`846063
 - Testnet: `tipProportionalRewardBlock` is `84733000` (around 2026-10-30). The network has already passed it, so the first paying checkpoint is `84733200` (`94148 × 900`), which pays the epoch before activation under the new model, exactly as the activation-boundary bullet above describes. Nodes that already run this schedule restart on their existing data directory; nodes whose stored chain config predates it stop at startup under the default `exit` policy — see "Testnet Fork Schedule" above.
 - Mainnet and localnet leave `tipProportionalRewardBlock` unset.
 
+## Foundation Wallet Rotation: TIPFoundationWallet
+
+- `tipFoundationWalletBlock` moves the foundation share of the epoch reward from `XDPoS.foundationWalletAddr` to `XDPoS.newFoundationWalletAddr`. Checkpoints below the block keep paying the old address, so the chain history replays unchanged. The V1 and V2 reward hooks and `GetVotersRewards` all take the address from `FoundationWalletAddrAt`.
+- Activation boundary: the address is chosen at the paying checkpoint, the same way the reward model is chosen in the section above. The first checkpoint at or after the activation height pays the new address, although the epoch it rewards ends before activation.
+- Validation: once the block is set, `newFoundationWalletAddr` must be a non-zero address that differs from `foundationWalletAddr`, otherwise startup is refused. The fork sits outside the linear fork order. Its one ordering rule is that it must be scheduled at or after `tipProportionalRewardBlock` when that block is set too; see ADR 0002.
+- Schedule: no built-in network schedules the rotation. Mainnet, testnet, devnet and localnet leave `tipFoundationWalletBlock` unset and `newFoundationWalletAddr` empty, so their rewards do not change.
+- Backfill: built-in networks, same-hash custom overrides and localnet receive both fields through the full backfill, so a node whose stored chain config predates them picks up a rotation as soon as a release schedules one. For a same-hash custom override that means the built-in network's new address too: unless the override declares `"tipFoundationWalletBlock": null`, or declares both fields itself, it pays its foundation share to that address from the activation block on. Custom networks under their own genesis hash receive only the narrow backfill, which covers neither field, so they rotate only when their own config declares both.
+- Opting out: to decline a rotation that the backfill source schedules, declare `"tipFoundationWalletBlock": null`. Backfill may still fill in `newFoundationWalletAddr`, but with the block off that address is never paid. An explicit zero `newFoundationWalletAddr` is kept as written, also after the node writes the config back, but it does not switch the rotation off. If the block is still inherited, startup is refused because the rotation has no address to pay.
+- JSON: `newFoundationWalletAddr` is left out when it is the zero address and the source JSON did not declare it, so configs without the rotation serialize as before. A zero address that the JSON declared is written back.
+- Changing the schedule: moving or removing `tipFoundationWalletBlock`, or changing `newFoundationWalletAddr`, is a plain update while the block is still ahead of the head. Once the head has reached the block, either change rewrites rewards that were already paid, and the compatibility check asks for a rewind to the block before activation. Changing `foundationWalletAddr` is rejected as before, with or without the rotation.
+
+## Validator Order: TIPValidatorOrder
+
+- `tipValidatorOrderBlock` makes the validator list in an epoch-switch header match the list the node derives in order, not only in membership. The order is the next epoch's leader schedule, so without this fork the proposer of an epoch switch can publish any permutation of the correct set and choose which validator leads which round. Penalties are still compared as a set: their order follows Go map iteration and differs between nodes.
+- Activation: the strict check applies to an epoch-switch header at or above the fork block. Headers below it keep the set comparison they were accepted under, so a full sync replays existing chains unchanged.
+- Why it is a fork: the order was never enforced, and masternodes with equal stake are ordered only by the sort algorithm. An ungated check would run on every historical header, and a past header in a different order would stop a full sync at that block. A network can schedule the fork from an early height once a replay of its history under the strict check finds no mismatch; otherwise schedule it ahead of the head.
+- Block production does not change: honest proposers already write the derived order.
+- Fork order: the fork has no ordering dependency on any other fork. It sits outside the linear order and is accepted at any height; see ADR 0002.
+- Schedule: no built-in network schedules it. Mainnet, testnet, devnet and localnet leave `tipValidatorOrderBlock` unset. Built-in networks and localnet receive it through the full backfill once a release schedules it. A same-hash custom override receives it too: the full backfill is chosen by genesis hash alone, so a private chain that shares a built-in genesis hash inherits the block that the built-in network schedules. To decline it, such a chain declares `"tipValidatorOrderBlock": null`. Custom networks with their own genesis hash get only the narrow backfill, which does not cover the block, so they enforce the order only when their own config declares it.
+- Mixed versions: a node on an older binary ignores the key and keeps the set comparison, so it would accept a permuted list that upgraded nodes reject. Upgrade every node before the fork activates. Moving or removing the block once the head has reached it asks for a rewind, like any other fork.
+
 ## Prague / EIP-2935
 
 The history storage contract at `HistoryStorageAddress` records the hashes of the last 8,191 blocks so that contracts can read them; `blockhash` itself still answers for 256 blocks only. What follows is how the contract gets into the state, which is where this chain differs from upstream go-ethereum.
@@ -682,3 +709,45 @@ From `tipBaseFeeBurnBlock` the base fee part of an ordinary transaction fee is b
 - The all-forks development and test configs (`AllEthashProtocolChanges`, `AllDevChainProtocolChanges`, `AllCliqueProtocolChanges` and the `Test*` configs) set the height to 0, so the simulated backends and `--dev` burn the base fee from genesis. `cmd/evm` carries the same config, but its `run` command executes the message through `runtime.Call` or `runtime.Create`, which apply no transaction gas charge, so no base fee is burned there. Their shape stays "every fork at block 0"; only the built-in networks above leave the field unset.
 - `eth_getTokenStats` reports `v2.burned` as a checkpointed cumulative total: the value stored at an epoch's checkpoint is the previous non-zero total plus `baseFee × gasUsed` summed over the buffer epoch, from the first epoch switch to the block before the paying checkpoint. The supply tracer reports `burn.1559` as that product for the block it traces. From the burn fork on the per-block increment matches the burn for blocks at or after the fork and for transactions paid in XDC, whose block proposer owner is registered and that are not special transactions to the randomize contract or the block signers, which, when executed (a randomize transaction, or a block-signer transaction before `TIPSigning`), bypass the fee-cap check and pay a charge no account receives, so the figure matches only when their gas price equals the base fee: above it they are understated by the tip, below it they are overstated by the difference, and a zero-price one pays nothing while the figure counts the whole base fee; from `TIPSigning` on a block-signer transaction pays no fee and reports no gas used, so it moves neither figure; for the earlier blocks above `tipTRC21FeeBlock` it is nominal for ordinary transactions, because the base fee was paid out instead, while an executed special transaction is credited to no account before the fork either, so the same comparison against the base fee applies to it at every height; at or below that height the figure was already exact for ordinary transactions, because the base fee was either not yet in the header or burned through the coinbase branch — except when `eip1559Block` and `tipTRC21FeeBlock` coincide: that block already carries a base fee but still takes the coinbase branch, so a zero-price special transaction there is counted in full, the same exception the fork blocks carry. Above `tipTRC21FeeBlock`, when the owner is not registered nothing is credited back, so the whole `gasPrice × gasUsed` leaves circulation and the figure understates the burn by the tip. The base fee is the active gas tier price, so a transaction priced at that tier leaves a zero tip and pays the owner nothing; the pool's minimum tip is also zero. For TRC21-sponsored transactions no XDC gas charge is withdrawn from the sender: the charge comes out of the token's fee capacity, which block processing debits from the issuer's XDC balance. From `max(tipBaseFeeBurnBlock, tipTRC21FeeBlock + 1)` on the owner branch pays only the tip and the TRC21 gas price is the base fee of the tier, so the reported burn covers those transactions as well; when `tipBaseFeeBurnBlock` and `tipTRC21FeeBlock` share a height, that activation block still takes the coinbase branch, whose EIP-1559 tip is zero there as well, so the figure is exact there too. The cumulative `v2.burned` keeps the nominal values it recorded above `tipTRC21FeeBlock` and before the fork, so it does not become an exact actual-burn total at the fork; only its increments do, and the increment of the checkpoint that straddles activation still carries the nominal part of the blocks before the fork.
 - Once a network has passed the fork, giving the base fee back to the owner is another consensus change: it needs a new fork height and another coordinated upgrade. No chain-config value turns the rule off.
+
+## HTTP/WS RPC Defaults
+
+The HTTP and WebSocket RPC defaults are loopback-only. A node that exposes RPC to a network must opt in explicitly.
+
+| Flag | New default | Previous default |
+| --- | --- | --- |
+| `--http-addr` | `127.0.0.1` when `--http` is given without an address | `0.0.0.0` |
+| `--http-corsdomain` | empty, so no CORS header is sent | `*` |
+| `--http-vhosts` | `localhost` | `*` |
+| `--ws-addr` | `127.0.0.1` when `--ws` is given without an address | `0.0.0.0` |
+| `--ws-origins` | empty, so only `http://localhost` and `http://<hostname>` are accepted | `*` |
+
+Deployment scripts that need a public or domain-facing endpoint must set the values explicitly, for example:
+
+```text
+--http --http-addr 0.0.0.0 --http-corsdomain "*" --http-vhosts "*"
+--ws --ws-addr 0.0.0.0 --ws-origins "https://app.example.com"
+```
+
+The legacy aliases (`--rpcaddr`, `--rpccorsdomain`, `--rpcvhosts`, `--rpcapi`, `--wsaddr`, `--wsorigins`, `--wsapi`, and `--rpc` for `--http`) keep working and count as explicitly set.
+
+Two details matter when remote access is re-enabled:
+
+- The virtual-host check only covers host names: a request whose `Host` header is an IP address is always served. Reaching RPC by domain therefore needs that domain in `--http-vhosts`, and binding to `0.0.0.0` also exposes the IP form.
+- Browser WebSocket clients from an origin other than `localhost` or the node hostname must be listed in `--ws-origins`; otherwise the handshake is rejected.
+
+Explicit CLI flags, environment variables (`XDC_HTTP_ADDR`, ...) and TOML values now take precedence over the flag defaults; a TOML `HTTPHost`, `HTTPCors`, `HTTPVirtualHosts`, `HTTPModules`, `WSHost`, `WSOrigins` or `WSModules` value is no longer overwritten when the corresponding flag is absent. A TOML module list that enables a namespace outside the default `eth,net,txpool,web3,XDPoS` set — `admin` or `personal`, for example — now exposes that namespace. An empty module list is treated as every namespace, so it is reported too. The startup warning names such a list unless the corresponding `--http-api` or `--ws-api` flag is set.
+
+### Configuration Files Written By Older Releases
+
+A TOML file produced by `XDC dumpconfig` from a release before this change carries the old defaults: `HTTPCors`, `HTTPVirtualHosts` and `WSOrigins` were always serialized, so even a dump taken without `--http` or `--ws` pins them to `["*"]`, and a dump taken with `--http` or `--ws` also pins `HTTPHost` or `WSHost` to `0.0.0.0`. Because TOML values now take precedence over the flag defaults, such a file re-enables the wide surface and the new defaults never apply. A pinned `HTTPHost` or `WSHost` also starts that server without the `--http` or `--ws` flag. `HTTPModules` and `WSModules` are always serialized too, so a hand-edited file that lists `admin` or `personal` keeps exposing them.
+
+The node warns at startup when the pinned values take effect, naming the offending keys. Any listener host other than `localhost` or a loopback IP is reported, so `0.0.0.0`, `::` and explicit external addresses or host names are covered. Repeating a value through its flag, such as `--http-addr 0.0.0.0`, acknowledges it and silences the warning.
+
+Audit the file before upgrading and remove or adjust the listed keys:
+
+```text
+grep -nE '^[[:space:]]*(HTTPHost|HTTPCors|HTTPVirtualHosts|HTTPModules|WSHost|WSOrigins|WSModules)[[:space:]]*=' <datadir>/config.toml
+```
+
+A removed `HTTPHost` falls back to `127.0.0.1` when `--http` is given, a removed `HTTPCors`, `HTTPVirtualHosts` or `WSOrigins` restores the safe defaults described above, and a removed `HTTPModules` or `WSModules` restores the default `eth,net,txpool,web3,XDPoS` set. Alternatively, regenerate the file with `XDC dumpconfig` from this release.

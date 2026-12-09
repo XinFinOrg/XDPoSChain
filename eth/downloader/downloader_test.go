@@ -38,6 +38,7 @@ import (
 	eth "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/event"
+	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/trie"
 )
@@ -156,7 +157,7 @@ func (dl *downloadTester) sync(id string, td *big.Int, mode SyncMode) error {
 	dl.lock.RUnlock()
 
 	// Synchronise with the chosen peer and ensure proper cleanup afterwards
-	err := dl.downloader.synchronise(id, hash, td, mode)
+	_, err := dl.downloader.synchronise(id, hash, td, mode)
 	select {
 	case <-dl.downloader.cancelCh:
 		// Ok, downloader fully cancelled after sync cycle
@@ -424,13 +425,16 @@ func (dl *downloadTester) newPeerWithSink(id string, version uint, chain *testCh
 	dl.lock.Lock()
 	defer dl.lock.Unlock()
 
+	if version >= xdc166 {
+		sink = true
+	}
 	peer := &downloadTesterPeer{dl: dl, id: id, chain: chain, sink: sink}
 	dl.peers[id] = peer
 	return dl.downloader.RegisterPeer(id, version, peer)
 }
 
 // dropPeer simulates a hard peer removal from the connection pool.
-func (dl *downloadTester) dropPeer(id string) {
+func (dl *downloadTester) dropPeer(id string, _ Peer) {
 	dl.lock.Lock()
 	defer dl.lock.Unlock()
 
@@ -486,22 +490,31 @@ func (dlp *downloadTesterPeer) Head() (common.Hash, *big.Int) {
 	return b.Hash(), dlp.chain.td(b.Hash())
 }
 
+// replyPacket delivers a fake response on the sink; Response.Req must be the
+// same request pointer the fetcher tracks.
+func (dlp *downloadTesterPeer) replyPacket(res interface{}, sink chan *eth.Response) (*eth.Request, error) {
+	req := &eth.Request{Peer: dlp.id, Sent: time.Now()}
+	packet := &eth.Response{Req: req, Res: res, Time: 1, Done: make(chan error, 1)}
+
+	// The sink is unbuffered and the sync may end before the consumer reads
+	// the reply; pair the send with its cancellation signal so the producer
+	// does not outlive the sync.
+	cancel := dlp.dl.downloader.cancelSignal()
+	go func() {
+		select {
+		case sink <- packet:
+		case <-cancel:
+		}
+	}()
+	return req, nil
+}
+
 // replyHeaders routes a header response through the xdc/166 sink or the legacy
 // delivery path, depending on the tester peer mode.
 func (dlp *downloadTesterPeer) replyHeaders(result []*types.Header, sink chan *eth.Response) (*eth.Request, error) {
 	if dlp.sink {
 		packet := eth.BlockHeadersPacket(result)
-		// The sink is unbuffered and the sync may end before the consumer
-		// reads the reply; pair the send with its cancellation signal so the
-		// producer does not outlive the sync.
-		cancel := dlp.dl.downloader.cancelSignal()
-		go func() {
-			select {
-			case sink <- &eth.Response{Res: &packet, Done: make(chan error, 1)}:
-			case <-cancel:
-			}
-		}()
-		return &eth.Request{}, nil
+		return dlp.replyPacket(&packet, sink)
 	}
 	go dlp.dl.downloader.DeliverHeaders(dlp.id, result)
 	return nil, eth.ErrLegacyRequest
@@ -542,14 +555,7 @@ func (dlp *downloadTesterPeer) RequestBodies(hashes []common.Hash, sink chan *et
 		for i := range txs {
 			packet[i] = &eth.BlockBody{Transactions: txs[i], Uncles: uncles[i]}
 		}
-		cancel := dlp.dl.downloader.cancelSignal()
-		go func() {
-			select {
-			case sink <- &eth.Response{Res: &packet, Done: make(chan error, 1)}:
-			case <-cancel:
-			}
-		}()
-		return &eth.Request{}, nil
+		return dlp.replyPacket(&packet, sink)
 	}
 	go dlp.dl.downloader.DeliverBodies(dlp.id, txs, uncles)
 	return nil, eth.ErrLegacyRequest
@@ -562,14 +568,7 @@ func (dlp *downloadTesterPeer) RequestReceipts(hashes []common.Hash, sink chan *
 	receipts := dlp.chain.receipts(hashes)
 	if dlp.sink {
 		packet := eth.ReceiptsPacket(receipts)
-		cancel := dlp.dl.downloader.cancelSignal()
-		go func() {
-			select {
-			case sink <- &eth.Response{Res: &packet, Done: make(chan error, 1)}:
-			case <-cancel:
-			}
-		}()
-		return &eth.Request{}, nil
+		return dlp.replyPacket(&packet, sink)
 	}
 	go dlp.dl.downloader.DeliverReceipts(dlp.id, receipts)
 	return nil, eth.ErrLegacyRequest
@@ -582,14 +581,7 @@ func (dlp *downloadTesterPeer) RequestNodeData(hashes []common.Hash, sink chan *
 	results := dlp.dl.nodeData(hashes, dlp.missingStates)
 	if dlp.sink {
 		packet := eth.NodeDataPacket(results)
-		cancel := dlp.dl.downloader.cancelSignal()
-		go func() {
-			select {
-			case sink <- &eth.Response{Res: &packet, Done: make(chan error, 1)}:
-			case <-cancel:
-			}
-		}()
-		return &eth.Request{}, nil
+		return dlp.replyPacket(&packet, sink)
 	}
 	go dlp.dl.downloader.DeliverNodeData(dlp.id, results)
 	return nil, eth.ErrLegacyRequest
@@ -700,43 +692,6 @@ func testCanonicalSynchronisation(t *testing.T, protocol uint, mode SyncMode) {
 	// Synchronise with the peer and make sure all relevant data was retrieved
 	if err := tester.sync("peer", nil, mode); err != nil {
 		t.Fatalf("failed to synchronise blocks: %v", err)
-	}
-	assertOwnChain(t, tester, chain.len())
-}
-
-// TestCanonicalSynchronisation166SinkFull exercises the xdc/166 request sink
-// bridge end to end: the tester peer answers every request through its sink
-// and the downloader must still import the canonical chain.
-func TestCanonicalSynchronisation166SinkFull(t *testing.T) {
-	t.Parallel()
-
-	tester := newTester()
-	defer tester.terminate()
-
-	chain := testChainBase.shorten(blockCacheMaxItems - 15)
-	if err := tester.newPeerWithSink("peer", xdc166, chain, true); err != nil {
-		t.Fatalf("failed to register sink peer: %v", err)
-	}
-	if err := tester.sync("peer", nil, FullSync); err != nil {
-		t.Fatalf("failed to synchronise blocks through the sink: %v", err)
-	}
-	assertOwnChain(t, tester, chain.len())
-}
-
-// TestCanonicalSynchronisation166SinkFast covers the state-data request sink
-// on the fast-sync path.
-func TestCanonicalSynchronisation166SinkFast(t *testing.T) {
-	t.Parallel()
-
-	tester := newTester()
-	defer tester.terminate()
-
-	chain := testChainBase.shorten(blockCacheMaxItems - 15)
-	if err := tester.newPeerWithSink("peer", xdc166, chain, true); err != nil {
-		t.Fatalf("failed to register sink peer: %v", err)
-	}
-	if err := tester.sync("peer", nil, FastSync); err != nil {
-		t.Fatalf("failed to fast-synchronise blocks through the sink: %v", err)
 	}
 	assertOwnChain(t, tester, chain.len())
 }
@@ -2236,6 +2191,59 @@ func testBlockHeaderAttackerDropping(t *testing.T, protocol uint) {
 	}
 }
 
+// Tests that Synchronise drops the connection selected at sync start, and does
+// not fall back to an id lookup that a reconnect may have taken over.
+func TestSynchroniseDropsSelectedPeer(t *testing.T) {
+	t.Parallel()
+
+	for _, reconnect := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reconnect=%v", reconnect), func(t *testing.T) {
+			oldPeer := &downloadTesterPeer{id: "old"}
+			newPeer := &downloadTesterPeer{id: "new"}
+			oldConn := newPeerConnection("peer", eth.XDC166, oldPeer, log.New(), nil, nil)
+			newConn := newPeerConnection("peer", eth.XDC166, newPeer, log.New(), nil, nil)
+
+			d := &Downloader{peers: newPeerSet()}
+			if err := d.peers.Register(oldConn); err != nil {
+				t.Fatalf("failed to register peer: %v", err)
+			}
+			d.synchroniseMock = func(string, common.Hash) error {
+				if reconnect {
+					if err := d.peers.Unregister("peer"); err != nil {
+						t.Fatalf("failed to unregister old peer: %v", err)
+					}
+					if err := d.peers.Register(newConn); err != nil {
+						t.Fatalf("failed to register reconnect: %v", err)
+					}
+				}
+				return errTimeout
+			}
+			dropped := make(chan Peer, 1)
+			d.dropPeer = func(_ string, peer Peer) { dropped <- peer }
+
+			if err := d.Synchronise("peer", common.Hash{}, big.NewInt(1), FullSync); !errors.Is(err, errTimeout) {
+				t.Fatalf("Synchronise returned %v, want %v", err, errTimeout)
+			}
+			if reconnect {
+				select {
+				case peer := <-dropped:
+					t.Fatalf("dropped reconnected peer %p, want no drop", peer)
+				default:
+				}
+				return
+			}
+			select {
+			case peer := <-dropped:
+				if peer != Peer(oldPeer) {
+					t.Fatalf("dropped %p, want the selected peer %p", peer, oldPeer)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("selected peer was not dropped")
+			}
+		})
+	}
+}
+
 // Tests that a sync-time unknown ancestor in header insertion is surfaced as
 // invalid chain and causes peer dropping, matching bad-block handling flow.
 func TestSyncBatchAncestorErrDropPeer(t *testing.T) {
@@ -3254,6 +3262,14 @@ func TestFastSyncConfiguredPivotHashMatch(t *testing.T) {
 //	block  535    → primary pivot: state synced + committed
 //	blocks 536-600 → full-sync
 func TestFastSyncGapPivotSync(t *testing.T) {
+	testFastSyncGapPivotSync(t, xdc100)
+}
+
+func TestFastSyncGapPivotSync166(t *testing.T) {
+	testFastSyncGapPivotSync(t, xdc166)
+}
+
+func testFastSyncGapPivotSync(t *testing.T, protocol uint) {
 	t.Parallel()
 
 	tester := newTester()
@@ -3265,7 +3281,7 @@ func TestFastSyncGapPivotSync(t *testing.T) {
 	// 600 blocks: natural pivot = 600-1-64 = 535, gap pivot = 450.
 	chainLen := 600
 	chain := testChainBase.shorten(chainLen)
-	tester.newPeer("peer", xdc100, chain)
+	tester.newPeer("peer", protocol, chain)
 
 	// Natural pivot = headBlock().Number - fsMinFullBlocks = (chainLen-1) - fsMinFullBlocks.
 	pivotNum := uint64(chainLen - 1 - fsMinFullBlocks) // = 535
@@ -3329,6 +3345,14 @@ func TestFastSyncGapPivotSync(t *testing.T) {
 // engine_v2.ErrNoCandidates and must not persist any snapshot, proving the
 // failure propagates before the pivot is committed.
 func TestFastSyncGapPivotEmptyCandidatesAborts(t *testing.T) {
+	testFastSyncGapPivotEmptyCandidatesAborts(t, xdc100)
+}
+
+func TestFastSyncGapPivotEmptyCandidatesAborts166(t *testing.T) {
+	testFastSyncGapPivotEmptyCandidatesAborts(t, xdc166)
+}
+
+func testFastSyncGapPivotEmptyCandidatesAborts(t *testing.T, protocol uint) {
 	// Genesis without any voting-contract storage: the gap block state holds
 	// no masternode candidates.
 	gspec := &core.Genesis{
@@ -3348,7 +3372,7 @@ func TestFastSyncGapPivotEmptyCandidatesAborts(t *testing.T) {
 	// 600 blocks: natural pivot = 600-1-64 = 535, gap pivot = 450.
 	chainLen := 600
 	chain := newTestChainWithDB(chainLen, genesis, peerDb)
-	tester.newPeer("peer", xdc100, chain)
+	tester.newPeer("peer", protocol, chain)
 
 	pivotNum := uint64(chainLen - 1 - fsMinFullBlocks) // = 535
 	pivotHash := chain.headerm[chain.chain[pivotNum]].Hash()

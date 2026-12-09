@@ -417,12 +417,28 @@ func (p *peerConnection) SetNodeDataIdle(delivered int, deliveryTime time.Time) 
 	p.setIdle(deliveryTime.Sub(p.stateStarted), delivered, &p.stateThroughput, &p.stateIdle)
 }
 
+func (p *peerConnection) UpdateHeaderRate(delivered int, elapsed time.Duration) {
+	p.updateThroughput(elapsed, delivered, &p.headerThroughput)
+}
+
+func (p *peerConnection) UpdateBodyRate(delivered int, elapsed time.Duration) {
+	p.updateThroughput(elapsed, delivered, &p.blockThroughput)
+}
+
+func (p *peerConnection) UpdateReceiptRate(delivered int, elapsed time.Duration) {
+	p.updateThroughput(elapsed, delivered, &p.receiptThroughput)
+}
+
 // setIdle sets the peer to idle, allowing it to execute new retrieval requests.
 // Its estimated retrieval throughput is updated with that measured just now.
 func (p *peerConnection) setIdle(elapsed time.Duration, delivered int, throughput *float64, idle *int32) {
 	// Irrelevant of the scaling, make sure the peer ends up idle
 	defer atomic.StoreInt32(idle, 0)
 
+	p.updateThroughput(elapsed, delivered, throughput)
+}
+
+func (p *peerConnection) updateThroughput(elapsed time.Duration, delivered int, throughput *float64) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
@@ -508,12 +524,18 @@ func (p *peerConnection) Lacks(hash common.Hash) bool {
 	return ok
 }
 
+type peeringEvent struct {
+	peer *peerConnection
+	join bool
+}
+
 // peerSet represents the collection of active peer participating in the chain
 // download procedure.
 type peerSet struct {
 	peers        map[string]*peerConnection
 	newPeerFeed  event.Feed
 	peerDropFeed event.Feed
+	events       event.Feed
 	lock         sync.RWMutex
 }
 
@@ -532,6 +554,10 @@ func (ps *peerSet) SubscribeNewPeers(ch chan<- *peerConnection) event.Subscripti
 // SubscribePeerDrops subscribes to peer departure events.
 func (ps *peerSet) SubscribePeerDrops(ch chan<- *peerConnection) event.Subscription {
 	return ps.peerDropFeed.Subscribe(ch)
+}
+
+func (ps *peerSet) SubscribeEvents(ch chan<- *peeringEvent) event.Subscription {
+	return ps.events.Subscribe(ch)
 }
 
 // Reset iterates over the current peer set, and resets each of the known peers
@@ -581,6 +607,7 @@ func (ps *peerSet) Register(p *peerConnection) error {
 	ps.lock.Unlock()
 
 	ps.newPeerFeed.Send(p)
+	ps.events.Send(&peeringEvent{peer: p, join: true})
 	return nil
 }
 
@@ -597,6 +624,7 @@ func (ps *peerSet) Unregister(id string) error {
 	ps.lock.Unlock()
 
 	ps.peerDropFeed.Send(p)
+	ps.events.Send(&peeringEvent{peer: p, join: false})
 	return nil
 }
 
@@ -624,6 +652,21 @@ func (ps *peerSet) AllPeers() []*peerConnection {
 	list := make([]*peerConnection, 0, len(ps.peers))
 	for _, p := range ps.peers {
 		list = append(list, p)
+	}
+	return list
+}
+
+// ConcurrentPeers returns only xdc/166 peers; older protocols have no request
+// ids and reply on the shared legacy delivery channels.
+func (ps *peerSet) ConcurrentPeers() []*peerConnection {
+	ps.lock.RLock()
+	defer ps.lock.RUnlock()
+
+	list := make([]*peerConnection, 0, len(ps.peers))
+	for _, p := range ps.peers {
+		if p.version >= eth.XDC166 {
+			list = append(list, p)
+		}
 	}
 	return list
 }
@@ -756,6 +799,24 @@ func (ps *peerThroughputSort) Less(i, j int) bool {
 }
 
 func (ps *peerThroughputSort) Swap(i, j int) {
+	ps.p[i], ps.p[j] = ps.p[j], ps.p[i]
+	ps.tp[i], ps.tp[j] = ps.tp[j], ps.tp[i]
+}
+
+type peerCapacitySort struct {
+	p  []*peerConnection
+	tp []int
+}
+
+func (ps *peerCapacitySort) Len() int {
+	return len(ps.p)
+}
+
+func (ps *peerCapacitySort) Less(i, j int) bool {
+	return ps.tp[i] > ps.tp[j]
+}
+
+func (ps *peerCapacitySort) Swap(i, j int) {
 	ps.p[i], ps.p[j] = ps.p[j], ps.p[i]
 	ps.tp[i], ps.tp[j] = ps.tp[j], ps.tp[i]
 }
