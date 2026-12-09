@@ -4529,7 +4529,7 @@ func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 b
 		// move the head, and the caller has to be able to post them whether or not this
 		// call gets past the error below.
 		if err := bc.guardUnanchoredEpochSwitches(winner); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, false, err
 		}
 		if !bc.chainmu.TryLock() {
 			return nil, nil, nil, false, ErrChainStopped
