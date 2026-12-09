@@ -1422,11 +1422,10 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 						head = full
 					}
 				}
-				if head+uint64(reorgProtThreshold) < headers[n-1].Number.Uint64() {
-					delay := reorgProtHeaderDelay
-					if n > delay {
-						p.log.Debug("[fetchHeaders166] reorg protection delaying headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n, "delaying", delay, "remaining", n-delay)
-						headers = headers[:n-delay]
+				if cut, applied := reorgProtectionCut(head, headers); applied {
+					if cut > 0 {
+						p.log.Debug("[fetchHeaders166] reorg protection delaying headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n, "delaying", cut, "remaining", n-cut)
+						headers = headers[:n-cut]
 					} else {
 						p.log.Debug("[fetchHeaders166] reorg protection skipped: would remove all headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n)
 					}
