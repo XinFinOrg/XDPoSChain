@@ -81,9 +81,57 @@ type brokenReceiptBackend struct {
 	receiptCalls int
 }
 
+var errReceiptUnavailable = errors.New("receipt lookup unavailable")
+
 func (b *brokenReceiptBackend) TransactionReceipt(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
 	b.receiptCalls++
-	return nil, errors.New("receipt lookup unavailable")
+	return nil, errReceiptUnavailable
+}
+
+type failingBothBackend struct {
+	*minedOnlyBackend
+	txErr      error
+	receiptErr error
+}
+
+func (b *failingBothBackend) TransactionByHash(ctx context.Context, hash common.Hash) (*types.Transaction, bool, error) {
+	return nil, false, b.txErr
+}
+
+func (b *failingBothBackend) TransactionReceipt(ctx context.Context, hash common.Hash) (*types.Receipt, error) {
+	return nil, b.receiptErr
+}
+
+type failingLookupBackend struct {
+	*minedOnlyBackend
+	err error
+}
+
+func (b *failingLookupBackend) TransactionByHash(ctx context.Context, hash common.Hash) (*types.Transaction, bool, error) {
+	return nil, false, b.err
+}
+
+type flakyLookupBackend struct {
+	*minedOnlyBackend
+	err   error
+	calls int
+}
+
+func (b *flakyLookupBackend) TransactionByHash(ctx context.Context, hash common.Hash) (*types.Transaction, bool, error) {
+	b.calls++
+	if b.calls == 1 {
+		return nil, false, b.err
+	}
+	return nil, false, ethereum.ErrNotFound
+}
+
+type ctxErrorBackend struct {
+	*minedOnlyBackend
+}
+
+func (b *ctxErrorBackend) TransactionByHash(ctx context.Context, hash common.Hash) (*types.Transaction, bool, error) {
+	<-ctx.Done()
+	return nil, false, ctx.Err()
 }
 
 // TestWaitAccepted tests that WaitAccepted returns once the given transaction is
@@ -159,16 +207,33 @@ func TestWaitAccepted(t *testing.T) {
 		t.Fatalf("WaitAccepted returned %v for a backend without receipt lookups, want %v", err, context.DeadlineExceeded)
 	}
 
-	// A receipt lookup that fails for a reason other than not-found must neither
-	// be mistaken for acceptance nor end the wait: only the deadline can stop it.
+	// A receipt error other than not-found must keep the wait polling and reach the caller
 	broken := &brokenReceiptBackend{minedOnlyBackend: minedOnly}
 	ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	if err := bind.WaitAccepted(ctx, broken, tx.Hash()); !errors.Is(err, context.DeadlineExceeded) {
+	err = bind.WaitAccepted(ctx, broken, tx.Hash())
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("WaitAccepted returned %v for a failing receipt lookup, want %v", err, context.DeadlineExceeded)
+	}
+	if !errors.Is(err, errReceiptUnavailable) {
+		t.Fatalf("WaitAccepted dropped the receipt lookup error %q: %v", errReceiptUnavailable, err)
 	}
 	if broken.receiptCalls == 0 {
 		t.Fatal("WaitAccepted never probed the receipt while the transaction lookup kept failing")
+	}
+
+	// When both lookups fail, the later receipt error must be reported
+	txErr := errors.New("transaction lookup unavailable")
+	receiptErr := errors.New("receipt lookup failed after the transaction lookup")
+	both := &failingBothBackend{minedOnlyBackend: minedOnly, txErr: txErr, receiptErr: receiptErr}
+	ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	err = bind.WaitAccepted(ctx, both, crypto.Keccak256Hash([]byte("both-failing")))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitAccepted returned %v for two failing lookups, want %v", err, context.DeadlineExceeded)
+	}
+	if !errors.Is(err, receiptErr) {
+		t.Fatalf("WaitAccepted dropped the later receipt lookup error %q: %v", receiptErr, err)
 	}
 
 	// A transaction that is not in the pool must not be reported as accepted,
@@ -177,6 +242,40 @@ func TestWaitAccepted(t *testing.T) {
 	defer cancel()
 	if err := bind.WaitAccepted(ctx, backend, crypto.Keccak256Hash([]byte("missing"))); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("WaitAccepted returned %v for a transaction that is not in the pool, want %v", err, context.DeadlineExceeded)
+	}
+
+	// A repeated lookup error must reach the caller at the deadline
+	rejection := errors.New("transaction rejected: nonce too low")
+	failing := &failingLookupBackend{minedOnlyBackend: minedOnly, err: rejection}
+	ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	err = bind.WaitAccepted(ctx, failing, crypto.Keccak256Hash([]byte("rejected")))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitAccepted returned %v for a failing transaction lookup, want %v", err, context.DeadlineExceeded)
+	}
+	if !errors.Is(err, rejection) {
+		t.Fatalf("WaitAccepted dropped the lookup error %q: %v", rejection, err)
+	}
+
+	// A later not-found poll clears an earlier error
+	transient := errors.New("temporary lookup failure")
+	flaky := &flakyLookupBackend{minedOnlyBackend: minedOnly, err: transient}
+	ctx, cancel = context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	err = bind.WaitAccepted(ctx, flaky, crypto.Keccak256Hash([]byte("flaky")))
+	if flaky.calls < 2 {
+		t.Fatalf("WaitAccepted polled %d times, want at least 2 to clear the stale error", flaky.calls)
+	}
+	if err != context.DeadlineExceeded {
+		t.Fatalf("WaitAccepted returned %v after the lookup recovered, want %v", err, context.DeadlineExceeded)
+	}
+
+	// An error from the context itself must not be wrapped
+	aborted := &ctxErrorBackend{minedOnlyBackend: minedOnly}
+	ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := bind.WaitAccepted(ctx, aborted, crypto.Keccak256Hash([]byte("aborted"))); err != context.DeadlineExceeded {
+		t.Fatalf("WaitAccepted returned %v for a lookup aborted by the context, want %v", err, context.DeadlineExceeded)
 	}
 
 	// The v1 binding forwards to the v2 implementation.

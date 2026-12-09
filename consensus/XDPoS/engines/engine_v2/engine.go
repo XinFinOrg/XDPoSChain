@@ -731,7 +731,8 @@ func (x *XDPoS_v2) VerifyHeaders(chain consensus.ChainReader, headers []*types.H
 /*
 	SyncInfo workflow
 */
-// Verify syncInfo and trigger process QC or TC if successful
+// VerifySyncInfoMessage verifies the QC and TC of a SyncInfo. An out-of-window
+// TC is dropped and the message requalifies on its QC; true means relayable.
 func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *types.SyncInfo) (bool, error) {
 	/*
 		1. Check QC and TC against highest QC TC. Skip if none of them need to be updated
@@ -755,6 +756,27 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 	if !isBlankTC(syncInfo.HighestTimeoutCert) {
 		err = x.verifyTC(chain, syncInfo.HighestTimeoutCert)
 		if err != nil {
+			// A gap the window or local chain rejects is not an authenticity
+			// verdict, so drop the certificate, not the QC. It must be removed
+			// before the caller's broadcast: SyncInfo.Hash() covers the TC
+			// round, so an attached certificate would be relayed and give each
+			// forged round its own relay.
+			if errors.Is(err, errGapNumberOutOfWindow) || isLocalTCFailure(err) {
+				log.Debug("[VerifySyncInfoMessage] Ignored TC, gap number out of window or the gap block is unavailable to this node, requalifying the message on the QC", "gapNum", syncInfo.HighestTimeoutCert.GapNumber, "round", syncInfo.HighestTimeoutCert.Round, "error", err)
+				syncInfo.HighestTimeoutCert = &types.TimeoutCert{}
+				// The forged round that passed the freshness check is gone, so
+				// the message requalifies on its QC: not newer than the highest
+				// QC has nothing to relay or process. highestQuorumCert is
+				// written under the engine lock, so read it under the lock too.
+				x.lock.RLock()
+				highestQCRound := x.highestQuorumCert.ProposedBlockInfo.Round
+				x.lock.RUnlock()
+				if syncInfo.HighestQuorumCert.ProposedBlockInfo.Round <= highestQCRound {
+					log.Debug("[VerifySyncInfoMessage] Round from incoming syncInfo message is no longer qualified", "Highest QC Round", highestQCRound, "Incoming SyncInfo QC Round", syncInfo.HighestQuorumCert.ProposedBlockInfo.Round)
+					return false, nil
+				}
+				return true, nil
+			}
 			log.Warn("[VerifySyncInfoMessage] SyncInfo message verification failed due to TC", "gapNum", syncInfo.HighestTimeoutCert.GapNumber, "round", syncInfo.HighestTimeoutCert.Round, "error", err)
 			return false, err
 		}
@@ -775,6 +797,18 @@ func (x *XDPoS_v2) SyncInfoHandler(chain consensus.ChainReader, syncInfo *types.
 	err := x.processQC(chain, syncInfo.HighestQuorumCert)
 	if err != nil {
 		return err
+	}
+	// The head can move between VerifySyncInfoMessage and this call, so verify
+	// the certificate here, where processTC advances the round.
+	if tc := syncInfo.HighestTimeoutCert; tc != nil && !isBlankTC(tc) {
+		if err := x.verifyTC(chain, tc); err != nil {
+			if errors.Is(err, errGapNumberOutOfWindow) || isLocalTCFailure(err) {
+				log.Debug("[SyncInfoHandler] Skipped TC, gap number out of window or the gap block is unavailable to this node", "gapNum", tc.GapNumber, "round", tc.Round, "error", err)
+				return nil
+			}
+			// Report authenticity failures; the QC above stays processed
+			return err
+		}
 	}
 	return x.processTC(chain, syncInfo.HighestTimeoutCert)
 }
@@ -800,10 +834,10 @@ func (x *XDPoS_v2) VerifyVoteMessage(chain consensus.ChainReader, vote *types.Vo
 		return false, nil
 	}
 
-	// GapNumber is attacker-controlled until here, and getSnapshot would read a
-	// canonical header for any height. Only a gap block can back a vote, plus the
-	// chain-start fallback 0, which names no gap block but is what GapBlockNumber
-	// returns for an epoch that starts no farther than Gap into the chain.
+	// GapNumber is peer-controlled and getSnapshot reads a canonical header at any
+	// height. With a gap trigger only gap blocks and GapBlockNumber's chain-start
+	// fallback 0 pass. Without one, any GapNumber passes (faker chains only, since
+	// New rejects such a schedule). Bfter.Vote's epoch*3 window bounds the height.
 	if _, ok := x.config.GapTrigger(); ok && vote.GapNumber != 0 && !x.config.IsGapBlock(vote.GapNumber) {
 		log.Debug("[VerifyVoteMessage] Disqualified vote message as the gap number is not a gap block", "voteHash", vote.Hash(), "gapNumber", vote.GapNumber)
 		return false, nil
@@ -897,11 +931,10 @@ func (x *XDPoS_v2) ProposedBlockHandler(chain consensus.ChainReader, blockHeader
 		return err
 	}
 
-	// Re-check at two points: x.lock serializes this handler, not InsertChain,
-	// so a reorg can land in between. The first check protects processQC, whose
-	// first step advances highestQuorumCert before its own existence check; that
-	// check cannot tell a reorged-away fork from the canonical block, because the
-	// fork stays in the database.
+	// Re-check at two points: x.lock does not serialize InsertChain, so a reorg
+	// can land in between. processQC's lookup cannot tell a reorged fork from the
+	// canonical block because the fork stays in the database, so this check keeps
+	// it out of processQC and the vote path (#2750).
 	ok, reason, canonicalHash := consensus.ShouldHandleProposedBlock(chain, blockHeader)
 	if !ok {
 		skippedProposedBlock.Inc(1)
@@ -1090,17 +1123,21 @@ func (x *XDPoS_v2) verifyQC(blockChainReader consensus.ChainReader, quorumCert *
 // Update local QC variables including highestQC & lockQuorumCert, as well as commit the blocks that satisfy the algorithm requirements
 func (x *XDPoS_v2) processQC(blockChainReader consensus.ChainReader, incomingQuorumCert *types.QuorumCert) error {
 	log.Trace("[processQC][Before]", "HighQC", x.highestQuorumCert)
-	// 1. Update HighestQC
-	if incomingQuorumCert.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round {
-		log.Debug("[processQC] update x.highestQuorumCert", "blockNum", incomingQuorumCert.ProposedBlockInfo.Number, "round", incomingQuorumCert.ProposedBlockInfo.Round, "hash", incomingQuorumCert.ProposedBlockInfo.Hash)
-		x.highestQuorumCert = incomingQuorumCert
-	}
-	// 2. Get QC from header and update lockQuorumCert(lockQuorumCert is the parent of highestQC)
+	// A QC for a block this node lacks must leave highestQuorumCert alone. Only
+	// the existence check moves ahead of the writes; decoding the proposed block's
+	// extra and commitBlocks below can still fail after them and do not roll back
+	// (#2750).
 	proposedBlockHeader := blockChainReader.GetHeaderByHash(incomingQuorumCert.ProposedBlockInfo.Hash)
 	if proposedBlockHeader == nil {
 		log.Error("[processQC] Block not found using the QC", "quorumCert.ProposedBlockInfo.Hash", incomingQuorumCert.ProposedBlockInfo.Hash, "incomingQuorumCert.ProposedBlockInfo.Number", incomingQuorumCert.ProposedBlockInfo.Number)
 		return fmt.Errorf("block not found, number: %v, hash: %v", incomingQuorumCert.ProposedBlockInfo.Number, incomingQuorumCert.ProposedBlockInfo.Hash)
 	}
+	// 1. Update HighestQC
+	if incomingQuorumCert.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round {
+		log.Debug("[processQC] update x.highestQuorumCert", "blockNum", incomingQuorumCert.ProposedBlockInfo.Number, "round", incomingQuorumCert.ProposedBlockInfo.Round, "hash", incomingQuorumCert.ProposedBlockInfo.Hash)
+		x.highestQuorumCert = incomingQuorumCert
+	}
+	// 2. Update lockQuorumCert from the header's embedded QC(lockQuorumCert is the parent of highestQC)
 	if proposedBlockHeader.Number.Cmp(x.config.V2.SwitchBlock) > 0 {
 		// Extra field contain parent information
 		proposedBlockQuorumCert, round, _, err := x.getExtraFields(proposedBlockHeader)

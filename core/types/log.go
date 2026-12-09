@@ -79,6 +79,10 @@ func EthTransferLog(from, to common.Address, amount *big.Int) *Log {
 	}
 }
 
+// Generate for rlpLog, not Log: this tree's Log has no rlp:"-" tags, so an encoder
+// generated for Log would encode the derived fields and change the receipt root
+//go:generate go run ../../rlp/rlpgen -type rlpLog -out gen_log_rlp.go
+
 type rlpLog struct {
 	Address common.Address
 	Topics  []common.Hash

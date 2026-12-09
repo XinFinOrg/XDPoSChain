@@ -17,6 +17,7 @@
 package p2p
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -195,6 +196,37 @@ func TestPeerDisconnect(t *testing.T) {
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Error("peer did not return")
+	}
+}
+
+func TestDecodeDisconnectMessage(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload []byte
+		want    DiscReason
+	}{
+		// Valid encodings.
+		{"list", []byte{0xc1, byte(DiscQuitting)}, DiscQuitting},
+		{"legacy byte array", []byte{byte(DiscQuitting)}, DiscQuitting},
+		{"list subprotocol error", []byte{0xc1, byte(DiscSubprotocolError)}, DiscSubprotocolError},
+
+		// Malformed payloads must not be mistaken for a valid reason.
+		{"empty payload", nil, DiscInvalid},
+		{"truncated string", []byte{0x81}, DiscInvalid},
+		{"truncated list", []byte{0xc1, 0x81}, DiscInvalid},
+		{"empty list", []byte{0xc0}, DiscInvalid},
+		{"integer overflowing uint8", []byte{0x82, 0x01, 0x2c}, DiscInvalid},
+		{"integer overflowing uint8 in list", []byte{0xc3, 0x82, 0x01, 0x2c}, DiscInvalid},
+		{"non-canonical integer", []byte{0x81, 0x00}, DiscInvalid},
+		{"non-canonical zero", []byte{0x00}, DiscInvalid},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := decodeDisconnectMessage(bytes.NewReader(test.payload))
+			if got != test.want {
+				t.Errorf("got %v, want %v", got, test.want)
+			}
+		})
 	}
 }
 

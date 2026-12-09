@@ -470,6 +470,7 @@ func tipSigningAt(block int64) *params.ChainConfig {
 	config.MergeBlock = at()
 	config.ShanghaiBlock = at()
 	config.EIP1559Block = at()
+	config.TIPBaseFeeBurnBlock = at()
 	config.CancunBlock = at()
 	config.PragueBlock = big.NewInt(10)
 	config.OsakaBlock = big.NewInt(10)

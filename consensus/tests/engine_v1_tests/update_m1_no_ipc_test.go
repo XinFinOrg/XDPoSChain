@@ -13,9 +13,10 @@ import (
 
 // The next-epoch masternode refresh must not need the node's own IPC endpoint.
 // UpdateM1At used to read the candidates from the state but fetch every
-// candidate cap from the voting contract over IPC, so a node without an IPC
-// endpoint (for instance one started with --ipcdisable) failed the refresh on
-// every gap block and the call sites turn that failure into log.Crit.
+// candidate cap from the voting contract over IPC, so a node started with
+// --ipcdisable failed the refresh on every gap block and the call sites turn
+// that failure into log.Crit. The caps now come off the state of the gap block
+// itself, and the chain carries no IPC client at all.
 //
 // The gap block is built here rather than taken from the fixture so that the
 // stakes are known: the caps are written as a strictly increasing sequence over
@@ -29,11 +30,10 @@ import (
 // its membership can be read back, not the order; the v2 counterpart in
 // engine_v2_tests, where the snapshot keeps the order, asserts both.
 //
-// The endpoint is dropped before the gap block is written, so what is pinned is
-// the crossing itself: the refresh runs inside writeBlockWithState as the head is
-// advanced to that block. A refresh that still read the stakes over IPC fails
-// there and takes the call site's log.Crit, which stops this test binary exactly
-// the way it stops a node started with --ipcdisable.
+// What is pinned is the crossing itself: the refresh runs inside
+// writeBlockWithState as the head is advanced to the gap block, so a refresh that
+// read the stakes anywhere but the state of that block cannot produce the set
+// asserted below.
 func TestUpdateM1AtDoesNotNeedAnIPCEndpoint(t *testing.T) {
 	config := params.TestXDPoSMockChainConfig
 	blockchain, _, currentBlock, signer, signFn := PrepareXDCTestBlockChain(t, GAP-1, config)
@@ -50,12 +50,6 @@ func TestUpdateM1AtDoesNotNeedAnIPCEndpoint(t *testing.T) {
 	for _, candidate := range candidates[len(candidates)-common.MaxMasternodes:] {
 		expected[candidate.Hex()] = true
 	}
-
-	// PrepareXDCTestBlockChain injects a client into the chain. Drop it and the
-	// endpoint to model a node that has no IPC at all, before the gap block is
-	// written, so the refresh below runs on a node that has none.
-	blockchain.Client = nil
-	blockchain.IPCEndpoint = ""
 
 	// Insert the gap block, which is where the refresh runs. It is written with
 	// the state above, so the head the refresh reads carries those caps.

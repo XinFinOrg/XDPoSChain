@@ -91,8 +91,8 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 			return err
 		}
 	}
-	if rules.IsOsaka && tx.Gas() > params.MaxTxGas {
-		return fmt.Errorf("%w: cap %d, tx %d", core.ErrGasLimitTooHigh, params.MaxTxGas, tx.Gas())
+	if err := core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
+		return err
 	}
 	// Transactions can't be negative. This may never happen using RLP decoded
 	// transactions but may occur for transactions created using the RPC.
@@ -170,12 +170,12 @@ func validateSetCodeAuthorizations(tx *types.Transaction) error {
 // validateIntrinsicAndFloor applies the same intrinsic gas and calldata floor
 // checks as the regular pool path; rules follow the head block.
 func validateIntrinsicAndFloor(tx *types.Transaction, from common.Address, value *uint256.Int, rules params.Rules) error {
-	intrGas, err := core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), from, tx.To(), value, rules)
+	intrGas, err := core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), from, tx.To(), value, rules, params.CostPerStateByte)
 	if err != nil {
 		return err
 	}
-	if tx.Gas() < intrGas {
-		return fmt.Errorf("%w: gas %v, minimum needed %v", core.ErrIntrinsicGas, tx.Gas(), intrGas)
+	if tx.Gas() < intrGas.Sum() {
+		return fmt.Errorf("%w: gas %v, minimum needed %v", core.ErrIntrinsicGas, tx.Gas(), intrGas.Sum())
 	}
 	if rules.IsPrague {
 		floorDataGas, err := core.FloorDataGas(rules, from, tx.To(), value, tx.Data(), tx.AccessList())
@@ -184,6 +184,11 @@ func validateIntrinsicAndFloor(tx *types.Transaction, from common.Address, value
 		}
 		if tx.Gas() < floorDataGas {
 			return fmt.Errorf("%w: gas %v, minimum needed %v", core.ErrFloorDataGas, tx.Gas(), floorDataGas)
+		}
+		// In Amsterdam, the transaction gas limit is allowed to exceed
+		// params.MaxTxGas, but the calldata floor cost is capped by it.
+		if rules.IsAmsterdam && max(intrGas.RegularGas, floorDataGas) > params.MaxTxGas {
+			return fmt.Errorf("%w: regular intrinsic cost %v, floor: %v", core.ErrFloorDataGas, intrGas.RegularGas, floorDataGas)
 		}
 	}
 	return nil
@@ -251,8 +256,8 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 	}
 	// A future nonce is not rejected here: like upstream, the pool queues it and
 	// AccountQueue / GlobalQueue bound the queue. Rejecting it would make an
-	// out-of-order delivery permanent, since the tx fetcher fetches announced
-	// hashes in random order and never offers a rejected hash again (#3056).
+	// out-of-order delivery permanent, since propagation is announce-once and a
+	// rejected hash is never offered again (#3056).
 	//
 	// Ensure the transaction doesn't produce a nonce gap in pools that do not
 	// support arbitrary orderings

@@ -54,7 +54,7 @@ func (pe *peerError) Error() string {
 
 var errProtocolReturned = errors.New("protocol returned")
 
-type DiscReason uint
+type DiscReason uint8
 
 const (
 	DiscRequested DiscReason = iota
@@ -76,6 +76,8 @@ const (
 	DiscNonAllowlistedPeer
 	DiscDenylistedPeer
 	DiscSubprotocolError = DiscReason(0x10)
+
+	DiscInvalid = 0xff
 )
 
 var discReasonToString = [...]string{
@@ -95,13 +97,14 @@ var discReasonToString = [...]string{
 	DiscNonAllowlistedPeer:  "disconnect non-allowlisted peer",
 	DiscDenylistedPeer:      "disconnect denylisted peer",
 	DiscSubprotocolError:    "subprotocol error",
+	DiscInvalid:             "invalid disconnect reason",
 }
 
 func (d DiscReason) String() string {
-	if len(discReasonToString) <= int(d) || int(d) < 0 || discReasonToString[int(d)] == "" {
+	if len(discReasonToString) <= int(d) || discReasonToString[d] == "" {
 		return fmt.Sprintf("unknown disconnect reason %d", d)
 	}
-	return discReasonToString[int(d)]
+	return discReasonToString[d]
 }
 
 func (d DiscReason) Error() string {

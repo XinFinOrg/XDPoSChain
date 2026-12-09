@@ -209,6 +209,28 @@ var chainConfigForkOrderSpecialCaseRules = func() []chainConfigForkOrderSpecialC
 			after:          "TIPProportionalRewardBlock",
 			shouldValidate: func(before, after *big.Int) bool { return before != nil && after != nil },
 		},
+		{
+			before:         "TIPProportionalRewardBlock",
+			after:          "TIPFoundationWalletBlock",
+			shouldValidate: func(before, after *big.Int) bool { return before != nil && after != nil },
+		},
+		{
+			before:         "EIP1559Block",
+			after:          "TIPBaseFeeBurnBlock",
+			shouldValidate: func(before, after *big.Int) bool { return before != nil && after != nil },
+		},
+		{
+			before:         "TIPTRC21FeeBlock",
+			after:          "TIPBaseFeeBurnBlock",
+			shouldValidate: func(before, after *big.Int) bool { return before != nil && after != nil },
+		},
+		{
+			// Below Gas50x a sponsored transaction is priced by the legacy TRC21
+			// schedule while the reported figure counts baseFee × gasUsed.
+			before:         "Gas50xBlock",
+			after:          "TIPBaseFeeBurnBlock",
+			shouldValidate: func(before, after *big.Int) bool { return before != nil && after != nil },
+		},
 	}
 	rules := make([]chainConfigForkOrderSpecialCaseRule, 0, len(ruleDefs))
 	for _, ruleDef := range ruleDefs {
@@ -326,6 +348,8 @@ var chainConfigCompatibilityInsertionDefs = []struct {
 	{after: "ShanghaiBlock", name: "Gas50xBlock"},
 	{after: "ShanghaiBlock", name: "Gas2500xBlock"},
 	{after: "TIPFixedRewardBlock", name: "TIPProportionalRewardBlock"},
+	{after: "TIPProportionalRewardBlock", name: "TIPFoundationWalletBlock"},
+	{after: "EIP1559Block", name: "TIPBaseFeeBurnBlock"},
 }
 
 var chainConfigCompatibilityFields = func() []chainConfigBigIntField {
@@ -353,11 +377,15 @@ var chainConfigCompatibilityFields = func() []chainConfigBigIntField {
 		seen[field.name] = struct{}{}
 		resolved = append(resolved, field)
 	}
-	for _, field := range chainConfigForkOrderFields {
-		appendField(field.field)
-		for _, inserted := range insertAfter[field.field.name] {
-			appendField(inserted)
+	var appendWithInsertions func(chainConfigBigIntField)
+	appendWithInsertions = func(field chainConfigBigIntField) {
+		appendField(field)
+		for _, inserted := range insertAfter[field.name] {
+			appendWithInsertions(inserted)
 		}
+	}
+	for _, field := range chainConfigForkOrderFields {
+		appendWithInsertions(field.field)
 	}
 	if len(seen) != len(chainConfigForkBlockFields) {
 		for _, field := range chainConfigForkBlockFields {
@@ -732,6 +760,9 @@ func (c *XDPoSConfig) cloneWithInferredFieldPresence() *XDPoSConfig {
 	if !clone.FoundationWalletAddr.IsZero() {
 		clone.json.mark("foundationWalletAddr")
 	}
+	if !clone.NewFoundationWalletAddr.IsZero() {
+		clone.json.mark("newFoundationWalletAddr")
+	}
 	if clone.MaxMasternodesV2 != 0 {
 		clone.json.mark("maxMasternodesV2")
 	}
@@ -800,12 +831,11 @@ func (c *XDPoSConfig) isJSONFieldMissing(key string, fallback bool) bool {
 		return fallback
 	}
 	if key == "foundationWalletAddr" {
-		if _, ok := c.json.keys["foudationWalletAddr"]; ok {
+		if c.json.has("foudationWalletAddr") {
 			return false
 		}
 	}
-	_, ok := c.json.keys[key]
-	return !ok
+	return !c.json.has(key)
 }
 
 // isJSONFieldMissing reports whether key was omitted from the V2 JSON.
@@ -817,12 +847,11 @@ func (v2 *V2) isJSONFieldMissing(key string, fallback bool) bool {
 		return fallback
 	}
 	if key == "switchEpoch" {
-		if _, ok := v2.json.keys["SwitchEpoch"]; ok {
+		if v2.json.has("SwitchEpoch") {
 			return false
 		}
 	}
-	_, ok := v2.json.keys[key]
-	return !ok
+	return !v2.json.has(key)
 }
 
 // isJSONFieldMissing reports whether key was omitted from the V2Config JSON.
@@ -833,8 +862,7 @@ func (c *V2Config) isJSONFieldMissing(key string, fallback bool) bool {
 	if !c.json.tracked {
 		return fallback
 	}
-	_, ok := c.json.keys[key]
-	return !ok
+	return !c.json.has(key)
 }
 
 // isJSONFieldMissing reports whether key was omitted from the timeout JSON.
@@ -845,8 +873,7 @@ func (c *ExpTimeoutConfig) isJSONFieldMissing(key string, fallback bool) bool {
 	if !c.json.tracked {
 		return fallback
 	}
-	_, ok := c.json.keys[key]
-	return !ok
+	return !c.json.has(key)
 }
 
 // cloneV2ConfigMap deep-copies a V2 config map.
@@ -1294,6 +1321,7 @@ func (c *XDPoSConfig) backfillMissingScalarFieldsFrom(src *XDPoSConfig) {
 		src common.Address
 	}{
 		{"foundationWalletAddr", &c.FoundationWalletAddr, src.FoundationWalletAddr},
+		{"newFoundationWalletAddr", &c.NewFoundationWalletAddr, src.NewFoundationWalletAddr},
 	}
 	intFields := []struct {
 		key string

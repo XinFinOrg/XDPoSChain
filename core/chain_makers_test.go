@@ -319,7 +319,7 @@ func TestGenerateChainSlotNum(t *testing.T) {
 			}).MustCommit(db)
 
 			blocks, receipts := GenerateChain(&config, genesis, ethash.NewFaker(), db, 1, func(i int, gen *BlockGen) {
-				tx, err := types.SignTx(types.NewTransaction(gen.TxNonce(addr), probe, new(big.Int), 100000, big.NewInt(20_000_000_000), nil), types.HomesteadSigner{}, key)
+				tx, err := types.SignTx(types.NewTransaction(gen.TxNonce(addr), probe, new(big.Int), 1_000_000, big.NewInt(20_000_000_000), nil), types.HomesteadSigner{}, key)
 				if err != nil {
 					t.Fatalf("failed to sign transaction: %v", err)
 				}

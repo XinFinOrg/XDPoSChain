@@ -23,8 +23,9 @@ import (
 )
 
 type (
-	executionFunc func(pc *uint64, evm *EVM, callContext *ScopeContext) ([]byte, error)
-	gasFunc       func(*EVM, *Contract, *Stack, *Memory, uint64) (GasCosts, error) // last parameter is the requested memory size as a uint64
+	executionFunc    func(pc *uint64, evm *EVM, callContext *ScopeContext) ([]byte, error)
+	gasFunc          func(*EVM, *Contract, *Stack, *Memory, uint64) (GasCosts, error) // last parameter is the requested memory size as a uint64
+	intrinsicGasFunc func(*EVM, *Contract, *Stack, *Memory, uint64) (uint64, error)   // last parameter is the requested memory size as a uint64
 	// memorySizeFunc returns the required size, and whether the operation overflowed a uint64
 	memorySizeFunc func(*Stack) (size uint64, overflow bool)
 )
@@ -89,9 +90,8 @@ func validate(jt JumpTable) JumpTable {
 // The table is intentionally incomplete with respect to upstream go-ethereum:
 // upstream's Amsterdam instruction set is Osaka plus EIP-7843 (SLOTNUM),
 // EIP-8024, EIP-8037 (state gas metering) and EIP-8038 (state access repricing),
-// and this table carries EIP-7843 and EIP-8024. EIP-8037 and EIP-8038 reprice
-// state access and replace the single-value gas ledger with a two-dimensional
-// one, so they cannot be enabled without porting that ledger first, and that
+// and this table carries EIP-7843, EIP-8024 and EIP-8037. EIP-8038 reprices
+// state access, so it cannot be enabled without the repricing tables, and that
 // port stays with #2730. SLOTNUM reports the block number, which is what this
 // chain defines a slot to be (docs/adr/0006-define-slot-number-as-block-number.md).
 // The rest of upstream Amsterdam sits outside the instruction set: EIP-7954
@@ -103,6 +103,7 @@ func newAmsterdamInstructionSet() JumpTable {
 	instructionSet := newOsakaInstructionSet()
 	enable7843(&instructionSet) // EIP-7843 (SLOTNUM opcode)
 	enable8024(&instructionSet) // EIP-8024 (Backward compatible SWAPN, DUPN, EXCHANGE)
+	enable8037(&instructionSet) // EIP-8037 (State creation gas cost increase)
 	return validate(instructionSet)
 }
 

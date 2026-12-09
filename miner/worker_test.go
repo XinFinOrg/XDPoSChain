@@ -17,8 +17,10 @@
 package miner
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,12 +30,14 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/ethash"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
+	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool/legacypool"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/event"
+	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/holiman/uint256"
 )
@@ -455,6 +459,258 @@ func TestWorkerPacksSubLegacyBaseTxAfterAmsterdam(t *testing.T) {
 	}
 }
 
+// newGasPoolWorker builds the chain and Work shared by the packing-loop tests.
+// Block 1 follows the genesis block with the given gas limit, Amsterdam is
+// active, and one account holds the whole balance. configure, when set, adjusts
+// the chain config before the chain is created.
+func newGasPoolWorker(t *testing.T, gasLimit uint64, configure func(*params.ChainConfig)) (*core.BlockChain, *worker, *ecdsa.PrivateKey, common.Address) {
+	t.Helper()
+
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	if err != nil {
+		t.Fatalf("failed to create test key: %v", err)
+	}
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	chainConfig := &params.ChainConfig{
+		ChainID:             big.NewInt(1338),
+		HomesteadBlock:      new(big.Int),
+		EIP150Block:         new(big.Int),
+		EIP155Block:         new(big.Int),
+		EIP158Block:         new(big.Int),
+		ByzantiumBlock:      new(big.Int),
+		ConstantinopleBlock: new(big.Int),
+		PetersburgBlock:     new(big.Int),
+		IstanbulBlock:       new(big.Int),
+		BerlinBlock:         new(big.Int),
+		LondonBlock:         new(big.Int),
+		EIP1559Block:        new(big.Int),
+		MergeBlock:          new(big.Int),
+		ShanghaiBlock:       new(big.Int),
+		CancunBlock:         new(big.Int),
+		PragueBlock:         new(big.Int),
+		OsakaBlock:          new(big.Int),
+		AmsterdamBlock:      new(big.Int),
+		Ethash:              new(params.EthashConfig),
+	}
+	if configure != nil {
+		configure(chainConfig)
+	}
+	genesis := &core.Genesis{
+		Config:     chainConfig,
+		Alloc:      types.GenesisAlloc{from: {Balance: big.NewInt(params.Ether)}},
+		Difficulty: big.NewInt(1),
+		GasLimit:   params.XDCGenesisGasLimit,
+	}
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, genesis, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	t.Cleanup(chain.Stop)
+
+	parent := chain.GetBlockByNumber(0)
+	if parent == nil {
+		t.Fatal("expected genesis block")
+	}
+	header := &types.Header{
+		ParentHash: parent.Hash(),
+		Difficulty: big.NewInt(1),
+		Number:     big.NewInt(1),
+		Time:       parent.Time() + 1,
+		GasLimit:   gasLimit,
+		BaseFee:    new(big.Int),
+	}
+	worker := &worker{
+		config:      &Config{GasCeil: params.XDCGenesisGasLimit, GasPrice: big.NewInt(1)},
+		chainConfig: chainConfig,
+		engine:      engine,
+		chain:       chain,
+	}
+	if err := worker.makeCurrent(parent, header); err != nil {
+		t.Fatalf("failed to create current work: %v", err)
+	}
+	return chain, worker, key, from
+}
+
+// TestWorkerSkipsTxBeyondAvailableGas checks that the packing loop drops a
+// transaction whose gas limit exceeds the remaining headroom instead of
+// handing it to ApplyTransaction. EIP-8037 reserves the whole gas limit in
+// both dimensions, so the per-transaction check avoids an execution that is
+// bound to fail the state-dimensional inclusion test.
+func TestWorkerSkipsTxBeyondAvailableGas(t *testing.T) {
+	// Room for the first 21,000-gas transfer; the intrinsic charge leaves less
+	// than that for the second one.
+	chain, worker, key, from := newGasPoolWorker(t, 34_000, nil)
+
+	var logBuf bytes.Buffer
+	prevLog := log.Root()
+	glog := log.NewGlogHandler(log.NewTerminalHandlerWithLevel(&logBuf, log.LevelTrace, false))
+	glog.Verbosity(log.LevelTrace)
+	log.SetDefault(log.NewLogger(glog))
+	defer log.SetDefault(prevLog)
+
+	signer := types.LatestSigner(chain.Config())
+	first, err := types.SignTx(types.NewTransaction(0, common.HexToAddress("0x00000000000000000000000000000000000000aa"), new(big.Int), 21_000, big.NewInt(1), nil), signer, key)
+	if err != nil {
+		t.Fatalf("failed to sign first transfer: %v", err)
+	}
+	second, err := types.SignTx(types.NewTransaction(1, common.HexToAddress("0x00000000000000000000000000000000000000bb"), new(big.Int), 21_000, big.NewInt(1), nil), signer, key)
+	if err != nil {
+		t.Fatalf("failed to sign second transfer: %v", err)
+	}
+
+	lazy := func(tx *types.Transaction) *txpool.LazyTransaction {
+		fee := uint256.NewInt(1)
+		return &txpool.LazyTransaction{Hash: tx.Hash(), Tx: tx, Time: time.Now(), GasFeeCap: fee, GasTipCap: fee, Gas: tx.Gas()}
+	}
+	txs, specialTxs := newTransactionsByPriceAndNonce(worker.current.signer, map[common.Address][]*txpool.LazyTransaction{
+		from: {lazy(first), lazy(second)},
+	}, nil, worker.current.header.BaseFee)
+
+	worker.current.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, txs, specialTxs, chain, &event.Feed{})
+
+	if worker.current.tcount != 1 {
+		t.Fatalf("packed %d transactions, want 1: the second 21,000-gas transfer exceeds the remaining headroom", worker.current.tcount)
+	}
+	if len(worker.current.txs) != 1 {
+		t.Fatalf("committed %d transactions, want 1", len(worker.current.txs))
+	}
+	// The skipped transaction must be dropped by the headroom check, not by a
+	// failed ApplyTransaction.
+	if !strings.Contains(logBuf.String(), "Not enough gas left for transaction") {
+		t.Fatalf("packing loop did not report the headroom skip: %s", logBuf.String())
+	}
+	if strings.Contains(logBuf.String(), "Gas limit exceeded for current block") {
+		t.Fatalf("skipped transaction reached ApplyTransaction: %s", logBuf.String())
+	}
+}
+
+// TestWorkerKeepsNativeTxBeyondAvailableGas checks that the reservation
+// prefilter leaves the XDC native routes alone after an earlier batch consumed
+// the shared pending-state pool. A transaction to a system address executes
+// without entering the EVM and consumes no gas, so the remaining headroom must
+// not keep it out of the next batch.
+func TestWorkerKeepsNativeTxBeyondAvailableGas(t *testing.T) {
+	chain, worker, key, from := newGasPoolWorker(t, 34_000, func(config *params.ChainConfig) {
+		// An XDC-shaped config is all-or-nothing: enabling the trading routes
+		// requires the XDC fork blocks and the system contract addresses.
+		config.TIPTRC21FeeBlock = new(big.Int)
+		config.Gas50xBlock = new(big.Int)
+		config.TIPXDCXBlock = new(big.Int)
+		config.TRC21IssuerSMC = params.TestnetChainConfig.TRC21IssuerSMC
+		config.XDCXListingSMC = params.TestnetChainConfig.XDCXListingSMC
+		config.RelayerRegistrationSMC = params.TestnetChainConfig.RelayerRegistrationSMC
+		config.LendingRegistrationSMC = params.TestnetChainConfig.LendingRegistrationSMC
+	})
+	signer := types.LatestSigner(chain.Config())
+	// The transfer's 200-byte calldata raises its floor data cost above 22,000 gas,
+	// so the shared pool is left below TxBaseCost2780 after the first batch.
+	transfer, err := types.SignTx(
+		types.NewTransaction(0, common.Address{0x00}, big.NewInt(0), 30_000, big.NewInt(1), make([]byte, 200)),
+		signer, key)
+	if err != nil {
+		t.Fatalf("failed to sign the transfer: %v", err)
+	}
+	nativeKey, err := crypto.HexToECDSA("8f2a55949011f2f6d5d3c6e2f4f4cbb3a3f6b8a0d7f4c1a3c8c0f0f9e8d7c6b5")
+	if err != nil {
+		t.Fatalf("failed to create the native sender key: %v", err)
+	}
+	nativeFrom := crypto.PubkeyToAddress(nativeKey.PublicKey)
+	worker.current.state.AddBalance(nativeFrom, big.NewInt(params.Ether), tracing.BalanceChangeUnspecified)
+	native, err := types.SignTx(
+		types.NewTransaction(0, common.TradingStateAddrBinary, new(big.Int), 100_000, big.NewInt(1), nil),
+		signer, nativeKey)
+	if err != nil {
+		t.Fatalf("failed to sign native transaction: %v", err)
+	}
+	// The EVM transaction is priced above the native one, so it is the heap head
+	// in the second batch. It cannot fit the remaining headroom and must be
+	// popped without hiding the native route from another sender.
+	evm, err := types.SignTx(
+		types.NewTransaction(1, common.Address{0x00}, big.NewInt(0), 21_000, big.NewInt(100_000_000_000), nil),
+		signer, key)
+	if err != nil {
+		t.Fatalf("failed to sign the unaffordable transaction: %v", err)
+	}
+	lazy := func(tx *types.Transaction, price int64) *txpool.LazyTransaction {
+		fee := uint256.NewInt(uint64(price))
+		return &txpool.LazyTransaction{Hash: tx.Hash(), Tx: tx, Time: time.Now(), GasFeeCap: fee, GasTipCap: fee, Gas: tx.Gas()}
+	}
+	// First batch: only the transfer, which leaves the shared pool below minTxGas.
+	txs, specialTxs := newTransactionsByPriceAndNonce(worker.current.signer, map[common.Address][]*txpool.LazyTransaction{
+		from: {lazy(transfer, 1)},
+	}, nil, worker.current.header.BaseFee)
+	worker.current.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, txs, specialTxs, chain, &event.Feed{})
+	if worker.current.tcount != 1 {
+		t.Fatalf("packed %d transactions in the first batch, want 1", worker.current.tcount)
+	}
+	if available := worker.current.gasPool.Available(true); available >= params.TxBaseCost2780 {
+		t.Fatalf("precondition: pool headroom = %d, want below %d", available, params.TxBaseCost2780)
+	}
+	// Second batch: the EVM transaction is first and unaffordable; the loop must
+	// skip its account and still include the native route from the other sender.
+	txs, specialTxs = newTransactionsByPriceAndNonce(worker.current.signer, map[common.Address][]*txpool.LazyTransaction{
+		from:       {lazy(evm, 100_000_000_000)},
+		nativeFrom: {lazy(native, 1)},
+	}, nil, worker.current.header.BaseFee)
+	if head := txs.Peek(); head == nil || head.Hash != evm.Hash() {
+		t.Fatalf("precondition: the unaffordable EVM transaction is not the heap head")
+	}
+	worker.current.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, txs, specialTxs, chain, &event.Feed{})
+
+	if worker.current.tcount != 2 {
+		t.Fatalf("packed %d transactions, want 2: the native route consumes no gas", worker.current.tcount)
+	}
+	if len(worker.current.txs) != 2 || worker.current.txs[1].Hash() != native.Hash() {
+		t.Fatalf("committed %d transactions, want the transfer followed by %s", len(worker.current.txs), native.Hash())
+	}
+	for _, tx := range worker.current.txs {
+		if tx.Hash() == evm.Hash() {
+			t.Fatal("the unaffordable EVM transaction was included")
+		}
+	}
+	if got := worker.current.header.GasUsed; got == 0 || got >= 34_000 {
+		t.Fatalf("block gas used = %d, want the transfer's gas only", got)
+	}
+}
+
+// TestWorkerSkipsStaleNonceBeforeGas checks that a pending replacement for an
+// already-consumed nonce does not hide the account's next transaction when its
+// gas limit exceeds the remaining headroom: the nonce is settled first, so the
+// stale entry is shifted past instead of dropping the account with a Pop.
+func TestWorkerSkipsStaleNonceBeforeGas(t *testing.T) {
+	chain, worker, key, from := newGasPoolWorker(t, 34_000, nil)
+
+	signer := types.LatestSigner(chain.Config())
+	stale, err := types.SignTx(types.NewTransaction(0, common.HexToAddress("0x00000000000000000000000000000000000000aa"), new(big.Int), 50_000, big.NewInt(1), nil), signer, key)
+	if err != nil {
+		t.Fatalf("failed to sign the stale replacement: %v", err)
+	}
+	next, err := types.SignTx(types.NewTransaction(1, common.HexToAddress("0x00000000000000000000000000000000000000bb"), new(big.Int), 21_000, big.NewInt(1), nil), signer, key)
+	if err != nil {
+		t.Fatalf("failed to sign the next transaction: %v", err)
+	}
+	// The pool still holds nonce 0 while the state already moved to nonce 1.
+	worker.current.state.SetNonce(from, 1, tracing.NonceChangeEoACall)
+
+	lazy := func(tx *types.Transaction) *txpool.LazyTransaction {
+		fee := uint256.NewInt(1)
+		return &txpool.LazyTransaction{Hash: tx.Hash(), Tx: tx, Time: time.Now(), GasFeeCap: fee, GasTipCap: fee, Gas: tx.Gas()}
+	}
+	txs, specialTxs := newTransactionsByPriceAndNonce(worker.current.signer, map[common.Address][]*txpool.LazyTransaction{
+		from: {lazy(stale), lazy(next)},
+	}, nil, worker.current.header.BaseFee)
+
+	worker.current.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, txs, specialTxs, chain, &event.Feed{})
+
+	if worker.current.tcount != 1 {
+		t.Fatalf("packed %d transactions, want 1: nonce 1 fits the headroom", worker.current.tcount)
+	}
+	if len(worker.current.txs) != 1 || worker.current.txs[0].Hash() != next.Hash() {
+		t.Fatalf("committed %d transactions, want only %s", len(worker.current.txs), next.Hash())
+	}
+}
+
 // TestWorkerCheckPreCommitXDPoSMismatch tests worker check pre commit xd po s mismatch.
 func TestWorkerCheckPreCommitXDPoSMismatch(t *testing.T) {
 	config := &params.ChainConfig{
@@ -672,6 +928,26 @@ func TestPendingFilterForHeaderGasLimitCapOsaka(t *testing.T) {
 	}
 }
 
+// TestPendingFilterForHeaderGasLimitCapAmsterdam tests pending filter for
+// header gas limit cap amsterdam.
+func TestPendingFilterForHeaderGasLimitCapAmsterdam(t *testing.T) {
+	header := &types.Header{
+		Number:  big.NewInt(1),
+		BaseFee: big.NewInt(12_500_000_000),
+	}
+	minGasPrice := uint256.NewInt(12_500_000_000)
+	// Amsterdam raises the cap to the EIP-8037 total, so no EIP-7825 cap is
+	// applied once it activates.
+	cfg := &params.ChainConfig{
+		OsakaBlock:     big.NewInt(1),
+		AmsterdamBlock: big.NewInt(1),
+	}
+	filter := pendingFilterForHeader(minGasPrice, header, cfg)
+	if filter.GasLimitCap != 0 {
+		t.Fatalf("unexpected gas limit cap after Amsterdam activation: have %v want %v", filter.GasLimitCap, 0)
+	}
+}
+
 // TestPendingFilterForHeaderTxPoolBoundarySelection tests pending filter for header tx pool boundary selection.
 func TestPendingFilterForHeaderTxPoolBoundarySelection(t *testing.T) {
 	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
@@ -870,4 +1146,311 @@ func mustSignDynamicBoundaryTx(t *testing.T, key *ecdsa.PrivateKey, signer types
 		t.Fatalf("failed to sign dynamic fee tx: %v", err)
 	}
 	return signed
+}
+
+// TestWorkerCommitTransactionsKeepsCumulativeGas checks that the gas pool lives
+// for the lifetime of the Work: the pending-state update calls
+// commitTransactions once per transaction batch, and the header gas usage and
+// the receipt cumulative gas must keep accumulating across batches instead of
+// restarting from the last batch.
+func TestWorkerCommitTransactionsKeepsCumulativeGas(t *testing.T) {
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	if err != nil {
+		t.Fatalf("failed to create test key: %v", err)
+	}
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	to := common.HexToAddress("0x00000000000000000000000000000000000000aa")
+	chainConfig := &params.ChainConfig{
+		ChainID:        big.NewInt(1338),
+		HomesteadBlock: new(big.Int),
+		Ethash:         new(params.EthashConfig),
+	}
+	genesis := &core.Genesis{
+		Config: chainConfig,
+		Alloc: types.GenesisAlloc{
+			from: {Balance: big.NewInt(params.Ether)},
+			to:   {Balance: big.NewInt(0)},
+		},
+		Difficulty: big.NewInt(1),
+		GasLimit:   params.XDCGenesisGasLimit,
+	}
+	db := rawdb.NewMemoryDatabase()
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(db, nil, genesis, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	parent := chain.GetBlockByNumber(0)
+	if parent == nil {
+		t.Fatal("expected genesis block")
+	}
+	header := &types.Header{
+		ParentHash: parent.Hash(),
+		Difficulty: big.NewInt(1),
+		Number:     big.NewInt(1),
+		Time:       parent.Time() + 1,
+		GasLimit:   params.XDCGenesisGasLimit,
+		Extra:      []byte{},
+		Validators: []byte{},
+		Validator:  []byte{},
+		Penalties:  []byte{},
+	}
+	worker := &worker{
+		config:      &Config{GasCeil: params.XDCGenesisGasLimit, GasPrice: big.NewInt(1)},
+		chainConfig: chainConfig,
+		engine:      engine,
+		mux:         new(event.TypeMux),
+		chain:       chain,
+	}
+	if err := worker.makeCurrent(parent, header); err != nil {
+		t.Fatalf("failed to create current work: %v", err)
+	}
+	// Submit one transaction per batch, as the pending-state update does.
+	for nonce := uint64(0); nonce < 2; nonce++ {
+		tx, err := types.SignTx(types.NewTransaction(nonce, to, big.NewInt(1), params.TxGas, big.NewInt(1), nil), types.HomesteadSigner{}, key)
+		if err != nil {
+			t.Fatalf("failed to sign tx %d: %v", nonce, err)
+		}
+		worker.current.commitTransactions(worker.mux, map[common.Address]*big.Int{}, nil, types.Transactions{tx}, chain, &event.Feed{})
+		want := (nonce + 1) * params.TxGas
+		if got := worker.current.header.GasUsed; got != want {
+			t.Fatalf("header gas used after batch %d: have %d, want %d", nonce+1, got, want)
+		}
+		receipt := worker.current.receipts[len(worker.current.receipts)-1]
+		if receipt.CumulativeGasUsed != want {
+			t.Fatalf("receipt cumulative gas after batch %d: have %d, want %d", nonce+1, receipt.CumulativeGasUsed, want)
+		}
+	}
+}
+
+// TestWorkerPacksSignTransactionWithoutGas checks that a sign transaction is
+// packed even when the pool holds less gas than the transaction declares. The
+// sign route finalises the pending state and bumps the nonce without entering
+// the EVM, so it takes no gas from the pool; only the EVM route has to fit.
+func TestWorkerPacksSignTransactionWithoutGas(t *testing.T) {
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	if err != nil {
+		t.Fatalf("failed to create test key: %v", err)
+	}
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	// The full fork sequence is required by the config check. Amsterdam is left out
+	// so the minimal transaction gas is the legacy one.
+	chainConfig := params.TestChainConfig.Clone()
+	chainConfig.AmsterdamBlock = nil
+	genesis := &core.Genesis{
+		Config: chainConfig,
+		Alloc: types.GenesisAlloc{
+			from: {Balance: big.NewInt(params.Ether)},
+		},
+		Difficulty: big.NewInt(1),
+		GasLimit:   params.XDCGenesisGasLimit,
+	}
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, genesis, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	parent := chain.GetBlockByNumber(0)
+	if parent == nil {
+		t.Fatal("expected genesis block")
+	}
+	header := &types.Header{
+		ParentHash: parent.Hash(),
+		Difficulty: big.NewInt(1),
+		Number:     big.NewInt(1),
+		Time:       parent.Time() + 1,
+		GasLimit:   params.XDCGenesisGasLimit,
+		BaseFee:    new(big.Int),
+	}
+	worker := &worker{
+		config:      &Config{GasCeil: params.XDCGenesisGasLimit, GasPrice: big.NewInt(1)},
+		chainConfig: chainConfig,
+		engine:      engine,
+		mux:         new(event.TypeMux),
+		chain:       chain,
+	}
+	if err := worker.makeCurrent(parent, header); err != nil {
+		t.Fatalf("failed to create current work: %v", err)
+	}
+	// Less than the minimum a transaction needs, so the guard rejects an EVM
+	// transaction before execution.
+	worker.current.gasPool = core.NewGasPool(params.TxGas - 1)
+
+	// The block-signers payload carries the signed block number in data[4:36].
+	data := make([]byte, 68)
+	tx, err := types.SignTx(types.NewTransaction(0, common.BlockSignersBinary, big.NewInt(0), 200000, big.NewInt(0), data), types.HomesteadSigner{}, key)
+	if err != nil {
+		t.Fatalf("failed to sign the transaction: %v", err)
+	}
+	worker.current.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, nil, types.Transactions{tx}, chain, &event.Feed{})
+	if worker.current.tcount != 1 {
+		t.Fatalf("packed %d transactions, want 1: the sign route takes no gas", worker.current.tcount)
+	}
+	if len(worker.current.txs) != 1 || worker.current.txs[0].Hash() != tx.Hash() {
+		t.Fatalf("committed transactions = %v, want the sign transaction", worker.current.txs)
+	}
+	if got := worker.current.header.GasUsed; got != 0 {
+		t.Fatalf("header gas used = %d, want 0", got)
+	}
+	if got := worker.current.receipts[0].GasUsed; got != 0 {
+		t.Fatalf("receipt gas used = %d, want 0", got)
+	}
+}
+
+// TestWorkerPacksEmptyTransactionWithoutGas checks that an empty-route
+// transaction is packed even when the pool holds less gas than the minimum. The
+// route finalises the pending state without entering the EVM, so it takes no gas
+// from the pool; only the EVM route has to fit.
+func TestWorkerPacksEmptyTransactionWithoutGas(t *testing.T) {
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	if err != nil {
+		t.Fatalf("failed to create test key: %v", err)
+	}
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	// The full fork sequence is required by the config check. Amsterdam is left out
+	// so the minimal transaction gas is the legacy one.
+	chainConfig := params.TestChainConfig.Clone()
+	chainConfig.AmsterdamBlock = nil
+	genesis := &core.Genesis{
+		Config: chainConfig,
+		Alloc: types.GenesisAlloc{
+			from: {Balance: big.NewInt(params.Ether)},
+		},
+		Difficulty: big.NewInt(1),
+		GasLimit:   params.XDCGenesisGasLimit,
+	}
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, genesis, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	parent := chain.GetBlockByNumber(0)
+	if parent == nil {
+		t.Fatal("expected genesis block")
+	}
+	header := &types.Header{
+		ParentHash: parent.Hash(),
+		Difficulty: big.NewInt(1),
+		Number:     big.NewInt(1),
+		Time:       parent.Time() + 1,
+		GasLimit:   params.XDCGenesisGasLimit,
+		BaseFee:    new(big.Int),
+	}
+	worker := &worker{
+		config:      &Config{GasCeil: params.XDCGenesisGasLimit, GasPrice: big.NewInt(1)},
+		chainConfig: chainConfig,
+		engine:      engine,
+		mux:         new(event.TypeMux),
+		chain:       chain,
+	}
+	if err := worker.makeCurrent(parent, header); err != nil {
+		t.Fatalf("failed to create current work: %v", err)
+	}
+	// Less than the minimum a transaction needs, so the guard would reject an EVM
+	// transaction before execution.
+	worker.current.gasPool = core.NewGasPool(params.TxGas - 1)
+
+	tx, err := types.SignTx(types.NewTransaction(0, common.TradingStateAddrBinary, big.NewInt(0), 200000, big.NewInt(0), nil), types.HomesteadSigner{}, key)
+	if err != nil {
+		t.Fatalf("failed to sign the transaction: %v", err)
+	}
+	lazy := &txpool.LazyTransaction{Hash: tx.Hash(), Tx: tx, Time: time.Now(), GasFeeCap: uint256.NewInt(1), GasTipCap: uint256.NewInt(1), Gas: tx.Gas()}
+	txs, specialTxs := newTransactionsByPriceAndNonce(worker.current.signer, map[common.Address][]*txpool.LazyTransaction{
+		from: {lazy},
+	}, nil, header.BaseFee)
+	if len(specialTxs) != 0 {
+		t.Fatalf("empty-route transaction was classified as special: %v", specialTxs)
+	}
+	worker.current.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, txs, specialTxs, chain, &event.Feed{})
+	if worker.current.tcount != 1 {
+		t.Fatalf("packed %d transactions, want 1: the empty route takes no gas", worker.current.tcount)
+	}
+	if len(worker.current.txs) != 1 || worker.current.txs[0].Hash() != tx.Hash() {
+		t.Fatalf("committed transactions = %v, want the empty-route transaction", worker.current.txs)
+	}
+	if got := worker.current.header.GasUsed; got != 0 {
+		t.Fatalf("header gas used = %d, want 0", got)
+	}
+	if got := len(worker.current.receipts[0].Logs); got != 1 {
+		t.Fatalf("synthetic log count = %d, want 1", got)
+	}
+}
+
+// TestWorkerPacksSignTransactionAfterSkippedSpecial checks that an unaffordable
+// special transaction is skipped instead of ending the batch: the sign
+// transaction after it takes no pool gas and must still be packed.
+func TestWorkerPacksSignTransactionAfterSkippedSpecial(t *testing.T) {
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	if err != nil {
+		t.Fatalf("failed to create test key: %v", err)
+	}
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	// The full fork sequence is required by the config check. Amsterdam is left out
+	// so the minimal transaction gas is the legacy one.
+	chainConfig := params.TestChainConfig.Clone()
+	chainConfig.AmsterdamBlock = nil
+	genesis := &core.Genesis{
+		Config:     chainConfig,
+		Alloc:      types.GenesisAlloc{from: {Balance: big.NewInt(params.Ether)}},
+		Difficulty: big.NewInt(1),
+		GasLimit:   params.XDCGenesisGasLimit,
+	}
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, genesis, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	parent := chain.GetBlockByNumber(0)
+	if parent == nil {
+		t.Fatal("expected genesis block")
+	}
+	header := &types.Header{
+		ParentHash: parent.Hash(),
+		Difficulty: big.NewInt(1),
+		Number:     big.NewInt(1),
+		Time:       parent.Time() + 1,
+		GasLimit:   params.XDCGenesisGasLimit,
+		BaseFee:    new(big.Int),
+	}
+	worker := &worker{
+		config:      &Config{GasCeil: params.XDCGenesisGasLimit, GasPrice: big.NewInt(1)},
+		chainConfig: chainConfig,
+		engine:      engine,
+		mux:         new(event.TypeMux),
+		chain:       chain,
+	}
+	if err := worker.makeCurrent(parent, header); err != nil {
+		t.Fatalf("failed to create current work: %v", err)
+	}
+	worker.current.gasPool = core.NewGasPool(params.TxGas - 1)
+
+	// A gas-consuming special transaction first, then a sign transaction. The
+	// guard skips the first and must keep looking for the second.
+	randomize, err := types.SignTx(types.NewTransaction(0, common.RandomizeSMCBinary, big.NewInt(0), 200000, big.NewInt(0), nil), types.HomesteadSigner{}, key)
+	if err != nil {
+		t.Fatalf("failed to sign the randomize transaction: %v", err)
+	}
+	data := make([]byte, 68)
+	sign, err := types.SignTx(types.NewTransaction(0, common.BlockSignersBinary, big.NewInt(0), 200000, big.NewInt(0), data), types.HomesteadSigner{}, key)
+	if err != nil {
+		t.Fatalf("failed to sign the sign transaction: %v", err)
+	}
+	worker.current.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, nil, types.Transactions{randomize, sign}, chain, &event.Feed{})
+	if worker.current.tcount != 1 {
+		t.Fatalf("packed %d transactions, want 1: skipping the randomize transaction must not end the batch", worker.current.tcount)
+	}
+	if len(worker.current.txs) != 1 || worker.current.txs[0].Hash() != sign.Hash() {
+		t.Fatalf("committed transactions = %v, want the sign transaction", worker.current.txs)
+	}
+	if got := worker.current.header.GasUsed; got != 0 {
+		t.Fatalf("header gas used = %d, want 0", got)
+	}
 }
