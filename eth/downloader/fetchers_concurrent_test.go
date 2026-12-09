@@ -947,7 +947,9 @@ func TestConcurrentFetchDiscardedResponseKeepsReplacement(t *testing.T) {
 		requests:     make(chan *leaveRequest, 2),
 		newConn:      newConn,
 	}
-	queue.wakerCh <- false // finish header processing before the race
+	// Don't signal the waker up front: if it wins the select while the old
+	// peer is unregistered but unreserve has not installed the replacement
+	// yet, concurrentFetch sees an empty peer set and returns errNoPeers.
 	done := make(chan error, 1)
 	go func() { done <- d.concurrentFetch(queue) }()
 
@@ -967,6 +969,7 @@ func TestConcurrentFetchDiscardedResponseKeepsReplacement(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("reconnect never received a request")
 	}
+	queue.wakerCh <- false // finish header processing now that the race is resolved
 	// The old response reaches the shared sink after the id was reused. It must
 	// not remove the replacement's pending entry.
 	sendLeaveResponse(t, first.sink, &eth.Response{Req: first.req, Done: make(chan error, 1)})
