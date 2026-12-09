@@ -757,3 +757,22 @@ grep -nE '^[[:space:]]*(HTTPHost|HTTPCors|HTTPVirtualHosts|HTTPModules|WSHost|WS
 ```
 
 A removed `HTTPHost` falls back to `127.0.0.1` when `--http` is given, a removed `HTTPCors`, `HTTPVirtualHosts` or `WSOrigins` restores the safe defaults described above, and a removed `HTTPModules` or `WSModules` restores the default `eth,net,txpool,web3,XDPoS` set. Alternatively, regenerate the file with `XDC dumpconfig` from this release.
+
+## XDPoS v2 Highest Voted Round
+
+A masternode records the highest XDPoS v2 round it has voted in, under the chain database key `XDPoSV2HighestVotedRound`, before it signs the vote, and loads it at startup. A restarted node therefore does not vote a second time in a round it already voted in (CertiK finding XDC-14). Only the round is recorded, not the hash of the block voted for.
+
+- Upgrade: a database written by an older binary has no record, and the node starts as if it had never voted, which is what every node did before this change. The record appears with the first vote. An older binary ignores the key, so a downgrade needs no migration.
+- Copied data directories: the record belongs to the node that wrote it, and a copy of its `chaindata` carries it along. On the same network it is a lower bound on the current round and has no effect; if that network has since rolled back, clear it with `--set-head` as described below.
+- Durability: the record is written without an fsync. It survives a process restart, including a crash or a kill, but a machine crash or power loss can lose the latest write.
+- Unreadable record: when the record exists but cannot be read, or is not 8 bytes long, the node keeps syncing and relaying blocks but does not vote. It logs `The highest voted round on disk cannot be read` at error level at startup and on every vote it refuses, and counts each refused vote in the `consensus/voted-round-unavailable` metric. The same metric counts votes dropped because the record could not be written; the node then tries again with the next proposal.
+
+### `--set-head` clears the record
+
+Starting the node with `--set-head` clears the record, on disk and in the engine, once the rollback has completed. A coordinated rollback of all masternodes, as used in incident recovery, replays rounds the nodes have already voted in; with the record kept, every node would refuse those proposals and rounds would advance only through timeouts until they passed the recorded round. Automatic rewinds keep the record: startup repair, the rewind for a changed chain config and `debug_setHead`. If clearing fails, the node does not start and reports `fail to clear the highest voted round after rollback`; if it stops between the rollback and the clearing, start it again with the same `--set-head` value.
+
+Clearing the record also removes the protection for the rounds this node voted in before it stopped, so do not use `--set-head` on a single node as a routine restart.
+
+### Recovery from an unreadable record
+
+Make sure the network has moved past the rounds this node may have voted in, for example that the chain head has advanced while the node was stopped, then start the node once with `--set-head -1`. That rolls back one block, which the node imports again, and clears the record; the node votes again from the next round it is offered.

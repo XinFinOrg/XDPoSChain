@@ -18,6 +18,7 @@ package rawdb
 
 import (
 	"encoding/binary"
+	"fmt"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
@@ -61,6 +62,43 @@ func WriteXdposV2Snapshot(db ethdb.KeyValueWriter, hash common.Hash, blob []byte
 		log.Crit("Failed to store SnapshotV2", "err", err)
 	}
 	return nil
+}
+
+// ReadXdposV2HighestVotedRound returns the highest XDPoS v2 round this node has
+// voted in. A missing record returns 0 and no error: the node has never voted,
+// or its database predates the record. A record that cannot be read, or whose
+// value is not exactly 8 bytes long, returns an error, so the caller can tell an
+// unknown round apart from "never voted" and refuse to vote.
+func ReadXdposV2HighestVotedRound(db ethdb.KeyValueReader) (uint64, error) {
+	has, err := db.Has(xdposV2HighestVotedRoundKey)
+	if err != nil {
+		return 0, fmt.Errorf("failed to look up the highest voted round: %w", err)
+	}
+	if !has {
+		return 0, nil
+	}
+	data, err := db.Get(xdposV2HighestVotedRoundKey)
+	if err != nil {
+		return 0, fmt.Errorf("failed to read the highest voted round: %w", err)
+	}
+	if len(data) != 8 {
+		return 0, fmt.Errorf("malformed highest voted round: %d bytes, want 8", len(data))
+	}
+	return binary.BigEndian.Uint64(data), nil
+}
+
+// WriteXdposV2HighestVotedRound stores the highest XDPoS v2 round this node has
+// voted in. The error is returned rather than logged fatally, so a caller can
+// refuse to vote when the round cannot be recorded. The write is not synced to
+// disk: it survives a process restart, but not necessarily a power loss.
+func WriteXdposV2HighestVotedRound(db ethdb.KeyValueWriter, round uint64) error {
+	return db.Put(xdposV2HighestVotedRoundKey, encodeBlockNumber(round))
+}
+
+// DeleteXdposV2HighestVotedRound removes the highest voted round record, so
+// that the next read reports a node that has never voted.
+func DeleteXdposV2HighestVotedRound(db ethdb.KeyValueWriter) error {
+	return db.Delete(xdposV2HighestVotedRoundKey)
 }
 
 // DeleteXdposSnapshot removes the snapshot entry for a block hash.

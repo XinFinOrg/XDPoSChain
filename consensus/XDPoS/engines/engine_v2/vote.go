@@ -12,9 +12,21 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/metrics"
 )
+
+// votedRoundUnavailable counts the votes this node did not cast because its
+// highest voted round could not be read at startup or recorded before signing.
+// Either way the node keeps relaying blocks, so this counter is the alert target.
+var votedRoundUnavailable = metrics.NewRegisteredCounter("consensus/voted-round-unavailable", nil)
+
+// votedRoundUnknownMsg tells the operator that the node will not vote and how
+// to recover.
+const votedRoundUnknownMsg = "The highest voted round on disk cannot be read: this node keeps syncing and relaying blocks but will not vote. " +
+	"To recover, restart it once with --set-head (for example --set-head -1), which clears the record; see docs/upgrade.md"
 
 // Once Hot stuff voting rule has verified, this node can then send vote
 func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.BlockInfo) error {
@@ -23,6 +35,16 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
 	// Third step: Construct the vote struct with the above signature & blockinfo struct
 	// Forth step: Send the vote to broadcast channel
 
+	// The round recorded by an earlier run could not be read, so this node
+	// cannot tell whether it already voted in this round. Refuse to vote.
+	// Return nil: the fetcher treats a handler error as an import failure and
+	// would stop relaying the block.
+	if x.votedRoundErr != nil {
+		votedRoundUnavailable.Inc(1)
+		log.Error(votedRoundUnknownMsg, "round", x.currentRound, "BlockInfoHash", blockInfo.Hash, "err", x.votedRoundErr)
+		return nil
+	}
+
 	epochSwitchInfo, err := x.getEpochSwitchInfo(chainReader, nil, blockInfo.Hash)
 	if err != nil {
 		log.Error("getEpochSwitchInfo when sending out Vote", "BlockInfoHash", blockInfo.Hash, "Error", err)
@@ -30,6 +52,21 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
 	}
 	epochSwitchNumber := epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()
 	gapNumber, _ := x.config.GapBlockNumber(epochSwitchNumber)
+	// Record the round before signing: a node that restarts after this point
+	// loads it and refuses to vote in the same round again. The record
+	// survives a process restart; it is not synced to disk, so a power loss
+	// may still lose it. If it cannot be recorded, do not vote, but return
+	// nil: the fetcher treats a handler error as an import failure and would
+	// stop relaying the block over a local disk problem.
+	if err := rawdb.WriteXdposV2HighestVotedRound(x.db, uint64(x.currentRound)); err != nil {
+		votedRoundUnavailable.Inc(1)
+		log.Error("Failed to record the voted round, not voting", "round", x.currentRound, "BlockInfoHash", blockInfo.Hash, "Error", err)
+		return nil
+	}
+	// Advance the in-memory round together with the record, so that memory
+	// and disk agree. If signing then fails, this node forfeits its vote in
+	// this round: it will not try again until the next round.
+	x.highestVotedRound = x.currentRound
 	signedHash, err := x.signSignature(types.VoteSigHash(&types.VoteForSign{
 		ProposedBlockInfo: blockInfo,
 		GapNumber:         gapNumber,
@@ -39,7 +76,6 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
 		return err
 	}
 
-	x.highestVotedRound = x.currentRound
 	voteMsg := &types.Vote{
 		ProposedBlockInfo: blockInfo,
 		Signature:         signedHash,
