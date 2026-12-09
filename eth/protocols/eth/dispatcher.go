@@ -150,6 +150,20 @@ type cancel struct {
 	fail chan error
 }
 
+// responseLimit returns how many items the peer may answer with, or -1 when
+// unbounded. Bodies and receipts are bounded because hashing them costs trie
+// work on data the queue may discard; headers are cheap and the queue enforces
+// the skeleton length itself.
+func (r *Request) responseLimit() int {
+	switch data := r.data.(type) {
+	case *GetBlockBodiesPacket166:
+		return len(data.GetBlockBodiesPacket)
+	case *GetReceiptsPacket166:
+		return len(data.GetReceiptsPacket)
+	}
+	return -1
+}
+
 // Response is a reply packet to a previously created request. It is delivered
 // on the channel assigned by the requester subsystem and contains the original
 // request embedded to allow uniquely matching it caller side.
@@ -160,6 +174,7 @@ type Response struct {
 
 	Req  *Request      // Original request to cross-reference with
 	Res  interface{}   // Remote response for the request query
+	Meta interface{}   // Metadata generated locally on the receiver thread
 	Time time.Duration // Time it took for the request to be served
 	Done chan error    // Mandatory verdict channel once the consumer takes the response
 
@@ -204,7 +219,7 @@ func (p *Peer) dispatchRequest(req *Request) error {
 
 // dispatchResponse fulfils a pending request and delivers it to the requested
 // sink.
-func (p *Peer) dispatchResponse(res *Response) error {
+func (p *Peer) dispatchResponse(res *Response, metadata func(*Request) interface{}) error {
 	resOp := &response{
 		res:  res,
 		fail: make(chan error, 1),
@@ -227,6 +242,10 @@ func (p *Peer) dispatchResponse(res *Response) error {
 			}
 		case <-p.term:
 			return errDisconnected
+		}
+		// Generate metadata on the receiver thread before the sink can observe it
+		if metadata != nil {
+			res.Meta = metadata(res.Req)
 		}
 		// Signal the test hook once the dispatcher's acceptance is observed and
 		// the delivery select below is next.
