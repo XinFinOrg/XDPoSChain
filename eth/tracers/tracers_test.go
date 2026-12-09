@@ -91,7 +91,7 @@ func BenchmarkTransactionTraceV2(b *testing.B) {
 		evm.Config.Tracer = tracer
 
 		snap := state.Snapshot()
-		_, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas()), common.Address{})
+		_, err := core.ApplyMessage(evm, msg, core.NewGasPool(tx.Gas()), common.Address{})
 		if err != nil {
 			b.Fatal(err)
 		}

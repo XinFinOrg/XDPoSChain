@@ -125,6 +125,25 @@ func (q *queue) remove(addr common.Address, tx *types.Transaction) {
 	}
 }
 
+// removeTxs removes the given transactions from the account's future queue in
+// one pass, returning the ones that were present.
+func (q *queue) removeTxs(addr common.Address, txs types.Transactions) types.Transactions {
+	future := q.queued[addr]
+	if future == nil {
+		return nil
+	}
+	removed := future.RemoveBatch(txs)
+	if len(removed) > 0 {
+		queuedGauge.Dec(int64(len(removed)))
+	}
+	if future.Empty() {
+		delete(q.queued, addr)
+		delete(q.beats, addr)
+		queuedAddrsGauge.Dec(1)
+	}
+	return removed
+}
+
 func (q *queue) add(tx *types.Transaction) (*common.Hash, error) {
 	// Try to insert the transaction into the future queue
 	from, _ := types.Sender(q.signer, tx) // already validated

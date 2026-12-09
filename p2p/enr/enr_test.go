@@ -19,6 +19,7 @@ package enr
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -105,6 +106,23 @@ func TestLoadErrors(t *testing.T) {
 	assert.Error(t, kerr.Err)
 	if IsNotFound(err) {
 		t.Error("IsNotFound should return false for decoding errors")
+	}
+}
+
+// TestIsNotFoundWrapped tests that IsNotFound detects a missing key through a
+// wrapping error.
+func TestIsNotFoundWrapped(t *testing.T) {
+	missing := fmt.Errorf("lookup failed: %w", &KeyError{Key: "test", Err: errNotFound})
+	if !IsNotFound(missing) {
+		t.Error("IsNotFound should return true for a wrapped missing key")
+	}
+	if !errors.Is(missing, errNotFound) {
+		t.Error("errors.Is should find errNotFound through a wrapped KeyError")
+	}
+
+	invalid := fmt.Errorf("lookup failed: %w", &KeyError{Key: "test", Err: errors.New("decode failed")})
+	if IsNotFound(invalid) {
+		t.Error("IsNotFound should return false for a wrapped decoding error")
 	}
 }
 

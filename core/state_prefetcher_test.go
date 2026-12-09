@@ -20,10 +20,13 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/ethash"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
+	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/trie"
 )
@@ -49,4 +52,61 @@ func TestStatePrefetcherToleratesNilStateDB(t *testing.T) {
 	block := types.NewBlock(&types.Header{Number: big.NewInt(1), GasLimit: 100_000}, nil, nil, trie.NewStackTrie(nil))
 
 	newStatePrefetcher(chain.Config(), chain, chain.Engine()).Prefetch(block, nil, vm.Config{}, nil)
+}
+
+// TestStatePrefetcherBoundsGasByBlock pins that the prefetcher does not execute
+// a followup block's transaction with more gas than the block allows. A followup
+// block has not been validated when the prefetch starts, so it can carry such a
+// transaction; without the block-sized gas pool the EVM would run it.
+func TestStatePrefetcherBoundsGasByBlock(t *testing.T) {
+	t.Parallel()
+
+	var (
+		key, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr   = crypto.PubkeyToAddress(key.PublicKey)
+		to     = common.HexToAddress("0x000000000000000000000000000000000000aaaa")
+		config = params.AllEthashProtocolChanges
+		gspec  = &Genesis{
+			Config:  config,
+			BaseFee: big.NewInt(params.InitialBaseFee),
+			Alloc: types.GenesisAlloc{
+				addr: {Balance: big.NewInt(params.Ether)},
+			},
+		}
+	)
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create chain: %v", err)
+	}
+	defer chain.Stop()
+
+	statedb, err := chain.StateAt(chain.Genesis().Root())
+	if err != nil {
+		t.Fatalf("failed to open genesis state: %v", err)
+	}
+	// The transaction asks for ten times the block's gas limit.
+	tx := types.MustSignNewTx(key, types.LatestSigner(config), &types.LegacyTx{
+		Nonce:    0,
+		To:       &to,
+		Gas:      1_000_000,
+		GasPrice: big.NewInt(params.InitialBaseFee),
+		Value:    new(big.Int),
+	})
+	block := types.NewBlock(&types.Header{
+		Number:     big.NewInt(1),
+		ParentHash: chain.Genesis().Hash(),
+		GasLimit:   100_000,
+		BaseFee:    big.NewInt(params.InitialBaseFee),
+	}, &types.Body{Transactions: []*types.Transaction{tx}}, nil, trie.NewStackTrie(nil))
+
+	var entered int
+	hooks := &tracing.Hooks{
+		OnEnter: func(depth int, typ byte, from, to common.Address, input []byte, gas uint64, value *big.Int) {
+			entered++
+		},
+	}
+	newStatePrefetcher(chain.Config(), chain, chain.Engine()).Prefetch(block, statedb, vm.Config{Tracer: hooks}, nil)
+	if entered != 0 {
+		t.Fatalf("prefetcher executed the oversized transaction %d time(s), want 0", entered)
+	}
 }
