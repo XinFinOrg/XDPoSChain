@@ -328,6 +328,12 @@
     "xdcSpecific": true
   },
   {
+    "name": "TIPValidatorOrderBlock",
+    "jsonKey": "tipValidatorOrderBlock",
+    "backfillSet": "builtin",
+    "xdcSpecific": true
+  },
+  {
     "kind": "address",
     "name": "TRC21IssuerSMC",
     "jsonKey": "trc21IssuerSMC",

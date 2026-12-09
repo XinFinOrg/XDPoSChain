@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -15,7 +16,21 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/misc/eip1559"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/params"
 )
+
+// validatorsMatch reports whether an epoch-switch header's validator list
+// matches the list this node derives. From TIPValidatorOrderBlock on, the order
+// has to match too: it is the next epoch's leader schedule, so a permutation of
+// the right set would let the proposer choose who leads which round. Below the
+// fork the lists are compared as sets, the rule those headers were accepted
+// under, so a full sync replays them unchanged.
+func validatorsMatch(config *params.ChainConfig, number *big.Int, expected, actual []common.Address) bool {
+	if config.IsTIPValidatorOrder(number) {
+		return slices.Equal(expected, actual)
+	}
+	return utils.CompareSignersLists(expected, actual)
+}
 
 // Verify individual header
 func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
@@ -222,7 +237,7 @@ func (x *XDPoS_v2) VerifyEpochSwitchMasternodes(chain consensus.ChainReader, hea
 		return nil, err
 	}
 	validatorsAddress := common.ExtractAddressFromBytes(header.Validators)
-	if !utils.CompareSignersLists(localMasterNodes, validatorsAddress) {
+	if !validatorsMatch(chain.Config(), header.Number, localMasterNodes, validatorsAddress) {
 		for i, addr := range localMasterNodes {
 			log.Warn("[verifyHeader] localMasterNodes", "i", i, "addr", addr.Hex())
 		}
@@ -251,6 +266,8 @@ func (x *XDPoS_v2) VerifyEpochSwitchMasternodes(chain consensus.ChainReader, hea
 // candidates through the penalty list, never add an address the snapshot does
 // not name. Whether the penalties themselves are right is left to full
 // verification, which recomputes them from the signing transactions.
+// RemoveItemFromArray keeps the candidates' order, so expected is in the order
+// calcMasternodes would produce and validatorsMatch can apply the same order rule.
 // A missing snapshot is ErrGapSnapshotUnavailable or ErrMissingCanonicalGapHeader.
 func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, header *types.Header, round types.Round) ([]common.Address, error) {
 	snap, err := x.getSnapshot(chain, header.Number.Uint64(), false)
@@ -268,7 +285,7 @@ func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, head
 	if maxMasternodes := x.config.V2.Config(uint64(round)).MaxMasternodes; len(expected) > maxMasternodes {
 		expected = expected[:maxMasternodes]
 	}
-	if !utils.CompareSignersLists(expected, common.ExtractAddressFromBytes(header.Validators)) {
+	if !validatorsMatch(chain.Config(), header.Number, expected, common.ExtractAddressFromBytes(header.Validators)) {
 		return nil, utils.ErrValidatorsNotLegit
 	}
 	return expected, nil
