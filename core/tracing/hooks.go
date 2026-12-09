@@ -142,6 +142,12 @@ type (
 	// BlockEndHook is called after executing a block.
 	BlockEndHook = func(err error)
 
+	// BlockCommittedHook is called after the import of a traced block has a commit
+	// outcome. err is nil when the block was written or adopted, and non-nil when the
+	// attempt left it unstored. It runs after BlockEndHook, so a tracer that publishes
+	// per-block state can wait for the commit instead of publishing at execution end.
+	BlockCommittedHook = func(hash common.Hash, err error)
+
 	// SkippedBlockHook indicates a block was skipped during processing
 	// due to it being known previously. This can happen e.g. when recovering
 	// from a crash.
@@ -211,6 +217,7 @@ type Hooks struct {
 	OnClose             CloseHook
 	OnBlockStart        BlockStartHook
 	OnBlockEnd          BlockEndHook
+	OnBlockCommitted    BlockCommittedHook
 	OnSkippedBlock      SkippedBlockHook
 	OnGenesisBlock      GenesisBlockHook
 	OnSystemCallStart   OnSystemCallStartHook
@@ -340,8 +347,9 @@ const (
 	// this generates an increase in gas. There is at most one of such gas change per transaction.
 	GasChangeTxRefunds GasChangeReason = 3
 	// GasChangeTxLeftOverReturned is the amount of gas left over at the end of transaction's execution that will be returned
-	// to the chain. This change will always be a negative change as we "drain" left over gas towards 0. If there was no gas
-	// left at the end of execution, no such even will be emitted. The returned gas's value in Wei is returned to caller.
+	// to the account. This change will always be a negative change as we "drain" left over gas towards 0. If there was no gas
+	// left at the end of execution, no such even will be emitted. For native-fee transactions, the returned gas's value in Wei
+	// is returned to the sender; for TRC21 token-fee transactions, no Wei is returned, but the event is still emitted.
 	// There is at most one of such gas change per transaction.
 	GasChangeTxLeftOverReturned GasChangeReason = 4
 

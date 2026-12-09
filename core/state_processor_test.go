@@ -228,7 +228,7 @@ func TestStateProcessorErrors(t *testing.T) {
 				txs: []*types.Transaction{
 					makeTx(key1, 0, common.Address{}, big.NewInt(0), gasLimit+1, big.NewInt(12500000000), nil),
 				},
-				want: "could not apply tx 0 [0x141d5093bebc1570bf844ff66c14113a4516f601f8e4df7aa4d575a4e9bcaa33]: gas limit reached, have: 4712388, need: 4712389",
+				want: "could not apply tx 0 [0x141d5093bebc1570bf844ff66c14113a4516f601f8e4df7aa4d575a4e9bcaa33]: gas limit reached",
 			},
 			{ // ErrInsufficientFundsForTransfer
 				txs: []*types.Transaction{
@@ -256,7 +256,7 @@ func TestStateProcessorErrors(t *testing.T) {
 				txs: []*types.Transaction{
 					makeTx(key1, 0, common.Address{}, big.NewInt(0), gasLimit+1, big.NewInt(12500000000), nil),
 				},
-				want: "could not apply tx 0 [0x141d5093bebc1570bf844ff66c14113a4516f601f8e4df7aa4d575a4e9bcaa33]: gas limit reached, have: 4712388, need: 4712389",
+				want: "could not apply tx 0 [0x141d5093bebc1570bf844ff66c14113a4516f601f8e4df7aa4d575a4e9bcaa33]: gas limit reached",
 			},
 			{ // ErrFeeCapTooLow
 				txs: []*types.Transaction{
@@ -1325,7 +1325,7 @@ func TestApplyTransactionWithEVMTracer(t *testing.T) {
 				t.Fatalf("Failed to create message: %v", err)
 			}
 
-			gasPool := new(GasPool).AddGas(1000000)
+			gasPool := NewGasPool(1000000)
 			blockNumber := big.NewInt(1)
 			blockHash := genesis.Hash()
 
@@ -1333,8 +1333,7 @@ func TestApplyTransactionWithEVMTracer(t *testing.T) {
 			evm := vm.NewEVM(vmContext, statedb, nil, blockchain.Config(), vmConfig)
 
 			// Apply transaction
-			var usedGas uint64
-			_, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, blockNumber, blockHash, signedTx, &usedGas, evm, big.NewInt(0))
+			_, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, blockNumber, blockHash, signedTx, evm, big.NewInt(0))
 			// NOTE: Some special transactions (like BlockSignersBinary or XDCXAddrBinary)
 			// may fail in test environment due to missing configuration or state, but
 			// the tracer should still be called at the beginning of ApplyTransactionWithEVM.
@@ -1427,14 +1426,63 @@ func TestApplyTransactionWithEVMStateChangeHooks(t *testing.T) {
 		t.Fatalf("Failed to build message: %v", err)
 	}
 
-	gasPool := new(GasPool).AddGas(1000000)
-	var usedGas uint64
-	_, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, big.NewInt(1), genesis.Hash(), signedTx, &usedGas, evmenv, nil)
+	gasPool := NewGasPool(1000000)
+	_, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, big.NewInt(1), genesis.Hash(), signedTx, evmenv, nil)
 	if err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
 	if !hookInvoked {
 		t.Fatal("expected OnBalanceChange to be invoked, but it was not")
+	}
+}
+
+// TestApplyTransactionWithEVMNilGasPool checks that a nil gas pool is handled
+// the same way ApplyMessage handles single-transaction calls.
+func TestApplyTransactionWithEVMNilGasPool(t *testing.T) {
+	t.Parallel()
+
+	config := params.TestChainConfig.Clone()
+	signer := types.LatestSigner(config)
+	testKey, _ := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	sender := crypto.PubkeyToAddress(testKey.PublicKey)
+	recipient := common.HexToAddress("0x1234567890123456789012345678901234567890")
+
+	db := rawdb.NewMemoryDatabase()
+	gspec := &Genesis{
+		Config: config,
+		Alloc: types.GenesisAlloc{
+			sender: {Balance: big.NewInt(1000000000000000000)},
+		},
+	}
+	genesis := gspec.MustCommit(db)
+	blockchain, _ := NewBlockChain(db, nil, gspec, ethash.NewFaker(), vm.Config{})
+	defer blockchain.Stop()
+
+	statedb, err := blockchain.State()
+	if err != nil {
+		t.Fatalf("Failed to get state: %v", err)
+	}
+	tx := types.NewTransaction(0, recipient, big.NewInt(1), params.TxGas, big.NewInt(20000000000), nil)
+	signedTx, err := types.SignTx(tx, signer, testKey)
+	if err != nil {
+		t.Fatalf("Failed to sign tx: %v", err)
+	}
+	msg, err := TransactionToMessage(signedTx, signer, nil, big.NewInt(1), nil, config)
+	if err != nil {
+		t.Fatalf("Failed to build message: %v", err)
+	}
+	vmContext := NewEVMBlockContext(blockchain.CurrentBlock(), blockchain, nil)
+	evmenv := vm.NewEVM(vmContext, statedb, nil, blockchain.Config(), vm.Config{})
+
+	receipt, gasUsed, tokenFeeUsed, err := ApplyTransactionWithEVM(msg, nil, statedb, big.NewInt(1), genesis.Hash(), signedTx, evmenv, nil)
+	if err != nil {
+		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
+	}
+	if tokenFeeUsed {
+		t.Fatal("native-fee transaction reported a token fee")
+	}
+	if receipt.CumulativeGasUsed != gasUsed {
+		t.Fatalf("cumulative gas mismatch: have %d, want %d", receipt.CumulativeGasUsed, gasUsed)
 	}
 }
 
@@ -1520,12 +1568,11 @@ func TestApplyTransactionWithEVMOnTxStartUsesExecutionGasPrice(t *testing.T) {
 	}
 	msg.GasPrice = new(big.Int).Set(executionGasPrice)
 
-	gasPool := new(GasPool).AddGas(1000000)
+	gasPool := NewGasPool(1000000)
 	vmContext := NewEVMBlockContext(blockchain.CurrentBlock(), blockchain, nil)
 	evmenv := vm.NewEVM(vmContext, statedb, nil, blockchain.Config(), vm.Config{Tracer: hooks})
 
-	var usedGas uint64
-	_, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, big.NewInt(1), genesis.Hash(), signedTx, &usedGas, evmenv, nil)
+	_, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, big.NewInt(1), genesis.Hash(), signedTx, evmenv, nil)
 	if err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
@@ -1609,9 +1656,8 @@ func TestApplyTransactionWithEVMRejectsValueOverflow(t *testing.T) {
 	}
 	vmContext := NewEVMBlockContext(blockchain.CurrentBlock(), blockchain, nil)
 	evmenv := vm.NewEVM(vmContext, statedb, nil, blockchain.Config(), vm.Config{})
-	gasPool := new(GasPool).AddGas(1000000)
-	var usedGas uint64
-	_, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, big.NewInt(1), genesis.Hash(), signedTx, &usedGas, evmenv, nil)
+	gasPool := NewGasPool(1000000)
+	_, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, big.NewInt(1), genesis.Hash(), signedTx, evmenv, nil)
 	if !errors.Is(err, types.ErrUint256Overflow) {
 		t.Fatalf("expected %v, got %v", types.ErrUint256Overflow, err)
 	}
@@ -1984,10 +2030,9 @@ func TestApplyTransactionWithEVMKeepsCoinbaseFeeRecipientAtTIPTRC21ActivationBlo
 		Time:       1,
 	}, blockchain, &coinbase)
 	evmenv := vm.NewEVM(vmContext, statedb, nil, blockchain.Config(), vm.Config{})
-	gasPool := new(GasPool).AddGas(1_000_000)
-	var usedGas uint64
+	gasPool := NewGasPool(1_000_000)
 
-	_, gasUsed, tokenFeeUsed, err := ApplyTransactionWithEVM(msg, gasPool, statedb, blockNumber, genesis.Hash(), signedTx, &usedGas, evmenv, big.NewInt(1_000_000_000_000))
+	_, gasUsed, tokenFeeUsed, err := ApplyTransactionWithEVM(msg, gasPool, statedb, blockNumber, genesis.Hash(), signedTx, evmenv, big.NewInt(1_000_000_000_000))
 	if err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
@@ -2001,8 +2046,8 @@ func TestApplyTransactionWithEVMKeepsCoinbaseFeeRecipientAtTIPTRC21ActivationBlo
 	if got := statedb.GetBalance(coinbase); got.Cmp(fee) != 0 {
 		t.Fatalf("expected coinbase to receive activation block fee %v, have %v", fee, got)
 	}
-	if usedGas != gasUsed {
-		t.Fatalf("unexpected used gas accumulator: have %d want %d", usedGas, gasUsed)
+	if gasPool.CumulativeUsed() != gasUsed {
+		t.Fatalf("unexpected used gas accumulator: have %d want %d", gasPool.CumulativeUsed(), gasUsed)
 	}
 }
 
@@ -2104,8 +2149,7 @@ func TestBaseFeeBurnFromDedicatedFork(t *testing.T) {
 			}, chain, &coinbase)
 			evmenv := vm.NewEVM(vmContext, statedb, nil, chain.Config(), vm.Config{})
 			senderBefore := statedb.GetBalance(sender)
-			var usedGas uint64
-			_, gasUsed, _, err := ApplyTransactionWithEVM(msg, new(GasPool).AddGas(1_000_000), statedb, blockNumber, genesis.Hash(), signedTx, &usedGas, evmenv, nil)
+			_, gasUsed, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1_000_000), statedb, blockNumber, genesis.Hash(), signedTx, evmenv, nil)
 			if err != nil {
 				t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 			}
@@ -2176,8 +2220,7 @@ func TestBaseFeeBurnFeeCases(t *testing.T) {
 			BaseFee:    headerBaseFee,
 		}, chain, &coinbase)
 		evmenv := vm.NewEVM(vmContext, statedb, nil, chain.Config(), vmCfg)
-		var usedGas uint64
-		_, gasUsed, _, err := ApplyTransactionWithEVM(msg, new(GasPool).AddGas(1_000_000), statedb, blockNumber, genesis.Hash(), tx, &usedGas, evmenv, balanceFee)
+		_, gasUsed, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1_000_000), statedb, blockNumber, genesis.Hash(), tx, evmenv, balanceFee)
 		if err != nil {
 			t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 		}
@@ -2349,8 +2392,7 @@ func TestBaseFeeBurnZeroTipDoesNotTouchEmptyOwner(t *testing.T) {
 		BaseFee:    baseFee,
 	}, chain, &coinbase)
 	evmenv := vm.NewEVM(evmContext, statedb, nil, config, vm.Config{})
-	var usedGas uint64
-	if _, _, _, err := ApplyTransactionWithEVM(msg, new(GasPool).AddGas(1_000_000), statedb, blockNumber, genesis.Hash(), signed, &usedGas, evmenv, nil); err != nil {
+	if _, _, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1_000_000), statedb, blockNumber, genesis.Hash(), signed, evmenv, nil); err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
 	if got := statedb.GetState(owner, slot); got != stored {
@@ -2439,8 +2481,7 @@ func TestBaseFeeBurnTIPTRC21ActivationBoundary(t *testing.T) {
 			senderBefore := statedb.GetBalance(sender)
 			ownerBefore := statedb.GetBalance(owner)
 			coinbaseBefore := statedb.GetBalance(coinbase)
-			var usedGas uint64
-			_, gasUsed, _, err := ApplyTransactionWithEVM(msg, new(GasPool).AddGas(1_000_000), statedb, blockNumber, genesis.Hash(), signedTx, &usedGas, evmenv, nil)
+			_, gasUsed, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1_000_000), statedb, blockNumber, genesis.Hash(), signedTx, evmenv, nil)
 			if err != nil {
 				t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 			}
@@ -2720,15 +2761,14 @@ func TestApplyTransactionForReplayKeepsTheNonEVMTxLog(t *testing.T) {
 			replayState := statedb.Copy()
 			replayEVM := vm.NewEVM(NewEVMBlockContext(blockchain.CurrentBlock(), blockchain, nil), replayState, nil, config, vm.Config{})
 			replayState.SetTxContext(signedTx.Hash(), 0)
-			if err := ApplyTransactionForReplay(msg, new(GasPool).AddGas(1000000), blockNum, signedTx, replayEVM, nil); err != nil {
+			if err := ApplyTransactionForReplay(msg, NewGasPool(1000000), blockNum, signedTx, replayEVM, nil); err != nil {
 				t.Fatalf("ApplyTransactionForReplay failed: %v", err)
 			}
 
 			evmState := statedb.Copy()
 			evmEVM := vm.NewEVM(NewEVMBlockContext(blockchain.CurrentBlock(), blockchain, nil), evmState, nil, config, vm.Config{})
 			evmState.SetTxContext(signedTx.Hash(), 0)
-			var usedGas uint64
-			if _, _, _, err := ApplyTransactionWithEVM(msg, new(GasPool).AddGas(1000000), evmState, blockNum, genesis.Hash(), signedTx, &usedGas, evmEVM, nil); err != nil {
+			if _, _, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1000000), evmState, blockNum, genesis.Hash(), signedTx, evmEVM, nil); err != nil {
 				t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 			}
 
@@ -2895,15 +2935,14 @@ func TestApplyTransactionForReplayMirrorsBlockProcessing(t *testing.T) {
 	replayState := f.statedb.Copy()
 	setCoinbaseOwner(replayState)
 	replayState.SetTxContext(f.tx.Hash(), 0)
-	if err := ApplyTransactionForReplay(f.msg, new(GasPool).AddGas(1000000), f.header.Number, f.tx, newEVM(replayState), nil); err != nil {
+	if err := ApplyTransactionForReplay(f.msg, NewGasPool(1000000), f.header.Number, f.tx, newEVM(replayState), nil); err != nil {
 		t.Fatalf("ApplyTransactionForReplay failed: %v", err)
 	}
 
 	evmState := f.statedb.Copy()
 	setCoinbaseOwner(evmState)
 	evmState.SetTxContext(f.tx.Hash(), 0)
-	var usedGas uint64
-	if _, _, _, err := ApplyTransactionWithEVM(f.msg, new(GasPool).AddGas(1000000), evmState, f.header.Number, f.genesisHash, f.tx, &usedGas, newEVM(evmState), nil); err != nil {
+	if _, _, _, err := ApplyTransactionWithEVM(f.msg, NewGasPool(1000000), evmState, f.header.Number, f.genesisHash, f.tx, newEVM(evmState), nil); err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
 
@@ -2949,14 +2988,13 @@ func TestApplyTransactionForReplayAppliesHistoricalBalanceBypass(t *testing.T) {
 
 	replayState := f.statedb.Copy()
 	replayState.SetTxContext(f.tx.Hash(), 0)
-	if err := ApplyTransactionForReplay(f.msg, new(GasPool).AddGas(1000000), f.header.Number, f.tx, newEVM(replayState), nil); err != nil {
+	if err := ApplyTransactionForReplay(f.msg, NewGasPool(1000000), f.header.Number, f.tx, newEVM(replayState), nil); err != nil {
 		t.Fatalf("ApplyTransactionForReplay failed: %v", err)
 	}
 
 	evmState := f.statedb.Copy()
 	evmState.SetTxContext(f.tx.Hash(), 0)
-	var usedGas uint64
-	if _, _, _, err := ApplyTransactionWithEVM(f.msg, new(GasPool).AddGas(1000000), evmState, f.header.Number, f.genesisHash, f.tx, &usedGas, newEVM(evmState), nil); err != nil {
+	if _, _, _, err := ApplyTransactionWithEVM(f.msg, NewGasPool(1000000), evmState, f.header.Number, f.genesisHash, f.tx, newEVM(evmState), nil); err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
 
@@ -2976,7 +3014,7 @@ func TestApplyTransactionForReplayRefusesATracingEVM(t *testing.T) {
 	f := newReplayTestFixture(t, types.GenesisAlloc{replayTestSender(): {Balance: big.NewInt(1000000000000000000)}})
 	evm := vm.NewEVM(NewEVMBlockContext(f.header, f.chain, nil), f.statedb, nil, f.config, vm.Config{Tracer: &tracing.Hooks{}})
 
-	err := ApplyTransactionForReplay(f.msg, new(GasPool).AddGas(1000000), f.header.Number, f.tx, evm, nil)
+	err := ApplyTransactionForReplay(f.msg, NewGasPool(1000000), f.header.Number, f.tx, evm, nil)
 	if !errors.Is(err, ErrReplayTracingEVM) {
 		t.Fatalf("ApplyTransactionForReplay returned %v, want %v", err, ErrReplayTracingEVM)
 	}
@@ -3066,8 +3104,7 @@ func TestNativeRoutesFinaliseTheStateTheEVMCarries(t *testing.T) {
 			to:        common.BlockSignersBinary,
 			wantNonce: 1,
 			apply: func(evm *vm.EVM, statedb *state.StateDB, msg *Message, tx *types.Transaction) error {
-				var usedGas uint64
-				_, _, _, err := ApplySignTransaction(msg, cfg, statedb, f.header.Number, f.genesisHash, tx, &usedGas, evm)
+				_, _, _, err := ApplySignTransaction(msg, cfg, statedb, f.header.Number, f.genesisHash, tx, 0, evm)
 				return err
 			},
 		},
@@ -3076,8 +3113,7 @@ func TestNativeRoutesFinaliseTheStateTheEVMCarries(t *testing.T) {
 			to:        common.TradingStateAddrBinary,
 			wantNonce: 0,
 			apply: func(evm *vm.EVM, statedb *state.StateDB, msg *Message, tx *types.Transaction) error {
-				var usedGas uint64
-				_, _, _, err := ApplyEmptyTransaction(msg, cfg, statedb, f.header.Number, f.genesisHash, tx, &usedGas, evm)
+				_, _, _, err := ApplyEmptyTransaction(msg, cfg, statedb, f.header.Number, f.genesisHash, tx, 0, evm)
 				return err
 			},
 		},
@@ -3234,14 +3270,13 @@ func TestApplyTransactionForReplayPaysTheTRC21FeeOfAFailedTransaction(t *testing
 
 	replayState := statedb.Copy()
 	replayState.SetTxContext(tx.Hash(), 0)
-	if err := ApplyTransactionForReplay(msg, new(GasPool).AddGas(params.TxGas), header.Number, tx, newEVM(replayState), feeCapacity); err != nil {
+	if err := ApplyTransactionForReplay(msg, NewGasPool(params.TxGas), header.Number, tx, newEVM(replayState), feeCapacity); err != nil {
 		t.Fatalf("ApplyTransactionForReplay failed: %v", err)
 	}
 
 	evmState := statedb.Copy()
 	evmState.SetTxContext(tx.Hash(), 0)
-	var usedGas uint64
-	if _, _, _, err := ApplyTransactionWithEVM(msg, new(GasPool).AddGas(params.TxGas), evmState, header.Number, header.Hash(), tx, &usedGas, newEVM(evmState), feeCapacity); err != nil {
+	if _, _, _, err := ApplyTransactionWithEVM(msg, NewGasPool(params.TxGas), evmState, header.Number, header.Hash(), tx, newEVM(evmState), feeCapacity); err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
 
@@ -3291,5 +3326,93 @@ func TestRouteTransactionSignRoute(t *testing.T) {
 				t.Fatalf("IsSignTransactionRoute = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+// TestProcessAmsterdamBlockGasSplit pins the EIP-7778 split at block level:
+// the header and Process carry the pre-refund peak while receipts carry the
+// post-refund gas, and the first transaction's refund is not available to the
+// second one.
+func TestProcessAmsterdamBlockGasSplit(t *testing.T) {
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	if err != nil {
+		t.Fatalf("private key: %v", err)
+	}
+	var (
+		sender    = crypto.PubkeyToAddress(key.PublicKey)
+		contract  = common.HexToAddress("0x3333333333333333333333333333333333333333")
+		clearSlot = []byte{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.SSTORE), byte(vm.STOP)}
+		gasPrice  = big.NewInt(20_000_000_000)
+		// Amsterdam intrinsic gas 15,000 plus a 5,006 slot clear; the capped
+		// refund leaves 16,005 on the receipt.
+		grossRefund, netRefund = uint64(20_006), uint64(16_005)
+		grossPlain             = uint64(12_000) // recipient is the warm sender
+	)
+	config := params.TestChainConfig.Clone()
+	config.AmsterdamBlock = big.NewInt(0)
+
+	signer := types.MakeSigner(config, big.NewInt(1))
+	makeTx := func(nonce uint64, to common.Address, gas uint64) *types.Transaction {
+		tx, err := types.SignTx(types.NewTransaction(nonce, to, new(big.Int), gas, gasPrice, nil), signer, key)
+		if err != nil {
+			t.Fatalf("sign tx: %v", err)
+		}
+		return tx
+	}
+	gspec := &Genesis{
+		Config: config,
+		Alloc: types.GenesisAlloc{
+			sender:   {Balance: big.NewInt(1e18)},
+			contract: {Code: clearSlot, Storage: map[common.Hash]common.Hash{{}: common.HexToHash("01")}},
+		},
+		GasLimit: 8_000_000,
+	}
+	db := rawdb.NewMemoryDatabase()
+	genesis := gspec.MustCommit(db)
+	blocks, _ := GenerateChain(config, genesis, ethash.NewFaker(), db, 1, func(_ int, gen *BlockGen) {
+		gen.AddTx(makeTx(0, contract, grossRefund))
+		gen.AddTx(makeTx(1, sender, grossPlain))
+	})
+	block := blocks[0]
+
+	blockchain, err := NewBlockChain(db, nil, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("new chain: %v", err)
+	}
+	defer blockchain.Stop()
+
+	process := func(limit uint64) (types.Receipts, uint64, error) {
+		header := *block.Header()
+		header.GasLimit = limit
+		limited := types.NewBlockWithHeader(&header).WithBody(types.Body{Transactions: block.Transactions()})
+		statedb, err := blockchain.State()
+		if err != nil {
+			t.Fatalf("state: %v", err)
+		}
+		receipts, _, used, err := blockchain.Processor().Process(limited, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
+		return receipts, used, err
+	}
+
+	receipts, used, err := process(block.GasLimit())
+	if err != nil {
+		t.Fatalf("process: %v", err)
+	}
+	if block.GasUsed() != grossRefund+grossPlain || used != block.GasUsed() {
+		t.Fatalf("block gas: header %d, Process %d, want %d", block.GasUsed(), used, grossRefund+grossPlain)
+	}
+	if receipts[0].GasUsed != netRefund || receipts[0].CumulativeGasUsed != netRefund {
+		t.Fatalf("first receipt gas: have %d/%d, want %d", receipts[0].GasUsed, receipts[0].CumulativeGasUsed, netRefund)
+	}
+	if receipts[1].CumulativeGasUsed != netRefund+grossPlain {
+		t.Fatalf("second receipt cumulative gas: have %d, want %d", receipts[1].CumulativeGasUsed, netRefund+grossPlain)
+	}
+
+	// Both net amounts fit, but the first peak does not fit together with the
+	// second transaction unless the refund stays out of the block gas pool.
+	if _, _, err := process(netRefund + grossPlain + 1); !errors.Is(err, ErrGasLimitReached) {
+		t.Fatalf("tight limit: got %v, want %v", err, ErrGasLimitReached)
+	}
+	if _, used, err := process(grossRefund + grossPlain); err != nil || used != grossRefund+grossPlain {
+		t.Fatalf("ample limit: gas %d, err %v, want %d and nil", used, err, grossRefund+grossPlain)
 	}
 }

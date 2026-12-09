@@ -97,6 +97,10 @@ type Work struct {
 	tcount int            // tx count in cycle
 	size   uint64         // size of the block we are building
 	evm    *vm.EVM
+	// gasPool is the remaining gas of the block, kept for the lifetime of the
+	// Work so that repeated commitTransactions calls (the pending-state update
+	// while mining is disabled) keep accumulating into the same pool.
+	gasPool *core.GasPool
 
 	parentState  *state.StateDB
 	tradingState *tradingstate.TradingStateDB
@@ -732,6 +736,7 @@ func (w *worker) makeCurrent(parent *types.Block, header *types.Header) error {
 		ancestors:    mapset.NewSet[common.Hash](),
 		family:       mapset.NewSet[common.Hash](),
 		header:       header,
+		gasPool:      core.NewGasPool(header.GasLimit),
 		evm:          vm.NewEVM(core.NewEVMBlockContext(header, w.chain, &header.Coinbase), state, XDCxState, w.chainConfig, vm.Config{}),
 		uncles:       make(map[common.Hash]*types.Header),
 		createdAt:    time.Now(),
@@ -1108,7 +1113,7 @@ func (w *worker) commitNewWork() {
 }
 
 func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Address]*big.Int, txs *transactionsByPriceAndNonce, specialTxs types.Transactions, bc *core.BlockChain, pendingLogsFeed *event.Feed) {
-	gp := new(core.GasPool).AddGas(w.header.GasLimit)
+	gp := w.gasPool
 	// EIP-2780 lowers the minimal gas a transaction can carry after Amsterdam.
 	minTxGas := params.TxGas
 	if w.config.IsAmsterdam(w.header.Number) {
@@ -1155,9 +1160,15 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 			}
 		}
 
-		if gp.Gas() < minTxGas && tx.Gas() > 0 {
-			log.Warn("Not enough gas for further transactions", "hash", tx.Hash().Hex(), "tx.Gas", tx.Gas(), "gp", gp, "need", minTxGas)
-			break
+		// Sign transactions are finalised without entering the EVM and take no gas from
+		// the pool, so a pool that cannot fit an ordinary transaction does not keep them
+		// out of the block. This matters once earlier batches have consumed most of the
+		// block gas and the pool is shared across the pending-state update. Skip the
+		// unaffordable transaction and keep looking: a later sign transaction may still
+		// fit, and the per-transaction nonce and validity checks below stay in force.
+		if gp.Gas() < minTxGas && tx.Gas() > 0 && !core.IsSignTransactionRoute(w.config, w.header.Number, tx) {
+			log.Trace("Not enough gas for further transactions", "hash", tx.Hash().Hex(), "tx.Gas", tx.Gas(), "gp", gp, "need", minTxGas)
+			continue
 		}
 		// Error may be ignored here. The error has already been checked
 		// during transaction acceptance is the transaction pool.
@@ -1217,11 +1228,6 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 		}
 	}
 	for {
-		// If we don't have enough gas for any further transactions then we're done
-		if gp.Gas() < minTxGas {
-			log.Warn("Not enough gas for further transactions", "gp", gp, "need", minTxGas)
-			break
-		}
 		if txs == nil {
 			log.Info("this block has no transaction")
 			break
@@ -1236,6 +1242,13 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 			break
 		}
 		tx := resolvedTx
+		// An empty-route transaction takes no gas from the pool, so a pool below
+		// the minimum must not hide it. Every other transaction still ends the
+		// batch here, as before.
+		if gp.Gas() < minTxGas && !core.IsEmptyTransactionRoute(w.config, w.header.Number, tx) {
+			log.Trace("Not enough gas for further transactions", "hash", tx.Hash().Hex(), "gp", gp, "need", minTxGas)
+			break
+		}
 		// if inclusion of the transaction would put the block size over the
 		// maximum we allow, don't add any more txs to the payload.
 		if !w.txFitsSize(tx) {
@@ -1371,12 +1384,15 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 
 func (w *Work) commitTransaction(balanceFee map[common.Address]*big.Int, tx *types.Transaction, gp *core.GasPool) ([]*types.Log, bool, uint64, error) {
 	snap := w.state.Snapshot()
+	gpSnap := gp.Snapshot()
 
-	receipt, gas, tokenFeeUsed, err := core.ApplyTransaction(balanceFee, w.evm, gp, w.state, w.header, tx, &w.header.GasUsed)
+	receipt, gas, tokenFeeUsed, err := core.ApplyTransaction(balanceFee, w.evm, gp, w.state, w.header, tx)
 	if err != nil {
 		w.state.RevertToSnapshot(snap)
+		gp.Set(gpSnap)
 		return nil, false, 0, err
 	}
+	w.header.GasUsed = gp.Used()
 	w.txs = append(w.txs, tx)
 	w.receipts = append(w.receipts, receipt)
 	w.size += tx.Size()
