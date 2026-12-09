@@ -142,6 +142,12 @@ type (
 	// BlockEndHook is called after executing a block.
 	BlockEndHook = func(err error)
 
+	// BlockCommittedHook is called after the import of a traced block has a commit
+	// outcome. err is nil when the block was written or adopted, and non-nil when the
+	// attempt left it unstored. It runs after BlockEndHook, so a tracer that publishes
+	// per-block state can wait for the commit instead of publishing at execution end.
+	BlockCommittedHook = func(hash common.Hash, err error)
+
 	// SkippedBlockHook indicates a block was skipped during processing
 	// due to it being known previously. This can happen e.g. when recovering
 	// from a crash.
@@ -211,6 +217,7 @@ type Hooks struct {
 	OnClose             CloseHook
 	OnBlockStart        BlockStartHook
 	OnBlockEnd          BlockEndHook
+	OnBlockCommitted    BlockCommittedHook
 	OnSkippedBlock      SkippedBlockHook
 	OnGenesisBlock      GenesisBlockHook
 	OnSystemCallStart   OnSystemCallStartHook

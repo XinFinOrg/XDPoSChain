@@ -3755,6 +3755,13 @@ func (bc *BlockChain) processBlock(block *types.Block, parent *types.Header, sta
 			// Safe:      bc.CurrentSafeBlock(),
 		})
 	}
+	if traced && bc.logger.OnBlockCommitted != nil {
+		// Registered before OnBlockEnd so the deferred order delivers the execution
+		// end first and the commit outcome second, still under traceMu.
+		defer func() {
+			bc.logger.OnBlockCommitted(block.Hash(), bc.blockEndError(block, blockEndErr))
+		}()
+	}
 	if traced && bc.logger.OnBlockEnd != nil {
 		defer func() {
 			bc.logger.OnBlockEnd(bc.blockEndError(block, blockEndErr))
@@ -4471,13 +4478,15 @@ func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 b
 		}
 		if admitted {
 			defer func() {
-				// A call that does not hand the claim to insertBlock releases it itself;
-				// every early return below takes this path.
+				// A call that does not hand the claim to insertBlock releases it and
+				// its admission itself; every early return below takes this path. A
+				// handed-off lifecycle keeps its admission until insertBlock has
+				// delivered the commit outcome, so Stop cannot close the tracer first.
 				if !handoff {
+					bc.traceGate.leave(block.Hash())
 					bc.traceGate.unclaim(block.Hash())
 				}
 			}()
-			defer bc.traceGate.leave(block.Hash())
 			if hook := testHookAfterSingleBlockAdmission.Load(); hook != nil {
 				(*hook)(bc)
 			}
@@ -4704,12 +4713,14 @@ func (bc *BlockChain) insertBlock(block *types.Block) (events []interface{}, coa
 			return events, coalescedLogs, nil
 		}
 	}
-	// The lifecycle getResultBlockWithTracing admitted ends with that call; the claim
-	// outlives it to keep a batch from tracing or storing the block until the write or
-	// adoption below has finished.
+	// The lifecycle and admission getResultBlockWithTracing handed off end only after
+	// insertBlock has written or adopted the block and delivered the commit outcome.
+	// The claim keeps a batch from tracing or storing the block; the admission keeps
+	// Stop in the tracer drain until the commit callback has run.
 	var claimed bool
 	defer func() {
 		if claimed {
+			bc.traceGate.leave(block.Hash())
 			bc.traceGate.unclaim(block.Hash())
 		}
 	}()
@@ -4751,6 +4762,17 @@ func (bc *BlockChain) insertBlock(block *types.Block) (events []interface{}, coa
 		defer bc.resultProcess.Remove(block.HashNoValidator())
 		bc.wg.Add(1)
 		defer bc.wg.Done()
+		if claimed && bc.logger != nil && bc.logger.OnBlockCommitted != nil {
+			// Runs before the wait group releases. traceMu
+			// serializes the callback with the other lifecycle callbacks; by this
+			// point chainmu has been released, so waiting for traceMu here cannot
+			// invert the chainmu -> traceMu order.
+			defer func() {
+				bc.traceMu.Lock()
+				defer bc.traceMu.Unlock()
+				bc.logger.OnBlockCommitted(block.Hash(), bc.blockEndError(block, err))
+			}()
+		}
 		// Write the block to the chain and get the status.
 		if !bc.chainmu.TryLock() {
 			// A closed mutex means Stop, and the rebuild above may have moved the head: the

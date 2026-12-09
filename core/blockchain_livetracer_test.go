@@ -515,6 +515,187 @@ func TestLiveTracerSingleBlockStopsQueuedOnMutex(t *testing.T) {
 	}
 }
 
+// TestLiveTracerCommitOutcome pins that the single-block path reports the commit
+// outcome after the execution lifecycle. An interruption in the
+// lifecycle-to-write gap ends OnBlockEnd with nil and OnBlockCommitted with the
+// interruption, so a tracer that publishes on commit does not record the block.
+func TestLiveTracerCommitOutcome(t *testing.T) {
+	gspec := &Genesis{
+		Config:  params.AllEthashProtocolChanges.Clone(),
+		BaseFee: big.NewInt(params.InitialBaseFee),
+		Alloc:   types.GenesisAlloc{common.Address{1}: {Balance: big.NewInt(params.Ether)}},
+	}
+	_, blocks, _ := GenerateChainWithGenesis(gspec, ethash.NewFaker(), 1, nil)
+
+	var (
+		chain       *BlockChain
+		blockEndErr error
+		commitErr   error
+		commitHash  common.Hash
+	)
+	hooks := &tracing.Hooks{
+		OnBlockStart: func(tracing.BlockEvent) {},
+		OnBlockEnd:   func(err error) { blockEndErr = err },
+		OnBlockCommitted: func(hash common.Hash, err error) {
+			checkTraceMuHeld(t, chain)
+			commitHash, commitErr = hash, err
+		},
+	}
+	var err error
+	chain, err = NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{Tracer: hooks})
+	if err != nil {
+		t.Fatalf("failed to create the blockchain: %v", err)
+	}
+	defer chain.Stop()
+	defer chain.InterruptInsert(false)
+	hook := func(bc *BlockChain) {
+		if bc != chain {
+			return
+		}
+		chain.InterruptInsert(true)
+	}
+	testHookAfterSingleBlockTrace.Store(&hook)
+	defer testHookAfterSingleBlockTrace.Store(nil)
+
+	if err := chain.InsertBlock(blocks[0]); !errors.Is(err, ErrInsertionInterrupted) {
+		t.Fatalf("single-block import error = %v, want %v", err, ErrInsertionInterrupted)
+	}
+	if blockEndErr != nil {
+		t.Fatalf("OnBlockEnd error = %v, want nil for a successful execution", blockEndErr)
+	}
+	if !errors.Is(commitErr, ErrInsertionInterrupted) {
+		t.Fatalf("OnBlockCommitted error = %v, want %v", commitErr, ErrInsertionInterrupted)
+	}
+	if commitHash != blocks[0].Hash() {
+		t.Fatalf("OnBlockCommitted hash = %v, want %v", commitHash, blocks[0].Hash())
+	}
+}
+
+// TestLiveTracerStopWaitsForCommit pins that an insertion paused after its
+// traced execution still holds tracer admission and the wait group: Stop must
+// not reach OnClose before the commit callback.
+func TestLiveTracerStopWaitsForCommit(t *testing.T) {
+	gspec := &Genesis{
+		Config:  params.AllEthashProtocolChanges.Clone(),
+		BaseFee: big.NewInt(params.InitialBaseFee),
+		Alloc:   types.GenesisAlloc{common.Address{1}: {Balance: big.NewInt(params.Ether)}},
+	}
+	_, blocks, _ := GenerateChainWithGenesis(gspec, ethash.NewFaker(), 1, nil)
+
+	var (
+		atTrace    = make(chan struct{})
+		release    = make(chan struct{})
+		atDrain    = make(chan struct{})
+		afterDrain = make(chan struct{})
+		stopped    = make(chan struct{})
+		closeOrder atomic.Bool
+		traceOnce  sync.Once
+		stopOnce   sync.Once
+	)
+	hooks := &tracing.Hooks{
+		OnBlockStart: func(tracing.BlockEvent) {},
+		OnBlockEnd:   func(error) {},
+		OnBlockCommitted: func(common.Hash, error) {
+			if closeOrder.Load() {
+				t.Error("OnBlockCommitted ran after OnClose")
+			}
+		},
+		OnClose: func() { closeOrder.Store(true) },
+	}
+	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{Tracer: hooks})
+	if err != nil {
+		t.Fatalf("failed to create the blockchain: %v", err)
+	}
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	startStop := func() {
+		chain.Stop()
+		close(stopped)
+	}
+	// A failed test must release the insertion and wait for the Stop it started.
+	defer func() {
+		releaseOnce()
+		stopOnce.Do(startStop)
+		select {
+		case <-stopped:
+		case <-time.After(10 * time.Second):
+			t.Error("BlockChain.Stop did not return")
+		}
+	}()
+	traceHook := func(bc *BlockChain) {
+		if bc != chain {
+			return
+		}
+		traceOnce.Do(func() {
+			close(atTrace)
+			<-release
+		})
+	}
+	testHookAfterSingleBlockTrace.Store(&traceHook)
+	defer testHookAfterSingleBlockTrace.Store(nil)
+	beforeDrainHook := func(bc *BlockChain) {
+		if bc != chain {
+			return
+		}
+		close(atDrain)
+	}
+	testHookBeforeTracerDrain.Store(&beforeDrainHook)
+	defer testHookBeforeTracerDrain.Store(nil)
+	afterDrainHook := func(bc *BlockChain) {
+		if bc != chain {
+			return
+		}
+		close(afterDrain)
+	}
+	testHookAfterTracerDrain.Store(&afterDrainHook)
+	defer testHookAfterTracerDrain.Store(nil)
+
+	inserted := make(chan error, 1)
+	go func() { inserted <- chain.InsertBlock(blocks[0]) }()
+	select {
+	case <-atTrace:
+	case <-time.After(10 * time.Second):
+		t.Fatal("single-block insertion never reached the post-trace hook")
+	}
+	go stopOnce.Do(startStop)
+	select {
+	case <-atDrain:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop never reached the tracer drain")
+	}
+	// Stop is in the drain wait. The insertion is paused after its traced
+	// execution, so neither the drain nor OnClose may complete until it finishes.
+	select {
+	case <-afterDrain:
+		t.Fatal("the drain returned while the insertion was paused")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if closeOrder.Load() {
+		t.Fatal("OnClose ran while the insertion was paused")
+	}
+	releaseOnce()
+	select {
+	case err := <-inserted:
+		if !errors.Is(err, ErrChainStopped) && !errors.Is(err, ErrInsertionInterrupted) {
+			t.Fatalf("single-block import error = %v, want a local interruption", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("single-block insertion did not finish after the release")
+	}
+	select {
+	case <-afterDrain:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the drain did not return after the insertion finished")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop did not return")
+	}
+	if !closeOrder.Load() {
+		t.Fatal("OnClose did not run after the drain")
+	}
+}
+
 // TestLiveTracerStopDrainsLifecycle pins that Stop does not release the tracer
 // while a lifecycle is still running. A single-block insertion traces before it
 // registers with bc.wg, so the chain mutex and the wait group alone do not cover

@@ -69,6 +69,7 @@ func TestSupplyBalanceChangeBurn(t *testing.T) {
 				hooks.OnBalanceChange(addr, big.NewInt(amount), new(big.Int), tracing.BalanceDecreaseSelfdestruct)
 			}
 			hooks.OnBlockEnd(nil)
+			hooks.OnBlockCommitted(block.Hash(), nil)
 			hooks.OnClose()
 
 			info := readSupply(t, dir)
@@ -147,6 +148,7 @@ func TestSupplyBalanceChangeReward(t *testing.T) {
 				hooks.OnBalanceChange(addr, big.NewInt(amount), new(big.Int), tracing.BalanceChangeTransfer)
 			}
 			hooks.OnBlockEnd(nil)
+			hooks.OnBlockCommitted(block.Hash(), nil)
 			hooks.OnClose()
 
 			info := readSupply(t, dir)
@@ -194,9 +196,62 @@ func TestSupplyAbortedBlockWritesNothing(t *testing.T) {
 	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1)})
 	hooks.OnBlockStart(tracing.BlockEvent{Block: block})
 	hooks.OnBlockEnd(errors.New("aborted"))
+	hooks.OnBlockCommitted(block.Hash(), errors.New("aborted"))
 	hooks.OnClose()
 
 	if _, err := os.Stat(filepath.Join(dir, "supply.jsonl")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("aborted block wrote a supply record: %v", err)
+	}
+}
+
+// TestSupplyPublishesOnlyCommittedBlock pins that a complete execution delta is
+// held until the block's commit outcome is known. An interruption after the
+// callbacks but before the write must not publish a record.
+func TestSupplyPublishesOnlyCommittedBlock(t *testing.T) {
+	dir := t.TempDir()
+	hooks, err := newSupply(json.RawMessage(fmt.Sprintf(`{"path":%q}`, dir)))
+	if err != nil {
+		t.Fatalf("failed to create the supply tracer: %v", err)
+	}
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1)})
+	hooks.OnBlockStart(tracing.BlockEvent{Block: block})
+	hooks.OnBlockEnd(nil)
+
+	// The execution completed, but the block is not committed yet.
+	if _, err := os.Stat(filepath.Join(dir, "supply.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("uncommitted block wrote a supply record: %v", err)
+	}
+	hooks.OnBlockCommitted(block.Hash(), errors.New("interrupted"))
+	if _, err := os.Stat(filepath.Join(dir, "supply.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("interrupted block wrote a supply record: %v", err)
+	}
+	hooks.OnClose()
+}
+
+// TestSupplyRetriesCommittedBlockOnce pins that an attempt discarded by the
+// commit outcome leaves no record, and that tracing the same block again after
+// a successful commit publishes exactly one.
+func TestSupplyRetriesCommittedBlockOnce(t *testing.T) {
+	dir := t.TempDir()
+	hooks, err := newSupply(json.RawMessage(fmt.Sprintf(`{"path":%q}`, dir)))
+	if err != nil {
+		t.Fatalf("failed to create the supply tracer: %v", err)
+	}
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1)})
+	hooks.OnBlockStart(tracing.BlockEvent{Block: block})
+	hooks.OnBlockEnd(nil)
+	hooks.OnBlockCommitted(block.Hash(), errors.New("interrupted"))
+
+	hooks.OnBlockStart(tracing.BlockEvent{Block: block})
+	hooks.OnBlockEnd(nil)
+	hooks.OnBlockCommitted(block.Hash(), nil)
+	hooks.OnClose()
+
+	raw, err := os.ReadFile(filepath.Join(dir, "supply.jsonl"))
+	if err != nil {
+		t.Fatalf("failed to read the supply log: %v", err)
+	}
+	if lines := bytes.Count(bytes.TrimSpace(raw), []byte("\n")) + 1; lines != 1 {
+		t.Fatalf("supply records = %d, want 1", lines)
 	}
 }

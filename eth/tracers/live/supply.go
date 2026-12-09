@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math/big"
 	"path/filepath"
+	"sync"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
@@ -76,6 +77,12 @@ type supply struct {
 	delta   supplyInfo
 	baseFee *big.Int // base fee of the current block, nil before London
 	logger  *lumberjack.Logger
+
+	// pending holds the deltas of blocks whose execution ended but whose commit
+	// outcome is not known yet. OnBlockEnd is serialized by traceMu; the commit
+	// outcome can arrive later, after traceMu was released, hence the mutex.
+	mu      sync.Mutex
+	pending map[common.Hash]supplyInfo
 }
 
 type supplyTracerConfig struct {
@@ -107,12 +114,13 @@ func newSupply(cfg json.RawMessage) (*tracing.Hooks, error) {
 		logger: logger,
 	}
 	return &tracing.Hooks{
-		OnBlockStart:    t.OnBlockStart,
-		OnBlockEnd:      t.OnBlockEnd,
-		OnGenesisBlock:  t.OnGenesisBlock,
-		OnTxEnd:         t.OnTxEnd,
-		OnBalanceChange: t.OnBalanceChange,
-		OnClose:         t.OnClose,
+		OnBlockStart:     t.OnBlockStart,
+		OnBlockEnd:       t.OnBlockEnd,
+		OnBlockCommitted: t.OnBlockCommitted,
+		OnGenesisBlock:   t.OnGenesisBlock,
+		OnTxEnd:          t.OnTxEnd,
+		OnBalanceChange:  t.OnBalanceChange,
+		OnClose:          t.OnClose,
 	}, nil
 }
 
@@ -161,13 +169,29 @@ func (s *supply) OnTxEnd(receipt *types.Receipt, err error) {
 }
 
 func (s *supply) OnBlockEnd(err error) {
-	// An aborted attempt did not produce the block: its per-transaction deltas are partial,
-	// and publishing them would leave a record for a block the node does not store. The
-	// next attempt traces the block from the start and writes the complete record.
+	// An aborted attempt did not produce the block: its per-transaction deltas are
+	// partial. A complete one is held until OnBlockCommitted reports that the block
+	// was written or adopted; the next attempt traces the block from the start.
 	if err != nil {
 		return
 	}
-	s.write(s.delta)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending == nil {
+		s.pending = make(map[common.Hash]supplyInfo)
+	}
+	s.pending[s.delta.Hash] = s.delta
+}
+
+func (s *supply) OnBlockCommitted(hash common.Hash, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delta, ok := s.pending[hash]
+	delete(s.pending, hash)
+	if err != nil || !ok {
+		return
+	}
+	s.write(delta)
 }
 
 func (s *supply) OnGenesisBlock(b *types.Block, alloc types.GenesisAlloc) {
@@ -208,6 +232,9 @@ func (s *supply) OnBalanceChange(a common.Address, prevBalance, newBalance *big.
 }
 
 func (s *supply) OnClose() {
+	s.mu.Lock()
+	s.pending = nil
+	s.mu.Unlock()
 	if err := s.logger.Close(); err != nil {
 		log.Warn("failed to close supply tracer log file", "error", err)
 	}
