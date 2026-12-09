@@ -266,10 +266,9 @@ func (r *tableReplayer) DeleteRange(start, end []byte) error {
 		start = start[len(r.prefix):]
 	}
 	if end != nil {
-		// An unbounded table range is represented by the source table's
-		// successor bound. Translate it back to nil so the destination
-		// resolves the bound in its own namespace.
-		if bytes.Equal(end, tableUpperBound(r.prefix)) {
+		// Translate an unbounded table range back to nil so the destination
+		// resolves the bound in its own namespace
+		if bound := tableUpperBound(r.prefix); bound != nil && bytes.Equal(end, bound) {
 			end = nil
 		} else {
 			end = end[len(r.prefix):]

@@ -367,6 +367,22 @@ func TestTableDeleteRangeReplay(t *testing.T) {
 			t.Fatalf("neighbouring key %x was deleted (has %v, err %v)", key, has, err)
 		}
 	}
+
+	// An explicit empty end must stay finite even though the empty prefix has no
+	// successor and could be mistaken for an unbounded end
+	seed()
+	batch = NewTable(base, "").NewBatch()
+	if err := batch.DeleteRange(nil, []byte{}); err != nil {
+		t.Fatalf("Failed to queue empty range: %v", err)
+	}
+	if err := batch.Replay(dst); err != nil {
+		t.Fatalf("Failed to replay empty range: %v", err)
+	}
+	for _, key := range keys {
+		if has, err := dst.Has(key); err != nil || !has {
+			t.Fatalf("destination key %x deleted by empty range (has %v, err %v)", key, has, err)
+		}
+	}
 }
 
 // TestTableDeleteRangeNamespace pins that a table-level range deletion stays
