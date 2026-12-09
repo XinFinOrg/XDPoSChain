@@ -595,7 +595,10 @@ func TestVoteMsgMissingSnapshot(t *testing.T) {
 	engineV2.SetNewRoundFaker(blockchain, types.Round(14), false)
 	verified, err := engineV2.VerifyVoteMessage(blockchain, voteMsg)
 	assert.False(t, verified)
-	assert.NotNil(t, err)
+	// Gap block 1350 is above the head (915), so the vote is refused before
+	// the snapshot lookup: no error, and no Error log from getSnapshot for a
+	// gap any peer can name.
+	assert.Nil(t, err)
 }
 
 func TestVoteMessageHandlerWrongGapNumber(t *testing.T) {

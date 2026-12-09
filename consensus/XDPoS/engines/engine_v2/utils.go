@@ -1,11 +1,14 @@
 package engine_v2
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/big"
+	"runtime"
 	"sort"
-	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/accounts"
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -16,6 +19,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/crypto/keccak"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
+	"golang.org/x/sync/errgroup"
 )
 
 var secp256k1halfN = new(big.Int).Rsh(crypto.S256().Params().N, 1)
@@ -108,60 +112,51 @@ func RecoverUniqueSigners(signedHash common.Hash, signatureList []types.Signatur
 		return []types.Signature{}, []types.Signature{}, nil
 	}
 
-	type Message struct {
-		pubkey common.Address
-		sig    types.Signature
-	}
-
-	result := make(chan Message, len(signatureList))
-	errCh := make(chan error, len(signatureList))
-	var wg sync.WaitGroup
-	wg.Add(len(signatureList))
-	for _, signature := range signatureList {
-		go func(sig types.Signature) {
-			defer wg.Done()
-
+	// The signatures come from a peer's certificate, so recover them on at
+	// most NumCPU goroutines and stop at the first bad one: a certificate is
+	// rejected whole, and its other signatures are not worth recovering.
+	signers := make([]common.Address, len(signatureList))
+	eg, ctx := errgroup.WithContext(context.Background())
+	eg.SetLimit(runtime.NumCPU())
+	for i, signature := range signatureList {
+		eg.Go(func() error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			pubkey, err := crypto.Ecrecover(signedHash.Bytes(), signature)
 			if err != nil {
-				log.Error("[UniqueSignatures] error while recovering public key", "error", err, "signature", common.Bytes2Hex(signature), "signedHash", signedHash.Hex())
-				errCh <- err
-				return
+				log.Debug("[RecoverUniqueSigners] error while recovering public key", "error", err, "signature", common.Bytes2Hex(signature), "signedHash", signedHash.Hex())
+				return fmt.Errorf("%w: %v", utils.ErrUnrecoverableSignature, err)
 			}
-			var signerAddress common.Address
-			copy(signerAddress[:], crypto.Keccak256(pubkey[1:])[12:])
+			copy(signers[i][:], crypto.Keccak256(pubkey[1:])[12:])
 
 			// check flipped signature
 			if !hasLowS(signature) {
-				log.Warn("[RecoverUniqueSigners] found evidence of attack", "signer", signerAddress, "message", signedHash.Hex())
-				errCh <- utils.ErrInvalidSignature
-				return
+				if ok, suppressed := highSWarn.allow(time.Now()); ok {
+					log.Warn("[RecoverUniqueSigners] found evidence of attack", "signer", signers[i], "message", signedHash.Hex(), "suppressed", suppressed)
+				}
+				return utils.ErrInvalidSignature
 			}
-
-			result <- Message{pubkey: signerAddress, sig: sig}
-		}(signature)
+			return nil
+		})
 	}
-	wg.Wait()
-	close(result)
-	close(errCh)
-
-	if len(errCh) > 0 {
-		return nil, nil, <-errCh
+	if err := eg.Wait(); err != nil {
+		return nil, nil, err
 	}
 
-	keys := make(map[string]struct{})
-	uniqueSigners := make([]types.Signature, 0, len(result))
-	duplicates := make([]types.Signature, 0, len(result))
-	for r := range result {
-		pubkeyHex := r.pubkey.Hex()
-		if _, ok := keys[pubkeyHex]; !ok {
-			keys[pubkeyHex] = struct{}{}
-			uniqueSigners = append(uniqueSigners, r.sig)
-		} else {
-			log.Warn("[UniqueSignatures] duplicate signing found", "pubkey", pubkeyHex, "signedMessage", signedHash.Hex(), "signature", r.sig)
-			duplicates = append(duplicates, r.sig)
+	// Callers log the duplicates once, with their count.
+	seen := make(map[common.Address]struct{}, len(signers))
+	uniqueSigners := make([]types.Signature, 0, len(signers))
+	duplicates := make([]types.Signature, 0)
+	for i, signer := range signers {
+		if _, ok := seen[signer]; ok {
+			log.Debug("[RecoverUniqueSigners] duplicate signing found", "signer", signer, "signedMessage", signedHash.Hex(), "signature", signatureList[i])
+			duplicates = append(duplicates, signatureList[i])
+			continue
 		}
+		seen[signer] = struct{}{}
+		uniqueSigners = append(uniqueSigners, signatureList[i])
 	}
-
 	return uniqueSigners, duplicates, nil
 }
 
@@ -253,7 +248,7 @@ func (x *XDPoS_v2) verifyMsgSignature(signedHashToBeVerified common.Hash, signat
 	// Recover the public key and the Ethereum address
 	pubkey, err := crypto.Ecrecover(signedHashToBeVerified.Bytes(), signature)
 	if err != nil {
-		return false, signerAddress, fmt.Errorf("error while verifying message: %v", err)
+		return false, signerAddress, fmt.Errorf("error while verifying message: %w: %v", utils.ErrUnrecoverableSignature, err)
 	}
 
 	copy(signerAddress[:], crypto.Keccak256(pubkey[1:])[12:])
@@ -261,15 +256,54 @@ func (x *XDPoS_v2) verifyMsgSignature(signedHashToBeVerified common.Hash, signat
 		if mn == signerAddress {
 			// check flipped signature
 			if !hasLowS(signature) {
-				log.Warn("[verifyMsgSignature] found evidence of attack", "signer", signerAddress, "message", signedHashToBeVerified.Hex())
+				if ok, suppressed := highSWarn.allow(time.Now()); ok {
+					log.Warn("[verifyMsgSignature] found evidence of attack", "signer", signerAddress, "message", signedHashToBeVerified.Hex(), "suppressed", suppressed)
+				} else {
+					log.Debug("[verifyMsgSignature] found evidence of attack", "signer", signerAddress, "message", signedHashToBeVerified.Hex())
+				}
 				return false, signerAddress, utils.ErrInvalidSignature
 			}
 			return true, signerAddress, nil
 		}
 	}
 
-	log.Warn("[verifyMsgSignature] signer is not part of masternode list", "signer", signerAddress, "masternodes", masternodes)
+	// Anyone can sign a message with a key outside the list, so log the full
+	// list at most once per interval.
+	if ok, suppressed := notMasternodeWarn.allow(time.Now()); ok {
+		log.Warn("[verifyMsgSignature] signer is not part of masternode list", "signer", signerAddress, "masternodes", masternodes, "suppressed", suppressed)
+	} else {
+		log.Debug("[verifyMsgSignature] signer is not part of masternode list", "signer", signerAddress, "masternodes", len(masternodes))
+	}
 	return false, signerAddress, nil
+}
+
+// Peer-driven warnings in verifyMsgSignature. A peer can make either for
+// free, so each logs at Warn at most once per warnInterval and at Debug
+// otherwise.
+var (
+	highSWarn         = &warnThrottle{interval: warnInterval}
+	notMasternodeWarn = &warnThrottle{interval: warnInterval}
+)
+
+const warnInterval = 30 * time.Second
+
+// warnThrottle lets one warning through per interval and counts the ones it
+// holds back, so the next warning can report them.
+type warnThrottle struct {
+	interval   time.Duration
+	next       atomic.Int64 // UnixNano before which warnings are held back
+	suppressed atomic.Uint64
+}
+
+// allow reports whether a warning may be logged at now and, if so, how many
+// were held back since the last one.
+func (t *warnThrottle) allow(now time.Time) (bool, uint64) {
+	next := t.next.Load()
+	if now.UnixNano() < next || !t.next.CompareAndSwap(next, now.Add(t.interval).UnixNano()) {
+		t.suppressed.Add(1)
+		return false, 0
+	}
+	return true, t.suppressed.Swap(0)
 }
 
 func (x *XDPoS_v2) getExtraFields(header *types.Header) (*types.QuorumCert, types.Round, []common.Address, error) {

@@ -121,6 +121,10 @@ type Peer struct {
 	announceTokens float64
 	announceRefill time.Time
 
+	// Inbound BFT budgets, touched only by the peer's message loop
+	bftBudget      inboundBudget // votes and timeouts
+	syncInfoBudget inboundBudget
+
 	knownBlocks     mapset.Set[common.Hash] // Set of block hashes known to be known by this peer
 	queuedBlocks    chan *propEvent         // Queue of blocks to broadcast to the peer
 	queuedBlockAnns chan *types.Block       // Queue of blocks to announce to the peer
@@ -876,5 +880,31 @@ func (p *Peer) spendAnnounceBudget(n int) bool {
 		return false
 	}
 	p.announceTokens -= float64(n)
+	return true
+}
+
+// inboundBudget is a token bucket for one kind of inbound message. Its zero
+// value is a full bucket. It is not safe for concurrent use: each peer's
+// message loop owns its budgets.
+type inboundBudget struct {
+	tokens float64
+	refill time.Time
+}
+
+// spend takes one token from a bucket of burst refilled at rate per second,
+// and reports whether there was one.
+func (b *inboundBudget) spend(rate, burst float64) bool {
+	now := time.Now()
+	if b.refill.IsZero() {
+		b.tokens = burst
+	} else {
+		b.tokens = min(burst, b.tokens+now.Sub(b.refill).Seconds()*rate)
+	}
+	b.refill = now
+
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
 	return true
 }

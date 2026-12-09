@@ -165,7 +165,8 @@ type handler struct {
 	knownVotes     *lru.Cache[common.Hash, struct{}]
 	knownSyncInfos *lru.Cache[common.Hash, struct{}]
 	knownTimeouts  *lru.Cache[common.Hash, struct{}]
-	bftQueue       *bftQueue // BFT messages received while synchronising
+	bftQueue       *bftQueue      // BFT messages received while synchronising
+	bftDispatch    *bftDispatcher // runs inbound BFT messages on bounded workers
 }
 
 // handlerConfig configures a chain handler. It is a named struct rather than a
@@ -210,6 +211,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 		knownTimeouts:  lru.NewCache[common.Hash, struct{}](ethproto.MaxKnownTimeout),
 		bftQueue:       newBFTQueue(),
 	}
+	manager.bftDispatch = newBFTDispatcher(maxPendingBFTMsgs, manager.removePeer)
 	// Figure out whether to allow fast sync or not
 	mode := config.Sync
 	if mode == downloader.FastSync && config.Chain.CurrentBlock().Number.Sign() > 0 {
@@ -449,6 +451,9 @@ func (pm *handler) Start(maxPeers int) {
 	// broadcast mined blocks
 	pm.minedBlockSub = pm.eventMux.Subscribe(core.NewMinedBlockEvent{})
 	go pm.minedBroadcastLoop()
+
+	// verify and handle inbound votes, timeouts and syncInfos
+	pm.bftDispatch.start(bftWorkers, pm.quitSync)
 
 	// start sync handlers
 	go pm.syncer()

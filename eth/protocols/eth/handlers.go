@@ -78,6 +78,34 @@ const (
 	// block, so it sits far above honest traffic.
 	maxAnnounceRate  = 256
 	maxAnnounceBurst = maxBlockHashesAnnounce
+
+	// maxBFTMsgFrameSize bounds a vote or timeout frame, which fails before the
+	// RLP decode. Either is a block info or round, a gap number and a 65-byte
+	// signature, about 150 bytes; the signature is an unbounded byte string on
+	// the wire, so without the bound one message could be megabytes to decode
+	// and hash.
+	maxBFTMsgFrameSize = 1024
+
+	// maxSyncInfoFrameSize bounds a syncInfo frame. It carries a QC and a TC,
+	// each with about one 65-byte signature per masternode (about 7 KiB each at
+	// 108), so this allows several thousand signatures, and stops a frame
+	// carrying 10^5 of them, each one a goroutine and a public key recovery.
+	maxSyncInfoFrameSize = 256 * 1024
+
+	// maxBFTMsgRate is the per-peer budget in votes and timeouts per second,
+	// refilled into a bucket of maxBFTMsgBurst. Each masternode votes once a
+	// round and only times out in a stuck round, so honest traffic on a
+	// 108-masternode, 2-second-block network is about 54 a second; the burst
+	// covers a round's votes arriving together. Messages over budget are
+	// dropped without decoding, so other peers' copies of them still count.
+	maxBFTMsgRate  = 128
+	maxBFTMsgBurst = 512
+
+	// maxSyncInfoRate is the per-peer budget in syncInfos per second. A peer
+	// relays a syncInfo only when it is newer than its own certificates, a
+	// few a round; each costs a QC and a TC verification.
+	maxSyncInfoRate  = 8
+	maxSyncInfoBurst = 32
 )
 
 // msgHandler serves one inbound message. The message is passed by value because
@@ -689,6 +717,9 @@ func handleLendingTransactions(backend Backend, msg p2p.Msg, peer *Peer) error {
 }
 
 func handleVote(backend Backend, msg p2p.Msg, peer *Peer) error {
+	if !admitBFTMsg(msg, peer, maxBFTMsgFrameSize, &peer.bftBudget, maxBFTMsgRate, maxBFTMsgBurst) {
+		return nil
+	}
 	var vote VotePacket
 	if err := msg.Decode(&vote); err != nil {
 		return errResp(ErrDecode, "msg %v: %v", msg, err)
@@ -697,6 +728,9 @@ func handleVote(backend Backend, msg p2p.Msg, peer *Peer) error {
 }
 
 func handleTimeout(backend Backend, msg p2p.Msg, peer *Peer) error {
+	if !admitBFTMsg(msg, peer, maxBFTMsgFrameSize, &peer.bftBudget, maxBFTMsgRate, maxBFTMsgBurst) {
+		return nil
+	}
 	var timeout TimeoutPacket
 	if err := msg.Decode(&timeout); err != nil {
 		return errResp(ErrDecode, "msg %v: %v", msg, err)
@@ -705,9 +739,32 @@ func handleTimeout(backend Backend, msg p2p.Msg, peer *Peer) error {
 }
 
 func handleSyncInfo(backend Backend, msg p2p.Msg, peer *Peer) error {
+	if !admitBFTMsg(msg, peer, maxSyncInfoFrameSize, &peer.syncInfoBudget, maxSyncInfoRate, maxSyncInfoBurst) {
+		return nil
+	}
 	var syncInfo SyncInfoPacket
 	if err := msg.Decode(&syncInfo); err != nil {
 		return errResp(ErrDecode, "msg %v: %v", msg, err)
 	}
 	return backend.Handle(peer, &syncInfo, msg.Size)
+}
+
+// admitBFTMsg reports whether a vote, timeout or syncInfo frame is decoded.
+// An oversized frame is dropped, and so is a frame over the peer's budget.
+// Neither disconnects: the frame size limits sit far above any honest message,
+// but dropping costs nothing, and a peer over budget may just be relaying a
+// burst. A dropped message is not marked known, so another peer's copy is
+// still handled.
+func admitBFTMsg(msg p2p.Msg, peer *Peer, maxSize uint32, budget *inboundBudget, rate, burst float64) bool {
+	if msg.Size > maxSize {
+		bftInOversizedMeter.Mark(1)
+		peer.Log().Debug("Dropped oversized BFT message", "code", msg.Code, "size", msg.Size, "limit", maxSize)
+		return false
+	}
+	if !budget.spend(rate, burst) {
+		bftInRateLimitedMeter.Mark(1)
+		peer.Log().Trace("Dropped BFT message over the peer's rate budget", "code", msg.Code)
+		return false
+	}
+	return true
 }
