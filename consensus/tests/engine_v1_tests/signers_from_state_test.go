@@ -14,21 +14,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestHookGetSignersFromContractWithoutIPC pins the point of the change: the
-// hook answers from the state of the block it is asked about, so a node with no
-// IPC endpoint of its own can still fall back to the signers from the contract.
-//
-// The fixture points blockchain.Client at its simulated backend, which is what
-// the old implementation answered through. Clearing Client and IPCEndpoint
-// leaves the state read as the only way to the signers: the old implementation
-// stops on the dial to the empty endpoint, the new one returns the set.
+// TestHookGetSignersFromContractWithoutIPC pins that the hook answers from the
+// state of the block it is asked about. The chain no longer carries an IPC
+// client or an endpoint of its own, so a set returned here can only have come
+// from that state read.
 func TestHookGetSignersFromContractWithoutIPC(t *testing.T) {
 	blockchain, _, head, _, _ := PrepareXDCTestBlockChain(t, 20, params.TestXDPoSMockChainConfig)
 	engine := blockchain.Engine().(*XDPoS.XDPoS)
 	hooks.AttachConsensusV1Hooks(engine, blockchain, blockchain.Config())
-
-	blockchain.Client = nil
-	blockchain.IPCEndpoint = ""
 
 	signers, err := engine.EngineV1.HookGetSignersFromContract(head.Header())
 	require.NoError(t, err)
@@ -54,16 +47,11 @@ func TestHookGetSignersFromContractWithoutIPC(t *testing.T) {
 // the head, and a stake that moved between the two blocks put the fallback at
 // odds with the set the chain derives for that epoch.
 //
-// Client is left as the fixture set it, so this test is about the reading
-// itself rather than about a missing endpoint. Note the limit of what the
-// assertion below can observe: on this fixture the old implementation stops
-// before it can answer at all - the simulated backend does not apply eth_call's
-// gas defaults, so its contract call fails on "intrinsic gas too low" - and no
-// fixture-only arrangement makes the old implementation read the head while
-// keeping the endpoint productive. The assertion therefore pins the ordering of
-// the new implementation: any reading that took the stakes from the head would
-// place the subject, whose stake the head has drained, somewhere after the
-// first signer.
+// The old implementation can no longer run on this fixture: the chain carries
+// no IPC client to ask the contract through. The assertion therefore pins the
+// ordering of the current reading: any reading that took the stakes from the
+// head would place the subject, whose stake the head has drained, somewhere
+// after the first signer.
 func TestHookGetSignersFromContractUsesRequestedBlockState(t *testing.T) {
 	blockchain, _, head, _, _ := PrepareXDCTestBlockChain(t, 20, params.TestXDPoSMockChainConfig)
 	engine := blockchain.Engine().(*XDPoS.XDPoS)
@@ -149,9 +137,6 @@ func TestHookGetSignersFromContractTakesABatchOnlyGapHeader(t *testing.T) {
 	blockchain, _, head, _, _ := PrepareXDCTestBlockChain(t, 20, params.TestXDPoSMockChainConfig)
 	engine := blockchain.Engine().(*XDPoS.XDPoS)
 	hooks.AttachConsensusV1Hooks(engine, blockchain, blockchain.Config())
-
-	blockchain.Client = nil
-	blockchain.IPCEndpoint = ""
 
 	gapHeader := &types.Header{
 		Root:       head.Root(),

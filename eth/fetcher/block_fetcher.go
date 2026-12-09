@@ -28,6 +28,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common/prque"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	eth "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/metrics"
 	"github.com/XinFinOrg/XDPoSChain/trie"
@@ -153,10 +154,10 @@ var (
 type blockRetrievalFn func(common.Hash) *types.Block
 
 // headerRequesterFn is a callback type for sending a header retrieval request.
-type headerRequesterFn func(common.Hash) error
+type headerRequesterFn func(common.Hash, chan *eth.Response) (*eth.Request, error)
 
 // bodyRequesterFn is a callback type for sending a body retrieval request.
-type bodyRequesterFn func([]common.Hash) error
+type bodyRequesterFn func([]common.Hash, chan *eth.Response) (*eth.Request, error)
 
 // headerVerifierFn is a callback type to verify a block's header for fast propagation.
 type headerVerifierFn func(header *types.Header) error
@@ -248,6 +249,14 @@ type BlockFetcher struct {
 	loopDone chan struct{} // closed when the loop returns; never closed for a fetcher that was never started
 	stopOnce sync.Once
 
+	// responseTimeout bounds how long an explicitly requested block part
+	// may stay unanswered. It is 2x fetchTimeout to leave room for a catchup
+	// after the announce itself already expired; a peer that still does not
+	// answer is dropped as a protocol violation. A field so tests can shrink
+	// it before starting the waiter (read by the waiter goroutine, written
+	// before it starts).
+	responseTimeout time.Duration
+
 	// Announce states
 	announces  map[string]int                   // Per peer blockAnnounce counts to prevent memory exhaustion
 	announced  map[common.Hash][]*blockAnnounce // Announced blocks, scheduled for fetching
@@ -304,6 +313,7 @@ func NewBlockFetcher(getBlock blockRetrievalFn, verifyHeader headerVerifierFn, h
 		done:                make(chan common.Hash),
 		quit:                make(chan struct{}),
 		loopDone:            make(chan struct{}),
+		responseTimeout:     2 * fetchTimeout,
 		announces:           make(map[string]int),
 		announced:           make(map[common.Hash][]*blockAnnounce),
 		fetching:            make(map[common.Hash]*blockAnnounce),
@@ -373,6 +383,43 @@ func (f *BlockFetcher) Enqueue(peer string, block *types.Block) error {
 		return nil
 	case <-f.quit:
 		return errTerminated
+	}
+}
+
+// waitResponse waits for the reply of an explicitly requested block part. It
+// reports false if the request was abandoned: the peer went away, the fetcher
+// stopped, or the peer did not answer in time and was dropped. No response was
+// taken on those paths, so the caller owes no Done verdict; its deferred
+// Request.Close releases the dispatcher entry either way.
+func (f *BlockFetcher) waitResponse(peer string, req *eth.Request, resCh chan *eth.Response) (*eth.Response, bool) {
+	timeout := time.NewTimer(f.responseTimeout)
+	defer timeout.Stop()
+
+	select {
+	case res := <-resCh:
+		return res, true
+	case <-req.Terminated():
+		return nil, false
+	case <-timeout.C:
+		// The timeout and a cancellation path may become ready together; Go
+		// picks randomly among ready select cases, so arbitrate before blaming
+		// the peer: a fetcher that stopped or a request that was terminated is
+		// not a peer fault.
+		select {
+		case <-req.Terminated():
+			return nil, false
+		case <-f.quit:
+			return nil, false
+		case res := <-resCh:
+			return res, true
+		default:
+		}
+		// The peer advertised the block and then did not serve it. The hash was
+		// already rescheduled, so an unresponsive peer is a protocol violation.
+		f.dropPeer(peer)
+		return nil, false
+	case <-f.quit:
+		return nil, false
 	}
 }
 
@@ -448,6 +495,12 @@ func (f *BlockFetcher) loop() {
 				f.forgetHash(hash)
 			}
 		}
+		// Clean up expired body retrievals; queued blocks are left to the import path
+		for hash, announce := range f.completing {
+			if f.queued[hash] == nil && time.Since(announce.time) > fetchTimeout {
+				f.forgetHash(hash)
+			}
+		}
 		// Import any queued blocks that could potentially fit
 		height := f.chainHeight()
 		for !f.queue.Empty() {
@@ -505,8 +558,14 @@ func (f *BlockFetcher) loop() {
 			if _, ok := f.fetching[notification.hash]; ok {
 				break
 			}
-			if _, ok := f.completing[notification.hash]; ok {
-				break
+			if announce, ok := f.completing[notification.hash]; ok {
+				// Expiry runs only at the top of the loop, so an idle loop can still
+				// hold a body request that timed out. Expire it here rather than drop
+				// the announcement; queued blocks stay with the import path.
+				if f.queued[notification.hash] != nil || time.Since(announce.time) <= fetchTimeout {
+					break
+				}
+				f.forgetHash(notification.hash)
 			}
 			f.announces[notification.origin] = count
 			f.announced[notification.hash] = append(f.announced[notification.hash], notification)
@@ -550,15 +609,40 @@ func (f *BlockFetcher) loop() {
 
 				// Create a closure of the fetch and schedule in on a new thread
 				fetchHeader := f.fetching[hashes[0]].fetchHeader
-				go func() {
+				go func(peer string) {
 					if f.fetchingHook != nil {
 						f.fetchingHook(hashes)
 					}
 					for _, hash := range hashes {
 						headerFetchMeter.Mark(1)
-						fetchHeader(hash) // Suboptimal, but protocol doesn't allow batch header retrievals
+						go func(hash common.Hash) {
+							resCh := make(chan *eth.Response)
+
+							req, err := fetchHeader(hash, resCh)
+							if err != nil {
+								// A legacy peer delivers the reply through the
+								// node layer; a failed send has no reply to wait
+								// for. Neither may be counted as a peer failure.
+								return
+							}
+							if req == nil {
+								return
+							}
+							defer req.Close()
+
+							res, ok := f.waitResponse(peer, req, resCh)
+							if !ok || res == nil {
+								return
+							}
+							res.Done <- nil
+							// xdc/166 replies are matched by request id, so the
+							// leftovers are dropped on purpose: the legacy hand-off
+							// fed them to the downloader, which cannot tell them
+							// apart from a reply to its own request.
+							f.FilterHeaders(peer, *res.Res.(*eth.BlockHeadersPacket), time.Now())
+						}(hash)
 					}
-				}()
+				}(peer)
 			}
 			// Schedule the next fetch if blocks are still pending
 			f.rescheduleFetch(fetchTimer)
@@ -586,8 +670,31 @@ func (f *BlockFetcher) loop() {
 				if f.completingHook != nil {
 					f.completingHook(hashes)
 				}
+				fetchBodies := f.completing[hashes[0]].fetchBodies
 				bodyFetchMeter.Mark(int64(len(hashes)))
-				go f.completing[hashes[0]].fetchBodies(hashes)
+
+				go func(peer string, hashes []common.Hash) {
+					resCh := make(chan *eth.Response)
+
+					req, err := fetchBodies(hashes, resCh)
+					if err != nil {
+						return
+					}
+					if req == nil {
+						return
+					}
+					defer req.Close()
+
+					res, ok := f.waitResponse(peer, req, resCh)
+					if !ok || res == nil {
+						return
+					}
+					res.Done <- nil
+					txs, uncles := res.Res.(*eth.BlockBodiesPacket).Unpack()
+					// Leftovers are dropped for the same reason as the header
+					// path above.
+					f.FilterBodies(peer, txs, uncles, time.Now())
+				}(peer, hashes)
 			}
 			// Schedule the next fetch if blocks are still pending
 			f.rescheduleComplete(completeTimer)
@@ -633,6 +740,10 @@ func (f *BlockFetcher) loop() {
 
 							complete = append(complete, block)
 							f.completing[hash] = announce
+							// The header request is done: drop its fetching entry so the
+							// fetching sweep cannot expire this queued block's completing
+							// entry. Its announce slot was already released at fetch time.
+							delete(f.fetching, hash)
 							continue
 						}
 						// Otherwise add to the list of blocks needing completion
@@ -1675,32 +1786,10 @@ func (f *BlockFetcher) forgetHash(hash common.Hash) {
 			f.announceChangeHook(hash, false)
 		}
 	}
-	// Remove any pending fetches and decrement the DOS counters
-	if announce := f.fetching[hash]; announce != nil {
-		f.announces[announce.origin]--
-		if f.announces[announce.origin] <= 0 {
-			delete(f.announces, announce.origin)
-		}
-		delete(f.fetching, hash)
-	}
-
-	// Remove any pending completion requests and decrement the DOS counters
-	for _, announce := range f.fetched[hash] {
-		f.announces[announce.origin]--
-		if f.announces[announce.origin] <= 0 {
-			delete(f.announces, announce.origin)
-		}
-	}
+	// Remove later stages; the DOS counter was already released above (XDC-32)
+	delete(f.fetching, hash)
 	delete(f.fetched, hash)
-
-	// Remove any pending completions and decrement the DOS counters
-	if announce := f.completing[hash]; announce != nil {
-		f.announces[announce.origin]--
-		if f.announces[announce.origin] <= 0 {
-			delete(f.announces, announce.origin)
-		}
-		delete(f.completing, hash)
-	}
+	delete(f.completing, hash)
 }
 
 // forgetBlock removes all traces of a queued block from the fetcher's internal

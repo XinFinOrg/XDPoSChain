@@ -17,6 +17,7 @@
 package legacypool
 
 import (
+	"math"
 	"math/big"
 	"math/rand"
 	"testing"
@@ -275,5 +276,170 @@ func BenchmarkListCapOneTx(b *testing.B) {
 		b.StartTimer()
 		list.Cap(list.Len() - 1)
 		b.StopTimer()
+	}
+}
+
+// Tests that the cached contiguous-run length survives the mutations the map
+// supports: extending above the run, filling a gap, removals inside and below
+// it, Ready/Filter/Forward/Cap, and a different base.
+func TestSortedMapRunLengthTracksMutations(t *testing.T) {
+	m := NewSortedMap()
+	tx := func(nonce uint64) *types.Transaction {
+		return types.NewTransaction(nonce, common.Address{}, big.NewInt(1), 21000, big.NewInt(1), nil)
+	}
+	scan := func(base uint64) uint64 {
+		var run uint64
+		for m.items[base+run] != nil {
+			run++
+		}
+		return run
+	}
+	check := func(base uint64) {
+		t.Helper()
+		if cached, want := m.RunLength(base), scan(base); cached != want {
+			t.Fatalf("base %d: cached run length %d, want %d", base, cached, want)
+		}
+	}
+	put := func(nonces ...uint64) {
+		for _, nonce := range nonces {
+			m.Put(tx(nonce))
+		}
+	}
+	// Extending the run one nonce at a time, then filling a gap below a nonce
+	// that was already queued: the cache must count what sits above the gap.
+	put(10, 11, 12, 13)
+	check(10)
+	put(16)
+	check(10)
+	put(14)
+	check(10)
+	put(15)
+	check(10)
+	put(5)
+	check(10)
+	m.Remove(5)
+	check(10)
+	m.Remove(17)
+	check(10)
+	m.Remove(12)
+	check(10)
+	put(12)
+	check(10)
+	// Ready removes a prefix, Filter a suffix, Forward everything below a nonce
+	// and Cap the highest nonces.
+	if ready := m.Ready(10); len(ready) != 7 {
+		t.Fatalf("ready count %d, want 7", len(ready))
+	}
+	check(10)
+	put(10, 11, 12, 13, 14, 15, 16)
+	check(10)
+	m.Filter(func(tx *types.Transaction) bool { return tx.Nonce() >= 14 })
+	check(10)
+	put(12, 13)
+	check(10)
+	m.Forward(13)
+	check(10)
+	put(10, 11, 12, 13, 14, 15, 16, 17, 18, 19)
+	check(10)
+	m.Cap(5)
+	check(10)
+	put(30)
+	check(10)
+	check(30)
+	// A run crossing MaxUint64 wraps: MaxUint64 and 0 are consecutive, and
+	// removing either member must invalidate the cache.
+	m = NewSortedMap()
+	put(math.MaxUint64, 0)
+	check(math.MaxUint64)
+	m.Remove(0)
+	check(math.MaxUint64)
+	put(0)
+	check(math.MaxUint64)
+	m.Remove(math.MaxUint64)
+	check(math.MaxUint64)
+}
+
+// Tests that removing the head of the cached run advances the cache instead of
+// invalidating it, so successive head removals stay O(1).
+func TestSortedMapRunLengthAdvancesOnHeadRemoval(t *testing.T) {
+	t.Parallel()
+
+	m := NewSortedMap()
+	tx := func(nonce uint64) *types.Transaction {
+		return types.NewTransaction(nonce, common.Address{}, big.NewInt(1), 21000, big.NewInt(1), nil)
+	}
+	for nonce := uint64(10); nonce < 15; nonce++ {
+		m.Put(tx(nonce))
+	}
+	if n := m.RunLength(10); n != 5 {
+		t.Fatalf("run length mismatch: have %d, want 5", n)
+	}
+	for i := uint64(1); i < 5; i++ {
+		m.Remove(10 + i - 1)
+		if !m.runValid || m.runBase != 10+i || m.runLen != 5-i {
+			t.Fatalf("head removal %d did not advance the cache: valid=%v base=%d len=%d",
+				i, m.runValid, m.runBase, m.runLen)
+		}
+		if n := m.RunLength(10 + i); n != 5-i {
+			t.Fatalf("run length mismatch after head removal %d: have %d, want %d", i, n, 5-i)
+		}
+	}
+	m.Remove(14)
+	if n := m.RunLength(15); n != 0 {
+		t.Fatalf("empty run mismatch: have %d, want 0", n)
+	}
+}
+
+// Tests that RemoveBatch drops exactly the transactions that are present,
+// keeps the rest sorted, and rebuilds the heap so the list stays usable.
+func TestListRemoveBatch(t *testing.T) {
+	t.Parallel()
+
+	l := newList(false)
+	tx := func(nonce uint64, cost int64) *types.Transaction {
+		return types.NewTransaction(nonce, common.Address{}, big.NewInt(cost), 21000, big.NewInt(1), nil)
+	}
+	for _, nonce := range []uint64{1, 2, 3, 5, 8} {
+		if inserted, _ := l.Add(tx(nonce, 1), 0); !inserted {
+			t.Fatalf("failed to insert nonce %d", nonce)
+		}
+	}
+	// The stranger shares a nonce with a stored transaction but not its hash.
+	stranger := tx(3, 2)
+
+	removed := l.RemoveBatch(types.Transactions{l.txs.Get(2), l.txs.Get(8), stranger})
+	if len(removed) != 2 {
+		t.Fatalf("removed count mismatch: have %d, want 2", len(removed))
+	}
+	if l.Len() != 3 {
+		t.Fatalf("list size mismatch: have %d, want 3", l.Len())
+	}
+	for _, nonce := range []uint64{1, 3, 5} {
+		if !l.Contains(nonce) {
+			t.Fatalf("nonce %d missing after batch removal", nonce)
+		}
+	}
+	if l.Contains(2) || l.Contains(8) {
+		t.Fatalf("removed nonce still present")
+	}
+	if flattened := l.Flatten(); len(flattened) != 3 ||
+		flattened[0].Nonce() != 1 || flattened[1].Nonce() != 3 || flattened[2].Nonce() != 5 {
+		t.Fatalf("list is not sorted after batch removal")
+	}
+	// The heap is rebuilt, so the highest nonce is still reachable.
+	if last := l.LastElement(); last == nil || last.Nonce() != 5 {
+		t.Fatalf("last element mismatch after batch removal")
+	}
+	// Ready consumes the nonce heap: a stale entry for the deleted nonce 2
+	// would surface as a nil or extra transaction.
+	if ready := l.Ready(1); len(ready) != 1 || ready[0] == nil || ready[0].Nonce() != 1 {
+		t.Fatalf("stale nonce heap after batch removal: %d transactions", len(ready))
+	}
+	// Unknown transactions are ignored.
+	if removed := l.RemoveBatch(types.Transactions{stranger}); len(removed) != 0 {
+		t.Fatalf("unexpected removal of a stranger: %d", len(removed))
+	}
+	if removed := l.RemoveBatch(nil); removed != nil {
+		t.Fatalf("unexpected removal of an empty batch: %v", removed)
 	}
 }

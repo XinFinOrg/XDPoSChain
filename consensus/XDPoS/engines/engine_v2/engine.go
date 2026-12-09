@@ -739,7 +739,8 @@ func (x *XDPoS_v2) VerifyHeaders(chain consensus.ChainReader, headers []*types.H
 /*
 	SyncInfo workflow
 */
-// Verify syncInfo and trigger process QC or TC if successful
+// VerifySyncInfoMessage verifies the QC and TC of a SyncInfo. An out-of-window
+// TC is dropped and the message requalifies on its QC; true means relayable.
 func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *types.SyncInfo) (bool, error) {
 	/*
 		1. Check QC and TC against highest QC TC. Skip if none of them need to be updated
@@ -763,6 +764,27 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 	if !isBlankTC(syncInfo.HighestTimeoutCert) {
 		err = x.verifyTC(chain, syncInfo.HighestTimeoutCert)
 		if err != nil {
+			// A gap the window or local chain rejects is not an authenticity
+			// verdict, so drop the certificate, not the QC. It must be removed
+			// before the caller's broadcast: SyncInfo.Hash() covers the TC
+			// round, so an attached certificate would be relayed and give each
+			// forged round its own relay.
+			if errors.Is(err, errGapNumberOutOfWindow) || isLocalTCFailure(err) {
+				log.Debug("[VerifySyncInfoMessage] Ignored TC, gap number out of window or the gap block is unavailable to this node, requalifying the message on the QC", "gapNum", syncInfo.HighestTimeoutCert.GapNumber, "round", syncInfo.HighestTimeoutCert.Round, "error", err)
+				syncInfo.HighestTimeoutCert = &types.TimeoutCert{}
+				// The forged round that passed the freshness check is gone, so
+				// the message requalifies on its QC: not newer than the highest
+				// QC has nothing to relay or process. highestQuorumCert is
+				// written under the engine lock, so read it under the lock too.
+				x.lock.RLock()
+				highestQCRound := x.highestQuorumCert.ProposedBlockInfo.Round
+				x.lock.RUnlock()
+				if syncInfo.HighestQuorumCert.ProposedBlockInfo.Round <= highestQCRound {
+					log.Debug("[VerifySyncInfoMessage] Round from incoming syncInfo message is no longer qualified", "Highest QC Round", highestQCRound, "Incoming SyncInfo QC Round", syncInfo.HighestQuorumCert.ProposedBlockInfo.Round)
+					return false, nil
+				}
+				return true, nil
+			}
 			log.Warn("[VerifySyncInfoMessage] SyncInfo message verification failed due to TC", "gapNum", syncInfo.HighestTimeoutCert.GapNumber, "round", syncInfo.HighestTimeoutCert.Round, "error", err)
 			return false, err
 		}
@@ -783,6 +805,18 @@ func (x *XDPoS_v2) SyncInfoHandler(chain consensus.ChainReader, syncInfo *types.
 	err := x.processQC(chain, syncInfo.HighestQuorumCert)
 	if err != nil {
 		return err
+	}
+	// The head can move between VerifySyncInfoMessage and this call, so verify
+	// the certificate here, where processTC advances the round.
+	if tc := syncInfo.HighestTimeoutCert; tc != nil && !isBlankTC(tc) {
+		if err := x.verifyTC(chain, tc); err != nil {
+			if errors.Is(err, errGapNumberOutOfWindow) || isLocalTCFailure(err) {
+				log.Debug("[SyncInfoHandler] Skipped TC, gap number out of window or the gap block is unavailable to this node", "gapNum", tc.GapNumber, "round", tc.Round, "error", err)
+				return nil
+			}
+			// Report authenticity failures; the QC above stays processed
+			return err
+		}
 	}
 	return x.processTC(chain, syncInfo.HighestTimeoutCert)
 }

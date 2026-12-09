@@ -115,6 +115,12 @@ Presence tracking is not uniform across every field class. Use the list below wh
   - After `CloneForBackfill` on programmatic configs: partially. Non-zero values are inferrable; zero needs JSON presence.
   - Backfill meaning: without presence tracking, zero falls back to "missing".
 
+- XDPoS addresses
+  - Examples: `foundationWalletAddr`, `newFoundationWalletAddr`
+  - JSON-backed configs: yes. A JSON zero address is preserved as an explicit override, and a declared zero `newFoundationWalletAddr` is written back even though the field is otherwise omitted when zero.
+  - After `CloneForBackfill` on programmatic configs: partially. Only non-zero addresses can be inferred as present.
+  - Backfill meaning: zero address is authoritative only when JSON key presence was captured.
+
 - XDPoS boolean
   - Examples: `SkipV1Validation`
   - JSON-backed configs: yes.
@@ -146,9 +152,9 @@ The practical rule is: if a field needs to distinguish "explicit zero/false/null
 | Built-in network          | Matching bundled config for that genesis hash                            | Full missing-field backfill through `BackfillMissingFieldsFrom`. This includes all supported built-in fork fields, system-contract addresses, and XDPoS fields.                                                                                                                                                                                                                   |
 | Localnet                  | `params.LocalnetChainConfig`                                             | Full missing-field backfill through `BackfillMissingFieldsFrom`.                                                                                                                                                                                                                                                                                                                  |
 | Custom network            | `params.LocalnetChainConfig`                                             | Narrow compatibility backfill through `BackfillCustomMigratedFieldsFrom`; the fields it covers are listed below.                                                                                                                                                                                                                                                                  |
-| Same-hash custom override | Stored custom config for that data directory, using custom-network rules | The chain remains custom for restart purposes. It only receives the same narrow custom compatibility backfill as an ordinary custom network: the historical migrated custom-network fields, migrated system-contract addresses, and `XDPoS.MaxMasternodesV2`. It does not inherit new built-in fork flags automatically just because the genesis hash matches a built-in network. |
+| Same-hash custom override | Matching bundled config for that genesis hash                            | The chain remains custom for restart purposes, but backfill keys on the genesis hash, so it receives the same full `BackfillMissingFieldsFrom` hydration as the built-in network: every field its config omits is copied from the bundled config, including fork switches and XDPoS fields that a later release adds. Declare each fork switch explicitly, with `null` for one that stays off, to keep a built-in schedule out. |
 
-For ordinary custom XDPoS networks and same-hash custom override networks, the narrow backfill covers:
+For ordinary custom XDPoS networks, the narrow backfill covers:
 
 - migrated top-level XDC fork fields moved into `ChainConfig`
 - migrated system-contract addresses
@@ -182,7 +188,7 @@ In this context, "semantically different" means the two configs differ after ign
 
 Additional notes:
 
-- For built-in networks, adding a new future fork in `params/config.go` does not automatically rewrite an existing stored built-in `ChainConfig` during an ordinary restart if runtime hydration already makes the effective config match the bundled config.
+- For built-in networks, adding a new future fork in `params/config.go` does not automatically rewrite an existing stored built-in `ChainConfig` during an ordinary restart if runtime hydration already makes the effective config match the bundled config. If the effective configs do differ, the mismatch policy decides whether the bundled config is adopted; see the built-in drift section below.
 - For same-hash custom chains, first explicit initialization can also persist a chain-config override marker for that data directory.
 
 ## Chain Config Mismatch Policy (`--chain-config-mismatch-policy`)
@@ -213,6 +219,18 @@ Set the policy with the `--chain-config-mismatch-policy` flag (or the `ChainConf
   - Writable mode: runs; mismatch recurs on next restart.
   - Readonly mode: runs read-only with no database writes.
 
+Built-in drift (same genesis hash, same chain ID):
+
+A stored built-in config that no longer equals the bundled one (for example a fork schedule from a previous release) is not a `ConfigCompatError` while every changed fork stays above the head, but the policy still applies:
+
+- `exit`: startup stops, and the error names the two ways forward. This applies when the head is above block 0 or no genesis is supplied; with the head still at block 0 and a genesis supplied (for example `XDC init` on a genesis-only data directory), the stored drift is repaired and persisted instead, because no imported block can depend on the stale schedule.
+- `rewind-and-update` / `update-config-only`: adopt the bundled config. Writable startup persists it; readonly startup uses it in memory only, because no compatibility error exists to refuse or write. No rewind happens, because no changed fork sits below the head.
+- `ignore-mismatch`: run with the bundled config but leave the stored blob untouched, so the drift is reported again on the next start. This also covers the genesis-only repair at head 0: startup adopts the bundled config in memory but does not persist it.
+
+`update-config-only` and `rewind-and-update` are per-upgrade operator decisions, not permanent settings. If either stays in `config.toml` or in the service flags, every later release whose bundled config differs above the head is adopted automatically at startup, with only a `WARN Adopted bundled built-in chain config` and without backing up the previous stored blob. The same path also replaces an unmarked same-hash custom config that still differs from the bundled one after backfill when no genesis is supplied. Keep the policy out of the permanent configuration, and back up the data directory before starting with it.
+
+`--allow-builtin-config-override` does not apply here: it keeps a same-hash custom config, it does not adopt an updated bundled one. The policy only releases the stored-versus-bundled conflict; a supplied `genesis.json` that itself differs from the bundled config remains a hard conflict. Adoption always uses the bundled config of the running binary, so never combine it with a binary that trails the network's activated schedule.
+
 Behavior change relative to older startup logic:
 
 - The previous behavior was equivalent to `rewind-and-update` and ran unconditionally on writable startup. The default is now `exit`, so an incompatible config makes the node stop and hand the decision to the operator instead of silently rewinding the chain and rewriting stored config.
@@ -223,7 +241,7 @@ Operational guidance:
 - Prefer `exit` (the default) and investigate why the resolved config disagrees with the stored config before choosing a recovery mode. A mismatch usually means the wrong `--networkid`/`--datadir`/`genesis.json` combination, not a routine upgrade.
 - Use `rewind-and-update` only when you intend to roll the head back to the fork boundary and reprocess blocks under the new rules. This is the only policy that keeps the head consistent with the new config.
 - `update-config-only` and `ignore-mismatch` are advanced escape hatches and **high-risk options**. They do **not** reprocess blocks that were already imported past the changed fork boundary, so the running head can diverge in state/consensus from a node that rewound. `update-config-only` additionally marks the mismatch as resolved on disk, so the warning will not recur even though no reprocessing happened. Treat both as `may cause state/consensus divergence; expert use only` and use them only when you fully understand the consensus implications.
-- `rewind-and-update` and `update-config-only` require a writable open. In readonly mode they refuse to start so the database is never mutated; reopen in writable mode, or use `exit`/`ignore-mismatch`, to proceed without writes.
+- `rewind-and-update` and `update-config-only` require a writable open when a `ConfigCompatError` exists (a changed fork sits at or below the head). In readonly mode they then refuse to start so the database is never mutated; reopen in writable mode, or use `exit`/`ignore-mismatch`, to proceed without writes. Built-in drift whose changed forks all sit above the head produces no `ConfigCompatError`: readonly startup adopts the bundled config in memory and leaves the stored blob untouched, so it does not repair the metadata.
 
 ## XDPoS Schedule Rule (`1 <= Gap < Epoch`)
 
@@ -303,6 +321,8 @@ The startup helpers now have distinct writable vs. readonly roles:
 | `LoadChainConfigWithCompat` | Readonly startup checks                                    | No database writes                                                                        | `(*params.ChainConfig, common.Hash, *params.ConfigCompatError, error)` | Mirrors writable normalization rules, but only reports what writable startup would need to repair or rewind.                                                       |
 | `LoadChainConfig`           | Legacy readonly callers that only need the resolved config | No database writes                                                                        | `(*params.ChainConfig, common.Hash, error)`                            | Compatibility rewind metadata is intentionally discarded. Callers that need to distinguish hard failure from required repair must use `LoadChainConfigWithCompat`. |
 
+`SetupGenesisBlockWithPolicy` and `LoadChainConfigWithCompatWithPolicy` are the policy-aware variants used by node startup and by the mismatch-policy paths below; the helpers in the table above keep the default `exit` policy.
+
 Important behavior changes relative to older startup logic:
 
 - `SetupGenesisBlock` no longer relies on a broad `params.AllEthashProtocolChanges` fallback for ambiguous stored metadata. Classification now follows the network classes and same-hash override rules described in this document.
@@ -314,7 +334,7 @@ Important behavior changes relative to older startup logic:
 Same-hash custom chains now persist a dedicated metadata marker under the rawdb key prefix:
 
 ```text
-ethereum-cfgoverride-<genesisHash>
+xdc-cfg-override-<genesisHash>
 ```
 
 The value is a versioned payload written by `WriteChainConfigOverride` when a data directory is intentionally using a custom `ChainConfig` for a genesis hash that also matches a bundled built-in network. The current format is two bytes:
@@ -370,6 +390,13 @@ Ordinary built-in Mainnet, Testnet, or Devnet database using the bundled config
   - State after successful upgrade or repair: Remains a built-in network database. Ordinary startup does not need to persist `chainConfigOverride` metadata for this path.
   - Can the same post-upgrade database be reopened by an older binary? Usually yes. The additive override-marker schema is not required for an ordinary built-in database, so rollback risk is much lower. Still take a backup before any downgrade.
   - Operator guidance: A normal rolling upgrade is acceptable. Keep the network selection explicit with `--mainnet`, `--testnet`, or `--devnet`.
+
+Ordinary built-in database whose stored config is a previous bundled schedule (same genesis hash and chain ID)
+
+  - First startup on the current binary: Stops with `errGenesisConfigConflict` under the default `exit` policy when every changed fork is still above the head and the head is above block 0, because no `ConfigCompatError` exists to rewind. Start with `--chain-config-mismatch-policy=update-config-only` (or `rewind-and-update`) to adopt the bundled config and persist it, or back up the data directory and delete the chain-config blob for that genesis hash (rawdb key `ethereum-config-` followed by the 32 raw hash bytes, not the hex text) so `repair_missing_chain_config` rebuilds it from the bundled genesis. `XDC init` against an existing data directory whose head is above block 0 hits the same conflict under the default policy; against a genesis-only data directory (head block 0) it repairs and persists the bundled config instead.
+  - State after successful upgrade or repair: The stored config equals the bundled one again. No `chainConfigOverride` marker is written, no block is rewound, and the head does not move.
+  - Can the same post-upgrade database be reopened by an older binary? No, not safely. The older binary bundles the previous schedule again, sees the same stored-versus-bundled drift, and refuses to start (or, under a mismatch policy, would adopt its own older schedule). Keep the upgraded binary or restore a pre-upgrade backup.
+  - Operator guidance: Prefer `update-config-only` on a synced node, but only after confirming that every changed fork sits above the head. When a changed fork is at or below the head, setup returns a `ConfigCompatError` first and `update-config-only` persists the config without rewinding, leaving already-imported blocks under the old rules. `ignore-mismatch` also starts but leaves the stored blob stale. Reserve a fresh data directory for cases where no policy path is available.
 
 Legacy pre-marker same-hash custom database on a built-in genesis hash or chain ID, with no persisted override marker yet
 
@@ -620,6 +647,12 @@ Use this procedure when the chain is already running and you want to add a new f
 - If the proposed config change would alter the genesis hash, treat it as a different chain and use a fresh data directory instead of trying to mutate the existing one in place.
 - If a new fork point is no longer entirely in the future, compatibility checks may return a `ConfigCompatError` and require a rewind or another migration workflow instead of an in-place update.
 
+## Devnet Fork Schedule
+
+The built-in devnet entry in `genesis/devnet.json` and `params/config_networks.go` schedules the base-fee burn at `1782900`. Upgrade every devnet node before that block, because an unupgraded node credits the base fee to the owner and rejects blocks produced by upgraded nodes.
+
+A devnet node built before this schedule hydrates the missing `tipBaseFeeBurnBlock` from the bundled config at startup. That first start must happen before `1782900`: the hydrated value is used in memory and an ordinary restart does not rewrite the stored chain config, so a first start after `1782900` reports no compatibility error and no warning, even though the imported history was validated without the burn. Such a node burns from its next block on a chain that differs from peers that upgraded in time, and it forks off. Recover by rewinding to `1782899` or by resyncing from a snapshot taken before `1782900`. Back up the data directory before rewinding: when the block or its state for `1782899` is no longer available, the rewind falls back to genesis without returning an error. After the rewind, check that `eth.blockNumber` reports `1782899`; if it does not, or the required state is unavailable, resync from a snapshot taken before `1782900` instead. Startup only rejects that state when the stored config carries an explicit `"tipBaseFeeBurnBlock": null`, which surfaces a compatibility error at `rewindto 1782899`; an omitted key is hydrated silently.
+
 ## Testnet Fork Schedule
 
 The built-in testnet entry in `genesis/testnet.json` and `params/config_networks.go` carries the schedule the live Apothem network runs:
@@ -639,6 +672,27 @@ Prague is already behind the head the network had reached on 2026-10-27 (`846063
 - Testnet: `tipProportionalRewardBlock` is `84733000` (around 2026-10-30). The network has already passed it, so the first paying checkpoint is `84733200` (`94148 × 900`), which pays the epoch before activation under the new model, exactly as the activation-boundary bullet above describes. Nodes that already run this schedule restart on their existing data directory; nodes whose stored chain config predates it stop at startup under the default `exit` policy — see "Testnet Fork Schedule" above.
 - Mainnet and localnet leave `tipProportionalRewardBlock` unset.
 
+## Foundation Wallet Rotation: TIPFoundationWallet
+
+- `tipFoundationWalletBlock` moves the foundation share of the epoch reward from `XDPoS.foundationWalletAddr` to `XDPoS.newFoundationWalletAddr`. Checkpoints below the block keep paying the old address, so the chain history replays unchanged. The V1 and V2 reward hooks and `GetVotersRewards` all take the address from `FoundationWalletAddrAt`.
+- Activation boundary: the address is chosen at the paying checkpoint, the same way the reward model is chosen in the section above. The first checkpoint at or after the activation height pays the new address, although the epoch it rewards ends before activation.
+- Validation: once the block is set, `newFoundationWalletAddr` must be a non-zero address that differs from `foundationWalletAddr`, otherwise startup is refused. The fork sits outside the linear fork order. Its one ordering rule is that it must be scheduled at or after `tipProportionalRewardBlock` when that block is set too; see ADR 0002.
+- Schedule: no built-in network schedules the rotation. Mainnet, testnet, devnet and localnet leave `tipFoundationWalletBlock` unset and `newFoundationWalletAddr` empty, so their rewards do not change.
+- Backfill: built-in networks, same-hash custom overrides and localnet receive both fields through the full backfill, so a node whose stored chain config predates them picks up a rotation as soon as a release schedules one. For a same-hash custom override that means the built-in network's new address too: unless the override declares `"tipFoundationWalletBlock": null`, or declares both fields itself, it pays its foundation share to that address from the activation block on. Custom networks under their own genesis hash receive only the narrow backfill, which covers neither field, so they rotate only when their own config declares both.
+- Opting out: to decline a rotation that the backfill source schedules, declare `"tipFoundationWalletBlock": null`. Backfill may still fill in `newFoundationWalletAddr`, but with the block off that address is never paid. An explicit zero `newFoundationWalletAddr` is kept as written, also after the node writes the config back, but it does not switch the rotation off. If the block is still inherited, startup is refused because the rotation has no address to pay.
+- JSON: `newFoundationWalletAddr` is left out when it is the zero address and the source JSON did not declare it, so configs without the rotation serialize as before. A zero address that the JSON declared is written back.
+- Changing the schedule: moving or removing `tipFoundationWalletBlock`, or changing `newFoundationWalletAddr`, is a plain update while the block is still ahead of the head. Once the head has reached the block, either change rewrites rewards that were already paid, and the compatibility check asks for a rewind to the block before activation. Changing `foundationWalletAddr` is rejected as before, with or without the rotation.
+
+## Validator Order: TIPValidatorOrder
+
+- `tipValidatorOrderBlock` makes the validator list in an epoch-switch header match the list the node derives in order, not only in membership. The order is the next epoch's leader schedule, so without this fork the proposer of an epoch switch can publish any permutation of the correct set and choose which validator leads which round. Penalties are still compared as a set: their order follows Go map iteration and differs between nodes.
+- Activation: the strict check applies to an epoch-switch header at or above the fork block. Headers below it keep the set comparison they were accepted under, so a full sync replays existing chains unchanged.
+- Why it is a fork: the order was never enforced, and masternodes with equal stake are ordered only by the sort algorithm. An ungated check would run on every historical header, and a past header in a different order would stop a full sync at that block. A network can schedule the fork from an early height once a replay of its history under the strict check finds no mismatch; otherwise schedule it ahead of the head.
+- Block production does not change: honest proposers already write the derived order.
+- Fork order: the fork has no ordering dependency on any other fork. It sits outside the linear order and is accepted at any height; see ADR 0002.
+- Schedule: no built-in network schedules it. Mainnet, testnet, devnet and localnet leave `tipValidatorOrderBlock` unset. Built-in networks and localnet receive it through the full backfill once a release schedules it. A same-hash custom override receives it too: the full backfill is chosen by genesis hash alone, so a private chain that shares a built-in genesis hash inherits the block that the built-in network schedules. To decline it, such a chain declares `"tipValidatorOrderBlock": null`. Custom networks with their own genesis hash get only the narrow backfill, which does not cover the block, so they enforce the order only when their own config declares it.
+- Mixed versions: a node on an older binary ignores the key and keeps the set comparison, so it would accept a permuted list that upgraded nodes reject. Upgrade every node before the fork activates. Moving or removing the block once the head has reached it asks for a rewind, like any other fork.
+
 ## Prague / EIP-2935
 
 The history storage contract at `HistoryStorageAddress` records the hashes of the last 8,191 blocks so that contracts can read them; `blockhash` itself still answers for 256 blocks only. What follows is how the contract gets into the state, which is where this chain differs from upstream go-ethereum.
@@ -649,3 +703,57 @@ The history storage contract at `HistoryStorageAddress` records the hashes of th
 - A one-time catch-up runs in the same step whenever the code is missing at a block at or after activation, for example after a state restore. It fills what it can still resolve out of the last 8,191 blocks and skips the slots whose headers are pruned or unavailable. This has no counterpart upstream, where EIP-2935 never has the contract absent after activation. Upgrading to this binary does not trigger a backfill of its own, and a node that already has the code never enters the branch.
 - Two further local deviations, neither reachable today: a failed system call, or code at the address that differs from `HistoryStorageCode`, panics instead of being ignored as upstream does, and the call keeps the 30,000,000 gas limit EIP-2935 prescribes, with no counterpart to the state budget upstream adds to system calls from Amsterdam on.
 - If you maintain a custom genesis and want predeployment, add an account entry for `HistoryStorageAddress` with `Nonce: 1` and `Code: HistoryStorageCode`.
+
+## Base Fee Burn
+
+From `tipBaseFeeBurnBlock` the base fee part of an ordinary transaction fee is burned and only the tip reaches the fee recipient; an executed special transaction to the randomize contract or to the block signers credits no recipient and may carry a gas price below the base fee, so only its charge leaves circulation, while from `TIPSigning` on a block-signer transaction pays no fee and uses no gas. Above `tipTRC21FeeBlock` that recipient is the owner of the masternode that proposed the block: the registered owner keeps the whole fee, base fee included, before the fork, and only the tip from `max(tipBaseFeeBurnBlock, tipTRC21FeeBlock + 1)` on. At or below `tipTRC21FeeBlock` the recipient is the coinbase, which already receives the tip alone under EIP-1559; see [ADR-0007](adr/0007-burn-the-base-fee.md).
+
+- The rule is keyed on the new optional chain-config field `tipBaseFeeBurnBlock`. Mainnet, testnet and localnet leave it unset; devnet schedules it at `1782900`, so a devnet node built from this code burns the base fee from that block. A custom network that schedules the field must also declare `tipTRC21FeeBlock`, `gas50xBlock` and the system contract addresses; omitted values are rejected at startup. The field is not part of the legacy narrow custom backfill, so a custom config that omits it does not inherit it; a config that reuses the Localnet chain ID takes the full Localnet defaults instead, so the declaration requirement above does not apply to it. A same-hash override on a built-in genesis with another chain ID is a custom network too: built-in hydration does not exempt it.
+- The fork requires `eip1559Block`, `tipTRC21FeeBlock` and `gas50xBlock` at or before its own height, so a sponsored transaction is priced at the tier and its charge equals the base fee. It has no ordering requirement against `osakaBlock`, so it can be scheduled independently of the upstream fork sequence. The first block whose owner branch pays only the tip is `max(tipBaseFeeBurnBlock, tipTRC21FeeBlock + 1)`; the coinbase branch already pays only the tip under EIP-1559, so a shared activation height is exact there too.
+- When a network schedules the fork, upgrade every node before that height. An unupgraded node credits the base fee to the owner and rejects blocks produced by upgraded nodes. The new height enters `GatherForks` only on the upgraded binary, so the fork filter separates the two versions once an upgraded node's head reaches that height; before then both sides announce the same checksum, and a matching checksum connects the two even when their announced next forks differ. If the burn height coincides with a fork the old binary already knows, the fork ID is unchanged and the handshake does not separate them early. A burn height of 0 falls in the same bucket for a different reason: `GatherForks` drops forks scheduled at block 0, so an upgraded node and an older one that share a genesis and the other heights have an identical fork ID and the handshake does not separate them either. The two versions then reject each other's blocks through block and state validation from the first block that pays a registered owner at or after the burn fork: the activation block itself when it already takes the owner branch, or the block after it when the burn height equals `tipTRC21FeeBlock`, because that activation block still pays the coinbase.
+- A built-in network that schedules the height later will hydrate stored configs missing the key from the built-in config. Operators must upgrade before activation; an explicit `null` in a custom config keeps the switch disabled and does not trigger the declaration check.
+- The all-forks development and test configs (`AllEthashProtocolChanges`, `AllDevChainProtocolChanges`, `AllCliqueProtocolChanges` and the `Test*` configs) set the height to 0, so the simulated backends and `--dev` burn the base fee from genesis. `cmd/evm` carries the same config, but its `run` command executes the message through `runtime.Call` or `runtime.Create`, which apply no transaction gas charge, so no base fee is burned there. Their shape stays "every fork at block 0"; only the built-in networks above leave the field unset.
+- `eth_getTokenStats` reports `v2.burned` as a checkpointed cumulative total: the value stored at an epoch's checkpoint is the previous non-zero total plus `baseFee × gasUsed` summed over the buffer epoch, from the first epoch switch to the block before the paying checkpoint. The supply tracer reports `burn.1559` as that product for the block it traces. From the burn fork on the per-block increment matches the burn for blocks at or after the fork and for transactions paid in XDC, whose block proposer owner is registered and that are not special transactions to the randomize contract or the block signers, which, when executed (a randomize transaction, or a block-signer transaction before `TIPSigning`), bypass the fee-cap check and pay a charge no account receives, so the figure matches only when their gas price equals the base fee: above it they are understated by the tip, below it they are overstated by the difference, and a zero-price one pays nothing while the figure counts the whole base fee; from `TIPSigning` on a block-signer transaction pays no fee and reports no gas used, so it moves neither figure; for the earlier blocks above `tipTRC21FeeBlock` it is nominal for ordinary transactions, because the base fee was paid out instead, while an executed special transaction is credited to no account before the fork either, so the same comparison against the base fee applies to it at every height; at or below that height the figure was already exact for ordinary transactions, because the base fee was either not yet in the header or burned through the coinbase branch — except when `eip1559Block` and `tipTRC21FeeBlock` coincide: that block already carries a base fee but still takes the coinbase branch, so a zero-price special transaction there is counted in full, the same exception the fork blocks carry. Above `tipTRC21FeeBlock`, when the owner is not registered nothing is credited back, so the whole `gasPrice × gasUsed` leaves circulation and the figure understates the burn by the tip. The base fee is the active gas tier price, so a transaction priced at that tier leaves a zero tip and pays the owner nothing; the pool's minimum tip is also zero. For TRC21-sponsored transactions no XDC gas charge is withdrawn from the sender: the charge comes out of the token's fee capacity, which block processing debits from the issuer's XDC balance. From `max(tipBaseFeeBurnBlock, tipTRC21FeeBlock + 1)` on the owner branch pays only the tip and the TRC21 gas price is the base fee of the tier, so the reported burn covers those transactions as well; when `tipBaseFeeBurnBlock` and `tipTRC21FeeBlock` share a height, that activation block still takes the coinbase branch, whose EIP-1559 tip is zero there as well, so the figure is exact there too. The cumulative `v2.burned` keeps the nominal values it recorded above `tipTRC21FeeBlock` and before the fork, so it does not become an exact actual-burn total at the fork; only its increments do, and the increment of the checkpoint that straddles activation still carries the nominal part of the blocks before the fork.
+- Once a network has passed the fork, giving the base fee back to the owner is another consensus change: it needs a new fork height and another coordinated upgrade. No chain-config value turns the rule off.
+
+## HTTP/WS RPC Defaults
+
+The HTTP and WebSocket RPC defaults are loopback-only. A node that exposes RPC to a network must opt in explicitly.
+
+| Flag | New default | Previous default |
+| --- | --- | --- |
+| `--http-addr` | `127.0.0.1` when `--http` is given without an address | `0.0.0.0` |
+| `--http-corsdomain` | empty, so no CORS header is sent | `*` |
+| `--http-vhosts` | `localhost` | `*` |
+| `--ws-addr` | `127.0.0.1` when `--ws` is given without an address | `0.0.0.0` |
+| `--ws-origins` | empty, so only `http://localhost` and `http://<hostname>` are accepted | `*` |
+
+Deployment scripts that need a public or domain-facing endpoint must set the values explicitly, for example:
+
+```text
+--http --http-addr 0.0.0.0 --http-corsdomain "*" --http-vhosts "*"
+--ws --ws-addr 0.0.0.0 --ws-origins "https://app.example.com"
+```
+
+The legacy aliases (`--rpcaddr`, `--rpccorsdomain`, `--rpcvhosts`, `--rpcapi`, `--wsaddr`, `--wsorigins`, `--wsapi`, and `--rpc` for `--http`) keep working and count as explicitly set.
+
+Two details matter when remote access is re-enabled:
+
+- The virtual-host check only covers host names: a request whose `Host` header is an IP address is always served. Reaching RPC by domain therefore needs that domain in `--http-vhosts`, and binding to `0.0.0.0` also exposes the IP form.
+- Browser WebSocket clients from an origin other than `localhost` or the node hostname must be listed in `--ws-origins`; otherwise the handshake is rejected.
+
+Explicit CLI flags, environment variables (`XDC_HTTP_ADDR`, ...) and TOML values now take precedence over the flag defaults; a TOML `HTTPHost`, `HTTPCors`, `HTTPVirtualHosts`, `HTTPModules`, `WSHost`, `WSOrigins` or `WSModules` value is no longer overwritten when the corresponding flag is absent. A TOML module list that enables a namespace outside the default `eth,net,txpool,web3,XDPoS` set — `admin` or `personal`, for example — now exposes that namespace. An empty module list is treated as every namespace, so it is reported too. The startup warning names such a list unless the corresponding `--http-api` or `--ws-api` flag is set.
+
+### Configuration Files Written By Older Releases
+
+A TOML file produced by `XDC dumpconfig` from a release before this change carries the old defaults: `HTTPCors`, `HTTPVirtualHosts` and `WSOrigins` were always serialized, so even a dump taken without `--http` or `--ws` pins them to `["*"]`, and a dump taken with `--http` or `--ws` also pins `HTTPHost` or `WSHost` to `0.0.0.0`. Because TOML values now take precedence over the flag defaults, such a file re-enables the wide surface and the new defaults never apply. A pinned `HTTPHost` or `WSHost` also starts that server without the `--http` or `--ws` flag. `HTTPModules` and `WSModules` are always serialized too, so a hand-edited file that lists `admin` or `personal` keeps exposing them.
+
+The node warns at startup when the pinned values take effect, naming the offending keys. Any listener host other than `localhost` or a loopback IP is reported, so `0.0.0.0`, `::` and explicit external addresses or host names are covered. Repeating a value through its flag, such as `--http-addr 0.0.0.0`, acknowledges it and silences the warning.
+
+Audit the file before upgrading and remove or adjust the listed keys:
+
+```text
+grep -nE '^[[:space:]]*(HTTPHost|HTTPCors|HTTPVirtualHosts|HTTPModules|WSHost|WSOrigins|WSModules)[[:space:]]*=' <datadir>/config.toml
+```
+
+A removed `HTTPHost` falls back to `127.0.0.1` when `--http` is given, a removed `HTTPCors`, `HTTPVirtualHosts` or `WSOrigins` restores the safe defaults described above, and a removed `HTTPModules` or `WSModules` restores the default `eth,net,txpool,web3,XDPoS` set. Alternatively, regenerate the file with `XDC dumpconfig` from this release.

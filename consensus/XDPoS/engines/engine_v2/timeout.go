@@ -240,6 +240,41 @@ func isBlankTC(timeoutCert *types.TimeoutCert) bool {
 	return timeoutCert != nil && timeoutCert.Round == types.Round(0) && len(timeoutCert.Signatures) == 0
 }
 
+// errGapNumberOutOfWindow marks a TC gap that is not a gap block within reach
+// of the head. Callers drop the certificate, not the QC.
+var errGapNumberOutOfWindow = errors.New("timeout certificate gap number out of window")
+
+// isLocalTCFailure reports a TC failure caused by this node's own chain or
+// database. verifyTC must keep wrapping these with %w, or callers drop the QC
+// along with the certificate.
+func isLocalTCFailure(err error) bool {
+	return errors.Is(err, consensus.ErrMissingCanonicalGapHeader) ||
+		errors.Is(err, consensus.ErrGapSnapshotUnavailable)
+}
+
+// tcGapNumberInWindow bounds the peer-supplied gap before verifyTC resolves a
+// snapshot for it: zero or a gap block of this schedule, at or below the head,
+// within the epoch*3 window Bfter.Timeout applies. A gap above the head has no
+// canonical header, and that snapshot miss is not the drop sentinel. Without a
+// head only the schedule judgement runs.
+func (x *XDPoS_v2) tcGapNumberInWindow(chain consensus.ChainReader, gap uint64) bool {
+	if _, ok := x.config.GapTrigger(); !ok {
+		return true
+	}
+	if gap != 0 && !x.config.IsGapBlock(gap) {
+		return false
+	}
+	header := chain.CurrentHeader()
+	if header == nil || header.Number == nil || !header.Number.IsUint64() {
+		return true
+	}
+	head := header.Number.Uint64()
+	if gap > head {
+		return false
+	}
+	return head-gap <= x.config.Epoch*3
+}
+
 func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.TimeoutCert) error {
 	/*
 		1. Get epoch master node list by gapNumber
@@ -253,11 +288,16 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 		log.Warn("[verifyTC] TC or TC signatures is Nil")
 		return utils.ErrInvalidTC
 	}
+	// Bound the peer-controlled gap before the snapshot lookup reads a header for it
+	if !x.tcGapNumberInWindow(chain, timeoutCert.GapNumber) {
+		log.Debug("[verifyTC] Disqualified TC, gap number is not a gap block within reach of the head", "tcGapNumber", timeoutCert.GapNumber, "tcRound", timeoutCert.Round)
+		return errGapNumberOutOfWindow
+	}
 
 	snap, err := x.getSnapshot(chain, timeoutCert.GapNumber, true)
 	if err != nil {
 		log.Error("[verifyTC] Fail to get snapshot when verifying TC!", "tcGapNumber", timeoutCert.GapNumber)
-		return fmt.Errorf("[verifyTC] Unable to get snapshot, %s", err)
+		return fmt.Errorf("[verifyTC] Unable to get snapshot, %w", err)
 	}
 	if snap == nil || len(snap.NextEpochCandidates) == 0 {
 		log.Error("[verifyTC] Something wrong with the snapshot from gapNumber", "messageGapNumber", timeoutCert.GapNumber, "snapshot", snap)

@@ -216,8 +216,6 @@ func newXDCSimulatedBackend(alloc types.GenesisAlloc, gasLimit uint64, chainConf
 	backend.filterSystem = filters.NewFilterSystem(filterBackend, filters.Config{})
 	backend.events = filters.NewEventSystem(backend.filterSystem, false)
 
-	blockchain.Client = backend
-
 	header := backend.blockchain.CurrentBlock()
 	block := backend.blockchain.GetBlock(header.Hash(), header.Number.Uint64())
 
@@ -1106,7 +1104,7 @@ func (b *Backend) callContract(ctx context.Context, call ethereum.CallMsg, block
 	// Create a new environment which holds all relevant information
 	// about the transaction and calling mechanisms.
 	evm := vm.NewEVM(evmContext, stateDB, nil, b.config, vm.Config{NoBaseFee: true})
-	gaspool := new(core.GasPool).AddGas(gomath.MaxUint64)
+	gaspool := core.NewGasPool(gomath.MaxUint64)
 	return core.ApplyMessage(evm, msg, gaspool, common.Address{})
 }
 
