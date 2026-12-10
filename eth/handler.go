@@ -118,7 +118,7 @@ type handler struct {
 	snapSync  uint32 // Flag whether snap sync is enabled (gets disabled if we already have blocks)
 	acceptTxs uint32 // Flag whether we're considered synchronised (enables transaction processing)
 
-	fastSyncRefused atomic.Bool // Unpinned fast sync past the v2 switch was refused; snap-head recovery must not undo it
+	fastSyncRefused atomic.Bool // Unpinned XDPoS fast sync was refused; snap-head recovery must not undo it
 
 	txpool      txPool
 	orderpool   orderPool

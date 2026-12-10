@@ -110,10 +110,10 @@ var (
 	errTooOld             = fmt.Errorf("peer doesn't speak recent enough protocol version (need version >= %d)", minProtocolVer)
 	errEnoughBlock        = errors.New("downloader download enough block")
 	// ErrFastSyncUntrustedEpochSwitch is returned when a fast sync would commit
-	// an XDPoS v2 chain whose epoch-switch validator lists were taken from the
-	// sync peer. The pivot hash is what binds those headers. It is a condition
-	// of this node's configuration, so every peer gets the same answer.
-	ErrFastSyncUntrustedEpochSwitch = errors.New("fast sync past an XDPoS v2 epoch switch requires --fastsyncpivotnumber, --fastsyncpivothash and --fastsyncpivotroot")
+	// an XDPoS chain whose checkpoint and epoch-switch validator lists were taken
+	// from the sync peer. The pivot hash is what binds those headers. It is a
+	// condition of this node's configuration, so every peer gets the same answer.
+	ErrFastSyncUntrustedEpochSwitch = errors.New("XDPoS fast sync requires --fastsyncpivotnumber, --fastsyncpivothash and --fastsyncpivotroot")
 )
 
 type Downloader struct {
@@ -351,48 +351,73 @@ func (d *Downloader) gapPivotNumbers(number uint64) []uint64 {
 	return gaps
 }
 
-// fastSyncV2EpochSwitchUnanchored reports whether committing this pivot would
-// store XDPoS v2 epoch-switch validator lists that were not bound to a trusted
-// pivot hash. Header import before the pivot does not have the gap snapshot
-// those lists are judged against.
+// fastSyncPivotUnanchored reports whether committing this pivot would store
+// XDPoS validator lists that were not bound to a trusted pivot hash.
 //
-// A pivot above the v2 switch block has at least one such list at or below it:
-// the first v2 block is an epoch switch. A pivot on the switch block has the
-// list the first v2 epoch is bootstrapped from, which that block carries and
-// which a reduced v1 check leaves unchecked (it does not compare checkpoint
-// signers). A genesis pivot is the exception: the genesis hash binds it, which
-// covers a chain that starts in v2 with its switch at block 0.
-func fastSyncV2EpochSwitchUnanchored(cfg *params.ChainConfig, pivot uint64, trusted bool) bool {
-	if trusted || cfg == nil || cfg.XDPoS == nil || cfg.XDPoS.V2 == nil || cfg.XDPoS.V2.SwitchBlock == nil {
+// Headers below the pivot are imported without full verification
+// (fsHeaderCheckFrequency is 0), wherever the pivot sits relative to the v2
+// switch block. A reduced v1 check does not compare checkpoint signer lists, and
+// a reduced v2 check has no gap snapshot to judge an epoch-switch list against.
+// Every list a block after the pivot is verified against descends from those
+// headers, including the list the first v2 epoch is bootstrapped from at the
+// switch block, so a pivot below the switch is no safer than one above it. Only
+// the pinned pivot hash binds them.
+//
+// A zero pivot is the exception: the downloader then imports every block in
+// full, and the genesis hash binds the start of the chain. A chain without
+// XDPoS has no validator lists to trust.
+func fastSyncPivotUnanchored(cfg *params.ChainConfig, pivot uint64, trusted bool) bool {
+	if trusted || cfg == nil || cfg.XDPoS == nil {
 		return false
 	}
-	return pivot != 0 && pivot >= cfg.XDPoS.V2.SwitchBlock.Uint64()
+	return pivot != 0
 }
 
-// rejectUnanchoredV2FastSync refuses to commit a fast sync that would accept
-// epoch-switch validator lists from the sync peer.
-func (d *Downloader) rejectUnanchoredV2FastSync(pivot *types.Header, trusted bool) error {
-	if pivot == nil || pivot.Number == nil {
+// refuseUnanchoredFastSync returns ErrFastSyncUntrustedEpochSwitch when a fast
+// sync to this pivot would keep validator lists the sync peer supplied, and nil
+// otherwise. Callers run it before the cycle commits anything for the pivot.
+//
+// A node refused here falls back to a full sync from genesis. Snap-synced data
+// an earlier cycle left behind (blocks, receipts and gap state from a fast sync
+// that was interrupted before this check, or from a run before the check
+// existed) is dropped so that a later rebuild cannot execute the peer's
+// validator list, and so the snap head no longer drives the sync mode. A chain
+// that already has an executed block head is left in place.
+func (d *Downloader) refuseUnanchoredFastSync(pivot uint64, trusted bool) error {
+	if !fastSyncPivotUnanchored(d.blockchain.Config(), pivot, trusted) {
 		return nil
 	}
-	if fastSyncV2EpochSwitchUnanchored(d.blockchain.Config(), pivot.Number.Uint64(), trusted) {
-		log.Error("Refusing fast sync with an untrusted epoch-switch validator list", "pivot", pivot.Number, "hash", pivot.Hash())
-		// Fast sync starts from an empty chain. Drop the headers and gap state
-		// this cycle stored so a later rebuild cannot execute the peer's
-		// validator list. A chain that already has a block head is left in place.
-		if rewinder, ok := d.blockchain.(interface {
-			SetHead(uint64) error
-			CurrentBlock() *types.Header
-		}); ok {
-			if head := rewinder.CurrentBlock(); head == nil || head.Number == nil || head.Number.Sign() == 0 {
-				if err := rewinder.SetHead(0); err != nil {
-					return errors.Join(ErrFastSyncUntrustedEpochSwitch, err)
-				}
-			}
-		}
-		return ErrFastSyncUntrustedEpochSwitch
+	log.Error("Refusing fast sync with an untrusted validator list", "pivot", pivot)
+	if err := d.rewindUnanchoredSnapState(); err != nil {
+		return errors.Join(ErrFastSyncUntrustedEpochSwitch, err)
 	}
-	return nil
+	return ErrFastSyncUntrustedEpochSwitch
+}
+
+// rewindUnanchoredSnapState rewinds the chain to genesis when its executed head
+// is the genesis but headers or snap blocks are stored above it.
+func (d *Downloader) rewindUnanchoredSnapState() error {
+	rewinder, ok := d.blockchain.(interface {
+		SetHead(uint64) error
+	})
+	if !ok {
+		return nil
+	}
+	if head := d.blockchain.CurrentBlock(); head != nil && head.Number != nil && head.Number.Sign() != 0 {
+		return nil
+	}
+	number := func(h *types.Header) uint64 {
+		if h == nil || h.Number == nil {
+			return 0
+		}
+		return h.Number.Uint64()
+	}
+	snapHead, headerHead := number(d.blockchain.CurrentSnapBlock()), number(d.lightchain.CurrentHeader())
+	if snapHead == 0 && headerHead == 0 {
+		return nil
+	}
+	log.Warn("Dropping snap-synced data above genesis after refusing an unpinned fast sync", "snapHead", snapHead, "header", headerHead)
+	return rewinder.SetHead(0)
 }
 
 // Progress retrieves the synchronisation boundaries, specifically the origin
@@ -674,14 +699,12 @@ func (d *Downloader) syncWithPeer(p *peerConnection, hash common.Hash, td *big.I
 			}
 			log.Info("[syncWithPeer] Activating fast sync with an automatic pivot", "pivot", pivot, "origin", origin, "height", height)
 		}
-		// Refuse before anything is downloaded: the commit-time check in
-		// processFastSyncContent would reject this pivot only after the headers,
-		// bodies, receipts and the whole pivot state had been fetched. That check
-		// stays for an automatic pivot that moves to or past the switch block
-		// mid-sync.
-		if fastSyncV2EpochSwitchUnanchored(d.blockchain.Config(), pivot, d.pivotHash != (common.Hash{})) {
-			log.Error("Refusing fast sync with an untrusted epoch-switch validator list", "pivot", pivot, "height", height)
-			return ErrFastSyncUntrustedEpochSwitch
+		// Refuse before anything is downloaded: the checks in
+		// processFastSyncContent would reject this pivot only after headers had
+		// been fetched. They stay for a pivot that moves mid-sync. The refusal
+		// also drops snap state an interrupted earlier cycle left behind.
+		if err := d.refuseUnanchoredFastSync(pivot, d.pivotHash != (common.Hash{})); err != nil {
+			return err
 		}
 	}
 	d.committed = 1
@@ -2418,6 +2441,13 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 					pivot = height - uint64(fsMinFullBlocks)
 				}
 			}
+			// Check the pivot before this iteration commits anything below it or
+			// syncs its state. A pivot that moved here never passed the check in
+			// syncWithPeer, and an error or restart between a later commit and
+			// the pivot commit would leave the peer's data in place.
+			if err := d.refuseUnanchoredFastSync(pivot, d.pivotHash != (common.Hash{})); err != nil {
+				return err
+			}
 		}
 		P, beforeP, afterP := splitAroundPivot(pivot, results)
 		if err := d.commitFastSyncData(beforeP, sync); err != nil {
@@ -2446,6 +2476,15 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 					}
 					log.Info("Pivot block hash verified", "number", P.Header.Number, "hash", P.Header.Hash())
 				}
+				// The pivot hash, when the operator set one, was compared above.
+				// An empty hash is not a match: the validator lists at or below
+				// this pivot would be the ones the sync peer supplied. Refuse
+				// before the gap block states are synced and their snapshots
+				// derived from that peer's data.
+				trusted := d.pivotHash != (common.Hash{})
+				if err := d.refuseUnanchoredFastSync(P.Header.Number.Uint64(), trusted); err != nil {
+					return err
+				}
 				// Log state root for configured pivot
 				if d.pivotNumber != 0 {
 					log.Info("Pivot block state sync complete", "number", P.Header.Number, "hash", P.Header.Hash(), "root", P.Header.Root)
@@ -2472,13 +2511,6 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 					if err := d.syncGapPivots(P, gapNumbers, pendingGapRoots, pendingGapHashes, syncedGaps); err != nil {
 						return err
 					}
-				}
-				// The pivot hash, when the operator set one, was compared above.
-				// An empty hash is not a match: epoch switches at or below this
-				// pivot would keep the validator list the sync peer supplied.
-				trusted := d.pivotHash != (common.Hash{})
-				if err := d.rejectUnanchoredV2FastSync(P.Header, trusted); err != nil {
-					return err
 				}
 				if trusted {
 					if anchor, ok := d.blockchain.(fastSyncPivotTrust); ok {

@@ -4528,11 +4528,16 @@ func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 b
 		// Its events and logs are kept out of the local scope on purpose: the segment can
 		// move the head, and the caller has to be able to post them whether or not this
 		// call gets past the error below.
-		if err := bc.guardUnanchoredEpochSwitches(winner); err != nil {
-			return nil, nil, nil, false, err
-		}
+		// The guard runs under the same mutex as the insert, as in
+		// reimportPrunedAncestors: it reads the canonical chain and the gap snapshots,
+		// and a concurrent import could reorg them between the check and the
+		// seal-free execution it authorises.
 		if !bc.chainmu.TryLock() {
 			return nil, nil, nil, false, ErrChainStopped
+		}
+		if err := bc.guardUnanchoredEpochSwitches(winner); err != nil {
+			bc.chainmu.Unlock()
+			return nil, nil, nil, false, err
 		}
 		_, nestedEvents, nestedLogs, err = bc.insertChain(winner, false)
 		bc.chainmu.Unlock()

@@ -264,22 +264,23 @@ func (pm *handler) requestSync(p *peer) {
 	}
 }
 
-// stopUntrustedFastSync switches the node to full sync when the downloader refused a
-// fast sync past the XDPoS v2 switch because no pivot hash was pinned. The refusal
-// comes from this node's configuration, so retrying fast sync would get it again
-// from every peer. A full sync executes every block and needs no trusted pivot.
+// stopUntrustedFastSync switches the node to full sync when the downloader refused an
+// XDPoS fast sync because no pivot hash was pinned. The refusal comes from this
+// node's configuration, so retrying fast sync would get it again from every peer.
+// A full sync executes every block and needs no trusted pivot.
 //
 // The refusal is recorded on its own. Clearing snapSync is not enough. An
 // interrupted fast sync leaves the executed head at genesis and the snap head
 // ahead, and the next synchronise would turn fast sync back on for that pair.
-// The early refusal downloads nothing, so it does not rewind that snap head.
+// The downloader drops that snap head when it refuses, but the rewind can fail,
+// and the recorded refusal keeps the mode stable either way.
 func (pm *handler) stopUntrustedFastSync(err error) {
 	if !errors.Is(err, downloader.ErrFastSyncUntrustedEpochSwitch) {
 		return
 	}
 	pm.fastSyncRefused.Store(true)
 	if atomic.CompareAndSwapUint32(&pm.snapSync, 1, 0) {
-		log.Warn("Fast sync past the XDPoS v2 switch needs a pinned pivot, falling back to full sync",
+		log.Warn("XDPoS fast sync needs a pinned pivot, falling back to full sync",
 			"hint", "set --fastsyncpivotnumber, --fastsyncpivothash and --fastsyncpivotroot to fast sync")
 	}
 }

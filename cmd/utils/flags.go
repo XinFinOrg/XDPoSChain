@@ -202,7 +202,7 @@ var (
 	}
 	FastSyncPivotHashFlag = &cli.StringFlag{
 		Name:     "fastsyncpivothash",
-		Usage:    "Pivot block hash for fast sync verification (hex string, must be set if fastsyncpivotnumber is set). An XDPoS fast sync with a pivot at or past the v2 switch block requires this hash together with the pivot number and root",
+		Usage:    "Pivot block hash for fast sync verification (hex string, must be set if fastsyncpivotnumber is set). An XDPoS fast sync requires this hash together with the pivot number and root, wherever the pivot sits relative to the v2 switch block",
 		Value:    "",
 		Category: flags.EthCategory,
 	}
