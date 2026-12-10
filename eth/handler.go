@@ -422,11 +422,7 @@ func (pm *handler) removePeerIfCurrent(id string, expected downloader.Peer) {
 	if peer == nil || expected == nil || downloader.Peer(peer) != expected {
 		return
 	}
-	if !peer.markRemoved() {
-		return
-	}
-	pm.doUnregister(id)
-	peer.Peer.Disconnect(p2p.DiscUselessPeer)
+	pm.removeConn(peer)
 }
 
 // registerDownloaderPeer registers the peer with the downloader, undoing the
