@@ -843,7 +843,7 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 
 	err := x.verifyQC(chain, syncInfo.HighestQuorumCert, nil)
 	if err != nil {
-		log.Warn("[VerifySyncInfoMessage] SyncInfo message verification failed due to QC", "blockNum", syncInfo.HighestQuorumCert.ProposedBlockInfo.Number, "round", syncInfo.HighestQuorumCert.ProposedBlockInfo.Round, "error", err)
+		sigFaultLog(err, log.Warn)("[VerifySyncInfoMessage] SyncInfo message verification failed due to QC", "blockNum", syncInfo.HighestQuorumCert.ProposedBlockInfo.Number, "round", syncInfo.HighestQuorumCert.ProposedBlockInfo.Round, "error", err)
 		return false, err
 	}
 
@@ -871,7 +871,7 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 				}
 				return true, nil
 			}
-			log.Warn("[VerifySyncInfoMessage] SyncInfo message verification failed due to TC", "gapNum", syncInfo.HighestTimeoutCert.GapNumber, "round", syncInfo.HighestTimeoutCert.Round, "error", err)
+			sigFaultLog(err, log.Warn)("[VerifySyncInfoMessage] SyncInfo message verification failed due to TC", "gapNum", syncInfo.HighestTimeoutCert.GapNumber, "round", syncInfo.HighestTimeoutCert.Round, "error", err)
 			return false, err
 		}
 	} else {
@@ -882,10 +882,21 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 }
 
 // certSignatureCap is the most signatures a relayed certificate for round may
-// carry: twice the round's masternode limit. A certificate needs one per
-// masternode at most; the rest is room for the duplicates verifyQC tolerates.
+// carry: twice the largest masternode limit of any config in force at or
+// before round. A certificate needs one per masternode at most; the rest is
+// room for the duplicates verifyQC tolerates. The limit at round alone is not
+// enough: when a config lowers MaxMasternodes, the committee chosen under the
+// previous config signs until the next epoch switch, and getTCEpochInfo
+// verifies a TC for those rounds against it.
 func (x *XDPoS_v2) certSignatureCap(round types.Round) int {
-	maxMasternodes := x.config.V2.Config(uint64(round)).MaxMasternodes
+	maxMasternodes := 0
+	x.config.V2.WithReadOnlyView(func(_ uint64, _ *big.Int, _ *params.V2Config, allConfigs map[uint64]*params.V2Config, _ []uint64) {
+		for switchRound, cfg := range allConfigs {
+			if cfg != nil && switchRound <= uint64(round) && cfg.MaxMasternodes > maxMasternodes {
+				maxMasternodes = cfg.MaxMasternodes
+			}
+		}
+	})
 	if maxMasternodes <= 0 {
 		return math.MaxInt
 	}
@@ -1177,7 +1188,7 @@ func (x *XDPoS_v2) verifyQC(blockChainReader consensus.ChainReader, quorumCert *
 
 	signatures, duplicates, err := RecoverUniqueSigners(signedVoteObj, quorumCert.Signatures)
 	if err != nil {
-		log.Error("[verifyQC] Error while getting unique signatures from QC", "qcBlockNum", quorumCert.ProposedBlockInfo.Number, "qcRound", quorumCert.ProposedBlockInfo.Round, "qcBlockHash", quorumCert.ProposedBlockInfo.Hash, "qcSignLen", len(quorumCert.Signatures), "error", err)
+		sigFaultLog(err, log.Error)("[verifyQC] Error while getting unique signatures from QC", "qcBlockNum", quorumCert.ProposedBlockInfo.Number, "qcRound", quorumCert.ProposedBlockInfo.Round, "qcBlockHash", quorumCert.ProposedBlockInfo.Hash, "qcSignLen", len(quorumCert.Signatures), "error", err)
 		return err
 	}
 
@@ -1211,8 +1222,9 @@ func (x *XDPoS_v2) verifyQC(blockChainReader consensus.ChainReader, quorumCert *
 					return errors.New("error while verfying QC message signatures")
 				}
 				if !verified {
-					log.Warn("[verifyQC] Signature not verified doing QC verification", "QC", quorumCert)
-					return errors.New("fail to verify QC due to signature mis-match")
+					// verifyMsgSignature has logged the signer, throttled.
+					log.Debug("[verifyQC] Signature not verified doing QC verification", "QC", quorumCert)
+					return fmt.Errorf("fail to verify QC due to signature mis-match: %w", utils.ErrSignerNotMasternode)
 				}
 				return nil
 			}

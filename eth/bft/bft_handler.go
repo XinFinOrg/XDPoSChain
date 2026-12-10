@@ -293,13 +293,16 @@ func (b *Bfter) loop() {
 	}
 }
 
-// verifyErrorLog picks the level for a verification error. A bad signature is
-// the sending peer's doing, so it is logged at Debug: a peer could otherwise
-// make one Error line per message it sends, and the eth handler already
-// reports the peer it disconnects for an unrecoverable one. Other errors, such
-// as a missing snapshot, are this node's and stay at Error.
+// verifyErrorLog picks the level for a verification error. A bad signature,
+// or one by a key outside the committee, is the sending peer's doing, so it
+// is logged at Debug: a peer could otherwise make one Error line per message
+// it sends, and the eth handler already reports the peer it disconnects for
+// an unrecoverable one. Other errors, such as a missing snapshot, are this
+// node's and stay at Error.
 func verifyErrorLog(err error) func(msg string, ctx ...interface{}) {
-	if errors.Is(err, utils.ErrUnrecoverableSignature) || errors.Is(err, utils.ErrInvalidSignature) {
+	if errors.Is(err, utils.ErrUnrecoverableSignature) ||
+		errors.Is(err, utils.ErrInvalidSignature) ||
+		errors.Is(err, utils.ErrSignerNotMasternode) {
 		return log.Debug
 	}
 	return log.Error

@@ -548,6 +548,7 @@ func TestSyncInfoHandlerVerifiesTCBeforeAdopting(t *testing.T) {
 		err := handler(&types.TimeoutCert{Round: types.Round(2), Signatures: signatures, GapNumber: 450})
 		if assert.Error(t, err, "a certificate nobody in the masternode set signed must be reported") {
 			assert.Contains(t, err.Error(), "signature mis-match")
+			assert.ErrorIs(t, err, utils.ErrSignerNotMasternode, "logged at Debug, not Warn")
 		}
 		_, _, _, highestTC, _, _ := engineV2.GetPropertiesFaker()
 		assert.Equal(t, types.Round(0), highestTC.Round, "an unauthenticated TC must not become the highest TC")
@@ -749,6 +750,7 @@ func TestVerifySyncInfoRejectsForgedTCCarryingSignatures(t *testing.T) {
 	verified, err := engineV2.VerifySyncInfoMessage(blockchain, syncInfoMsg)
 	if assert.Error(t, err, "a certificate nobody in the masternode set signed must be reported") {
 		assert.Contains(t, err.Error(), "signature mis-match")
+		assert.ErrorIs(t, err, utils.ErrSignerNotMasternode, "logged at Debug, not Warn")
 	}
 	assert.False(t, verified)
 	assert.Equal(t, types.Round(2), syncInfoMsg.HighestTimeoutCert.Round, "a forged certificate must not be dropped as a local condition")

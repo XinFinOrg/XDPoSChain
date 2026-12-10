@@ -313,7 +313,7 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 	})
 	signatures, duplicates, err := RecoverUniqueSigners(signedTimeoutObj, timeoutCert.Signatures)
 	if err != nil {
-		log.Error("[verifyTC] Error while getting unique signatures", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(timeoutCert.Signatures), "error", err)
+		sigFaultLog(err, log.Error)("[verifyTC] Error while getting unique signatures", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(timeoutCert.Signatures), "error", err)
 		return err
 	}
 
@@ -347,13 +347,13 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 				return fmt.Errorf("error while verifying TC message signatures, %w", err)
 			}
 			if !verified {
-				return errors.New("fail to verify TC due to signature mis-match")
+				return fmt.Errorf("fail to verify TC due to signature mis-match: %w", utils.ErrSignerNotMasternode)
 			}
 			return nil
 		})
 	}
 	if err := eg.Wait(); err != nil {
-		log.Warn("[verifyTC] TC signature verification failed", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(signatures), "error", err)
+		sigFaultLog(err, log.Warn)("[verifyTC] TC signature verification failed", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(signatures), "error", err)
 		return err
 	}
 	return nil

@@ -277,6 +277,19 @@ func (x *XDPoS_v2) verifyMsgSignature(signedHashToBeVerified common.Hash, signat
 	return false, signerAddress, nil
 }
 
+// sigFaultLog picks the level for a certificate verification error: Debug
+// when a signature the peer chose caused it (unrecoverable, high S, or not a
+// masternode), since any peer can produce those with every message it sends,
+// and fallback for this node's own failures, such as a missing snapshot.
+func sigFaultLog(err error, fallback func(msg string, ctx ...interface{})) func(msg string, ctx ...interface{}) {
+	if errors.Is(err, utils.ErrUnrecoverableSignature) ||
+		errors.Is(err, utils.ErrInvalidSignature) ||
+		errors.Is(err, utils.ErrSignerNotMasternode) {
+		return log.Debug
+	}
+	return fallback
+}
+
 // Peer-driven warnings in verifyMsgSignature. A peer can make either for
 // free, so each logs at Warn at most once per warnInterval and at Debug
 // otherwise.
@@ -543,13 +556,14 @@ func (x *XDPoS_v2) GetBlockByEpochNumber(chain consensus.ChainReader, targetEpoc
 // (r, s) -> (r, N-s) malleability.
 func hasLowS(signature types.Signature) bool {
 	if len(signature) != 65 {
-		log.Warn("[hasLowS] invalid signature length", "length", len(signature), "signature", common.Bytes2Hex(signature))
+		// Debug: callers log a throttled warning, and a peer chooses the input.
+		log.Debug("[hasLowS] invalid signature length", "length", len(signature), "signature", common.Bytes2Hex(signature))
 		return false
 	}
 	s := new(big.Int).SetBytes(signature[32:64])
 	isLowS := s.Cmp(secp256k1halfN) <= 0
 	if !isLowS {
-		log.Warn("[hasLowS] found a flipped signature",
+		log.Debug("[hasLowS] found a flipped signature",
 			"r", common.Bytes2Hex(signature[0:32]),
 			"s", common.Bytes2Hex(signature[32:64]),
 			"v", signature[64],

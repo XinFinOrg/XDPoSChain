@@ -30,28 +30,30 @@ const (
 var (
 	bftDroppedMeter   = metrics.NewRegisteredMeter("eth/bft/dropped", nil)   // refused: queue or peer limit full
 	bftPenalizedMeter = metrics.NewRegisteredMeter("eth/bft/penalized", nil) // peers disconnected for an invalid message
-	bftSkippedMeter   = metrics.NewRegisteredMeter("eth/bft/skipped", nil)   // queued messages of a disconnected peer, not run
 )
 
 // bftJob is one inbound BFT message waiting to be verified and handled.
 type bftJob struct {
 	peer string
-	seq  uint64 // submission order, to skip jobs queued before a penalty
 	run  func() error
 }
 
 // bftDispatcher runs inbound BFT messages on a fixed set of workers, with a
 // bound on the messages waiting overall and per peer. A peer that sends a
-// message no honest node relays is disconnected, and the messages it queued
-// before that are skipped.
+// message no honest node relays is disconnected.
+//
+// The messages a penalised peer queued are still run, not skipped. Their
+// hashes are already in the known caches, so skipping them would let a peer
+// relay honest votes and timeouts, then send an invalid message, and have
+// every copy honest peers sent meanwhile discarded as already seen. Running
+// them costs at most maxPendingBFTMsgsPerPeer verifications per connection.
 type bftDispatcher struct {
 	jobs     chan bftJob
 	penalize func(peer string)
 
 	mu        sync.Mutex
-	seq       uint64
-	pending   map[string]int    // per peer, jobs waiting or running
-	penalized map[string]uint64 // per peer, the last seq submitted before its penalty
+	pending   map[string]int      // per peer, jobs waiting or running
+	penalized map[string]struct{} // peers already penalised while they have jobs pending
 }
 
 func newBFTDispatcher(capacity int, penalize func(peer string)) *bftDispatcher {
@@ -59,7 +61,7 @@ func newBFTDispatcher(capacity int, penalize func(peer string)) *bftDispatcher {
 		jobs:      make(chan bftJob, capacity),
 		penalize:  penalize,
 		pending:   make(map[string]int),
-		penalized: make(map[string]uint64),
+		penalized: make(map[string]struct{}),
 	}
 }
 
@@ -91,9 +93,8 @@ func (d *bftDispatcher) submit(peer string, run func() error) bool {
 	if d.pending[peer] >= maxPendingBFTMsgsPerPeer {
 		return false
 	}
-	d.seq++
 	select {
-	case d.jobs <- bftJob{peer: peer, seq: d.seq, run: run}:
+	case d.jobs <- bftJob{peer: peer, run: run}:
 		// Counted under the lock, so a worker cannot release it first.
 		d.pending[peer]++
 		return true
@@ -105,29 +106,23 @@ func (d *bftDispatcher) submit(peer string, run func() error) bool {
 func (d *bftDispatcher) process(job bftJob) {
 	defer d.release(job.peer)
 
-	if d.skip(job) {
-		bftSkippedMeter.Mark(1)
-		return
-	}
 	err := job.run()
 	if !isBFTPeerFault(err) {
 		return
 	}
+	// Penalise once: further invalid messages the peer queued before its
+	// disconnect would only repeat the log line.
 	d.mu.Lock()
-	d.penalized[job.peer] = d.seq
+	_, done := d.penalized[job.peer]
+	d.penalized[job.peer] = struct{}{}
 	d.mu.Unlock()
+	if done {
+		return
+	}
 
 	bftPenalizedMeter.Mark(1)
 	log.Warn("Disconnecting peer that sent an invalid BFT message", "peer", job.peer, "err", err)
 	d.penalize(job.peer)
-}
-
-// skip reports whether job was queued before its peer was penalised.
-func (d *bftDispatcher) skip(job bftJob) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	last, ok := d.penalized[job.peer]
-	return ok && job.seq <= last
 }
 
 // release ends a job. When a peer has none left, its counters are forgotten,

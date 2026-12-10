@@ -1,6 +1,10 @@
 package engine_v2
 
 import (
+	"errors"
+	"fmt"
+	"math"
+	"reflect"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -10,6 +14,8 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
+	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -121,4 +127,42 @@ func TestRecoverUniqueSigners_BoundsGoroutines(t *testing.T) {
 	if grown, limit := int(peak.Load())-base-1, 8*runtime.NumCPU(); grown > limit {
 		t.Fatalf("peak goroutines grew by %d for %d signatures, want at most %d", grown, len(sigs), limit)
 	}
+}
+
+// TestCertSignatureCapCoversPreviousCommittee checks that the cap for a round
+// after a config lowers MaxMasternodes still admits a certificate from the
+// committee chosen under the previous config. Testnet lowers it from 108 to
+// 25 at round 27360000; until the next epoch switch, a TC for those rounds is
+// verified against the 108-member committee and needs 73 signatures.
+func TestCertSignatureCapCoversPreviousCommittee(t *testing.T) {
+	v2 := &params.V2{AllConfigs: map[uint64]*params.V2Config{
+		0:    {MaxMasternodes: 18, SwitchRound: 0},
+		100:  {MaxMasternodes: 108, SwitchRound: 100},
+		1000: {MaxMasternodes: 25, SwitchRound: 1000},
+	}}
+	v2.BuildConfigIndex()
+	x := &XDPoS_v2{config: &params.XDPoSConfig{V2: v2}}
+
+	assert.Equal(t, 36, x.certSignatureCap(50), "only the first config is in force")
+	assert.Equal(t, 216, x.certSignatureCap(100))
+	assert.Equal(t, 216, x.certSignatureCap(1000), "the 108-member committee still signs after the switch")
+	assert.Equal(t, 216, x.certSignatureCap(5000))
+
+	noLimit := &XDPoS_v2{config: &params.XDPoSConfig{V2: &params.V2{AllConfigs: map[uint64]*params.V2Config{0: {}}}}}
+	assert.Equal(t, math.MaxInt, noLimit.certSignatureCap(1), "no limit configured")
+}
+
+// TestSigFaultLog checks that certificate failures a peer causes with its
+// signatures log at Debug, wrapped or not, and that this node's own failures
+// keep the caller's level.
+func TestSigFaultLog(t *testing.T) {
+	ptr := func(f func(string, ...interface{})) uintptr { return reflect.ValueOf(f).Pointer() }
+	for _, err := range []error{
+		utils.ErrUnrecoverableSignature,
+		utils.ErrInvalidSignature,
+		fmt.Errorf("fail to verify TC due to signature mis-match: %w", utils.ErrSignerNotMasternode),
+	} {
+		assert.Equal(t, ptr(log.Debug), ptr(sigFaultLog(err, log.Warn)), err.Error())
+	}
+	assert.Equal(t, ptr(log.Error), ptr(sigFaultLog(errors.New("snapshot not found"), log.Error)))
 }

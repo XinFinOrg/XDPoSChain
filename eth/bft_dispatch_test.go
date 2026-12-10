@@ -90,9 +90,19 @@ func TestBFTDispatcherBoundsGoroutines(t *testing.T) {
 			accepted++
 		}
 	}
-	time.Sleep(50 * time.Millisecond)
+	// Wait for every worker to enter its handler, however slowly they start.
+	// None can finish, so the count cannot pass bftWorkers on the way.
+	deadline := time.Now().Add(5 * time.Second)
+	for running.Load() < bftWorkers && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	if n := running.Load(); n != bftWorkers {
 		t.Errorf("running handlers = %d, want %d", n, bftWorkers)
+	}
+	// A 17th handler would have to start after the 16th; give it the time.
+	time.Sleep(20 * time.Millisecond)
+	if n := running.Load(); n != bftWorkers {
+		t.Errorf("running handlers = %d after settling, want %d", n, bftWorkers)
 	}
 	if grown := runtime.NumGoroutine() - before; grown > 0 {
 		t.Errorf("goroutines grew by %d while %d messages were accepted", grown, accepted)
@@ -105,9 +115,10 @@ func TestBFTDispatcherBoundsGoroutines(t *testing.T) {
 }
 
 // TestBFTDispatcherPenalizesUnrecoverableSignature checks that a peer whose
-// message fails with ErrUnrecoverableSignature is penalised once, that the
-// messages it queued before are skipped while other peers' still run, and
-// that it starts afresh once its queued messages are gone.
+// message fails with ErrUnrecoverableSignature is penalised once, however
+// many invalid messages it queued, that the messages it queued are still run
+// (skipping them would let it censor honest messages whose hashes it had
+// marked known), and that it is penalised afresh once its queue drains.
 func TestBFTDispatcherPenalizesUnrecoverableSignature(t *testing.T) {
 	quit := make(chan struct{})
 	defer close(quit)
@@ -138,28 +149,30 @@ func TestBFTDispatcherPenalizesUnrecoverableSignature(t *testing.T) {
 
 	bad := fmt.Errorf("[Vote] verify: %w", utils.ErrUnrecoverableSignature)
 	d.submit("attacker", record("bad", bad))
-	d.submit("attacker", record("queued-after-bad", nil))
+	d.submit("attacker", record("relayed-after-bad", nil))
+	d.submit("attacker", record("bad-again", bad))
 	d.submit("honest", record("honest", nil))
 	close(gate)
 	waitIdle(t, d)
 
 	mu.Lock()
-	if len(penalized) != 1 || penalized[0] != "attacker" {
-		t.Errorf("penalized = %v, want [attacker]", penalized)
+	if fmt.Sprint(penalized) != "[attacker]" {
+		t.Errorf("penalized = %v, want [attacker] once", penalized)
 	}
-	if fmt.Sprint(ran) != "[bad honest]" {
-		t.Errorf("ran = %v, want [bad honest]: the attacker's queued message must be skipped", ran)
+	if fmt.Sprint(ran) != "[bad relayed-after-bad bad-again honest]" {
+		t.Errorf("ran = %v: every queued message must run", ran)
 	}
-	ran = nil
+	penalized, ran = nil, nil
 	mu.Unlock()
 
-	// Its queue drained, the peer id is forgotten: a reconnect is handled.
-	d.submit("attacker", record("after-reconnect", nil))
+	// Its queue drained, the peer id is forgotten: a reconnect that sends an
+	// invalid message is penalised again.
+	d.submit("attacker", record("after-reconnect", bad))
 	waitIdle(t, d)
 	mu.Lock()
 	defer mu.Unlock()
-	if fmt.Sprint(ran) != "[after-reconnect]" {
-		t.Errorf("ran = %v, want [after-reconnect]", ran)
+	if fmt.Sprint(ran) != "[after-reconnect]" || fmt.Sprint(penalized) != "[attacker]" {
+		t.Errorf("ran = %v, penalized = %v, want [after-reconnect] and [attacker]", ran, penalized)
 	}
 }
 

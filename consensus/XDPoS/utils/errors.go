@@ -102,6 +102,13 @@ var (
 	// not relaying another's.
 	ErrUnrecoverableSignature = errors.New("unrecoverable signature")
 
+	// ErrSignerNotMasternode marks a certificate signature that recovers to
+	// a key outside the committee it is checked against. It is logged at
+	// Debug, as any peer can produce it, but does not cost the peer its
+	// connection: a node with a different view of the committee may relay
+	// such a certificate honestly.
+	ErrSignerNotMasternode = errors.New("signer is not a masternode")
+
 	ErrRoundInvalid = errors.New("invalid Round, it shall be bigger than QC round")
 
 	ErrAlreadyMined        = errors.New("already mined")
