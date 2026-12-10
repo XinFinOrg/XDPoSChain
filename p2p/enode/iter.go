@@ -203,27 +203,57 @@ func (m *FairMix) Close() {
 func (m *FairMix) Next() bool {
 	m.cur = nil
 
-	var timeout <-chan time.Time
-	if m.timeout >= 0 {
-		timer := time.NewTimer(m.timeout)
-		timeout = timer.C
-		defer timer.Stop()
-	}
 	for {
 		source := m.pickSource()
 		if source == nil {
 			return m.nextFromAny()
 		}
+
+		// A source whose timeout has decayed to zero gets a single
+		// non-blocking chance to deliver. This avoids allocating a timer
+		// that fires immediately and lets a source which just became ready
+		// win deterministically.
+		if source.timeout == 0 {
+			select {
+			case n, ok := <-source.next:
+				if ok {
+					source.timeout = m.timeout
+					m.cur = n
+					return true
+				}
+				// This source has ended.
+				m.deleteSource(source)
+			default:
+				return m.nextFromAny()
+			}
+			continue
+		}
+
+		var timer *time.Timer
+		var timeout <-chan time.Time
+		if source.timeout > 0 {
+			timer = time.NewTimer(source.timeout)
+			timeout = timer.C
+		}
+
 		select {
 		case n, ok := <-source.next:
+			if timer != nil {
+				timer.Stop()
+			}
 			if ok {
-				m.cur = n
+				// Here, the timeout is reset to the configured value
+				// because the source delivered a node.
 				source.timeout = m.timeout
+				m.cur = n
 				return true
 			}
 			// This source has ended.
 			m.deleteSource(source)
 		case <-timeout:
+			// The selected source did not deliver a node within the timeout, so the
+			// timeout duration is halved for next time. This is supposed to improve
+			// latency with stuck sources.
 			source.timeout /= 2
 			return m.nextFromAny()
 		}
