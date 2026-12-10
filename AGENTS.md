@@ -4,8 +4,6 @@
 
 - **Keep changes minimal and focused.** Only modify code directly related to the task at hand. Do not refactor unrelated code, rename existing variables or functions for style, or bundle unrelated fixes into the same commit or PR.
 - **Do not add, remove, or update dependencies** unless the task explicitly requires it.
-- **Reuse existing functions.** When a function almost does what you need, change it instead of adding a near-duplicate next to it. If callers need to know that it failed, add an error (or another) return value and update every caller to handle it. Do not add a parallel variant such as `GetFooStrict` just to avoid touching the existing callers; add a new function only when its behaviour really differs.
-- **Do not write comments that describe what the code does.** Clear names and the code already say that. Comment only on what the code cannot show: why it is done this way, a non-obvious constraint or invariant, a workaround, or a reference to an issue or spec. Do not add doc comments that only restate the function name and its body.
 
 ## Pre-Commit Checklist
 
