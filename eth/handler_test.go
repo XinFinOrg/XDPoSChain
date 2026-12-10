@@ -518,6 +518,7 @@ func TestHandlerRemovePeerConcurrent(t *testing.T) {
 // connection itself is still removed.
 func TestRemoveConnSkipsReplacedConnection(t *testing.T) {
 	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	defer pm.chain.Stop() // runs after pm.Stop
 	defer pm.Stop()
 
 	var id enode.ID
@@ -725,6 +726,7 @@ func TestHandlerRemovePeerDisconnects(t *testing.T) {
 // disconnected, since it is not reading as fast as consensus produces votes.
 func TestBroadcastVoteRemovesPeerWithFullQueue(t *testing.T) {
 	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	defer pm.chain.Stop() // runs after pm.Stop
 	defer pm.Stop()
 
 	tp, _ := newTestPeerPipe("slow-peer", int(ethproto.XDC165), pm, true)
