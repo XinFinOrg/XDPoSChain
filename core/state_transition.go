@@ -607,14 +607,10 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 
 	// Execute the top-most frame
 	var (
-		ret    []byte
-		vmerr  error // vm errors do not effect consensus and are therefore not assigned to err
-		result vm.GasBudget
-
-		// Capture the forwarded regular-gas amount BEFORE ForwardAll consumes
-		// it, so Absorb can back out state-gas spillover from UsedRegularGas
-		// per EIP-8037.
-		forwarded = st.gasRemaining.RegularGas
+		ret      []byte
+		vmerr    error // vm errors do not effect consensus and are therefore not assigned to err
+		result   vm.GasBudget
+		creation bool
 	)
 	if contractCreation {
 		// Check whether the init code size has been exceeded.
@@ -622,12 +618,14 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 			return nil, err
 		}
 		// Execute the transaction's creation.
-		ret, _, result, vmerr = st.evm.Create(msg.From, msg.Data, st.gasRemaining.ForwardAll(), value)
-		st.gasRemaining.Absorb(result, forwarded)
+		ret, _, result, creation, vmerr = st.evm.Create(msg.From, msg.Data, st.gasRemaining.ForwardAll(), value)
+		st.gasRemaining.Absorb(result)
 
-		// If the contract creation failed, refund the account-creation state
-		// gas pre-charged in IntrinsicGas.
-		if rules.IsAmsterdam && vmerr != nil {
+		// If the contract creation failed, or the destination was pre-existing,
+		// refund the account-creation state gas pre-charged in IntrinsicGas.
+		// Like upstream #35173, the tx-level refund emits no gas-change event:
+		// there is no Contract frame here, unlike the opcode refund paths.
+		if rules.IsAmsterdam && !creation {
 			st.gasRemaining.RefundState(params.AccountCreationSize * st.evm.Context.CostPerStateByte)
 		}
 	} else {
@@ -647,7 +645,7 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 		}
 		// Execute the transaction's call.
 		ret, result, vmerr = st.evm.Call(msg.From, st.to(), msg.Data, st.gasRemaining.ForwardAll(), value)
-		st.gasRemaining.Absorb(result, forwarded)
+		st.gasRemaining.Absorb(result)
 	}
 
 	// Settle down the gas usage and refund the ETH back if any remaining

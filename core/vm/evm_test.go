@@ -29,41 +29,6 @@ import (
 	"github.com/holiman/uint256"
 )
 
-// TestCreateRevertsAccountOnCreationChargeFailure checks that a CREATE whose
-// account-creation state charge cannot be paid leaves no destination account
-// behind. The creator nonce increment and the address warming happen before
-// the snapshot and must survive.
-func TestCreateRevertsAccountOnCreationChargeFailure(t *testing.T) {
-	var (
-		caller = common.HexToAddress("0x1111111111111111111111111111111111111111")
-		addr   = common.HexToAddress("0x2222222222222222222222222222222222222222")
-	)
-	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
-	if err != nil {
-		t.Fatalf("failed to create state: %v", err)
-	}
-	evm := NewEVM(BlockContext{
-		BlockNumber:      big.NewInt(1),
-		CanTransfer:      func(StateDB, common.Address, *uint256.Int) bool { return true },
-		Transfer:         func(StateDB, common.Address, common.Address, *uint256.Int, *params.Rules) {},
-		CostPerStateByte: params.CostPerStateByte,
-	}, statedb, nil, params.TestChainConfig, Config{})
-	evm.chainRules = params.Rules{IsAmsterdam: true, IsEIP158: true}
-	evm.depth = 1
-
-	// 100,000 regular gas cannot cover the 183,600 state-gas creation charge.
-	_, _, _, err = evm.create(caller, []byte{byte(STOP)}, NewGasBudget(100_000, 0), new(uint256.Int), addr, CREATE)
-	if !errors.Is(err, ErrOutOfGas) {
-		t.Fatalf("error = %v, want %v", err, ErrOutOfGas)
-	}
-	if statedb.Exist(addr) {
-		t.Fatal("failed creation left the destination account behind")
-	}
-	if have := statedb.GetNonce(caller); have != 1 {
-		t.Fatalf("creator nonce = %d, want 1", have)
-	}
-}
-
 // TestCreateWriteProtectionKeepsErrorCode checks that the CREATE guards moved
 // into the dynamic gas functions keep the write-protection VM error code under a
 // static call. The interpreter used to wrap every dynamic gas error as
@@ -139,12 +104,12 @@ func TestCallRevertKeepsUncappedStateReservoir(t *testing.T) {
 	}
 }
 
-// TestCreate2ChargesTouchedEmptyAccount is the STATICCALL-then-CREATE2
+// TestCreate2TouchedEmptyAccountIsCreation is the STATICCALL-then-CREATE2
 // regression: the cancellation-fee fork touches the predicted destination with
 // a zero-value balance change, so it exists but is still empty. The later
-// CREATE2 has to pay the account-creation state gas instead of skipping it
-// because Exist is true.
-func TestCreate2ChargesTouchedEmptyAccount(t *testing.T) {
+// CREATE2 must treat that as a creation so the account-creation state gas
+// pre-charged by the EIP-8037 dynamic gas function is not refunded.
+func TestCreate2TouchedEmptyAccountIsCreation(t *testing.T) {
 	config := params.AllEthashProtocolChanges.Clone()
 	config.AmsterdamBlock = big.NewInt(0)
 	config.TIPXDCXCancellationFeeBlock = big.NewInt(0)
@@ -172,12 +137,15 @@ func TestCreate2ChargesTouchedEmptyAccount(t *testing.T) {
 	}
 
 	evm.depth = 1
-	_, _, _, err = evm.create(caller, []byte{byte(STOP)}, NewGasBudget(100_000, 0), new(uint256.Int), target, CREATE2)
-	if !errors.Is(err, ErrOutOfGas) {
-		t.Fatalf("CREATE2 error = %v, want %v (the touched empty account still owes the creation charge)", err, ErrOutOfGas)
+	_, _, _, creation, err := evm.create(caller, []byte{byte(STOP)}, NewGasBudget(100_000, 0), new(uint256.Int), target, CREATE2)
+	if err != nil {
+		t.Fatalf("CREATE2 error = %v", err)
 	}
-	if !statedb.Empty(target) {
-		t.Fatal("failed CREATE2 left contract state behind")
+	if !creation {
+		t.Fatal("touched empty destination must count as a creation")
+	}
+	if statedb.Empty(target) {
+		t.Fatal("CREATE2 did not deploy contract state")
 	}
 }
 
