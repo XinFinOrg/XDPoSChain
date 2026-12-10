@@ -731,9 +731,44 @@ func TestBroadcastVoteRemovesPeerWithFullQueue(t *testing.T) {
 	defer tp.close()
 	waitForPeerRegistration(t, pm, tp.ID())
 
-	// The app side never reads, so the broadcast loop blocks on its first write
-	// and the queue fills. Stop at the first rejected vote; the bound keeps a
-	// broken queue cap from looping forever.
+	// Hand the writer one vote and receive it on the app side without reading
+	// the payload. MsgPipe then keeps the writer blocked in WriteMsg, so it
+	// cannot dequeue again and free a slot after the queue-full check below.
+	if !tp.peer.AsyncSendVote(&types.Vote{
+		ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0x03}, Round: 1 << 21, Number: big.NewInt(1 << 21)},
+		GapNumber:         1 << 21,
+	}) {
+		t.Fatal("initial vote was not queued")
+	}
+	writeBlocked := make(chan error, 1)
+	go func() {
+		for {
+			msg, err := tp.app.ReadMsg()
+			if err != nil {
+				writeBlocked <- err
+				return
+			}
+			if msg.Code == ethproto.VoteMsg {
+				writeBlocked <- nil // leave the payload unread
+				return
+			}
+			if err := msg.Discard(); err != nil {
+				writeBlocked <- err
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-writeBlocked:
+		if err != nil {
+			t.Fatalf("waiting for initial vote write: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("initial vote write did not start")
+	}
+
+	// The writer cannot drain another vote. Stop at the first rejection; the
+	// bound keeps a broken queue cap from looping forever.
 	full := false
 	for i := range 1 << 16 {
 		vote := &types.Vote{
