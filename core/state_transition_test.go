@@ -238,22 +238,22 @@ func TestFloorDataGas(t *testing.T) {
 		prague     uint64
 		amsterdam  uint64
 	}{
-		// A zero-value call floors at 21,000 before EIP-2780 and at
-		// 12,000 + 3,000 from Amsterdam on.
-		{"empty", nil, nil, 21_000, 15_000},
-		{"one zero byte", []byte{0}, nil, 21_010, 15_064},
-		{"32 zero bytes", zeros, nil, 21_320, 17_048},
-		{"32 non-zero bytes", ones, nil, 22_280, 17_048},
-		{"16 zero + 16 non-zero", mixed, nil, 21_800, 17_048},
+		// A zero-value call floors at 21,000 before EIP-2780 and at the
+		// 12,000 sender base from Amsterdam on.
+		{"empty", nil, nil, 21_000, 12_000},
+		{"one zero byte", []byte{0}, nil, 21_010, 12_064},
+		{"32 zero bytes", zeros, nil, 21_320, 14_048},
+		{"32 non-zero bytes", ones, nil, 22_280, 14_048},
+		{"16 zero + 16 non-zero", mixed, nil, 21_800, 14_048},
 		// EIP-7981 charges the access list as tokens on Amsterdam only:
 		// one address is 20 bytes * 4 tokens * 16 gas = 1280.
-		{"access list address", nil, oneAddress, 21_000, 16_280},
+		{"access list address", nil, oneAddress, 21_000, 13_280},
 		// One address and two storage keys: (20 + 2*32) * 4 * 16 = 5376.
-		{"access list with storage keys", nil, oneAddressTwoKeys, 21_000, 20_376},
+		{"access list with storage keys", nil, oneAddressTwoKeys, 21_000, 17_376},
 		// Calldata and the access list together: 32*4 data tokens plus
 		// (20 + 2*32)*4 access list tokens, all at 16 gas on Amsterdam; the
 		// access list adds nothing to the Prague floor.
-		{"32 non-zero bytes with access list", ones, oneAddressTwoKeys, 22_280, 22_424},
+		{"32 non-zero bytes with access list", ones, oneAddressTwoKeys, 22_280, 19_424},
 	}
 	for _, tt := range tests {
 		for _, fork := range []struct {
@@ -283,7 +283,7 @@ func TestApplyMessageCalldataFloor(t *testing.T) {
 
 	var (
 		data           = bytes.Repeat([]byte{0xff}, 100)
-		amsterdamFloor = uint64(21_400) // 12000 + 3000 + 100*4*16
+		amsterdamFloor = uint64(18_400) // 12000 + 100*4*16
 		pragueFloor    = uint64(25_000) // 21000 + 100*4*10
 	)
 	apply := func(t *testing.T, config *params.ChainConfig, gasLimit uint64) (*ExecutionResult, error) {
@@ -364,12 +364,12 @@ func TestApplyMessageAccessListAmsterdam(t *testing.T) {
 		amsterdamBase = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + 2*params.TxAccessListAddressGas + 3*params.TxAccessListStorageKeyGas
 		// EIP-7981 adds (2*20 + 3*32) bytes * 4 tokens * 16 gas.
 		amsterdamIntrinsic = amsterdamBase + (2*common.AddressLength+3*common.HashLength)*params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976
-		// 256 non-zero calldata bytes push the floor above the intrinsic cost,
+		// 500 non-zero calldata bytes push the floor above the intrinsic cost,
 		// so the access-list tokens in the floor have to be charged for the
 		// message to be accepted.
-		data          = bytes.Repeat([]byte{0xff}, 256)
+		data          = bytes.Repeat([]byte{0xff}, 500)
 		dataIntrinsic = amsterdamIntrinsic + uint64(len(data))*params.TxDataNonZeroGasEIP2028
-		dataFloor     = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + (uint64(len(data))+uint64(2*common.AddressLength+3*common.HashLength))*params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976
+		dataFloor     = params.TxBaseCost2780 + (uint64(len(data))+uint64(2*common.AddressLength+3*common.HashLength))*params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976
 	)
 	apply := func(t *testing.T, config *params.ChainConfig, input []byte, gasLimit uint64) (*ExecutionResult, error) {
 		t.Helper()
@@ -662,8 +662,8 @@ func TestAmsterdamFloorChargesBlockPool(t *testing.T) {
 	author := common.Address{}
 	evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, config, vm.Config{NoBaseFee: true})
 
-	// 100 non-zero bytes: 15,000 + 1,600 intrinsic, 21,400 calldata floor.
-	const floor = uint64(21_400)
+	// 100 non-zero bytes: 15,000 + 1,600 intrinsic, 18,400 calldata floor.
+	const floor = uint64(18_400)
 	msg := newTestMessage()
 	msg.Data = bytes.Repeat([]byte{0xff}, 100)
 	msg.GasLimit = floor

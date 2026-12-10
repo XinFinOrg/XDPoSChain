@@ -128,6 +128,96 @@ func TestAmsterdamRuntimeGasIncludesStateReservoir(t *testing.T) {
 	}
 }
 
+// TestAmsterdamRuntimeCapsRegularGas pins that the runtime helpers cap the
+// execution-gas budget at MaxTxGas under Amsterdam and move the excess into
+// the state reservoir, mirroring the transaction-level split.
+func TestAmsterdamRuntimeCapsRegularGas(t *testing.T) {
+	const gasLimit = params.MaxTxGas + 1_000_000
+	// GAS; MSTORE(0, gas); RETURN(0, 32)
+	code := []byte{
+		byte(vm.GAS),
+		byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+		byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	}
+	// GAS deducts its own cost before pushing the remaining regular gas.
+	wantGas := params.MaxTxGas - vm.GasQuickStep
+
+	newConfig := func(t *testing.T) (*Config, *uint64) {
+		t.Helper()
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		if err != nil {
+			t.Fatalf("failed to create state: %v", err)
+		}
+		gasUsed := new(uint64)
+		return &Config{
+			ChainConfig: params.TestChainConfig,
+			BlockNumber: big.NewInt(1),
+			GasLimit:    gasLimit,
+			State:       statedb,
+			EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+				OnTxEnd: func(receipt *types.Receipt, err error) {
+					if receipt != nil {
+						*gasUsed = receipt.GasUsed
+					}
+				},
+			}},
+		}, gasUsed
+	}
+	check := func(t *testing.T, ret []byte) {
+		t.Helper()
+		if have := new(big.Int).SetBytes(ret).Uint64(); have != wantGas {
+			t.Fatalf("GAS = %d, want %d", have, wantGas)
+		}
+	}
+	checkLeft := func(t *testing.T, what string, gasLeft, gasUsed uint64) {
+		t.Helper()
+		// The excess above MaxTxGas lives in the state reservoir, so the
+		// helper must hand it back on top of the regular leftover.
+		if gasLeft <= params.MaxTxGas {
+			t.Fatalf("%s gas left = %d, want more than MaxTxGas", what, gasLeft)
+		}
+		if gasLeft+gasUsed != gasLimit {
+			t.Fatalf("%s gas left + receipt gas = %d, want %d", what, gasLeft+gasUsed, gasLimit)
+		}
+	}
+	t.Run("execute", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t)
+		ret, _, err := Execute(code, nil, cfg)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		check(t, ret)
+		// GAS + 3 PUSH1 + MSTORE (base gas and one word of memory).
+		wantUsed := vm.GasQuickStep + 3*vm.GasFastestStep + vm.GasFastestStep + params.MemoryGas
+		if *gasUsed != wantUsed {
+			t.Fatalf("Execute receipt gas = %d, want %d", *gasUsed, wantUsed)
+		}
+	})
+	t.Run("call", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t)
+		address := common.BytesToAddress([]byte("contract"))
+		cfg.State.CreateAccount(address)
+		cfg.State.SetCode(address, code)
+		ret, gasLeft, err := Call(address, nil, cfg)
+		if err != nil {
+			t.Fatalf("Call: %v", err)
+		}
+		check(t, ret)
+		checkLeft(t, "Call", gasLeft, *gasUsed)
+	})
+	t.Run("create", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t)
+		ret, _, gasLeft, err := Create(code, cfg)
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		check(t, ret)
+		// The receipt carries the code-deposit charge too, so this compares
+		// the total leftover after the whole create step.
+		checkLeft(t, "Create", gasLeft, *gasUsed)
+	})
+}
+
 func TestDefaults(t *testing.T) {
 	cfg := new(Config)
 	setDefaults(cfg)

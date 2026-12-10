@@ -180,6 +180,27 @@ func TestAbsorbRepaysSpillBeforeReservoir(t *testing.T) {
 	assertBudgetSane(t, initial, b)
 }
 
+// RefundStateToReservoir credits the refund to the state reservoir without
+// repaying the regular gas borrowed for the original charge.
+func TestRefundStateToReservoir(t *testing.T) {
+	initial := NewGasBudget(1000, 0)
+	b := initial
+	b.ChargeState(150) // reservoir empty: all 150 borrowed from regular gas
+	if b.RegularGas != 850 || b.StateGas != 0 || b.Spilled != 150 || b.UsedStateGas != 150 {
+		t.Fatalf("after charge: regular=%d state=%d spilled=%d used=%d, want 850/0/150/150",
+			b.RegularGas, b.StateGas, b.Spilled, b.UsedStateGas)
+	}
+
+	b.RefundStateToReservoir(150)
+	if b.RegularGas != 850 {
+		t.Fatalf("regular gas = %d, want 850 (spill not repaid)", b.RegularGas)
+	}
+	if b.StateGas != 150 || b.UsedStateGas != 0 || b.Spilled != 150 {
+		t.Fatalf("state=%d used=%d spilled=%d, want 150/0/150", b.StateGas, b.UsedStateGas, b.Spilled)
+	}
+	assertBudgetSane(t, initial, b)
+}
+
 func TestGasBudgetAsTracing(t *testing.T) {
 	budget := GasBudget{RegularGas: 7, StateGas: 5}
 	if got := budget.AsTracing(); got.Regular != 7 || got.State != 5 {
