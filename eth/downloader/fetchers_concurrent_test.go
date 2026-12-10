@@ -901,6 +901,12 @@ func (q *staleResponseQueue) unreserve(string) int {
 		q.d.peers.lock.Lock()
 		q.d.peers.peers["peer"] = q.newConn
 		q.d.peers.lock.Unlock()
+
+		// Mark header processing finished only after the reconnect is installed.
+		// Signalling up front would let the waker win the select against the
+		// departure event, exposing an empty peer set before the replacement
+		// is registered.
+		q.wakerCh <- false
 	}
 	return 0
 }
@@ -947,7 +953,6 @@ func TestConcurrentFetchDiscardedResponseKeepsReplacement(t *testing.T) {
 		requests:     make(chan *leaveRequest, 2),
 		newConn:      newConn,
 	}
-	queue.wakerCh <- false // finish header processing before the race
 	done := make(chan error, 1)
 	go func() { done <- d.concurrentFetch(queue) }()
 
