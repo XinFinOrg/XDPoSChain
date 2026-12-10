@@ -60,6 +60,128 @@ func TestSetupGenesisAcceptsProvidedBuiltInHashCustomConfigOnEmptyDBWithExplicit
 	}
 }
 
+// TestResolveProvidedChainConfigAcceptsLocalnetBurnSchedule pins that a sparse
+// config reusing the Localnet chain ID is accepted: the declaration check runs
+// before custom hydration, so the Localnet exception lives in that check.
+func TestResolveProvidedChainConfigAcceptsLocalnetBurnSchedule(t *testing.T) {
+	var cfg params.ChainConfig
+	if err := json.Unmarshal([]byte(`{"chainId":5151,"tipBaseFeeBurnBlock":100000}`), &cfg); err != nil {
+		t.Fatalf("failed to decode chain config: %v", err)
+	}
+	resolved, err := resolveProvidedChainConfig(common.HexToHash("0x01"), &cfg, builtInChainConfigMustMatch)
+	if err != nil {
+		t.Fatalf("Localnet burn schedule was rejected: %v", err)
+	}
+	if resolved == nil {
+		t.Fatal("expected a resolved config")
+	}
+	if resolved.TIPTRC21FeeBlock == nil || resolved.Gas50xBlock == nil {
+		t.Fatalf("expected Localnet defaults to supply the XDC shape, have TIPTRC21Fee %v Gas50x %v", resolved.TIPTRC21FeeBlock, resolved.Gas50xBlock)
+	}
+	if err := resolved.CheckConfigForkOrder(); err != nil {
+		t.Fatalf("resolved Localnet config must pass the fork order check: %v", err)
+	}
+}
+
+// TestSetupGenesisRejectsBurnBeforeGas50xOnSameHashOverride pins the burn/Gas50x
+// order on both paths that resolve a built-in genesis hash, a provided override
+// and a stored config. Below Gas50x a sponsored transaction is priced by the
+// legacy TRC21 schedule, so the reported baseFee × gasUsed overstates the burn.
+func TestSetupGenesisRejectsBurnBeforeGas50xOnSameHashOverride(t *testing.T) {
+	// The XDCX disable slots are explicitly null: their own order rules pin
+	// Gas50x below EIP1559, which would mask the burn/Gas50x comparison.
+	const doc = `{"chainId":50,"tipTRC21FeeBlock":38383838,"gas50xBlock":99500000,"eip1559Block":98800200,"tipBaseFeeBurnBlock":99000000,"tipXDCXMinerDisableBlock":null,"tipXDCXReceiverDisableBlock":null,` +
+		`"trc21IssuerSMC":"0x0000000000000000000000000000000000000011","xdcxListingSMC":"0x0000000000000000000000000000000000000012",` +
+		`"relayerRegistrationSMC":"0x0000000000000000000000000000000000000013","lendingRegistrationSMC":"0x0000000000000000000000000000000000000014"}`
+
+	newConfig := func(t *testing.T) *params.ChainConfig {
+		t.Helper()
+		var cfg params.ChainConfig
+		if err := json.Unmarshal([]byte(doc), &cfg); err != nil {
+			t.Fatalf("failed to decode chain config: %v", err)
+		}
+		return &cfg
+	}
+	assertRejected := func(t *testing.T, err error) {
+		t.Helper()
+		if !errors.Is(err, params.ErrWrongForkSwitchOrder) {
+			t.Fatalf("expected a fork order error, have %v", err)
+		}
+		if !strings.Contains(err.Error(), "Gas50xBlock 99500000 > TIPBaseFeeBurnBlock 99000000") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+
+	t.Run("provided", func(t *testing.T) {
+		db := rawdb.NewMemoryDatabase()
+		genesis := DefaultGenesisBlock()
+		genesis.Config = newConfig(t)
+		_, _, _, err := SetupGenesisBlockWithOverride(db, genesis, true)
+		if err == nil {
+			t.Fatal("expected the override to be rejected")
+		}
+		assertRejected(t, err)
+	})
+
+	t.Run("stored", func(t *testing.T) {
+		db := rawdb.NewMemoryDatabase()
+		valid := DefaultGenesisBlock()
+		valid.Config = valid.Config.Clone()
+		valid.Config.ChainID = big.NewInt(9999)
+		_, hash, _, err := SetupGenesisBlockWithOverride(db, valid, true)
+		if err != nil {
+			t.Fatalf("failed to prepare the database: %v", err)
+		}
+		if hash != params.MainnetGenesisHash {
+			t.Fatalf("unexpected genesis hash: have %s want %s", hash.Hex(), params.MainnetGenesisHash.Hex())
+		}
+		rawdb.WriteChainConfig(db, params.MainnetGenesisHash, newConfig(t))
+		_, _, _, err = SetupGenesisBlockWithOverride(db, nil, true)
+		if err == nil {
+			t.Fatal("expected the stored config to be rejected")
+		}
+		assertRejected(t, err)
+	})
+}
+
+// TestSetupGenesisRejectsSameHashBurnOverrideWithoutDeclaration pins that a
+// same-hash override with another chain ID is still a custom network: built-in
+// hydration must not fill the XDC fork shape it has to declare itself.
+func TestSetupGenesisRejectsSameHashBurnOverrideWithoutDeclaration(t *testing.T) {
+	const sparse = `{"chainId":9999,"tipBaseFeeBurnBlock":100000000}`
+	const declared = `{"chainId":9999,"tipTRC21FeeBlock":38383838,"gas50xBlock":99500000,"eip1559Block":98800200,"tipBaseFeeBurnBlock":100000000,` +
+		`"tipXDCXMinerDisableBlock":null,"tipXDCXReceiverDisableBlock":null,` +
+		`"trc21IssuerSMC":"0x0000000000000000000000000000000000000011","xdcxListingSMC":"0x0000000000000000000000000000000000000012",` +
+		`"relayerRegistrationSMC":"0x0000000000000000000000000000000000000013","lendingRegistrationSMC":"0x0000000000000000000000000000000000000014"}`
+
+	run := func(t *testing.T, doc string) error {
+		t.Helper()
+		var cfg params.ChainConfig
+		if err := json.Unmarshal([]byte(doc), &cfg); err != nil {
+			t.Fatalf("failed to decode chain config: %v", err)
+		}
+		genesis := DefaultGenesisBlock()
+		genesis.Config = &cfg
+		_, _, _, err := SetupGenesisBlockWithOverride(rawdb.NewMemoryDatabase(), genesis, true)
+		return err
+	}
+
+	t.Run("sparse declaration rejected", func(t *testing.T) {
+		err := run(t, sparse)
+		if !errors.Is(err, params.ErrMissingForkSwitch) || !errors.Is(err, params.ErrBaseFeeBurnScheduled) {
+			t.Fatalf("expected a burn declaration error, have %v", err)
+		}
+		if !strings.Contains(err.Error(), "must be declared explicitly") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+	t.Run("full declaration accepted", func(t *testing.T) {
+		if err := run(t, declared); err != nil {
+			t.Fatalf("full declaration was rejected: %v", err)
+		}
+	})
+}
+
 // TestSetupGenesisKeepsDeferredForkTrioUnsetForSameHashOverride pins that a
 // same-hash override which defers the XDC anchor and every later fork keeps
 // starting. The trio never gets hydrated: every missing slot's effective height
@@ -556,6 +678,164 @@ func TestSetupGenesisRejectsStoredBuiltInHashFutureDriftWithExistingHead(t *test
 	}
 	if cfg != nil {
 		t.Fatalf("expected nil config on built-in future drift, have %v", cfg)
+	}
+}
+
+// futureDriftTestnetDB seeds a testnet database whose stored config schedules
+// Prague far in the future and whose head is block 1, below every changed fork.
+func futureDriftTestnetDB(t *testing.T) (ethdb.Database, common.Hash) {
+	t.Helper()
+
+	db := rawdb.NewMemoryDatabase()
+	genesisBlock := DefaultTestnetGenesisBlock().MustCommit(db)
+
+	head := types.NewBlockWithHeader(&types.Header{
+		Number:     big.NewInt(1),
+		ParentHash: genesisBlock.Hash(),
+	})
+	rawdb.WriteBlock(db, head)
+	rawdb.WriteCanonicalHash(db, genesisBlock.Hash(), 0)
+	rawdb.WriteCanonicalHash(db, head.Hash(), 1)
+	rawdb.WriteHeadHeaderHash(db, head.Hash())
+	rawdb.WriteHeadBlockHash(db, head.Hash())
+	rawdb.WriteHeadFastBlockHash(db, head.Hash())
+
+	storedCfg := params.TestnetChainConfig.Clone()
+	storedCfg.PragueBlock = big.NewInt(99999999)
+	overwriteStoredChainConfig(t, db, params.TestnetGenesisHash, storedCfg)
+	return db, head.Hash()
+}
+
+// TestSetupGenesisKeepsStoredBuiltInFutureDriftConflictByDefault pins the
+// default policy: the stale-schedule drift still stops startup and names the
+// remediation that can change the outcome.
+func TestSetupGenesisKeepsStoredBuiltInFutureDriftConflictByDefault(t *testing.T) {
+	db, _ := futureDriftTestnetDB(t)
+
+	cfg, hash, compatErr, err := SetupGenesisBlockWithPolicy(db, nil, false, MismatchExit)
+	if !errors.Is(err, errGenesisConfigConflict) {
+		t.Fatalf("unexpected error: have %v want %v", err, errGenesisConfigConflict)
+	}
+	if !strings.Contains(err.Error(), "--chain-config-mismatch-policy=update-config-only") {
+		t.Fatalf("expected the conflict to name the policy remediation, have %q", err)
+	}
+	if strings.Contains(err.Error(), "using the matching explicit genesis") {
+		t.Fatalf("expected the conflict to drop the unreachable explicit-genesis advice, have %q", err)
+	}
+	if compatErr != nil {
+		t.Fatalf("unexpected compatibility error: %v", compatErr)
+	}
+	if hash != params.TestnetGenesisHash {
+		t.Fatalf("unexpected hash: have %s want %s", hash.Hex(), params.TestnetGenesisHash.Hex())
+	}
+	if cfg != nil {
+		t.Fatalf("expected nil config on built-in future drift, have %v", cfg)
+	}
+}
+
+// TestSetupGenesisAdoptsStoredBuiltInFutureDriftWithPolicy tests that the
+// startup policy can adopt the bundled config when the stored built-in config
+// is a stale snapshot and every changed fork sits above the head.
+func TestSetupGenesisAdoptsStoredBuiltInFutureDriftWithPolicy(t *testing.T) {
+	tests := []struct {
+		name          string
+		policy        ChainConfigMismatchPolicy
+		wantPersisted bool
+	}{
+		{name: "update-config-only", policy: MismatchUpdateConfigOnly, wantPersisted: true},
+		{name: "rewind-and-update", policy: MismatchRewindAndUpdate, wantPersisted: true},
+		{name: "ignore-mismatch", policy: MismatchIgnoreMismatch, wantPersisted: false},
+		{name: "padded ignore-mismatch", policy: " ignore-mismatch ", wantPersisted: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			db, headHash := futureDriftTestnetDB(t)
+
+			cfg, hash, compatErr, err := SetupGenesisBlockWithPolicy(db, nil, false, test.policy)
+			if err != nil {
+				t.Fatalf("SetupGenesisBlockWithPolicy failed: %v", err)
+			}
+			if compatErr != nil {
+				t.Fatalf("unexpected compatibility error: %v", compatErr)
+			}
+			if hash != params.TestnetGenesisHash {
+				t.Fatalf("unexpected hash: have %s want %s", hash.Hex(), params.TestnetGenesisHash.Hex())
+			}
+			equal, err := chainConfigJSONEqual(cfg, params.TestnetChainConfig)
+			if err != nil {
+				t.Fatalf("failed to compare the adopted config: %v", err)
+			}
+			if !equal {
+				t.Fatalf("expected the adopted config to equal the bundled testnet config, have %v", cfg)
+			}
+			if got := rawdb.ReadHeadBlockHash(db); got != headHash {
+				t.Fatalf("expected the head to stay at %s, have %s", headHash.Hex(), got.Hex())
+			}
+			stored, err := rawdb.ReadChainConfig(db, params.TestnetGenesisHash)
+			if err != nil {
+				t.Fatalf("failed to read the stored chain config: %v", err)
+			}
+			persisted := stored != nil && stored.PragueBlock != nil && stored.PragueBlock.Cmp(params.TestnetChainConfig.PragueBlock) == 0
+			if persisted != test.wantPersisted {
+				t.Fatalf("unexpected persistence: have %v want %v (stored PragueBlock=%v)", persisted, test.wantPersisted, stored.PragueBlock)
+			}
+		})
+	}
+}
+
+// TestSetupGenesisGenesisOnlyDriftRepairFollowsPolicy pins the genesis-only
+// repair path: an explicit genesis still repairs the stored config for the
+// default and adopting policies, while ignore-mismatch must only adopt the
+// bundled config in memory.
+func TestSetupGenesisGenesisOnlyDriftRepairFollowsPolicy(t *testing.T) {
+	tests := []struct {
+		name          string
+		policy        ChainConfigMismatchPolicy
+		wantPersisted bool
+	}{
+		{name: "exit", policy: MismatchExit, wantPersisted: true},
+		{name: "update-config-only", policy: MismatchUpdateConfigOnly, wantPersisted: true},
+		{name: "ignore-mismatch", policy: MismatchIgnoreMismatch, wantPersisted: false},
+		{name: "padded ignore-mismatch", policy: " ignore-mismatch ", wantPersisted: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			DefaultTestnetGenesisBlock().MustCommit(db)
+
+			storedCfg := params.TestnetChainConfig.Clone()
+			storedCfg.PragueBlock = big.NewInt(99999999)
+			overwriteStoredChainConfig(t, db, params.TestnetGenesisHash, storedCfg)
+
+			cfg, hash, compatErr, err := SetupGenesisBlockWithPolicy(db, DefaultTestnetGenesisBlock(), false, test.policy)
+			if err != nil {
+				t.Fatalf("SetupGenesisBlockWithPolicy failed: %v", err)
+			}
+			if compatErr != nil {
+				t.Fatalf("unexpected compatibility error: %v", compatErr)
+			}
+			if hash != params.TestnetGenesisHash {
+				t.Fatalf("unexpected hash: have %s want %s", hash.Hex(), params.TestnetGenesisHash.Hex())
+			}
+			equal, err := chainConfigJSONEqual(cfg, params.TestnetChainConfig)
+			if err != nil {
+				t.Fatalf("failed to compare the adopted config: %v", err)
+			}
+			if !equal {
+				t.Fatalf("expected the adopted config to equal the bundled testnet config, have %v", cfg)
+			}
+			stored, err := rawdb.ReadChainConfig(db, params.TestnetGenesisHash)
+			if err != nil {
+				t.Fatalf("failed to read the stored chain config: %v", err)
+			}
+			if stored == nil {
+				t.Fatal("expected stored chain config")
+			}
+			persisted := stored.PragueBlock != nil && stored.PragueBlock.Cmp(params.TestnetChainConfig.PragueBlock) == 0
+			if persisted != test.wantPersisted {
+				t.Fatalf("unexpected persistence: have %v want %v (stored PragueBlock=%v)", persisted, test.wantPersisted, stored.PragueBlock)
+			}
+		})
 	}
 }
 

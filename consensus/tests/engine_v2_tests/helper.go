@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"math/big"
 	"math/rand"
-	"os"
 	"testing"
 	"time"
 
@@ -138,22 +137,24 @@ func RandStringBytes(n int) string {
 	return string(b)
 }
 
+// getSignerAndSignFn returns pk's address and a sign function that behaves like
+// an unlocked keystore's SignHash: it signs with pk and refuses other accounts.
+//
+// It signs directly instead of importing pk into a throwaway keystore. Every
+// keystore starts a filesystem watcher that nothing here closes, and on macOS
+// (kqueue) each watcher goroutine blocks in a syscall and holds an OS thread
+// until the test binary exits. This helper runs hundreds of times per package
+// run, which drove the binary into macOS's 4096 threads-per-process limit
+// (runtime/cgo: pthread_create failed).
 func getSignerAndSignFn(pk *ecdsa.PrivateKey) (common.Address, func(account accounts.Account, hash []byte) ([]byte, error), error) {
-	veryLightScryptN := 2
-	veryLightScryptP := 1
-	dir, _ := os.MkdirTemp("", fmt.Sprintf("eth-getSignerAndSignFn-test-%v", RandStringBytes(5)))
-	defer os.RemoveAll(dir)
-
-	ks := keystore.NewKeyStore(dir, veryLightScryptN, veryLightScryptP)
-	pass := "" // not used but required by API
-	a1, err := ks.ImportECDSA(pk, pass)
-	if err != nil {
-		return common.Address{}, nil, err
+	signer := crypto.PubkeyToAddress(pk.PublicKey)
+	signFn := func(account accounts.Account, hash []byte) ([]byte, error) {
+		if account.Address != signer {
+			return nil, keystore.ErrLocked
+		}
+		return crypto.Sign(hash, pk)
 	}
-	if err := ks.Unlock(a1, ""); err != nil {
-		return a1.Address, nil, err
-	}
-	return a1.Address, ks.SignHash, nil
+	return signer, signFn, nil
 }
 
 func voteTX(gasLimit uint64, nonce uint64, addr string) (*types.Transaction, error) {
@@ -506,6 +507,7 @@ func legacyExecutionConfigForV2Tests(chainConfig *params.ChainConfig) *params.Ch
 	legacy.MergeBlock = new(big.Int).Set(futureForkBlock)
 	legacy.ShanghaiBlock = new(big.Int).Set(futureForkBlock)
 	legacy.EIP1559Block = new(big.Int).Set(futureForkBlock)
+	legacy.TIPBaseFeeBurnBlock = new(big.Int).Set(futureForkBlock)
 	legacy.CancunBlock = new(big.Int).Set(futureForkBlock)
 	legacy.PragueBlock = new(big.Int).Set(futureForkBlock)
 	legacy.OsakaBlock = new(big.Int).Set(futureForkBlock)
@@ -551,7 +553,6 @@ func PrepareXDCTestBlockChainForV2Engine(t *testing.T, numOfBlocks int, chainCon
 	}
 	backend := getCommonBackend(t, chainConfig)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	engine := blockchain.Engine().(*XDPoS.XDPoS)
 
@@ -635,7 +636,6 @@ func PrepareXDCTestBlockChainWithPenaltyForV2Engine(t *testing.T, numOfBlocks in
 	}
 	backend := getCommonBackend(t, chainConfig)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	// Authorise
 	blockchain.Engine().(*XDPoS.XDPoS).Authorize(signer, signFn)
@@ -684,7 +684,6 @@ func PrepareXDCTestBlockChainWithPenaltyCustomized(t *testing.T, numOfBlocks int
 	}
 	backend := getCommonBackend(t, chainConfig)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	// Authorise
 	blockchain.Engine().(*XDPoS.XDPoS).Authorize(signer, signFn)
@@ -740,7 +739,6 @@ func PrepareXDCTestBlockChainWith128Candidates(t *testing.T, numOfBlocks int, ch
 	}
 	backend := getMultiCandidatesBackend(t, chainConfig, 128)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	engine := blockchain.Engine().(*XDPoS.XDPoS)
 
@@ -797,7 +795,6 @@ func PrepareXDCTestBlockChainWithProtectorObserver(t *testing.T, numOfBlocks int
 	}
 	backend := getProtectorObserverBackend(t, chainConfig)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	engine := blockchain.Engine().(*XDPoS.XDPoS)
 
@@ -977,22 +974,21 @@ func createBlockFromHeader(bc *core.BlockChain, customHeader *types.Header, txs 
 		if err != nil {
 			return nil, fmt.Errorf("%v when get state", err)
 		}
-		gp := new(core.GasPool).AddGas(header.GasLimit)
+		gp := core.NewGasPool(header.GasLimit)
 
-		var gasUsed = new(uint64)
 		var receipts types.Receipts
 		for i, tx := range txs {
 			statedb.SetTxContext(tx.Hash(), i)
 			blockContext := core.NewEVMBlockContext(&header, bc, &header.Coinbase)
 			evm := vm.NewEVM(blockContext, statedb, nil, bc.Config(), vm.Config{})
-			receipt, _, _, err := core.ApplyTransaction(nil, evm, gp, statedb, &header, tx, gasUsed)
+			receipt, _, _, err := core.ApplyTransaction(nil, evm, gp, statedb, &header, tx)
 			if err != nil {
 				return nil, fmt.Errorf("%v when applying transaction", err)
 			}
 			receipts = append(receipts, receipt)
 		}
 
-		header.GasUsed = *gasUsed
+		header.GasUsed = gp.Used()
 
 		// Sign all the things and seal it
 		signerAddress, signerFunction := findSignerAndSignFn(bc, &header, signer, signFn, config)

@@ -30,7 +30,6 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/XDCx/tradingstate"
 	"github.com/XinFinOrg/XDPoSChain/XDCxlending/lendingstate"
-	"github.com/XinFinOrg/XDPoSChain/accounts/abi/bind"
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/common/lru"
 	"github.com/XinFinOrg/XDPoSChain/common/mclock"
@@ -44,7 +43,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
-	"github.com/XinFinOrg/XDPoSChain/ethclient"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/event"
 	"github.com/XinFinOrg/XDPoSChain/internal/syncx"
@@ -131,6 +129,17 @@ var (
 	errInvalidOldChain = errors.New("invalid old chain")
 	errInvalidNewChain = errors.New("invalid new chain")
 
+	// errBlockStoredDuringTracing reports that a committed single-block insertion found the
+	// block executed and on disk after it had acquired traceMu, i.e. a concurrent import
+	// stored it between the look at the top of insertBlock and the tracer lifecycle. The
+	// stored copy has already run its own lifecycle, so insertBlock adopts it instead of
+	// running a second one. Not an import failure in itself.
+	errBlockStoredDuringTracing = errors.New("block stored by a concurrent import during tracing")
+
+	// ErrResetRequired reports a head marker that names no stored block. Only
+	// the chain opener may reset it, outside chainmu: Reset re-enters SetHead.
+	ErrResetRequired = errors.New("head marker unusable, reset required")
+
 	// CheckpointCh carries the "an epoch switch block reached the head" signal to the staking
 	// loop in cmd/XDC. Every sender goes through SignalCheckpoint, which never waits: the
 	// buffer absorbs one pending signal, and a second arriving before it drains is dropped,
@@ -148,6 +157,20 @@ const (
 	maxFutureBlocks     = 256
 	maxTimeFutureBlocks = 30
 	TriesInMemory       = 1024
+
+	// prunedAncestorsImportChunk is how many blocks reimportPrunedAncestors hands to
+	// insertChain at a time.
+	prunedAncestorsImportChunk = 2048
+	// downloadingBlockLimit must hold every batch insertChain can have marked at the same
+	// time: the one it is handed, and the one reimport chunk it imports for that batch
+	// without releasing the chain mutex. Two chunks cover the downloader, which hands over
+	// at most maxResultsProcess (2048, eth/downloader). A batch larger than that loses the
+	// marks of its earliest blocks once it also triggers a rebuild - the admin and CLI
+	// importers both hand over 2500 (importBatchSize in cmd/utils, a literal in
+	// eth/api_admin) - which costs an execution but never a second write: the fetcher's
+	// write needs the chain mutex the batch holds.
+	// TestInsertBlockSkipsABlockWhileTheReimportChunkRuns pins the two-chunk case.
+	downloadingBlockLimit = 2 * prunedAncestorsImportChunk
 
 	// BlockChainVersion ensures that an incompatible database forces a resync from scratch.
 	//
@@ -246,13 +269,36 @@ type BlockChain struct {
 	currentBlock     atomic.Pointer[types.Header] // Current head of the chain
 	currentSnapBlock atomic.Pointer[types.Header] // Current head of snap-sync
 
-	bodyCache        *lru.Cache[common.Hash, *types.Body]         // Cache for the most recent block bodies
-	bodyRLPCache     *lru.Cache[common.Hash, rlp.RawValue]        // Cache for the most recent block bodies in RLP encoded format
-	receiptsCache    *lru.Cache[common.Hash, types.Receipts]      // Cache for the most recent block receipts
-	blockCache       *lru.Cache[common.Hash, *types.Block]        // Cache for the most recent entire blocks
-	resultProcess    *lru.Cache[common.Hash, *ResultProcessBlock] // Cache for processed blocks
-	calculatingBlock *lru.Cache[common.Hash, *CalculatedBlock]    // Cache for processing blocks
-	downloadingBlock *lru.Cache[common.Hash, struct{}]            // Cache for downloading blocks (avoid duplication from fetcher)
+	bodyCache     *lru.Cache[common.Hash, *types.Body]         // Cache for the most recent block bodies
+	bodyRLPCache  *lru.Cache[common.Hash, rlp.RawValue]        // Cache for the most recent block bodies in RLP encoded format
+	receiptsCache *lru.Cache[common.Hash, types.Receipts]      // Cache for the most recent block receipts
+	blockCache    *lru.Cache[common.Hash, *types.Block]        // Cache for the most recent entire blocks
+	resultProcess *lru.Cache[common.Hash, *ResultProcessBlock] // Cache for processed blocks
+
+	// txLookupLock blocks transaction lookups while a reorg rewrites the indexes they
+	// read, so a lookup cannot observe the chain half way through the rewrite.
+	txLookupLock sync.RWMutex
+
+	// traceMu serializes the live-tracer lifecycles. The batch import holds chainmu
+	// when processBlock takes traceMu, while the single-block insertion path traces
+	// before it takes chainmu and releases traceMu first, so wherever both locks are
+	// held the order is chainmu then traceMu. Without the serialization their
+	// OnBlockStart/OnBlockEnd pairs would interleave on the shared hooks and mix the
+	// state of two blocks; the order must not be reversed.
+	traceMu sync.Mutex
+
+	// traceGate admits the lifecycles that traceMu serializes and drains them when Stop
+	// closes admission, before OnClose releases the tracer. A single-block insertion
+	// traces before it joins bc.wg, so without the gate Stop could close the tracer
+	// while that insertion is still delivering callbacks.
+	traceGate tracerGate
+
+	calculatingBlock *lru.Cache[common.Hash, *CalculatedBlock] // Cache for processing blocks
+	downloadingBlock *lru.Cache[common.Hash, struct{}]         // Cache for downloading blocks (avoid duplication from fetcher)
+
+	// testHookBeforeCalculationRetire lets a test hold the handoff open before the
+	// calculation entry retires; nil in production.
+	testHookBeforeCalculationRetire func()
 
 	// future blocks are blocks added for later processing
 	futureBlocks *lru.Cache[common.Hash, *types.Block]
@@ -275,9 +321,6 @@ type BlockChain struct {
 	vmConfig   vm.Config
 	logger     *tracing.Hooks
 
-	IPCEndpoint string
-	Client      bind.ContractBackend // Global ipc client instance.
-
 	// Blocks hash array by block number
 	// cache field for tracking finality purpose, can't use for tracking block vs block relationship
 	blocksHashCache *lru.Cache[uint64, []common.Hash]
@@ -289,6 +332,193 @@ var _ interface {
 	consensus.CanonicalChain
 	consensus.BlockStorer
 } = (*BlockChain)(nil)
+
+// tracerGate admits live-tracer lifecycles and drains them before the tracer is closed.
+// Admission has to be taken before waiting on traceMu, not after: a caller queued for the
+// mutex has not fired a callback yet, but it is about to, and Stop must wait for it too.
+// Once admission is closed no new lifecycle starts, so the hooks are never called after
+// OnClose.
+//
+// Admission is keyed by block hash. The two import paths can race on the same block - the
+// single-block path traces before it takes chainmu, while the batch path traces with chainmu
+// held - and each has already passed its own known-block look when the other starts. The
+// second caller is admitted untraced instead of firing a second lifecycle for one block;
+// its execution still runs and the stored copy is adopted afterwards.
+//
+// The single-block path also has to cover the gap between the end of its lifecycle and the
+// write: it releases traceMu when getResultBlockWithTracing returns, but only takes chainmu
+// afterwards, so a batch that already holds chainmu can reach admission in that gap. The
+// lifecycle is therefore entered with a claim that outlives it, and insertBlock releases the
+// claim once the block is written or adopted.
+type tracerGate struct {
+	mu       sync.Mutex
+	closed   bool
+	active   int
+	inflight map[common.Hash]struct{}      // lifecycles currently running, by block hash
+	claimed  map[common.Hash]struct{}      // single-block imports whose write has not finished
+	waits    map[common.Hash]chan struct{} // closed when the block stops being inflight or claimed
+	idle     chan struct{}                 // closed by leave when closed and the last admitted lifecycle ends
+}
+
+// enter admits one batch lifecycle for block and reports whether it may run. A refused
+// lifecycle must not touch the tracer. The refusal covers shutdown, another lifecycle
+// already running for the same block, and a single-block import that traced the block but
+// has not written it yet.
+func (g *tracerGate) enter(block common.Hash) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return false
+	}
+	if _, ok := g.inflight[block]; ok {
+		return false
+	}
+	if _, ok := g.claimed[block]; ok {
+		return false
+	}
+	if g.inflight == nil {
+		g.inflight = make(map[common.Hash]struct{})
+	}
+	g.inflight[block] = struct{}{}
+	g.active++
+	return true
+}
+
+// cancel stops calc unless it already owns the live-tracer lifecycle. A committed
+// single-block insertion must not be canceled after it claimed the block: the import that
+// canceled it may be refused tracing (the claim keeps it out), and then the stored block
+// would have no lifecycle at all.
+func (g *tracerGate) cancel(block common.Hash, calc *CalculatedBlock) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if calc.tracing.Load() {
+		return
+	}
+	calc.stop.Store(true)
+}
+
+// enterClaimed admits the single-block lifecycle for block and claims the block until
+// unclaim. It waits while another import owns the block instead of running untraced: a
+// single-block import is the path that must trace the stored block when the import it waited
+// for aborted. stored is called once the claim is taken, under the gate lock, and reports
+// whether the block was already on disk before the claim; that copy was written by a traced
+// import, so adopt is true and no lifecycle is needed. A block that appears after the claim
+// was taken was written by an import this claim kept untraced, so the caller must trace it.
+// canceled reports that the calculation was stopped before it could commit; the caller must
+// not start a lifecycle.
+func (g *tracerGate) enterClaimed(block common.Hash, calc *CalculatedBlock, stored func() bool) (admitted, adopt, canceled bool) {
+	for {
+		g.mu.Lock()
+		if g.closed {
+			g.mu.Unlock()
+			return false, false, false
+		}
+		if calc.stop.Load() {
+			g.mu.Unlock()
+			return false, false, true
+		}
+		if _, ok := g.inflight[block]; ok {
+			ch := g.waitLocked(block)
+			g.mu.Unlock()
+			<-ch
+			continue
+		}
+		if _, ok := g.claimed[block]; ok {
+			ch := g.waitLocked(block)
+			g.mu.Unlock()
+			<-ch
+			continue
+		}
+		if g.inflight == nil {
+			g.inflight = make(map[common.Hash]struct{})
+		}
+		if g.claimed == nil {
+			g.claimed = make(map[common.Hash]struct{})
+		}
+		g.inflight[block] = struct{}{}
+		g.claimed[block] = struct{}{}
+		g.active++
+		// Committed from here on: cancel skips a calculation with tracing set, and it is
+		// set under the same mutex cancel takes.
+		calc.tracing.Store(true)
+		adopt = stored()
+		g.mu.Unlock()
+		return true, adopt, false
+	}
+}
+
+// waitLocked returns the channel a waiter sleeps on for block, creating it if needed. The
+// caller must hold g.mu.
+func (g *tracerGate) waitLocked(block common.Hash) chan struct{} {
+	if g.waits == nil {
+		g.waits = make(map[common.Hash]chan struct{})
+	}
+	ch := g.waits[block]
+	if ch == nil {
+		ch = make(chan struct{})
+		g.waits[block] = ch
+	}
+	return ch
+}
+
+// wakeLocked releases every waiter on block. The caller must hold g.mu.
+func (g *tracerGate) wakeLocked(block common.Hash) {
+	if ch := g.waits[block]; ch != nil {
+		close(ch)
+		delete(g.waits, block)
+	}
+}
+
+// leave releases the lifecycle enter admitted for block. A claim taken by enterClaimed
+// survives.
+func (g *tracerGate) leave(block common.Hash) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.inflight, block)
+	g.wakeLocked(block)
+	g.active--
+	if g.closed && g.active == 0 && g.idle != nil {
+		close(g.idle)
+		g.idle = nil
+	}
+}
+
+// unclaim releases the claim enterClaimed took for block.
+func (g *tracerGate) unclaim(block common.Hash) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.claimed, block)
+	g.wakeLocked(block)
+}
+
+// closeAdmission stops admitting lifecycles and wakes every queued single-block import, so
+// they observe the closure instead of waiting for a claim that may never be released. The
+// lifecycles admitted before the call keep running.
+func (g *tracerGate) closeAdmission() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.closed = true
+	for block, ch := range g.waits {
+		close(ch)
+		delete(g.waits, block)
+	}
+}
+
+// waitChan registers the drain wait and returns the channel that is closed once every
+// admitted lifecycle has left. The channel is already closed when none is active.
+func (g *tracerGate) waitChan() <-chan struct{} {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.active == 0 {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	if g.idle == nil {
+		g.idle = make(chan struct{})
+	}
+	return g.idle
+}
 
 type blockchainOpenConfig struct {
 	readOnly        bool
@@ -509,7 +739,7 @@ func newBlockChain(db ethdb.Database, cacheConfig *CacheConfig, engine consensus
 		futureBlocks:     lru.NewCache[common.Hash, *types.Block](maxFutureBlocks),
 		resultProcess:    lru.NewCache[common.Hash, *ResultProcessBlock](blockCacheLimit),
 		calculatingBlock: lru.NewCache[common.Hash, *CalculatedBlock](blockCacheLimit),
-		downloadingBlock: lru.NewCache[common.Hash, struct{}](blockCacheLimit),
+		downloadingBlock: lru.NewCache[common.Hash, struct{}](downloadingBlockLimit),
 		engine:           engine,
 		vmConfig:         vmConfig,
 		logger:           vmConfig.Tracer,
@@ -537,7 +767,16 @@ func newBlockChain(db ethdb.Database, cacheConfig *CacheConfig, engine consensus
 
 	// Load blockchain state from disk.
 	if err := bc.loadLastState(); err != nil {
-		return nil, err
+		if !errors.Is(err, ErrResetRequired) {
+			return nil, err
+		}
+		// Reset has to run here, with chainmu not yet held: it rewinds through SetHead
+		if cfg.readOnly {
+			return nil, fmt.Errorf("%w: unusable head marker", ErrReadOnlyHeadStateRepair)
+		}
+		if err := bc.Reset(); err != nil {
+			return nil, err
+		}
 	}
 	// Make sure the state associated with the block is available.
 	head := bc.CurrentBlock()
@@ -648,28 +887,83 @@ func newBlockChain(db ethdb.Database, cacheConfig *CacheConfig, engine consensus
 		}
 	}
 
+	// A rewind commits the lowered head markers before deleting the blocks they
+	// orphan, and the repair above lowers the markers on its own; a crash in
+	// either window leaves canonical assignments of abandoned blocks behind,
+	// which RPC answers by number from. A reorg has the same shape: it moves the
+	// head block by block and deletes the abandoned tail in a batch afterwards.
+	// Drop them before the node serves, up to the header head: the assignments
+	// between the block head and the header head belong to a node that executes
+	// behind the headers it already stored.
+	//
+	// The transaction lookups of the dropped blocks stay: they are resolved
+	// through the assignment at their height, so they answer nil while it is
+	// gone, and a range that is re-imported later finds them in place.
+	if !cfg.readOnly {
+		if head := bc.CurrentHeader(); head != nil {
+			// A sweep that committed but stopped before any header replay left its
+			// records on disk: heights the head has already passed are spent, and
+			// the bound says whether anything above it is still pending.
+			bound, err := rawdb.ReadSweptCanonicalBound(db)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read the swept canonical bound: %w", err)
+			}
+			if bound != 0 {
+				if err := rawdb.PruneSweptCanonicalHashes(db, head.Number.Uint64()); err != nil {
+					return nil, fmt.Errorf("failed to prune the spent swept canonical records: %w", err)
+				}
+				if bound <= head.Number.Uint64() {
+					// The head already passed every dropped assignment, so the
+					// records are spent and the import has nothing left to restore.
+					if err := rawdb.DeleteSweptCanonicalHashes(db); err != nil {
+						return nil, fmt.Errorf("failed to clear the spent swept canonical records: %w", err)
+					}
+					bound = 0
+				}
+			}
+			bc.hc.setSweptBound(bound)
+
+			// The sweep records every dropped assignment in the same batch as its
+			// deletion and keeps the higher of the bound and the pending one: a
+			// sweep that finds fewer assignments than an earlier one dropped must
+			// not shrink the bound below records that are still pending.
+			removed, rest, err := rawdb.DeleteCanonicalHashesAbove(db, head.Number.Uint64(), bound)
+			if err != nil {
+				return nil, fmt.Errorf("failed to drop canonical assignments above the head: %w", err)
+			}
+			if removed > 0 {
+				// Only a dropped assignment can need a restore; with nothing dropped
+				// the header import keeps skipping known headers.
+				bc.hc.setSweptBound(rest)
+				log.Warn("Dropped canonical assignments above the head", "head", head.Number, "removed", removed)
+			}
+		}
+	}
+
 	// Start future block processor.
 	bc.wg.Go(bc.futureBlocksLoop)
 
 	return bc, nil
 }
 
-// loadLastState loads the last known chain state from the database. This method
-// assumes that the chain manager mutex is held.
+// loadLastState loads the last known chain state from the database. It may run
+// with or without chainmu held and never takes the lock, so an unusable head
+// marker is reported as ErrResetRequired instead of being reset here: Reset
+// re-enters SetHead, which needs the lock free.
 func (bc *BlockChain) loadLastState() error {
 	// Restore the last known head block
 	head := rawdb.ReadHeadBlockHash(bc.db)
 	if head == (common.Hash{}) {
 		// Corrupt or empty database, init from scratch
-		log.Warn("Empty database, resetting chain")
-		return bc.Reset()
+		log.Warn("Empty database, reset required")
+		return ErrResetRequired
 	}
 	// Make sure the entire head block is available
 	headBlock := bc.GetBlockByHash(head)
 	if headBlock == nil {
 		// Corrupt or empty database, init from scratch
-		log.Warn("Head block missing, resetting chain", "hash", head)
-		return bc.Reset()
+		log.Warn("Head block missing, reset required", "hash", head)
+		return ErrResetRequired
 	}
 	// Make sure the auxiliary state associated with the block is available.
 	repair := false
@@ -760,7 +1054,8 @@ func (bc *BlockChain) loadLastState() error {
 
 // SetHead rewinds the local chain to a new head. Depending on whether the node
 // was fast synced or full synced and in which state, the method will try to
-// delete minimal data from disk whilst retaining chain consistency.
+// delete minimal data from disk whilst retaining chain consistency. An unusable
+// head marker is reported as ErrResetRequired rather than reset from here.
 func (bc *BlockChain) SetHead(head uint64) error {
 	if err := bc.setHeadBeyondRoot(head); err != nil {
 		return err
@@ -896,7 +1191,13 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64) error {
 		}
 		// Todo(rjl493456442) txlookup, bloombits, etc
 	}
+	// A receipt batch decides whether a lookup names a canonical height under
+	// txLookupLock. Hold it across the rewind as well, so the canonical markers
+	// this call deletes cannot vanish between that decision and the lookup write.
+	// Every writer takes chainmu first, so the order stays chainmu then lookup lock.
+	bc.txLookupLock.Lock()
 	bc.hc.SetHead(head, updateFn, delFn)
+	bc.txLookupLock.Unlock()
 
 	// Clear out any stale content from the caches
 	bc.bodyCache.Purge()
@@ -999,14 +1300,27 @@ func (bc *BlockChain) Reset() error {
 // ResetWithGenesisBlock purges the entire blockchain, restoring it to the
 // specified genesis state.
 func (bc *BlockChain) ResetWithGenesisBlock(genesis *types.Block) error {
-	// Dump the entire block chain and purge the caches
-	if err := bc.SetHead(0); err != nil {
+	// Dump the entire block chain and purge the caches. An unusable head marker
+	// is what this reset repairs, so the rewind reporting it is expected.
+	if err := bc.SetHead(0); err != nil && !errors.Is(err, ErrResetRequired) {
 		return err
 	}
 	if !bc.chainmu.TryLock() {
 		return ErrChainStopped
 	}
 	defer bc.chainmu.Unlock()
+
+	// The rewind only visits assignments through their header keys, so one at a
+	// height whose header is gone survives it. Genesis is the only one to keep.
+	if err := rawdb.PurgeCanonicalHashesAbove(bc.db, 0); err != nil {
+		return err
+	}
+	// The purge also drops the restore records of any earlier sweep; one left
+	// behind would point header imports at a range that no longer exists.
+	if err := rawdb.DeleteSweptCanonicalHashes(bc.db); err != nil {
+		return err
+	}
+	bc.hc.clearSweptBound()
 
 	// Prepare the genesis block and reinitialise the chain
 	batch := bc.db.NewBatch()
@@ -1035,6 +1349,7 @@ func (bc *BlockChain) ResetWithGenesisBlock(genesis *types.Block) error {
 // This method only rolls back the current block. The current header and current
 // fast block are left intact.
 func (bc *BlockChain) repair(head **types.Block) error {
+	const unrecoverableChain = "the local chain cannot be repaired, restore the database from a backup or resync it"
 	for {
 		// Abort if we've rewound to a head block that does have associated state.
 		// RollbackNumber already holds an absolute target by the time repair runs:
@@ -1077,9 +1392,12 @@ func (bc *BlockChain) repair(head **types.Block) error {
 			log.Info("Rewound blockchain to past state", "number", (*head).Number(), "hash", (*head).Hash())
 		}
 		// Otherwise rewind one block and recheck state availability there
+		if (*head).NumberU64() == 0 {
+			return fmt.Errorf("repair failed: genesis state missing for hash %s; %s", (*head).Hash(), unrecoverableChain)
+		}
 		block := bc.GetBlock((*head).ParentHash(), (*head).NumberU64()-1)
 		if block == nil {
-			panic(fmt.Sprintf("repair fail to get block at number: %v, hash: %v", (*head).NumberU64()-1, (*head).ParentHash()))
+			return fmt.Errorf("repair failed: missing ancestor block #%d [%x..]; %s", (*head).NumberU64()-1, (*head).ParentHash().Bytes()[:4], unrecoverableChain)
 		}
 		(*head) = block
 	}
@@ -1391,6 +1709,21 @@ func (bc *BlockChain) Stop() {
 	bc.chainmu.Close()
 	bc.wg.Wait()
 	bc.saveData()
+	// Stop admitting tracer lifecycles and wait for the admitted ones. A single-block
+	// insertion traces before it joins bc.wg, so waiting on the chain mutex and the
+	// group is not enough: it can still be queued on traceMu here, and its OnBlockEnd
+	// must not run after OnClose released the tracer.
+	bc.traceGate.closeAdmission()
+	// The drain wait is registered before the hook runs, so a test that holds a lifecycle
+	// open knows Stop is waiting on it, not merely about to.
+	idle := bc.traceGate.waitChan()
+	if hook := testHookBeforeTracerDrain.Load(); hook != nil {
+		(*hook)(bc)
+	}
+	<-idle
+	if hook := testHookAfterTracerDrain.Load(); hook != nil {
+		(*hook)(bc)
+	}
 	// Allow tracers to clean-up and release resources.
 	if bc.logger != nil && bc.logger.OnClose != nil {
 		bc.logger.OnClose()
@@ -1546,53 +1879,113 @@ const (
 )
 
 // Rollback is designed to remove a chain of links from the database that aren't
-// certain enough to be valid.
+// certain enough to be valid. When a parent is missing or a marker sits on the
+// genesis block, it moves no head marker and reports why in the log.
 func (bc *BlockChain) Rollback(chain []common.Hash) {
 	if !bc.chainmu.TryLock() {
 		return
 	}
 	defer bc.chainmu.Unlock()
 
-	batch := bc.db.NewBatch()
+	// Resolve every marker before changing any of them: one missing parent aborts
+	// the whole rollback
+	var (
+		header      = bc.hc.CurrentHeader()
+		snap        = bc.CurrentSnapBlock()
+		block       = bc.CurrentBlock()
+		headerMoved bool
+		snapMoved   bool
+		blockMoved  bool
+	)
 	for i := len(chain) - 1; i >= 0; i-- {
 		hash := chain[i]
 
-		// Degrade the chain markers if they are explicitly reverted.
-		// In theory, we should update all in-memory markers in the
-		// last step, however the direction of rollback is from high
-		// to low, so it's safe the update in-memory markers directly.
-		currentHeader := bc.hc.CurrentHeader()
-		if currentHeader.Hash() == hash {
-			newHeadHeader := bc.GetHeader(currentHeader.ParentHash, currentHeader.Number.Uint64()-1)
-			rawdb.WriteHeadHeaderHash(batch, currentHeader.ParentHash)
-			bc.hc.SetCurrentHeader(newHeadHeader)
-		}
-		if currentSnapBlock := bc.CurrentSnapBlock(); currentSnapBlock.Hash() == hash {
-			newFastBlock := bc.GetBlock(currentSnapBlock.ParentHash, currentSnapBlock.Number.Uint64()-1)
-			if newFastBlock == nil {
-				log.Error("Rollback failed", "number", currentSnapBlock.Number.Uint64()-1, "hash", currentSnapBlock.ParentHash.Hex())
+		if header != nil && header.Hash() == hash {
+			if header.Number.Uint64() == 0 {
+				log.Error("Rollback failed: genesis has no parent, no marker was moved", "marker", "header", "hash", hash)
 				return
 			}
-			rawdb.WriteHeadFastBlockHash(batch, currentSnapBlock.ParentHash)
-			bc.currentSnapBlock.Store(newFastBlock.Header())
-			headFastBlockGauge.Update(int64(newFastBlock.NumberU64()))
-		}
-		if currentBlock := bc.CurrentBlock(); currentBlock.Hash() == hash {
-			newBlock := bc.GetBlock(currentBlock.ParentHash, currentBlock.Number.Uint64()-1)
-			if newBlock == nil {
-				log.Error("Rollback failed", "number", currentBlock.Number.Uint64()-1, "hash", currentBlock.ParentHash.Hex())
+			parent := bc.GetHeader(header.ParentHash, header.Number.Uint64()-1)
+			if parent == nil {
+				log.Error("Rollback failed: parent missing, no marker was moved", "marker", "header", "number", header.Number.Uint64()-1, "hash", header.ParentHash.Hex())
 				return
 			}
-			rawdb.WriteHeadBlockHash(batch, currentBlock.ParentHash)
-			bc.currentBlock.Store(newBlock.Header())
-			headBlockGauge.Update(int64(newBlock.NumberU64()))
+			header, headerMoved = parent, true
 		}
+		if snap != nil && snap.Hash() == hash {
+			if snap.Number.Uint64() == 0 {
+				log.Error("Rollback failed: genesis has no parent, no marker was moved", "marker", "snap", "hash", hash)
+				return
+			}
+			parent := bc.GetBlock(snap.ParentHash, snap.Number.Uint64()-1)
+			if parent == nil {
+				log.Error("Rollback failed: parent missing, no marker was moved", "marker", "snap", "number", snap.Number.Uint64()-1, "hash", snap.ParentHash.Hex())
+				return
+			}
+			snap, snapMoved = parent.Header(), true
+		}
+		if block != nil && block.Hash() == hash {
+			if block.Number.Uint64() == 0 {
+				log.Error("Rollback failed: genesis has no parent, no marker was moved", "marker", "block", "hash", hash)
+				return
+			}
+			parent := bc.GetBlock(block.ParentHash, block.Number.Uint64()-1)
+			if parent == nil {
+				log.Error("Rollback failed: parent missing, no marker was moved", "marker", "block", "number", block.Number.Uint64()-1, "hash", block.ParentHash.Hex())
+				return
+			}
+			block, blockMoved = parent.Header(), true
+		}
+	}
+	if !headerMoved && !snapMoved && !blockMoved {
+		return
+	}
+	batch := bc.db.NewBatch()
+	if headerMoved {
+		rawdb.WriteHeadHeaderHash(batch, header.Hash())
+	}
+	if snapMoved {
+		rawdb.WriteHeadFastBlockHash(batch, snap.Hash())
+	}
+	if blockMoved {
+		rawdb.WriteHeadBlockHash(batch, block.Hash())
 	}
 	if err := batch.Write(); err != nil {
 		log.Crit("Failed to rollback chain markers", "err", err)
 	}
+	// Publish the markers only after the batch is on disk
+	if headerMoved {
+		bc.hc.SetCurrentHeader(header)
+	}
+	if snapMoved {
+		bc.currentSnapBlock.Store(snap)
+		headFastBlockGauge.Update(snap.Number.Int64())
+	}
+	if blockMoved {
+		bc.currentBlock.Store(block)
+		headBlockGauge.Update(block.Number.Int64())
+	}
 	// TODO: Truncate ancient data which exceeds the current header.
 }
+
+// receiptLookup is the set of transaction lookups of a block carried by a
+// receipt batch, whether the batch completes the block or finds it complete on
+// disk. Both the canonicality decision and the writes are deferred to the batch
+// commit, under txLookupLock, so a reorg or canonical head write that lands
+// while the batch is being built is observed instead of overwritten.
+type receiptLookup struct {
+	hash     common.Hash // block hash
+	number   uint64      // block number
+	txs      []common.Hash
+	complete bool // body and receipts were already on disk
+	stored   bool // body was already on disk; complete implies stored
+}
+
+// receiptLookupBatchSize bounds how many transaction lookups one commit resolves under
+// txLookupLock. A redelivery of complete blocks writes no batch data, so the size check
+// alone would let its staged lookups grow the lock hold without bound. It is a variable so
+// a test can lower it without building thousands of blocks.
+var receiptLookupBatchSize = 1024
 
 // InsertReceiptChain attempts to complete an already existing header chain with
 // transaction and receipt data.
@@ -1631,7 +2024,30 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 		// The first block the database does not hold. Everything below it is on disk;
 		// every block walked since is pending in the batch or not walked yet.
 		firstPending = 0
+		// Lookups waiting for the next batch commit, where they are resolved
+		// under txLookupLock.
+		lookups       []receiptLookup
+		stagedLookups int
 	)
+	// flush commits the batch and the lookups it carries. upTo is the last block
+	// whose components are in the batch, so an interruption reports it as written
+	// only when it really is.
+	flush := func(upTo int) error {
+		if hook := testHookBeforeReceiptBatch.Load(); hook != nil {
+			(*hook)()
+		}
+		if err := bc.commitReceiptBatch(batch, lookups); err != nil {
+			// A write the database refused is this node's condition, not the peer's:
+			// it must not become the errInvalidChain the downloader drops the peer with.
+			return wrapLocalCondition(err)
+		}
+		bytes += batch.ValueSize()
+		batch.Reset()
+		lookups = lookups[:0]
+		stagedLookups = 0
+		firstPending = upTo + 1
+		return nil
+	}
 	for i, block := range blockChain {
 		receipts := receiptChain[i]
 		// Short circuit insertion if shutting down or processing failed.
@@ -1648,8 +2064,57 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 		if !bc.HasHeader(blockHash, blockNumber) {
 			return i, fmt.Errorf("containing header #%d [%x..] unknown", blockNumber, blockHash.Bytes()[:4])
 		}
-		// Skip if the entire data is already known
-		if bc.HasBlock(blockHash, blockNumber) {
+		// Skip only if the body and the receipts are both on disk. A body on its
+		// own is not enough: writeBlockWithoutState leaves side-chain blocks
+		// without receipts, and an Amsterdam epoch switch needs the receipts of
+		// every block it rewards to compute the burnt base fee.
+		complete := bc.HasFastBlock(blockHash, blockNumber)
+		// A stored body means the block was on disk before this import, which only
+		// adds its receipts. Its lookups are handled like a completed block's: a
+		// side block among them is not repointed. The base revision skipped these
+		// blocks entirely, and the lookup a stored side block would replace may be
+		// the inert one a later header-only reorg promotes.
+		stored := complete || bc.HasBlock(blockHash, blockNumber)
+		// Defer the lookups to the commit: a reorg or canonical head write can
+		// land while the batch is being built, so canonicality has to be decided
+		// with txLookupLock held. A complete block still contributes them: a
+		// header-only reorg rewrites canonical mappings without touching lookups,
+		// so a lookup this block wrote when it was completed can be stale by the
+		// time the block is delivered again, and the commit is the only receipt
+		// import that can put it back.
+		if txs := block.Transactions(); len(txs) > 0 {
+			entry := receiptLookup{hash: blockHash, number: blockNumber, txs: make([]common.Hash, len(txs)), complete: complete, stored: stored}
+			for i, tx := range txs {
+				entry.txs[i] = tx.Hash()
+			}
+			// A complete block only repairs lookups: its body and receipts are
+			// already on disk, so its lookups can be committed in chunks that fit
+			// the lock bound. A block whose body or receipts this batch writes
+			// keeps them together as the documented block-sized exception.
+			for {
+				chunk := entry
+				if complete && len(entry.txs) > receiptLookupBatchSize {
+					chunk.txs = entry.txs[:receiptLookupBatchSize]
+				}
+				if stagedLookups > 0 && stagedLookups+len(chunk.txs) > receiptLookupBatchSize {
+					if err := flush(i - 1); err != nil {
+						return 0, err
+					}
+				}
+				lookups = append(lookups, chunk)
+				stagedLookups += len(chunk.txs)
+				if !complete || len(entry.txs) <= receiptLookupBatchSize {
+					break
+				}
+				entry.txs = entry.txs[len(chunk.txs):]
+				if stagedLookups >= receiptLookupBatchSize {
+					if err := flush(i); err != nil {
+						return 0, err
+					}
+				}
+			}
+		}
+		if complete {
 			// The block is on disk, so it belongs to the prefix firstPending describes - but
 			// only while nothing is pending: a batch already holding writes would reach the
 			// database after this block, and counting this one would claim that batch too.
@@ -1658,41 +2123,35 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 				firstPending = i + 1
 			}
 			stats.ignored++
-			continue
+		} else {
+			// Compute all the non-consensus fields of the receipts
+			if err := receipts.DeriveFields(bc.chainConfig, blockHash, blockNumber, block.BaseFee(), block.Transactions()); err != nil {
+				return i, fmt.Errorf("failed to derive receipts data: %v", err)
+			}
+			// Write all the data out into the database
+			rawdb.WriteBody(batch, blockHash, blockNumber, block.Body())
+			rawdb.WriteReceipts(batch, blockHash, blockNumber, receipts)
+			stats.processed++
 		}
-		// Compute all the non-consensus fields of the receipts
-		if err := receipts.DeriveFields(bc.chainConfig, blockHash, blockNumber, block.BaseFee(), block.Transactions()); err != nil {
-			return i, fmt.Errorf("failed to derive receipts data: %v", err)
-		}
-		// Write all the data out into the database
-		rawdb.WriteBody(batch, blockHash, blockNumber, block.Body())
-		rawdb.WriteReceipts(batch, blockHash, blockNumber, receipts)
-		rawdb.WriteTxLookupEntriesByBlock(batch, block)
-
 		// Write everything belongs to the blocks into the database. So that
 		// we can ensure all components of body is completed(body, receipts,
-		// tx indexes)
-		if batch.ValueSize() >= ethdb.IdealBatchSize {
-			if err := batch.Write(); err != nil {
-				// A write the database refused is this node's condition, not the peer's:
-				// it must not become the errInvalidChain the downloader drops the peer with.
-				return 0, wrapLocalCondition(err)
+		// tx indexes). The lookup count bounds a redelivery of complete blocks,
+		// which adds no batch bytes but still resolves every lookup under
+		// txLookupLock.
+		if batch.ValueSize() >= ethdb.IdealBatchSize || stagedLookups >= receiptLookupBatchSize {
+			if err := flush(i); err != nil {
+				return 0, err
 			}
-			bytes += batch.ValueSize()
-			batch.Reset()
-			// Everything up to this block went to disk with the batch that just went out.
-			firstPending = i + 1
 		}
-		stats.processed++
 	}
 	// Write everything belongs to the blocks into the database. So that
 	// we can ensure all components of body is completed(body, receipts,
-	// tx indexes)
-	if batch.ValueSize() > 0 {
-		bytes += batch.ValueSize()
-		if err := batch.Write(); err != nil {
-			// Same as above: the refusal is this node's, not the peer's.
-			return 0, wrapLocalCondition(err)
+	// tx indexes). The lookups are committed even when every block was
+	// skipped: that is where a completed block repairs a lookup a header-only
+	// reorg invalidated.
+	if batch.ValueSize() > 0 || len(lookups) > 0 {
+		if err := flush(len(blockChain) - 1); err != nil {
+			return 0, err
 		}
 	}
 
@@ -1734,6 +2193,194 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 	log.Info("Imported new block receipts", context...)
 
 	return 0, nil
+}
+
+// commitReceiptBatch writes a receipt batch together with the transaction
+// lookups of the blocks it carries. Canonicality is decided here, not while the
+// batch is built, and txLookupLock is held across the decision and the write:
+// a reorg or canonical head write (writeHeadBlock, and through it InsertChain)
+// that landed in the meantime is seen and wins, instead of being overwritten by
+// a stale lookup naming a height whose canonical block does not contain the
+// transaction.
+func (bc *BlockChain) commitReceiptBatch(batch ethdb.Batch, lookups []receiptLookup) error {
+	bc.txLookupLock.Lock()
+	defer bc.txLookupLock.Unlock()
+
+	// A lookup a stored canonical block or a side block wants to verify names a
+	// height in bc.db; the transaction is only there if the canonical block at
+	// that height carries it. Resolving the referenced heights in one pass keeps
+	// only the candidate hashes instead of the transaction set of every
+	// referenced canonical block: a batch of side blocks can otherwise retain
+	// millions of hashes while txLookupLock is held.
+	//
+	// canonical records the canonicality decided under the lock, so the write
+	// pass below resolves the same chain state the candidate pass saw.
+	canonical := make([]bool, len(lookups))
+	// batchReceipts holds the hashes whose receipts this batch writes. A lookup at
+	// one of them can serve a receipt before the batch is on disk; a complete entry
+	// already has its receipts there. The hash, not the height, is what identifies
+	// the block whose receipts the batch writes: a side block at the same height
+	// must not make the canonical block receipt-capable.
+	batchReceipts := make(map[common.Hash]struct{})
+	for _, block := range lookups {
+		if !block.complete {
+			batchReceipts[block.hash] = struct{}{}
+		}
+	}
+	type lookupKey struct {
+		number uint64
+		hash   common.Hash
+	}
+	// resolves holds the lookups whose transaction is in the canonical block at
+	// the named height, and receiptHeights those of them that can also serve a
+	// receipt: on disk already, or written by this batch.
+	resolves := make(map[lookupKey]struct{})
+	receiptHeights := make(map[uint64]struct{})
+	referenced := make(map[uint64]map[common.Hash]struct{})
+	for i, block := range lookups {
+		canonical[i] = rawdb.ReadCanonicalHash(bc.db, block.number) == block.hash
+		// A fresh canonical block supersedes the current entry, and a stored
+		// side block writes nothing; only a fresh side block and a stored
+		// canonical block need the entry resolved.
+		if !block.stored && canonical[i] || block.stored && !canonical[i] {
+			continue
+		}
+		for _, hash := range block.txs {
+			number := rawdb.ReadTxLookupEntry(bc.db, hash)
+			if number == nil {
+				continue
+			}
+			// A stored canonical lookup that names its own height is resolved by the
+			// staged block itself: no body read is needed, and the block has its
+			// receipts on disk or in this batch.
+			if block.stored && canonical[i] && *number == block.number {
+				resolves[lookupKey{number: *number, hash: hash}] = struct{}{}
+				receiptHeights[*number] = struct{}{}
+				continue
+			}
+			set := referenced[*number]
+			if set == nil {
+				set = make(map[common.Hash]struct{})
+				referenced[*number] = set
+			}
+			set[hash] = struct{}{}
+		}
+	}
+	for number, candidates := range referenced {
+		block := bc.GetBlockByNumber(number)
+		if block == nil {
+			continue
+		}
+		if _, ok := batchReceipts[block.Hash()]; ok || rawdb.HasReceipts(bc.db, block.Hash(), number) {
+			receiptHeights[number] = struct{}{}
+		}
+		for _, tx := range block.Transactions() {
+			hash := tx.Hash()
+			if _, ok := candidates[hash]; ok {
+				resolves[lookupKey{number: number, hash: hash}] = struct{}{}
+			}
+		}
+	}
+
+	// stagedCanonical holds the lookups this batch already wrote for canonical
+	// blocks, with the height they name. bc.db does not show them until
+	// batch.Write, so without the set a later stored block or side block sharing
+	// a transaction would overwrite one of them. An ancestor and a descendant of
+	// one chain cannot repeat an ordinary transaction, but the empty-route
+	// system transactions do not take a nonce.
+	stagedCanonical := make(map[common.Hash]uint64)
+	// stagedInert holds the lookups this batch wrote only as inert side-block
+	// repairs. A later stored side block must not repoint one of them: neither
+	// height is canonical yet, and the earlier one may be the branch a
+	// header-only reorg promotes.
+	stagedInert := make(map[common.Hash]struct{})
+	for i, block := range lookups {
+		if block.stored {
+			// The body was already on disk and this batch only adds its receipts.
+			// A header-only reorg can promote a side block without touching the
+			// lookups, so a completed side block with no lookup at all gets an
+			// inert one at its own height; the promotion then resolves it. An
+			// existing lookup - canonical or inert - is preserved: a different
+			// height alone does not make it stale.
+			if !canonical[i] {
+				for _, hash := range block.txs {
+					if _, ok := stagedCanonical[hash]; ok {
+						continue
+					}
+					if _, ok := stagedInert[hash]; ok {
+						continue
+					}
+					if rawdb.ReadTxLookupEntry(bc.db, hash) != nil {
+						continue
+					}
+					rawdb.WriteTxLookupEntry(batch, hash, block.number)
+					stagedInert[hash] = struct{}{}
+				}
+				continue
+			}
+			for _, hash := range block.txs {
+				// The effective lookup is the one already staged in this batch,
+				// and it names a canonical block that carries the transaction.
+				if _, ok := stagedCanonical[hash]; ok {
+					continue
+				}
+				// Repair only a lookup that no longer resolves on the canonical
+				// chain. Completing an earlier block must not repoint a transaction
+				// the canonical chain still serves at another height: empty-route
+				// system transactions can repeat within one canonical chain. The
+				// other occurrence also has to serve a receipt, or the repointed
+				// lookup would keep eth_getTransactionReceipt returning nil.
+				if number := rawdb.ReadTxLookupEntry(bc.db, hash); number != nil {
+					if *number == block.number {
+						continue
+					}
+					if _, ok := resolves[lookupKey{number: *number, hash: hash}]; ok {
+						if _, ok := receiptHeights[*number]; ok {
+							continue
+						}
+					}
+				}
+				rawdb.WriteTxLookupEntry(batch, hash, block.number)
+				stagedCanonical[hash] = block.number
+			}
+			continue
+		}
+		for _, hash := range block.txs {
+			if canonical[i] {
+				// The block is canonical at its height, so it is the canonical
+				// location of every transaction it carries.
+				rawdb.WriteTxLookupEntry(batch, hash, block.number)
+				stagedCanonical[hash] = block.number
+				continue
+			}
+			// A side block must not repoint a lookup this batch wrote for a
+			// canonical block: the entry is not visible in bc.db yet.
+			if _, ok := stagedCanonical[hash]; ok {
+				continue
+			}
+			// Nor one this batch already wrote as an inert side-block repair;
+			// neither height is canonical, and the first may be the promoted one.
+			if _, ok := stagedInert[hash]; ok {
+				continue
+			}
+			// A side block must not repoint a transaction the canonical chain
+			// still serves.
+			if number := rawdb.ReadTxLookupEntry(bc.db, hash); number != nil {
+				if _, ok := resolves[lookupKey{number: *number, hash: hash}]; ok {
+					continue
+				}
+			}
+			rawdb.WriteTxLookupEntry(batch, hash, block.number)
+			stagedInert[hash] = struct{}{}
+		}
+	}
+	// A redelivery of complete blocks whose lookups all resolve stages no write.
+	// Skipping the empty batch keeps it from failing on a database that refuses
+	// writes while it has nothing to write.
+	if batch.ValueSize() == 0 {
+		return nil
+	}
+	return batch.Write()
 }
 
 // writeBlockWithoutState writes only the block and its metadata to the database,
@@ -1883,6 +2530,72 @@ func (bc *BlockChain) cacheSigningTxs(block *types.Block) {
 	engine.CacheSigningTxs(block.Header().Hash(), block.Transactions())
 }
 
+// testHookAfterReorg runs between a successful reorg and the head write that restores the
+// canonical marker the reorg deleted. Tests use it to observe that window; it is nil in
+// production. The pointer is atomic so a test clearing the hook cannot race with an import
+// reading it.
+var testHookAfterReorg atomic.Pointer[func()]
+
+// testHookBeforeReceiptBatch runs before a receipt batch and the transaction lookups it
+// carries are committed. Tests use it to drive a canonical import into the window between
+// the batch being built and its write; it is nil in production.
+var testHookBeforeReceiptBatch atomic.Pointer[func()]
+
+// testHookBeforeTracerDrain runs in Stop after tracer admission is closed and the drain
+// wait is registered, just before Stop blocks on it. Tests use it to hold a lifecycle open
+// and know that Stop has reached the drain. The argument is the chain being stopped, so a
+// parallel test's Stop is a no-op for a test that installed the hook. It is nil in
+// production.
+var testHookBeforeTracerDrain atomic.Pointer[func(*BlockChain)]
+
+// testHookAfterTracerDrain runs in Stop after the drain wait returned and before OnClose.
+// Tests use it to tell that Stop really blocked on the admitted lifecycle instead of
+// skipping the receive. The argument is the chain being stopped, so a parallel test's Stop
+// is a no-op for a test that installed the hook. It is nil in production.
+var testHookAfterTracerDrain atomic.Pointer[func(*BlockChain)]
+
+// testHookBeforeSingleBlockTracing runs in the committed single-block insertion path just
+// before it enters tracer admission. Tests use it to put a batch import of the same block
+// in flight while the single-block call is already past ValidateBody. The argument is the
+// chain running the insertion, so a parallel test's import is a no-op for a test that
+// installed the hook. It is nil in production.
+var testHookBeforeSingleBlockTracing atomic.Pointer[func(*BlockChain)]
+
+// testHookBeforeBatchTracing runs in the batch import path just before it enters tracer
+// admission, with chainmu held. Tests use it to hold a batch behind a single-block
+// lifecycle tracing the same block. The argument is the chain running the import, so a
+// parallel test's import is a no-op for a test that installed the hook. It is nil in
+// production.
+var testHookBeforeBatchTracing atomic.Pointer[func(*BlockChain)]
+
+// testHookAfterBatchAdmission runs in the batch import path after tracer admission was
+// decided and before it waits on traceMu. The traced argument reports whether the lifecycle
+// was admitted; a refused admission still fires the hook. Tests use it to observe the
+// decision itself instead of the pre-admission window. The argument is the chain running the
+// import, so a parallel test's import is a no-op for a test that installed the hook. It is
+// nil in production.
+var testHookAfterBatchAdmission atomic.Pointer[func(*BlockChain, bool)]
+
+// testHookBeforeSingleBlockMutex runs in the committed single-block insertion path after the
+// pre-lifecycle interruption and stored-copy checks and just before it waits on traceMu.
+// Tests use it to interrupt a lifecycle that is already queued. The argument is the chain
+// running the insertion, so a parallel test's insertion is a no-op for a test that installed
+// the hook. It is nil in production.
+var testHookBeforeSingleBlockMutex atomic.Pointer[func(*BlockChain)]
+
+// testHookAfterSingleBlockAdmission runs after a committed single-block insertion claimed
+// its block and before it waits on traceMu. Tests use it to hold the claim while a batch
+// imports the same block. The argument is the chain running the insertion, so a parallel
+// test's insertion is a no-op for a test that installed the hook. It is nil in production.
+var testHookAfterSingleBlockAdmission atomic.Pointer[func(*BlockChain)]
+
+// testHookAfterSingleBlockTrace runs in insertBlock after the traced execution returned and
+// before the block is written or adopted, while the tracer claim on the block is still held.
+// Tests use it to hold the single-block import in the lifecycle-to-write gap. The argument
+// is the chain running the insertion, so a parallel test's insertion is a no-op for a test
+// that installed the hook. It is nil in production.
+var testHookAfterSingleBlockTrace atomic.Pointer[func(*BlockChain)]
+
 // adoptHead writes block as the canonical head, reorganising the chain first when block does
 // not sit directly on top of current. reorg deliberately leaves the new head to its caller, so
 // this is the single place that writes the head after a reorg.
@@ -1910,12 +2623,38 @@ func (bc *BlockChain) adoptHead(block *types.Block, current *types.Header, snap 
 		}
 		snap = derived
 	}
+	var removed, reborn []*types.Block
 	if block.ParentHash() != current.Hash() {
-		if err := bc.reorg(current, block.Header()); err != nil {
+		// The reorg deletes the canonical marker of the head it is about to install, and only
+		// the head write below puts it back. Hold the lookup lock across both: a reader
+		// admitted in between resolves a retained lookup against the missing marker and reads
+		// nil for a transaction the node still serves as canonical.
+		bc.txLookupLock.Lock()
+		var err error
+		removed, reborn, err = bc.reorgLocked(current, block.Header())
+		if err != nil {
+			bc.txLookupLock.Unlock()
 			return err
 		}
+		if hook := testHookAfterReorg.Load(); hook != nil {
+			(*hook)()
+		}
+		bc.writeHeadBlock(block, snap)
+		bc.txLookupLock.Unlock()
+	} else {
+		// The head write carries the lookups of the new head's transactions. Take
+		// the same lock the reorg path takes: a receipt import resolving a
+		// side-block lookup must not interleave between this block's lookup write
+		// and the canonical markers it belongs to.
+		bc.txLookupLock.Lock()
+		bc.writeHeadBlock(block, snap)
+		bc.txLookupLock.Unlock()
 	}
-	bc.writeHeadBlock(block, snap)
+	// The events announce the rewrite, so they go out only once the head they describe is
+	// the one the node serves: a subscriber that queries on the event must not read the
+	// chain the event just removed. The lock is released above: a subscriber's lookup would
+	// otherwise wait on the writer blocked in Feed.Send.
+	bc.publishReorgLogs(removed, reborn)
 	// A gap block reaching the head still refreshes the masternode set here unless the batch
 	// written just above carried it, which is what needsNextEpochSnapshot reports: the v1 set
 	// lives in the checkpoint header extra data, and a v2 set just stored must not be read back
@@ -2731,8 +3470,8 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 	// Some other error occurred, abort
 	case err != nil:
 		// The table decides whether the block is at fault, as it does for the two queue-stop
-		// paths. Behaviourally identical today, but it keeps the "is this a bad block" answer
-		// in one place if a local sentinel ever becomes reachable from verification.
+		// paths. That keeps the "is this a bad block" answer in one place now that a local
+		// sentinel - consensus.ErrMissingPenaltyBlock - is reachable from verification.
 		bc.reportBlockIfFault(block, err)
 		return it.index, events, coalescedLogs, err
 	}
@@ -2956,6 +3695,17 @@ type blockProcessingResult struct {
 	logs     []*types.Log
 }
 
+// blockEndError reports err as the live-tracer outcome of block. An error that
+// left the block executed on disk (a commit after the block was written refused)
+// still leaves a complete per-block trace, so the lifecycle must publish it
+// instead of discarding the record as a partial execution.
+func (bc *BlockChain) blockEndError(block *types.Block, err error) error {
+	if err != nil && bc.HasExecutedBlock(block.Hash(), block.NumberU64()) {
+		return nil
+	}
+	return err
+}
+
 // processBlock executes and validates the given block. If there was no error
 // it writes the block and associated state to database.
 func (bc *BlockChain) processBlock(block *types.Block, parent *types.Header, statedb *state.StateDB) (_ *blockProcessingResult, blockEndErr error) {
@@ -2963,8 +3713,40 @@ func (bc *BlockChain) processBlock(block *types.Block, parent *types.Header, sta
 		err       error
 		startTime = time.Now()
 	)
+	// The live tracer is shared by every import path. The batch import holds chainmu
+	// here, while the single-block insertion path traces before it takes chainmu and
+	// releases traceMu first; one lifecycle at a time keeps that path out of this
+	// block's callbacks, and the lock order is chainmu then traceMu. Admission comes
+	// first so Stop waits for a lifecycle that is still queued on traceMu.
+	vmCfg := bc.vmConfig
+	traced := false
+	if bc.logger != nil {
+		if hook := testHookBeforeBatchTracing.Load(); hook != nil {
+			(*hook)(bc)
+		}
+		traced = bc.traceGate.enter(block.Hash())
+		if hook := testHookAfterBatchAdmission.Load(); hook != nil {
+			(*hook)(bc, traced)
+		}
+		if traced {
+			defer bc.traceGate.leave(block.Hash())
+			bc.traceMu.Lock()
+			defer bc.traceMu.Unlock()
+			// A stop can land while this lifecycle waits for the mutex. Starting
+			// callbacks and executing now would only be refused at the write, and
+			// shutdown would wait for that execution, so answer the interruption
+			// before the lifecycle starts.
+			if bc.insertStopped() {
+				return nil, ErrInsertionInterrupted
+			}
+		} else {
+			// Shutdown closed admission: run the block without the live tracer rather
+			// than deliver callbacks after OnClose.
+			vmCfg.Tracer = nil
+		}
+	}
 	// TODO(daniel): implement CurrentFinalBlock() and CurrentSafeBlock(), ref PR #29189
-	if bc.logger != nil && bc.logger.OnBlockStart != nil {
+	if traced && bc.logger.OnBlockStart != nil {
 		td := bc.GetTd(block.ParentHash(), block.NumberU64()-1)
 		bc.logger.OnBlockStart(tracing.BlockEvent{
 			Block: block,
@@ -2973,9 +3755,16 @@ func (bc *BlockChain) processBlock(block *types.Block, parent *types.Header, sta
 			// Safe:      bc.CurrentSafeBlock(),
 		})
 	}
-	if bc.logger != nil && bc.logger.OnBlockEnd != nil {
+	if traced && bc.logger.OnBlockCommitted != nil {
+		// Registered before OnBlockEnd so the deferred order delivers the execution
+		// end first and the commit outcome second, still under traceMu.
 		defer func() {
-			bc.logger.OnBlockEnd(blockEndErr)
+			bc.logger.OnBlockCommitted(block.Hash(), bc.blockEndError(block, blockEndErr))
+		}()
+	}
+	if traced && bc.logger.OnBlockEnd != nil {
+		defer func() {
+			bc.logger.OnBlockEnd(bc.blockEndError(block, blockEndErr))
 		}()
 	}
 
@@ -2988,7 +3777,7 @@ func (bc *BlockChain) processBlock(block *types.Block, parent *types.Header, sta
 		return nil, err
 	}
 	feeCapacity := statedb.GetTRC21FeeCapacityFromStateWithCache(parent.Root)
-	receipts, logs, usedGas, err := bc.processor.Process(block, statedb, tradingState, bc.vmConfig, feeCapacity)
+	receipts, logs, usedGas, err := bc.processor.Process(block, statedb, tradingState, vmCfg, feeCapacity)
 	if err != nil {
 		if classifyInsertErr(err).badBlock {
 			bc.reportBlock(block, receipts, err)
@@ -3393,7 +4182,7 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header, localTd, exter
 		// If memory use grew too large, import and continue. Sadly we need to discard
 		// all raised events and logs from notifications since we're too heavy on the
 		// memory here.
-		if len(blocks) >= 2048 || memory > 64*1024*1024 {
+		if len(blocks) >= prunedAncestorsImportChunk || memory > 64*1024*1024 {
 			log.Info("Importing heavy sidechain segment", "blocks", len(blocks), "start", blocks[0].NumberU64(), "end", block.NumberU64())
 			// insertChain also reports a block that fails verification or body
 			// validation in the middle of the segment: abort the sidechain import
@@ -3443,7 +4232,7 @@ func (bc *BlockChain) PrepareBlock(block *types.Block) (err error) {
 		log.Debug("Stop prepare a block because the result cached", "number", block.NumberU64(), "hash", block.Hash(), "validator", block.Header().Validator)
 		return nil
 	}
-	if _, ok := bc.calculatingBlock.Get(block.HashNoValidator()); ok {
+	if calculatedBlock, ok := bc.calculatingBlock.Get(block.HashNoValidator()); ok && !calculatedBlock.done.Load() {
 		log.Debug("Stop prepare a block because inserting", "number", block.NumberU64(), "hash", block.Hash(), "validator", block.Header().Validator)
 		return nil
 	}
@@ -3456,13 +4245,10 @@ func (bc *BlockChain) PrepareBlock(block *types.Block) (err error) {
 	// block of it fails, and a caller that only returned the error would leave subscribers
 	// following the head on a head the chain has already left. Same contract as the insertion
 	// paths, and empty for every other path, the rebuild being the only source of them.
-	result, prepareEvents, prepareLogs, err := bc.getResultBlock(block, false)
+	_, prepareEvents, prepareLogs, err := bc.getResultBlock(block, false, true)
 	bc.PostChainEvents(prepareEvents, prepareLogs)
 	switch err {
 	case nil:
-		// Stored under the same key getResultBlock and insertBlock look a prepared result up
-		// with, so that the precomputation this function exists for is actually reused.
-		bc.resultProcess.Add(block.HashNoValidator(), result)
 		return nil
 	case ErrKnownBlock:
 		// Benign: the block (and its state) is already on disk, so there is nothing to
@@ -3511,7 +4297,24 @@ func stampedResultWithBlock(result *ResultProcessBlock, block *types.Block) *Res
 	return &stamped
 }
 
-func (bc *BlockChain) getResultBlock(block *types.Block, verifiedM2 bool) (*ResultProcessBlock, []interface{}, []*types.Log, error) {
+// getResultBlock computes a block and records the calculation in calculatingBlock while it
+// runs. publishResult caches a successful result in resultProcess before that entry retires,
+// so a preparation racing the handoff finds one of the two. Only PrepareBlock passes true:
+// an insertion drops the cached result and must not hand its state to a second insertion.
+func (bc *BlockChain) getResultBlock(block *types.Block, verifiedM2 bool, publishResult bool) (*ResultProcessBlock, []interface{}, []*types.Log, error) {
+	result, events, logs, _, err := bc.getResultBlockWithTracing(block, verifiedM2, publishResult, false)
+	return result, events, logs, err
+}
+
+// getResultBlockWithTracing is getResultBlock with the live tracer decision left to the
+// caller. PrepareBlock computes speculatively and passes false: its transactions must not
+// reach the tracer, whose OnTxEnd/OnBalanceChange would then accumulate into the block
+// another goroutine is tracing. InsertBlock commits the result and passes true, so the
+// tracer sees the block through the same OnBlockStart/OnBlockEnd lifecycle processBlock
+// gives the batch import path. claimed reports that this call admitted the lifecycle and
+// kept the gate claim on the block: insertBlock must release it with unclaim once the block
+// has been written or adopted, which is where the lifecycle-to-write gap ends.
+func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 bool, publishResult bool, trace bool) (_ *ResultProcessBlock, _ []interface{}, _ []*types.Log, claimed bool, blockEndErr error) {
 	// The events and logs of the pruned ancestors this call had to re-import to make the
 	// block calculable. They are handed back to the caller rather than dropped: the
 	// segment can promote one of those stored ancestors to the head before a later block
@@ -3522,27 +4325,46 @@ func (bc *BlockChain) getResultBlock(block *types.Block, verifiedM2 bool) (*Resu
 	var nestedLogs []*types.Log
 	var calculatedBlock *CalculatedBlock
 	if verifiedM2 {
-		if result, ok := bc.resultProcess.Get(block.HashNoValidator()); ok {
-			log.Debug("Get result block from cache ", "number", block.NumberU64(), "hash", block.Hash(), "hash no validator", block.HashNoValidator())
-			return stampedResultWithBlock(result, block), nil, nil, nil
+		// A cached result was computed by PrepareBlock without the live tracer. Reusing
+		// it for the committed insertion would leave the tracer without callbacks for
+		// this block, so with a tracer configured the block is executed again here.
+		// Without one, the prepared result stays the fast path.
+		if !trace || bc.logger == nil {
+			if result, ok := bc.resultProcess.Get(block.HashNoValidator()); ok {
+				log.Debug("Get result block from cache ", "number", block.NumberU64(), "hash", block.Hash(), "hash no validator", block.HashNoValidator())
+				return stampedResultWithBlock(result, block), nil, nil, false, nil
+			}
+			log.Debug("Not found cache prepare block ", "number", block.NumberU64(), "hash", block.Hash(), "validator", block.HashNoValidator())
 		}
-		log.Debug("Not found cache prepare block ", "number", block.NumberU64(), "hash", block.Hash(), "validator", block.HashNoValidator())
 		if calculatedBlock, _ := bc.calculatingBlock.Get(block.HashNoValidator()); calculatedBlock != nil {
-			calculatedBlock.stop.Store(true)
+			bc.traceGate.cancel(block.Hash(), calculatedBlock)
 		}
 	}
 	calculatedBlock = &CalculatedBlock{block: block}
-	bc.calculatingBlock.Add(block.HashNoValidator(), calculatedBlock)
+	key := block.HashNoValidator()
+	bc.calculatingBlock.Add(key, calculatedBlock)
+	// The entry belongs to this calculation: a newer calculation may have replaced it under
+	// the same key, and that one is not this call's to drop. The mark goes first, so a reader
+	// racing the removal cannot take the entry for a calculation still in flight.
+	defer func() {
+		if bc.testHookBeforeCalculationRetire != nil {
+			bc.testHookBeforeCalculationRetire()
+		}
+		calculatedBlock.done.Store(true)
+		bc.calculatingBlock.RemoveIf(key, func(entry *CalculatedBlock) bool {
+			return entry == calculatedBlock
+		})
+	}()
 	// Start the parallel header verifier
 	// If the chain is terminating, stop processing blocks
 	if bc.insertStopped() {
 		log.Debug("Premature abort during blocks processing")
-		return nil, nil, nil, ErrInsertionInterrupted
+		return nil, nil, nil, false, ErrInsertionInterrupted
 	}
 	// If the header is a banned one, straight out abort
 	if BadHashes[block.Hash()] {
 		bc.reportBlock(block, nil, ErrDenylistedHash)
-		return nil, nil, nil, ErrDenylistedHash
+		return nil, nil, nil, false, ErrDenylistedHash
 	}
 	// Wait for the block's verification to complete
 	bstart := time.Now()
@@ -3552,7 +4374,7 @@ func (bc *BlockChain) getResultBlock(block *types.Block, verifiedM2 bool) (*Resu
 		// Block and state both already known. However if the current block is below
 		// this number we did a rollback and we should reimport it nonetheless.
 		if bc.CurrentBlock().Number.Uint64() >= block.NumberU64() {
-			return nil, nil, nil, ErrKnownBlock
+			return nil, nil, nil, false, ErrKnownBlock
 		}
 	case errors.Is(err, consensus.ErrPrunedAncestor):
 		// Block competing with the canonical chain, store in the db, but don't process
@@ -3565,42 +4387,42 @@ func (bc *BlockChain) getResultBlock(block *types.Block, verifiedM2 bool) (*Resu
 			// lives in this node rather than in the block, so the failure is reported as
 			// a local condition: a bare error would have the classification blame the
 			// blocks for it and hold the peer to it.
-			return nil, nil, nil, parentMissingTdError(block)
+			return nil, nil, nil, false, parentMissingTdError(block)
 		}
 		externTd := new(big.Int).Add(parentTd, block.Difficulty())
 
 		localTd, localErr := bc.headTd(bc.CurrentBlock())
 		if localErr != nil {
-			return nil, nil, nil, localErr
+			return nil, nil, nil, false, localErr
 		}
 		if localTd.Cmp(externTd) > 0 {
-			return nil, nil, nil, err
+			return nil, nil, nil, false, err
 		}
 		// Competitor chain beat canonical, gather all blocks from the common ancestor
 		var winner []*types.Block
 
 		parent := bc.GetBlock(block.ParentHash(), block.NumberU64()-1)
 		if parent == nil {
-			return nil, nil, nil, localConditionf("parent %d (%v) has no stored body", block.NumberU64()-1, block.ParentHash())
+			return nil, nil, nil, false, localConditionf("parent %d (%v) has no stored body", block.NumberU64()-1, block.ParentHash())
 		}
 		for !bc.HasFullState(parent) {
 			winner = append(winner, parent)
 			if parent.NumberU64() == 0 {
 				// Genesis without state: there is nothing left to replay from.
-				return nil, nil, nil, localConditionf("pruned ancestry reaches genesis without state")
+				return nil, nil, nil, false, localConditionf("pruned ancestry reaches genesis without state")
 			}
 			next := bc.GetBlock(parent.ParentHash(), parent.NumberU64()-1)
 			if next == nil {
 				// The walk has just read this block, whose parent is referenced by hash, so a
 				// missing parent is a pruned or corrupt database rather than a wrong block.
-				return nil, nil, nil, localConditionf("pruned ancestor %d (%v) has no stored body",
+				return nil, nil, nil, false, localConditionf("pruned ancestor %d (%v) has no stored body",
 					parent.NumberU64()-1, parent.ParentHash())
 			}
 			parent = next
 		}
 		// fix issue #1765, return at once if winner is empty
 		if len(winner) == 0 {
-			return nil, nil, nil, errors.New("winner is empty")
+			return nil, nil, nil, false, errors.New("winner is empty")
 		}
 		for j := 0; j < len(winner)/2; j++ {
 			winner[j], winner[len(winner)-1-j] = winner[len(winner)-1-j], winner[j]
@@ -3618,51 +4440,144 @@ func (bc *BlockChain) getResultBlock(block *types.Block, verifiedM2 bool) (*Resu
 		// move the head, and the caller has to be able to post them whether or not this
 		// call gets past the error below.
 		if !bc.chainmu.TryLock() {
-			return nil, nil, nil, ErrChainStopped
+			return nil, nil, nil, false, ErrChainStopped
 		}
 		_, nestedEvents, nestedLogs, err = bc.insertChain(winner, false)
 		bc.chainmu.Unlock()
 		if err != nil {
-			return nil, nestedEvents, nestedLogs, err
+			return nil, nestedEvents, nestedLogs, false, err
 		}
 	case err != nil:
 		// The table decides whether the block is at fault, as it does at every other stop of
 		// the insertion paths: a ValidateBody failure is the block's, so it is reported.
 		bc.reportBlockIfFault(block, err)
-		return nil, nil, nil, err
+		return nil, nil, nil, false, err
 	}
 	var parent = bc.GetHeader(block.ParentHash(), block.NumberU64()-1)
 	// Create a new statedb using the parent block and report an error if it fails.
 	statedb, err := state.NewWithChainConfig(parent.Root, bc.stateCache, bc.chainConfig)
 	if err != nil {
-		return nil, nestedEvents, nestedLogs, err
+		return nil, nestedEvents, nestedLogs, false, err
 	}
 	// Process block using the parent state as reference point.
 	isTIPXDCX := bc.Config().IsTIPXDCX(block.Number())
 	tradingState, lendingState, err := bc.processTradingAndLendingStates(isTIPXDCX, block, parent, statedb)
 	if err != nil {
 		bc.reportBlock(block, nil, err)
-		return nil, nestedEvents, nestedLogs, err
+		return nil, nestedEvents, nestedLogs, false, err
 	}
 	feeCapacity := statedb.GetTRC21FeeCapacityFromStateWithCache(parent.Root)
-	receipts, logs, usedGas, err := bc.processor.ProcessBlockNoValidator(calculatedBlock, statedb, tradingState, bc.vmConfig, feeCapacity)
+	// ProcessBlockNoValidator does not run the OnBlockStart/OnBlockEnd lifecycle that
+	// processBlock wraps Process in. The speculative PrepareBlock path stays untraced for
+	// that reason; the committed single-block insertion path drives the tracer through
+	// its own lifecycle here instead. It executes before insertBlock takes chainmu, so
+	// traceMu keeps the lifecycle out of a concurrent batch import's, and the admission
+	// gate lets Stop wait for a lifecycle that is only queued on the mutex.
+	vmCfg := bc.vmConfig
+	var admitted, adopt, handoff, canceled bool
+	if trace {
+		if hook := testHookBeforeSingleBlockTracing.Load(); hook != nil {
+			(*hook)(bc)
+		}
+		if bc.logger != nil {
+			admitted, adopt, canceled = bc.traceGate.enterClaimed(block.Hash(), calculatedBlock, func() bool {
+				return bc.blockAlreadyImported(block)
+			})
+		}
+		if canceled {
+			return nil, nestedEvents, nestedLogs, false, ErrStopPreparingBlock
+		}
+		if admitted {
+			defer func() {
+				// A call that does not hand the claim to insertBlock releases it and
+				// its admission itself; every early return below takes this path. A
+				// handed-off lifecycle keeps its admission until insertBlock has
+				// delivered the commit outcome, so Stop cannot close the tracer first.
+				if !handoff {
+					bc.traceGate.leave(block.Hash())
+					bc.traceGate.unclaim(block.Hash())
+				}
+			}()
+			if hook := testHookAfterSingleBlockAdmission.Load(); hook != nil {
+				(*hook)(bc)
+			}
+			// A stop that lands before the lifecycle starts must not fire callbacks,
+			// unless a batch this claim kept untraced stored the block in the
+			// meantime: that batch ran without a lifecycle, so this one has to run
+			// even though the chain is stopping.
+			if bc.insertStopped() && !bc.blockAlreadyImported(block) {
+				return nil, nestedEvents, nestedLogs, false, ErrInsertionInterrupted
+			}
+			// The block was on disk before this call claimed it, so the import that wrote
+			// it ran the lifecycle. Adopt the stored copy without tracing it again.
+			if adopt {
+				return nil, nestedEvents, nestedLogs, false, errBlockStoredDuringTracing
+			}
+			if hook := testHookBeforeSingleBlockMutex.Load(); hook != nil {
+				(*hook)(bc)
+			}
+			bc.traceMu.Lock()
+			defer bc.traceMu.Unlock()
+			// A stop can land while this lifecycle waits for the mutex. The block may
+			// also have been stored by the batch this claim kept untraced; that copy
+			// still needs this lifecycle, so the stored check matches the pre-lock one.
+			if bc.insertStopped() && !bc.blockAlreadyImported(block) {
+				return nil, nestedEvents, nestedLogs, false, ErrInsertionInterrupted
+			}
+			if bc.logger.OnBlockStart != nil {
+				bc.logger.OnBlockStart(tracing.BlockEvent{
+					Block: block,
+					TD:    bc.GetTd(block.ParentHash(), block.NumberU64()-1),
+				})
+			}
+			if bc.logger.OnBlockEnd != nil {
+				defer func() {
+					bc.logger.OnBlockEnd(bc.blockEndError(block, blockEndErr))
+				}()
+			}
+		} else {
+			// No tracer configured, or shutdown closed admission: the execution must not
+			// fire callbacks without a lifecycle around them.
+			vmCfg.Tracer = nil
+		}
+	} else {
+		vmCfg.Tracer = nil
+	}
+	receipts, logs, usedGas, err := bc.processor.ProcessBlockNoValidator(calculatedBlock, statedb, tradingState, vmCfg, feeCapacity)
 	process := time.Since(bstart)
 	if err != nil {
 		if !errors.Is(err, ErrStopPreparingBlock) && classifyInsertErr(err).badBlock {
 			bc.reportBlock(block, receipts, err)
 		}
-		return nil, nestedEvents, nestedLogs, err
+		return nil, nestedEvents, nestedLogs, false, err
 	}
 	// Validate the state using the default validator
 	err = bc.Validator().ValidateState(block, statedb, receipts, usedGas)
 	if err != nil {
 		bc.reportBlock(block, receipts, err)
-		return nil, nestedEvents, nestedLogs, err
+		return nil, nestedEvents, nestedLogs, false, err
+	}
+	// A stop after the execution must reach the tracer as an error, so an aborted attempt
+	// does not publish a successful record for a block this call will not store. A block a
+	// batch already stored under this claim is the exception: the execution is complete and
+	// the block is on disk, so the lifecycle ends with a successful record while insertBlock
+	// reports the interrupted write.
+	if admitted && bc.insertStopped() && !bc.blockAlreadyImported(block) {
+		return nil, nestedEvents, nestedLogs, false, ErrInsertionInterrupted
 	}
 	proctime := time.Since(bstart)
 	log.Debug("Calculate new block", "number", block.Number(), "hash", block.Hash(), "uncles", len(block.Uncles()),
 		"txs", len(block.Transactions()), "gas", block.GasUsed(), "elapsed", common.PrettyDuration(time.Since(bstart)), "process", process)
-	return &ResultProcessBlock{receipts: receipts, logs: logs, state: statedb, tradingState: tradingState, lendingState: lendingState, proctime: proctime, usedGas: usedGas}, nestedEvents, nestedLogs, nil
+	result := &ResultProcessBlock{receipts: receipts, logs: logs, state: statedb, tradingState: tradingState, lendingState: lendingState, proctime: proctime, usedGas: usedGas}
+	if publishResult {
+		bc.resultProcess.Add(key, result)
+	}
+	// The claim survives this return: insertBlock releases it once the block has been
+	// written or adopted, which is where the lifecycle-to-write gap ends.
+	if admitted {
+		handoff = true
+	}
+	return result, nestedEvents, nestedLogs, admitted, nil
 }
 
 // UpdateBlocksHashCache update BlocksHashCache by block number
@@ -3767,26 +4682,136 @@ func (bc *BlockChain) FirstMissingImportedBlock(blocks []*types.Block) int {
 // insertChain will execute the actual chain insertion and event aggregation. The
 // only reason this method exists as a separate one is to make locking cleaner
 // with deferred statements.
-func (bc *BlockChain) insertBlock(block *types.Block) ([]interface{}, []*types.Log, error) {
-	var (
-		stats         = insertStats{startTime: mclock.Now()}
-		events        = make([]interface{}, 0, 1)
-		coalescedLogs []*types.Log
-	)
+func (bc *BlockChain) insertBlock(block *types.Block) (events []interface{}, coalescedLogs []*types.Log, err error) {
+	var stats = insertStats{startTime: mclock.Now()}
+	events = make([]interface{}, 0, 1)
+
 	if _, ok := bc.downloadingBlock.Get(block.Hash()); ok {
 		log.Debug("Stop fetcher a block because downloading", "number", block.NumberU64(), "hash", block.Hash())
 		return events, coalescedLogs, nil
+	}
+	// adoptExecuted answers the already-executed path, shared by the look taken before
+	// execution and the one taken under traceMu inside getResultBlockWithTracing: both
+	// adopt the stored copy and post the same events.
+	adoptExecuted := func() (bool, error) {
+		adopted, promoted, hit, err := bc.adoptExecutedBlock(block)
+		if err != nil || !hit {
+			return hit, err
+		}
+		if adopted == nil {
+			// The block is executed and on disk, this node simply does not adopt this
+			// branch - the same answer writeKnownBlock gives the batch path.
+			return true, nil
+		}
+		blockEvents, blockLogs := bc.announceKnownBlock(adopted, promoted)
+		events = append(events, blockEvents...)
+		// The batch path raises a single head event, for the highest block that moved
+		// the head; on the single-block path the adopted block is that block.
+		events = append(events, ChainHeadEvent{adopted})
+		coalescedLogs = append(coalescedLogs, blockLogs...)
+		return true, nil
 	}
 	// A block this node already executed has nothing left to compute: getResultBlock would
 	// run it in full only for the adoption below to throw the result away. The look is taken
 	// without the chain mutex, and adoptExecutedBlock asks again under it; a block that turns
 	// out not to be executed falls through to the regular path below.
 	if bc.blockAlreadyImported(block) {
-		adopted, promoted, hit, adoptErr := bc.adoptExecutedBlock(block)
+		hit, adoptErr := adoptExecuted()
 		if adoptErr != nil {
 			return events, coalescedLogs, adoptErr
 		}
 		if hit {
+			return events, coalescedLogs, nil
+		}
+	}
+	// The lifecycle and admission getResultBlockWithTracing handed off end only after
+	// insertBlock has written or adopted the block and delivered the commit outcome.
+	// The claim keeps a batch from tracing or storing the block; the admission keeps
+	// Stop in the tracer drain until the commit callback has run.
+	var claimed bool
+	defer func() {
+		if claimed {
+			bc.traceGate.leave(block.Hash())
+			bc.traceGate.unclaim(block.Hash())
+		}
+	}()
+
+	for {
+		var (
+			result      *ResultProcessBlock
+			blockEvents []interface{}
+			blockLogs   []*types.Log
+		)
+		result, blockEvents, blockLogs, claimed, err = bc.getResultBlockWithTracing(block, true, false, true)
+		if hook := testHookAfterSingleBlockTrace.Load(); hook != nil {
+			(*hook)(bc)
+		}
+		// The events of the pruned ancestors that had to be re-imported belong to this call
+		// too, and are posted on the failing path as well: a segment that promoted a stored
+		// ancestor to the head before failing has moved the head.
+		events = append(events, blockEvents...)
+		coalescedLogs = append(coalescedLogs, blockLogs...)
+		if err != nil {
+			if !errors.Is(err, errBlockStoredDuringTracing) {
+				return events, coalescedLogs, err
+			}
+			// The traced execution found the block stored by a concurrent import after the
+			// look above. That copy already ran its own tracer lifecycle, so this call
+			// adopts it instead of running a second one.
+			hit, adoptErr := adoptExecuted()
+			if adoptErr != nil {
+				return events, coalescedLogs, adoptErr
+			}
+			if hit {
+				return events, coalescedLogs, nil
+			}
+			// The stored copy was removed again before adoption - a rewind raced the
+			// claim - so the block has to be recomputed from the parent state the chain
+			// serves now instead of handing the internal sentinel to the fetcher.
+			continue
+		}
+		defer bc.resultProcess.Remove(block.HashNoValidator())
+		bc.wg.Add(1)
+		defer bc.wg.Done()
+		if claimed && bc.logger != nil && bc.logger.OnBlockCommitted != nil {
+			// Runs before the wait group releases. traceMu
+			// serializes the callback with the other lifecycle callbacks; by this
+			// point chainmu has been released, so waiting for traceMu here cannot
+			// invert the chainmu -> traceMu order.
+			defer func() {
+				bc.traceMu.Lock()
+				defer bc.traceMu.Unlock()
+				bc.logger.OnBlockCommitted(block.Hash(), bc.blockEndError(block, err))
+			}()
+		}
+		// Write the block to the chain and get the status.
+		if !bc.chainmu.TryLock() {
+			// A closed mutex means Stop, and the rebuild above may have moved the head: the
+			// events go back like they do on the interrupted branch below.
+			return events, coalescedLogs, ErrChainStopped
+		}
+		defer bc.chainmu.Unlock()
+		// An interrupted chain does not adopt either: without this the window between
+		// getResultBlock's own insertStopped check and the lock would write a head the batch
+		// path refuses to write.
+		if bc.insertStopped() {
+			return events, coalescedLogs, ErrInsertionInterrupted
+		}
+		// There is still a head to move: this entry point is the one the fetcher uses for a
+		// propagated block and it never goes through insertChain, so the adoption that path
+		// performs for a known block is repeated here.
+		//
+		// The look above answers the rollback or the crash that left the block and its state
+		// on disk with the head still below them. This second one covers a writer that does
+		// not go through the import paths either: the miner commits its block with
+		// WriteBlockWithState, which takes the same chain mutex but not this call's place in
+		// it, so it can write this very block while this call is inside getResultBlock.
+		// Adopting it here is what keeps that block from being run again and written below.
+		if bc.blockAlreadyImported(block) {
+			adopted, promoted, adoptErr := bc.writeKnownBlock(block)
+			if adoptErr != nil {
+				return events, coalescedLogs, adoptErr
+			}
 			if adopted == nil {
 				// The block is executed and on disk, this node simply does not adopt this
 				// branch - the same answer writeKnownBlock gives the batch path.
@@ -3794,98 +4819,44 @@ func (bc *BlockChain) insertBlock(block *types.Block) ([]interface{}, []*types.L
 			}
 			blockEvents, blockLogs := bc.announceKnownBlock(adopted, promoted)
 			events = append(events, blockEvents...)
-			// The batch path raises a single head event, for the highest block that moved
-			// the head; on the single-block path the adopted block is that block.
+			// The batch path raises the head event once for the highest block that moved
+			// the head; here the adopted block is that block.
 			events = append(events, ChainHeadEvent{adopted})
 			coalescedLogs = append(coalescedLogs, blockLogs...)
 			return events, coalescedLogs, nil
 		}
-	}
-	result, blockEvents, blockLogs, err := bc.getResultBlock(block, true)
-	// The events of the pruned ancestors that had to be re-imported belong to this call too,
-	// and are posted on the failing path as well: a segment that promoted a stored ancestor
-	// to the head before failing has moved the head.
-	events = append(events, blockEvents...)
-	coalescedLogs = append(coalescedLogs, blockLogs...)
-	if err != nil {
-		return events, coalescedLogs, err
-	}
-	defer bc.resultProcess.Remove(block.HashNoValidator())
-	bc.wg.Add(1)
-	defer bc.wg.Done()
-	// Write the block to the chain and get the status.
-	if !bc.chainmu.TryLock() {
-		// A closed mutex means Stop, and the rebuild above may have moved the head: the
-		// events go back like they do on the interrupted branch below.
-		return events, coalescedLogs, ErrChainStopped
-	}
-	defer bc.chainmu.Unlock()
-	// An interrupted chain does not adopt either: without this the window between
-	// getResultBlock's own insertStopped check and the lock would write a head the batch path
-	// refuses to write.
-	if bc.insertStopped() {
-		return events, coalescedLogs, ErrInsertionInterrupted
-	}
-	// There is still a head to move: this entry point is the one the fetcher uses for a
-	// propagated block and it never goes through insertChain, so the adoption that path
-	// performs for a known block is repeated here.
-	//
-	// The look above answers the rollback or the crash that left the block and its state on
-	// disk with the head still below them. This second one covers a writer that does not go
-	// through the import paths either: the miner commits its block with WriteBlockWithState,
-	// which takes the same chain mutex but not this call's place in it, so it can write this
-	// very block while this call is inside getResultBlock. Adopting it here is what keeps
-	// that block from being run again and written below.
-	if bc.blockAlreadyImported(block) {
-		adopted, promoted, adoptErr := bc.writeKnownBlock(block)
-		if adoptErr != nil {
-			return events, coalescedLogs, adoptErr
+		status, writeErr := bc.writeBlockWithState(block, result.receipts, result.state, result.tradingState, result.lendingState)
+		if writeErr != nil {
+			return events, coalescedLogs, writeErr
 		}
-		if adopted == nil {
-			// The block is executed and on disk, this node simply does not adopt this
-			// branch - the same answer writeKnownBlock gives the batch path.
-			return events, coalescedLogs, nil
+		switch status {
+		case CanonStatTy:
+			log.Debug("Inserted new block from fetcher", "number", block.Number(), "hash", block.Hash(), "uncles", len(block.Uncles()),
+				"txs", len(block.Transactions()), "gas", block.GasUsed(), "elapsed", common.PrettyDuration(time.Since(block.ReceivedAt)))
+			coalescedLogs = append(coalescedLogs, result.logs...)
+			events = append(events, ChainEvent{block, block.Hash(), result.logs})
+			// Only count canonical blocks for GC processing time
+			bc.gcproc += result.proctime
+			bc.UpdateBlocksHashCache(block)
+		case SideStatTy:
+			log.Debug("Inserted forked block from fetcher", "number", block.Number(), "hash", block.Hash(), "diff", block.Difficulty(), "elapsed",
+				common.PrettyDuration(time.Since(block.ReceivedAt)), "txs", len(block.Transactions()), "gas", block.GasUsed(), "uncles", len(block.Uncles()))
+			blockInsertTimer.Update(result.proctime)
+			events = append(events, ChainSideEvent{block})
+			bc.UpdateBlocksHashCache(block)
 		}
-		blockEvents, blockLogs := bc.announceKnownBlock(adopted, promoted)
-		events = append(events, blockEvents...)
-		// The batch path raises the head event once for the highest block that moved
-		// the head; here the adopted block is that block.
-		events = append(events, ChainHeadEvent{adopted})
-		coalescedLogs = append(coalescedLogs, blockLogs...)
+		stats.processed++
+		stats.usedGas += result.usedGas
+		dirty, _ := bc.triedb.Size()
+		stats.report(types.Blocks{block}, 0, dirty)
+		bc.notifyEpochSwitchBlock(block)
+		// Append a single chain head event if we've progressed the chain
+		if status == CanonStatTy && bc.CurrentBlock().Hash() == block.Hash() {
+			events = append(events, ChainHeadEvent{block})
+			log.Debug("New ChainHeadEvent from fetcher ", "number", block.NumberU64(), "hash", block.Hash())
+		}
 		return events, coalescedLogs, nil
 	}
-	status, err := bc.writeBlockWithState(block, result.receipts, result.state, result.tradingState, result.lendingState)
-
-	if err != nil {
-		return events, coalescedLogs, err
-	}
-	switch status {
-	case CanonStatTy:
-		log.Debug("Inserted new block from fetcher", "number", block.Number(), "hash", block.Hash(), "uncles", len(block.Uncles()),
-			"txs", len(block.Transactions()), "gas", block.GasUsed(), "elapsed", common.PrettyDuration(time.Since(block.ReceivedAt)))
-		coalescedLogs = append(coalescedLogs, result.logs...)
-		events = append(events, ChainEvent{block, block.Hash(), result.logs})
-		// Only count canonical blocks for GC processing time
-		bc.gcproc += result.proctime
-		bc.UpdateBlocksHashCache(block)
-	case SideStatTy:
-		log.Debug("Inserted forked block from fetcher", "number", block.Number(), "hash", block.Hash(), "diff", block.Difficulty(), "elapsed",
-			common.PrettyDuration(time.Since(block.ReceivedAt)), "txs", len(block.Transactions()), "gas", block.GasUsed(), "uncles", len(block.Uncles()))
-		blockInsertTimer.Update(result.proctime)
-		events = append(events, ChainSideEvent{block})
-		bc.UpdateBlocksHashCache(block)
-	}
-	stats.processed++
-	stats.usedGas += result.usedGas
-	dirty, _ := bc.triedb.Size()
-	stats.report(types.Blocks{block}, 0, dirty)
-	bc.notifyEpochSwitchBlock(block)
-	// Append a single chain head event if we've progressed the chain
-	if status == CanonStatTy && bc.CurrentBlock().Hash() == block.Hash() {
-		events = append(events, ChainHeadEvent{block})
-		log.Debug("New ChainHeadEvent from fetcher ", "number", block.NumberU64(), "hash", block.Hash())
-	}
-	return events, coalescedLogs, nil
 }
 
 // adoptExecutedBlock adopts block as the chain head when this node already executed it, and
@@ -3947,20 +4918,32 @@ func (bc *BlockChain) collectLogs(b *types.Block, removed bool) []*types.Log {
 	return logs
 }
 
-// reorg takes two blocks, an old chain and a new chain and will reconstruct the
+// reorgLocked takes two blocks, an old chain and a new chain and will reconstruct the
 // blocks and inserts them to be part of the new canonical chain and accumulates
-// potential missing transactions and post an event about them.
+// potential missing transactions and returns the blocks of the rewrite instead of posting their
+// logs: the caller decodes the receipts and publishes them once the head it writes is the one
+// the node serves, so the walk itself never holds more than the blocks it already reads.
 //
 // The new head block is deliberately not processed here: the caller has to write it with
 // writeHeadBlock once reorg returns successfully, and must not write it a second time.
-// adoptHead is the single caller that does so today.
+// adoptHead is the single caller that does so today, and it calls reorgLocked: the lock has to
+// stay held until that head write restores the canonical marker this reorg deletes.
 //
-// A failed reorg can leave the head on one of the blocks it promoted: the forward loop writes
-// the head of every block it walks past, so a later block whose body this node does not hold
-// (errInvalidNewChain) returns with the head marker still on the previous one. That block is on
-// the new chain and this node holds it, so the head is not corrupt - it is simply not the one
-// the caller asked to adopt, and no head event is raised for it.
-func (bc *BlockChain) reorg(oldHead, newHead *types.Header) error {
+// A failed reorg writes nothing: before the forward loop writes the first head it reads every
+// body the loop will walk, so a record this node cannot read (errInvalidOldChain,
+// errInvalidNewChain) fails the reorganisation with the head, the canonical markers and the
+// transaction index still the old chain's. The loop itself cannot fail after that pass: it
+// applies the bodies the pass retained, and writes the head of every block it walks past.
+//
+// reorgLocked is the reorg body with bc.txLookupLock already held for writing. The caller must
+// keep it until the head write that restores the canonical marker this reorg deletes.
+//
+// The two returned slices are the blocks whose receipts hold the removed and the reborn logs,
+// in the order the logs were delivered before: removals ascend from the fork point to the old
+// head (the forward order the legacy comment below keeps for compatibility), reborns ascend
+// through the new chain. The blocks are the ones this function already read, so handing them
+// over adds no failure point to the publication.
+func (bc *BlockChain) reorgLocked(oldHead, newHead *types.Header) ([]*types.Block, []*types.Block, error) {
 	log.Warn("Reorg", "OldHash", oldHead.Hash().Hex(), "OldNum", oldHead.Number, "NewHash", newHead.Hash().Hex(), "NewNum", newHead.Number)
 
 	var (
@@ -3982,10 +4965,10 @@ func (bc *BlockChain) reorg(oldHead, newHead *types.Header) error {
 		}
 	}
 	if oldHead == nil {
-		return errInvalidOldChain
+		return nil, nil, errInvalidOldChain
 	}
 	if newHead == nil {
-		return errInvalidNewChain
+		return nil, nil, errInvalidNewChain
 	}
 
 	// Both sides of the reorg are at the same number, reduce both until the common
@@ -4003,11 +4986,11 @@ func (bc *BlockChain) reorg(oldHead, newHead *types.Header) error {
 		// Step back with both chains
 		oldHead = bc.GetHeader(oldHead.ParentHash, oldHead.Number.Uint64()-1)
 		if oldHead == nil {
-			return errInvalidOldChain
+			return nil, nil, errInvalidOldChain
 		}
 		newHead = bc.GetHeader(newHead.ParentHash, newHead.Number.Uint64()-1)
 		if newHead == nil {
-			return errInvalidNewChain
+			return nil, nil, errInvalidNewChain
 		}
 	}
 
@@ -4023,7 +5006,7 @@ func (bc *BlockChain) reorg(oldHead, newHead *types.Header) error {
 							log.Error("Impossible reorg, please file an issue", "OldNum", oldBlock.Number, "OldHash", oldBlock.Hash().Hex(), "LatestCommittedHash", latestCommittedBlock.Hash.Hex())
 						} else {
 							log.Warn("Stop reorg, blockchain is under forking attack", "OldCommittedNum", oldBlock.Number, "OldCommittedHash", oldBlock.Hash().Hex())
-							return fmt.Errorf("stop reorg, blockchain is under forking attack. OldCommitted num %d, hash %s", oldBlock.Number, oldBlock.Hash().Hex())
+							return nil, nil, fmt.Errorf("stop reorg, blockchain is under forking attack. OldCommitted num %d, hash %s", oldBlock.Number, oldBlock.Hash().Hex())
 						}
 					}
 				}
@@ -4063,35 +5046,47 @@ func (bc *BlockChain) reorg(oldHead, newHead *types.Header) error {
 			continue
 		}
 		// A set the database already holds does not have to be derived again:
-		// the derivation is deterministic, so the stored set is the one this
-		// loop would produce. Skipping it also keeps the loop from failing the
-		// reorg over a state that is no longer readable, which is the common
-		// case for a gap block that was canonical before the rollback.
+		// the derivation is deterministic, so a stored set that can be served is
+		// the one this loop would produce. Skipping it also keeps the loop from
+		// failing the reorg over a state that is no longer readable, which is the
+		// common case for a gap block that was canonical before the rollback.
+		// A record that cannot be served spares nothing - it would reject the
+		// epoch it backs - so it is rebuilt here like a missing one.
 		//
-		// A probe that fails is not a missing set, and is not read as one: the
-		// same read failure would let this loop derive over a set it cannot see,
-		// or fail the reorg on the state below when the stored set was the very
-		// thing that should have spared it. It fails here instead, before any
-		// side effect, the way the startup repair leaves a set it cannot probe
-		// alone.
+		// A read that cannot complete is not a missing set, and is not read as
+		// one: the same failure would let this loop derive over a set it cannot
+		// see, or fail the reorg on the state below when the stored set was the
+		// very thing that should have spared it. Both the presence check and the
+		// load fail here, before any side effect, the way the startup repair
+		// leaves a set it cannot probe alone.
 		has, err := rawdb.HasXdposV2Snapshot(bc.db, header.Hash())
 		if err != nil {
 			// A presence check this node's own database refused says nothing about the blocks of
 			// the new chain: a condition of this node, not of the blocks.
-			return localConditionf("failed to read the stored next-epoch snapshot of gap block %d (%s): %w", header.Number.Uint64(), header.Hash().Hex(), err)
+			return nil, nil, localConditionf("failed to read the stored next-epoch snapshot of gap block %d (%s): %w", header.Number.Uint64(), header.Hash().Hex(), err)
 		}
 		if has {
-			continue
+			switch _, lerr := engine_v2.LoadSnapshot(bc.db, header.Hash()); {
+			case lerr == nil:
+				continue
+			case engine_v2.IsUnusableSnapshot(lerr):
+				// Rebuilt below, like a missing record.
+			default:
+				// A load this node's own database refused says nothing about the blocks of the
+				// new chain either: a condition of this node, not of the blocks. Failing here
+				// keeps the markers below from moving over a record the epoch cannot serve.
+				return nil, nil, localConditionf("failed to read the stored next-epoch snapshot of gap block %d (%s): %w", header.Number.Uint64(), header.Hash().Hex(), lerr)
+			}
 		}
 		statedb, err := bc.StateAt(header.Root)
 		if err != nil {
 			// State this node committed itself and can no longer open is a condition of
 			// this node, not of the blocks.
-			return localConditionf("failed to open state of gap block %d (%s) for the masternode update: %w", header.Number.Uint64(), header.Hash().Hex(), err)
+			return nil, nil, localConditionf("failed to open state of gap block %d (%s) for the masternode update: %w", header.Number.Uint64(), header.Hash().Hex(), err)
 		}
 		snap, err := bc.nextEpochSnapshotOf(statedb, header.Number.Uint64(), header.Hash())
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		snapshots[header.Hash()] = snap
 	}
@@ -4120,19 +5115,17 @@ func (bc *BlockChain) reorg(oldHead, newHead *types.Header) error {
 		log.Error("Impossible reorg, please file an issue", "oldnum", oldHead.Number, "oldhash", oldHead.Hash(), "oldblocks", len(oldChain), "newnum", newHead.Number, "newhash", newHead.Hash(), "newblocks", len(newChain))
 	}
 
-	// Acquire the tx-lookup lock before mutation. This step is essential
-	// as the txlookups should be changed atomically, and all subsequent
-	// reads should be blocked until the mutation is complete.
-	// bc.txLookupLock.Lock()
-
+	// The tx lookup lock is already held by the caller: the lookups below are rewritten as
+	// one unit, and readers stay out until this function and, on the adoptHead path, the
+	// head write that follows it are done.
 	// Reorg can be executed, start reducing the chain's old blocks and appending
 	// the new blocks
 	var (
 		deletedTxs []common.Hash
 		rebirthTxs []common.Hash
 
-		deletedLogs []*types.Log
-		rebirthLogs []*types.Log
+		removedBlocks []*types.Block
+		rebornBlocks  []*types.Block
 	)
 
 	// Deleted log emission on the API uses forward order, which is borked, but
@@ -4140,30 +5133,19 @@ func (bc *BlockChain) reorg(oldHead, newHead *types.Header) error {
 	//
 	// TODO(karalabe): This should be nuked out, no idea how, deprecate some APIs?
 	//
-	// The removals are delivered synchronously, like the reborn logs below and the
-	// canonical logs in PostChainEvents. Spawning the send let a subscriber observe
-	// the logs of the new chain before the removals of the blocks they revert
-	// (geth #19396).
-	{
-		for i := len(oldChain) - 1; i >= 0; i-- {
-			block := bc.GetBlock(oldChain[i].Hash(), oldChain[i].Number.Uint64())
-			if block == nil {
-				return errInvalidOldChain // Corrupt database, mostly here to avoid weird panics
-			}
-			if logs := bc.collectLogs(block, true); len(logs) > 0 {
-				deletedLogs = append(deletedLogs, logs...)
-			}
-			if len(deletedLogs) > 512 {
-				bc.rmLogsFeed.Send(RemovedLogsEvent{deletedLogs})
-				deletedLogs = nil
-			}
-			// TODO(daniel): remove chainSideFeed, reference PR #30601
-			// Also send event for blocks removed from the canon chain.
-			// bc.chainSideFeed.Send(ChainSideEvent{Block: block})
+	// The blocks of the removals are retained here and their receipts decoded by adoptHead
+	// once the new head is on disk: sending from this function let a subscriber read the
+	// chain this reorg is replacing (XDC-26), and decoding here kept every log of the reorg
+	// in memory until then. Removed still goes out before reborn, as it did.
+	for i := len(oldChain) - 1; i >= 0; i-- {
+		block := bc.GetBlock(oldChain[i].Hash(), oldChain[i].Number.Uint64())
+		if block == nil {
+			return nil, nil, errInvalidOldChain // Corrupt database, mostly here to avoid weird panics
 		}
-		if len(deletedLogs) > 0 {
-			bc.rmLogsFeed.Send(RemovedLogsEvent{deletedLogs})
-		}
+		removedBlocks = append(removedBlocks, block)
+		// TODO(daniel): remove chainSideFeed, reference PR #30601
+		// Also send event for blocks removed from the canon chain.
+		// bc.chainSideFeed.Send(ChainSideEvent{Block: block})
 	}
 
 	// Undo old blocks in reverse order
@@ -4171,7 +5153,7 @@ func (bc *BlockChain) reorg(oldHead, newHead *types.Header) error {
 		// Collect all the deleted transactions
 		block := bc.GetBlock(oldChain[i].Hash(), oldChain[i].Number.Uint64())
 		if block == nil {
-			return errInvalidOldChain // Corrupt database, mostly here to avoid weird panics
+			return nil, nil, errInvalidOldChain // Corrupt database, mostly here to avoid weird panics
 		}
 		for _, tx := range block.Transactions() {
 			deletedTxs = append(deletedTxs, tx.Hash())
@@ -4190,43 +5172,52 @@ func (bc *BlockChain) reorg(oldHead, newHead *types.Header) error {
 	if len(newChain) > 0 {
 		head := bc.GetBlock(newChain[0].Hash(), newChain[0].Number.Uint64())
 		if head == nil {
-			return errInvalidNewChain // Corrupt database, mostly here to avoid weird panics
+			return nil, nil, errInvalidNewChain // Corrupt database, mostly here to avoid weird panics
 		}
 		for _, tx := range head.Transactions() {
 			rebirthTxs = append(rebirthTxs, tx.Hash())
 		}
 	}
-	// Apply the rest of the new blocks in forward order. The loop stops at index 1, the
-	// upstream bound: this function does not handle the new chain head, so neither its markers
-	// nor, for a gap block, its UpdateM1 are written here.
+	// Read every block the loop below will walk before it writes its first head, and keep
+	// them for that loop. The loop advances the head as it goes, so a block whose body this
+	// node does not hold has to fail the reorg while the head, the canonical markers and the
+	// index are still the old chain's: returned from inside the loop, errInvalidNewChain
+	// would leave the head on a promoted block and adoptHead would drop the removals it
+	// collected. The head itself was read above, and the loop stops at index 1.
+	newBlocks := make([]*types.Block, len(newChain))
 	for i := len(newChain) - 1; i >= 1; i-- {
-		// Collect all the included transactions
 		block := bc.GetBlock(newChain[i].Hash(), newChain[i].Number.Uint64())
 		if block == nil {
-			return errInvalidNewChain // Corrupt database, mostly here to avoid weird panics
+			return nil, nil, errInvalidNewChain // Corrupt database, mostly here to avoid weird panics
 		}
+		newBlocks[i] = block
+	}
+	// Apply the rest of the new blocks in forward order. The loop stops at index 1, the
+	// upstream bound: this function does not handle the new chain head, so neither its markers
+	// nor, for a gap block, its UpdateM1 are written here. The loop walks the blocks the
+	// preflight retained, so it cannot fail: it only writes.
+	for i := len(newChain) - 1; i >= 1; i-- {
+		// Collect all the included transactions
+		block := newBlocks[i]
 		for _, tx := range block.Transactions() {
 			rebirthTxs = append(rebirthTxs, tx.Hash())
 		}
-		// Collect inserted logs and emit them, but only for blocks promoted to the canonical
-		// chain for the first time. A rollback only rewinds the head markers and leaves the
-		// canonical mappings in place, so re-importing a known block across them lands here
-		// with those retained blocks as intermediates; their logs were already delivered.
+		// Retain the inserted block for the publication, but only for blocks promoted to the
+		// canonical chain for the first time. A rollback only rewinds the head markers and
+		// leaves the canonical mappings in place, so re-importing a known block across them
+		// lands here with those retained blocks as intermediates; their logs were already
+		// delivered. The canonicality check has to run inside the rewrite: the head write that
+		// follows makes every block this loop walked canonical, so asking then would drop them
+		// all.
 		if bc.GetCanonicalHash(block.NumberU64()) != block.Hash() {
-			if logs := bc.collectLogs(block, false); len(logs) > 0 {
-				rebirthLogs = append(rebirthLogs, logs...)
-			}
-			if len(rebirthLogs) > 512 {
-				bc.logsFeed.Send(rebirthLogs)
-				rebirthLogs = nil
-			}
+			rebornBlocks = append(rebornBlocks, block)
 		}
 		// Update the head block. The body is on disk already: the ancestors were
 		// persisted by the writeBlockWithState call that imported them, and the
-		// head by the block batch committed before reorg was entered. The GetBlock
-		// above only guards a corrupt database, it is not what writes the body.
-		// Keep that order, or the markers written here can outlive the block
-		// they point at.
+		// head by the block batch committed before reorg was entered. The
+		// preflight above only guards a corrupt database, it is not what writes
+		// the body. Keep that order, or the markers written here can outlive the
+		// block they point at.
 		//
 		// The next-epoch masternode set of this block was derived before any side
 		// effect, so advancing the head here can no longer fail: the set travels
@@ -4257,9 +5248,6 @@ func (bc *BlockChain) reorg(oldHead, newHead *types.Header) error {
 			SignalCheckpoint()
 		}
 	}
-	if len(rebirthLogs) > 0 {
-		bc.logsFeed.Send(rebirthLogs)
-	}
 
 	// Delete useless indexes right now which includes the non-canonical
 	// transaction indexes, canonical chain indexes which above the head.
@@ -4288,13 +5276,58 @@ func (bc *BlockChain) reorg(oldHead, newHead *types.Header) error {
 		log.Crit("Failed to delete useless indexes", "err", err)
 	}
 
-	// Reset the tx lookup cache to clear stale txlookup cache.
-	// bc.txLookupCache.Purge()
+	return removedBlocks, rebornBlocks, nil
+}
 
-	// Release the tx-lookup lock after mutation.
-	// bc.txLookupLock.Unlock()
+// publishReorgLogs delivers the logs a reorg rewrote, once the head it wrote is the one the
+// node serves. The reorg hands over blocks, not logs: decoding their receipts during the walk
+// held every log of the rewrite until the head write, and only the rollback side of a reorg is
+// bounded by the engine's committed-block guard - the new chain segment is not. Decoding one
+// block at a time here keeps the publication's footprint at that block's logs plus the batch
+// below, and the blocks themselves were read by the reorg already.
+//
+// Removals go out before any reborn log, as they always did. The publication fills batches with
+// at most 512 logs, and each batch is sent with its capacity capped at its length, so a
+// subscriber appending to a batch allocates instead of overwriting the first log of the next one.
+func (bc *BlockChain) publishReorgLogs(removed, reborn []*types.Block) {
+	bc.publishBlockLogs(removed, true)
+	bc.publishBlockLogs(reborn, false)
+}
 
-	return nil
+// publishBlockLogs sends the logs of blocks in order, filling batches of up to 512 logs across
+// block boundaries so the batch shape does not depend on how the logs are distributed.
+func (bc *BlockChain) publishBlockLogs(blocks []*types.Block, removed bool) {
+	var batch []*types.Log
+	flush := func() {
+		if len(batch) > 0 {
+			bc.flushReorgLogs(batch, removed)
+			batch = nil
+		}
+	}
+	for _, block := range blocks {
+		logs := bc.collectLogs(block, removed)
+		for len(logs) > 0 {
+			n := min(len(logs), 512-len(batch))
+			batch = append(batch, logs[:n]...)
+			logs = logs[n:]
+			if len(batch) == 512 {
+				flush()
+			}
+		}
+	}
+	flush()
+}
+
+// flushReorgLogs sends one batch of the publication. The three-index slice caps the batch at its
+// length, so a subscriber appending to it allocates instead of overwriting the first log of the
+// next batch.
+func (bc *BlockChain) flushReorgLogs(batch []*types.Log, removed bool) {
+	batch = batch[:len(batch):len(batch)]
+	if removed {
+		bc.rmLogsFeed.Send(RemovedLogsEvent{batch})
+		return
+	}
+	bc.logsFeed.Send(batch)
 }
 
 // PostChainEvents iterates over the events generated by a chain insertion and
@@ -4405,6 +5438,12 @@ func (bc *BlockChain) InsertHeaderChain(chain []*types.Header, checkFreq int) (i
 	defer bc.chainmu.Unlock()
 
 	whFunc := func(header *types.Header) error {
+		// The canonical mapping decides which height a receipt batch may point a
+		// lookup at, and commitReceiptBatch holds txLookupLock across that
+		// decision and its write. Take it for the header write too, so a
+		// header-only reorg cannot land in between.
+		bc.txLookupLock.Lock()
+		defer bc.txLookupLock.Unlock()
 		_, err := bc.hc.WriteHeader(header)
 		return err
 	}
@@ -4425,21 +5464,6 @@ func (bc *BlockChain) SetChainConfig(config *params.ChainConfig) {
 		}
 	}
 	bc.chainConfig = config
-}
-
-// Get current IPC Client.
-func (bc *BlockChain) GetClient() (bind.ContractBackend, error) {
-	if bc.Client == nil {
-		// Inject ipc client global instance.
-		client, err := ethclient.Dial(bc.IPCEndpoint)
-		if err != nil {
-			log.Error("Fail to connect IPC", "error", err)
-			return nil, err
-		}
-		bc.Client = client
-	}
-
-	return bc.Client, nil
 }
 
 // needsNextEpochSnapshot reports whether the block at number owes the v2

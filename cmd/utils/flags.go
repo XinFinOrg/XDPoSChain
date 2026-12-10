@@ -71,6 +71,10 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
+// rpcListenHost is the loopback address used when --http or --ws is enabled
+// without an explicit listening address.
+const rpcListenHost = "127.0.0.1"
+
 // These are all the command line flags we support.
 // If you add to this list, please remember to include the
 // flag in the appropriate command definition.
@@ -127,7 +131,7 @@ var (
 	}
 	AllowBuiltInConfigOverrideFlag = &cli.BoolFlag{
 		Name:     "allow-builtin-config-override",
-		Usage:    "Allow same-hash custom overrides on built-in IDs to use custom chain config",
+		Usage:    "Allow same-hash custom overrides on built-in IDs to use custom chain config (does not adopt an updated builtin config)",
 		Category: flags.EthCategory,
 	}
 	ChainConfigMismatchPolicyFlag = &cli.StringFlag{
@@ -426,7 +430,7 @@ var (
 	}
 	RPCGlobalEVMTimeoutFlag = &cli.DurationFlag{
 		Name:     "rpc-evmtimeout",
-		Usage:    "Sets a timeout used for eth_call (0=infinite)",
+		Usage:    "Sets a timeout used for eth_call and gas estimation (0=infinite)",
 		Value:    ethconfig.Defaults.RPCEVMTimeout,
 		Category: flags.APICategory,
 	}
@@ -508,7 +512,7 @@ var (
 		Name:     "http-addr",
 		Aliases:  []string{"rpcaddr"},
 		Usage:    "HTTP-RPC server listening interface",
-		Value:    "0.0.0.0",
+		Value:    rpcListenHost,
 		Category: flags.APICategory,
 	}
 	HTTPPortFlag = &cli.IntFlag{
@@ -522,14 +526,14 @@ var (
 		Name:     "http-corsdomain",
 		Aliases:  []string{"rpccorsdomain"},
 		Usage:    "Comma separated list of domains from which to accept cross origin requests (browser enforced)",
-		Value:    "*",
+		Value:    "",
 		Category: flags.APICategory,
 	}
 	HTTPVirtualHostsFlag = &cli.StringFlag{
 		Name:     "http-vhosts",
 		Aliases:  []string{"rpcvhosts"},
 		Usage:    "Comma separated list of virtual hostnames from which to accept requests (server enforced). Accepts '*' wildcard.",
-		Value:    "*",
+		Value:    strings.Join(node.DefaultConfig.HTTPVirtualHosts, ","),
 		Category: flags.APICategory,
 	}
 	HTTPApiFlag = &cli.StringFlag{
@@ -582,7 +586,7 @@ var (
 		Name:     "ws-addr",
 		Aliases:  []string{"wsaddr"},
 		Usage:    "WS-RPC server listening interface",
-		Value:    "0.0.0.0",
+		Value:    rpcListenHost,
 		Category: flags.APICategory,
 	}
 	WSPortFlag = &cli.IntFlag{
@@ -603,7 +607,7 @@ var (
 		Name:     "ws-origins",
 		Aliases:  []string{"wsorigins"},
 		Usage:    "Origins from which to accept websockets requests",
-		Value:    "*",
+		Value:    "",
 		Category: flags.APICategory,
 	}
 	WSPathPrefixFlag = &cli.StringFlag{
@@ -658,6 +662,13 @@ var (
 		Usage:    "Network listening port",
 		Value:    30303,
 		Category: flags.NetworkingCategory,
+	}
+	DiscoveryPortFlag = &cli.IntFlag{
+		Name:        "discovery-port",
+		Usage:       "Use a custom UDP port for P2P discovery",
+		Value:       30303,
+		DefaultText: "follows --port when unset",
+		Category:    flags.NetworkingCategory,
 	}
 	PeersAllowlistFlag = &cli.StringFlag{
 		Name:     "peers-allowlist",
@@ -1092,11 +1103,14 @@ func setBootstrapNodesV5(ctx *cli.Context, cfg *p2p.Config) {
 	}
 }
 
-// setListenAddress creates a TCP listening address string from set command
-// line flags.
+// setListenAddress creates TCP/UDP listening address strings from set command
+// line flags
 func setListenAddress(ctx *cli.Context, cfg *p2p.Config) {
 	if ctx.IsSet(ListenPortFlag.Name) {
 		cfg.ListenAddr = fmt.Sprintf(":%d", ctx.Int(ListenPortFlag.Name))
+	}
+	if ctx.IsSet(DiscoveryPortFlag.Name) {
+		cfg.DiscAddr = fmt.Sprintf(":%d", ctx.Int(DiscoveryPortFlag.Name))
 	}
 }
 
@@ -1129,9 +1143,11 @@ func SplitAndTrim(input string) (ret []string) {
 func setHTTP(ctx *cli.Context, cfg *node.Config) {
 	if ctx.Bool(HTTPEnabledFlag.Name) {
 		if cfg.HTTPHost == "" {
-			cfg.HTTPHost = "127.0.0.1"
+			cfg.HTTPHost = rpcListenHost
 		}
-		cfg.HTTPHost = ctx.String(HTTPListenAddrFlag.Name)
+		if ctx.IsSet(HTTPListenAddrFlag.Name) {
+			cfg.HTTPHost = ctx.String(HTTPListenAddrFlag.Name)
+		}
 	}
 
 	if ctx.IsSet(HTTPPortFlag.Name) {
@@ -1148,9 +1164,15 @@ func setHTTP(ctx *cli.Context, cfg *node.Config) {
 		cfg.AuthVirtualHosts = SplitAndTrim(ctx.String(AuthVirtualHostsFlag.Name))
 	}
 
-	cfg.HTTPCors = SplitAndTrim(ctx.String(HTTPCORSDomainFlag.Name))
-	cfg.HTTPModules = SplitAndTrim(ctx.String(HTTPApiFlag.Name))
-	cfg.HTTPVirtualHosts = SplitAndTrim(ctx.String(HTTPVirtualHostsFlag.Name))
+	if ctx.IsSet(HTTPCORSDomainFlag.Name) {
+		cfg.HTTPCors = SplitAndTrim(ctx.String(HTTPCORSDomainFlag.Name))
+	}
+	if ctx.IsSet(HTTPApiFlag.Name) {
+		cfg.HTTPModules = SplitAndTrim(ctx.String(HTTPApiFlag.Name))
+	}
+	if ctx.IsSet(HTTPVirtualHostsFlag.Name) {
+		cfg.HTTPVirtualHosts = SplitAndTrim(ctx.String(HTTPVirtualHostsFlag.Name))
+	}
 
 	if ctx.IsSet(HTTPPathPrefixFlag.Name) {
 		cfg.HTTPPathPrefix = ctx.String(HTTPPathPrefixFlag.Name)
@@ -1185,9 +1207,11 @@ func setHTTP(ctx *cli.Context, cfg *node.Config) {
 func setWS(ctx *cli.Context, cfg *node.Config) {
 	if ctx.Bool(WSEnabledFlag.Name) {
 		if cfg.WSHost == "" {
-			cfg.WSHost = "127.0.0.1"
+			cfg.WSHost = rpcListenHost
 		}
-		cfg.WSHost = ctx.String(WSListenAddrFlag.Name)
+		if ctx.IsSet(WSListenAddrFlag.Name) {
+			cfg.WSHost = ctx.String(WSListenAddrFlag.Name)
+		}
 	}
 
 	if ctx.IsSet(WSPortFlag.Name) {
@@ -1196,8 +1220,12 @@ func setWS(ctx *cli.Context, cfg *node.Config) {
 	if ctx.IsSet(WSPathPrefixFlag.Name) {
 		cfg.WSPathPrefix = ctx.String(WSPathPrefixFlag.Name)
 	}
-	cfg.WSOrigins = SplitAndTrim(ctx.String(WSAllowedOriginsFlag.Name))
-	cfg.WSModules = SplitAndTrim(ctx.String(WSApiFlag.Name))
+	if ctx.IsSet(WSAllowedOriginsFlag.Name) {
+		cfg.WSOrigins = SplitAndTrim(ctx.String(WSAllowedOriginsFlag.Name))
+	}
+	if ctx.IsSet(WSApiFlag.Name) {
+		cfg.WSModules = SplitAndTrim(ctx.String(WSApiFlag.Name))
+	}
 }
 
 // setIPC creates an IPC path configuration from the set command line flags,
@@ -1791,7 +1819,10 @@ func RegisterEthStatsService(stack *node.Node, backend ethapi.Backend, url strin
 
 func RegisterXDCXService(stack *node.Node, cfg *XDCx.Config) (*XDCx.XDCX, *XDCxlending.Lending) {
 	// register XDCx service
-	XDCX := XDCx.New(stack, cfg)
+	XDCX, err := XDCx.New(stack, cfg)
+	if err != nil {
+		Fatalf("Failed to register the XDCx service: %v", err)
+	}
 	// register XDCxlending service
 	lendingServ := XDCxlending.New(stack, XDCX)
 	return XDCX, lendingServ
@@ -1925,7 +1956,7 @@ func formatBlockChainOpenError(err error, readonly bool) string {
 	case errors.Is(err, core.ErrReadOnlyGenesisStateRecovery):
 		return "Can't open blockchain in readonly mode: genesis state is missing and requires recovery. Reopen the database in writable mode to recover the missing genesis state, then retry."
 	case errors.Is(err, core.ErrReadOnlyHeadStateRepair):
-		return "Can't open blockchain in readonly mode: head state is missing and requires repair. Reopen the database in writable mode to repair the missing head state, then retry."
+		return "Can't open blockchain in readonly mode: the head state is missing or the head marker names no stored block, and the chain requires repair. Reopen the database in writable mode to repair it, then retry; a head marker that names no stored block resets the chain to genesis."
 	case errors.Is(err, core.ErrReadOnlyBadHashRewind):
 		return "Can't open blockchain in readonly mode: the local chain contains a denylisted hash and requires rewind. Reopen the database in writable mode so the chain can rewind past the denylisted hash, then retry."
 	case errors.Is(err, core.ErrReadOnlyConfigRewind):
@@ -1984,12 +2015,12 @@ func MakeChain(ctx *cli.Context, stack *node.Node, readonly bool, configuredComp
 		// Readonly startup still needs compatibility metadata so chain open can
 		// surface ErrReadOnlyConfigRewind instead of collapsing rewindable config
 		// drift into a generic config conflict.
-		config, ghash, compatErr, err = core.LoadChainConfigWithCompatWithOverride(chainDb, gspec, ctx.Bool(AllowBuiltInConfigOverrideFlag.Name))
+		config, ghash, compatErr, err = core.LoadChainConfigWithCompatWithPolicy(chainDb, gspec, ctx.Bool(AllowBuiltInConfigOverrideFlag.Name), compatPolicy)
 		if err != nil {
 			makeChainFatalf("%s", FormatChainConfigError(err))
 		}
 	} else {
-		config, ghash, compatErr, err = core.SetupGenesisBlockWithOverride(chainDb, gspec, ctx.Bool(AllowBuiltInConfigOverrideFlag.Name))
+		config, ghash, compatErr, err = core.SetupGenesisBlockWithPolicy(chainDb, gspec, ctx.Bool(AllowBuiltInConfigOverrideFlag.Name), compatPolicy)
 		if err != nil {
 			makeChainFatalf("%s", FormatChainConfigError(err))
 		}
@@ -2050,6 +2081,12 @@ func resolveChainConfigMismatchPolicyOrFatal(ctx *cli.Context, configured string
 		makeChainFatalf("%v", err)
 	}
 	return policy
+}
+
+// ResolveChainConfigMismatchPolicyOrFatal exposes the validated startup policy
+// to commands that resolve startup metadata outside MakeChain.
+func ResolveChainConfigMismatchPolicyOrFatal(ctx *cli.Context, configured string) core.ChainConfigMismatchPolicy {
+	return core.ChainConfigMismatchPolicy(resolveChainConfigMismatchPolicyOrFatal(ctx, configured))
 }
 
 // MakeConsolePreloads retrieves the absolute paths for the console JavaScript

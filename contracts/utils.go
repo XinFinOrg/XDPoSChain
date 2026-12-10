@@ -40,7 +40,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/contracts/blocksigner/contract"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
-	"github.com/XinFinOrg/XDPoSChain/core/txpool"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/log"
@@ -52,10 +51,26 @@ type RewardLog struct {
 	Reward *big.Int `json:"reward"`
 }
 
+// txGasRandomize is the gas limit of the randomize transactions a validator
+// sends. EIP-8037 charges 97,920 state gas per new storage slot: the first
+// setSecret writes two slots (measured 222,191 gas under Amsterdam) and
+// setOpening writes one (118,505), so the 200,000 limit used since 2018 no
+// longer covers setSecret.
+const txGasRandomize uint64 = 1_000_000
+
 var TxSignMu sync.RWMutex
 
+// SignTxPool is the part of the txpool that CreateTransactionSign may use;
+// *txpool.TxPool implements it. It deliberately offers only the on-chain nonce,
+// so the pending nonce (TxPool.PoolNonce) cannot be picked by mistake (#3056).
+type SignTxPool interface {
+	// Nonce returns the account's on-chain nonce, see txpool.TxPool.Nonce.
+	Nonce(addr common.Address) uint64
+	AddLocal(tx *types.Transaction, sync bool) error
+}
+
 // Send tx sign for block number to smart contract blockSigner.
-func CreateTransactionSign(chainConfig *params.ChainConfig, pool *txpool.TxPool, manager *accounts.Manager, block *types.Block, chainDb ethdb.Database, eb common.Address) error {
+func CreateTransactionSign(chainConfig *params.ChainConfig, pool SignTxPool, manager *accounts.Manager, block *types.Block, chainDb ethdb.Database, eb common.Address) error {
 	TxSignMu.Lock()
 	defer TxSignMu.Unlock()
 	if chainConfig.XDPoS != nil {
@@ -78,7 +93,9 @@ func CreateTransactionSign(chainConfig *params.ChainConfig, pool *txpool.TxPool,
 			}
 		}
 
-		nonce := pool.PoolNonce(account.Address)
+		// Sign at the on-chain nonce: a stuck sign tx is then replaced by the fresh
+		// one (see LegacyPool.promoteSpecialTx) instead of queueing behind it.
+		nonce := pool.Nonce(account.Address)
 		tx := CreateTxSign(block.Number(), block.Hash(), nonce, common.BlockSignersBinary)
 		txSigned, err := wallet.SignTx(account, tx, chainConfig.ChainID)
 		if err != nil {
@@ -186,7 +203,7 @@ func BuildTxSecretRandomize(nonce uint64, randomizeAddr common.Address, epocNumb
 		encryptSecret := Encrypt(randomizeKey, new(big.Int).SetInt64(secret).String())
 		inputData = append(inputData, common.LeftPadBytes([]byte(encryptSecret), int(sizeOfArray))...)
 	}
-	tx := types.NewTransaction(nonce, randomizeAddr, big.NewInt(0), 200000, big.NewInt(0), inputData)
+	tx := types.NewTransaction(nonce, randomizeAddr, big.NewInt(0), txGasRandomize, big.NewInt(0), inputData)
 
 	return tx, nil
 }
@@ -195,7 +212,7 @@ func BuildTxSecretRandomize(nonce uint64, randomizeAddr common.Address, epocNumb
 func BuildTxOpeningRandomize(nonce uint64, randomizeAddr common.Address, randomizeKey []byte) (*types.Transaction, error) {
 	data := common.Hex2Bytes(common.HexSetOpening)
 	inputData := append(data, randomizeKey...)
-	tx := types.NewTransaction(nonce, randomizeAddr, big.NewInt(0), 200000, big.NewInt(0), inputData)
+	tx := types.NewTransaction(nonce, randomizeAddr, big.NewInt(0), txGasRandomize, big.NewInt(0), inputData)
 
 	return tx, nil
 }

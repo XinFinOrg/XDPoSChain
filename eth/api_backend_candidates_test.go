@@ -70,9 +70,6 @@ func newCandidatesFixtureWith(t *testing.T, candidates []common.Address, caps []
 	t.Cleanup(chain.Stop)
 
 	backend := &EthAPIBackend{eth: &Ethereum{blockchain: chain, engine: engine}}
-	// What the RPCs used to depend on, and what a node started with --ipcdisable cannot offer.
-	_, err = backend.GetIPCClient()
-	require.Error(t, err, "the fixture must model a node without an IPC endpoint")
 
 	return &candidatesFixture{
 		chain:      chain,

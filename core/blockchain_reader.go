@@ -218,6 +218,16 @@ func (bc *BlockChain) GetAncestor(hash common.Hash, number, ancestor uint64, max
 	return bc.hc.GetAncestor(hash, number, ancestor, maxNonCanonical)
 }
 
+// GetRawReceipts retrieves the receipts for all transactions in a given block
+// without deriving them, unless the receipts cache already holds the derived
+// ones written by GetReceiptsByHash.
+func (bc *BlockChain) GetRawReceipts(hash common.Hash, number uint64) types.Receipts {
+	if receipts, ok := bc.receiptsCache.Get(hash); ok {
+		return receipts
+	}
+	return rawdb.ReadRawReceipts(bc.db, hash, number)
+}
+
 // GetReceiptsByHash retrieves the receipts for all transactions in a given block.
 func (bc *BlockChain) GetReceiptsByHash(hash common.Hash) types.Receipts {
 	if receipts, ok := bc.receiptsCache.Get(hash); ok {
@@ -233,6 +243,16 @@ func (bc *BlockChain) GetReceiptsByHash(hash common.Hash) types.Receipts {
 	}
 	bc.receiptsCache.Add(hash, receipts)
 	return receipts
+}
+
+// ReadTransaction returns the transaction and its canonical position, blocking while a
+// reorg rewrites the lookups it reads. The write side covers the reorg and the head write
+// that restores the canonical markers the reorg deletes, so a reader never observes a
+// half-updated index.
+func (bc *BlockChain) ReadTransaction(hash common.Hash) (*types.Transaction, common.Hash, uint64, uint64) {
+	bc.txLookupLock.RLock()
+	defer bc.txLookupLock.RUnlock()
+	return rawdb.ReadTransaction(bc.db, hash)
 }
 
 // GetUnclesInChain retrieves all the uncles from a given block backwards until

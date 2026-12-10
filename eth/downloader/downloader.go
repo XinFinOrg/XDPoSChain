@@ -31,6 +31,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/event"
 	"github.com/XinFinOrg/XDPoSChain/log"
@@ -162,11 +163,12 @@ type Downloader struct {
 	stateCh        chan dataPack // Channel receiving inbound node state data
 
 	// Cancellation and termination
-	cancelPeer string         // Identifier of the peer currently being used as the master (cancel on drop)
-	cancelCh   chan struct{}  // Channel to cancel mid-flight syncs
-	cancelLock sync.RWMutex   // Lock to protect the cancel channel and peer in delivers
-	cancelWg   sync.WaitGroup // Make sure all fetcher goroutines have exited.
-	cancelGate sync.Mutex     // Serialises cancelWg.Add against cancelWg.Wait; never acquire it while holding cancelLock
+	cancelPeer  string         // Identifier of the peer currently being used as the master (cancel on drop)
+	cancelCh    chan struct{}  // Channel to cancel mid-flight syncs
+	cancelLock  sync.RWMutex   // Lock to protect the cancel channel and peer in delivers
+	cancelWg    sync.WaitGroup // Make sure all fetcher goroutines have exited.
+	cancelGate  sync.Mutex     // Serialises cancelWg.Add against cancelWg.Wait; never acquire it while holding cancelLock
+	deliverGate sync.RWMutex   // Orders in-flight deliveries against Cancel returning, see deliverWithCancel
 
 	quitCh   chan struct{} // Quit channel to signal termination
 	quitLock sync.Mutex    // Lock to prevent double closes
@@ -231,10 +233,10 @@ type BlockChain interface {
 	// InsertReceiptChain inserts a batch of receipts into the local chain.
 	InsertReceiptChain(types.Blocks, []types.Receipts) (int, error)
 
-	// IsLocalInsertError reports whether an InsertChain or InsertReceiptChain failure
-	// describes a local condition of this node rather than a fault of the blocks. The chain
-	// owns the classification; the downloader needs the verdict to decide whether the peer may
-	// be blamed.
+	// IsLocalInsertError reports whether an InsertChain, InsertReceiptChain or
+	// InsertHeaderChain failure describes a local condition of this node rather than a fault
+	// of the blocks. The chain owns the classification; the downloader needs the verdict to
+	// decide whether the peer may be blamed.
 	IsLocalInsertError(err error) bool
 
 	// TrieDB retrieves the low level trie database used for interacting
@@ -379,13 +381,53 @@ func (d *Downloader) Synchronising() bool {
 func (d *Downloader) RegisterPeer(id string, version uint, peer Peer) error {
 	logger := log.New("peer", shortPeerID(id))
 	logger.Trace("Registering sync peer")
-	if err := d.peers.Register(newPeerConnection(id, version, peer, logger)); err != nil {
+	if err := d.peers.Register(newPeerConnection(id, version, peer, logger, d.deliverPack, d.cancelSignal)); err != nil {
 		logger.Error("Failed to register sync peer", "err", err)
 		return err
 	}
 	d.qosReduceConfidence()
 
 	return nil
+}
+
+// deliverPack routes a xdc/166 response packet back into the same channel the
+// node layer uses for legacy replies, preserving the delivery meters and the
+// cancellation/backpressure behaviour of Downloader.deliver. The cancel channel
+// is the one captured when the request was issued, so a reply cannot leak into
+// a later sync's shared delivery channel.
+func (d *Downloader) deliverPack(packet dataPack, cancel <-chan struct{}) error {
+	switch pack := packet.(type) {
+	case *headerPack:
+		return d.deliverWithCancel(pack.peerId, d.headerCh, pack, headerInMeter, headerDropMeter, cancel)
+	case *bodyPack:
+		return d.deliverWithCancel(pack.peerId, d.bodyCh, pack, bodyInMeter, bodyDropMeter, cancel)
+	case *receiptPack:
+		return d.deliverWithCancel(pack.peerId, d.receiptCh, pack, receiptInMeter, receiptDropMeter, cancel)
+	case *statePack:
+		return d.deliverWithCancel(pack.peerId, d.stateCh, pack, stateInMeter, stateDropMeter, cancel)
+	default:
+		return fmt.Errorf("unknown data pack %T", packet)
+	}
+}
+
+// wakeContentFetchers wakes throttled body and receipt fetchers after the
+// result cache drains; the header processor may already be done.
+func (d *Downloader) wakeContentFetchers() {
+	for _, ch := range []chan bool{d.bodyWakeCh, d.receiptWakeCh} {
+		select {
+		case ch <- true:
+		default:
+		}
+	}
+}
+
+// cancelSignal exposes the current sync cancellation channel to request
+// consumers. It can be nil between syncs, which disables the select case.
+func (d *Downloader) cancelSignal() <-chan struct{} {
+	d.cancelLock.RLock()
+	defer d.cancelLock.RUnlock()
+
+	return d.cancelCh
 }
 
 // RegisterLightPeer injects a light client peer, wrapping it so it appears as a regular peer.
@@ -421,7 +463,7 @@ func (d *Downloader) UnregisterPeer(id string) error {
 // Synchronise tries to sync up our local block chain with a remote peer, both
 // adding various sanity checks as well as wrapping it with various log entries.
 func (d *Downloader) Synchronise(id string, head common.Hash, td *big.Int, mode SyncMode) error {
-	err := d.synchronise(id, head, td, mode)
+	peer, err := d.synchronise(id, head, td, mode)
 
 	switch err {
 	case nil, errBusy, errCanceled:
@@ -437,8 +479,10 @@ func (d *Downloader) Synchronise(id string, head common.Hash, td *big.Int, mode 
 			// The dropPeer method is nil when `--copydb` is used for a local copy.
 			// Timeouts can occur if e.g. compaction hits at the wrong time, and can be ignored
 			logger.Warn("Downloader wants to drop peer, but peerdrop-function is not set")
-		} else {
-			d.dropPeer(id)
+		} else if peer != nil && d.peers.Peer(id) == peer {
+			// Only drop the connection the sync selected. The id may have been
+			// reused by a reconnect while the sync was running.
+			d.dropPeer(id, peer.peer)
 		}
 		return err
 	}
@@ -449,14 +493,17 @@ func (d *Downloader) Synchronise(id string, head common.Hash, td *big.Int, mode 
 // synchronise will select the peer and use it for synchronising. If an empty string is given
 // it will use the best peer possible and synchronize if its TD is higher than our own. If any of the
 // checks fail an error will be returned. This method is synchronous
-func (d *Downloader) synchronise(id string, hash common.Hash, td *big.Int, mode SyncMode) error {
+//
+// It also returns the selected connection, which a reconnect may have replaced
+// by the time the sync returns.
+func (d *Downloader) synchronise(id string, hash common.Hash, td *big.Int, mode SyncMode) (*peerConnection, error) {
 	// Mock out the synchronisation if testing
 	if d.synchroniseMock != nil {
-		return d.synchroniseMock(id, hash)
+		return d.peers.Peer(id), d.synchroniseMock(id, hash)
 	}
 	// Make sure only one goroutine is ever allowed past this point at once
 	if !atomic.CompareAndSwapInt32(&d.synchronising, 0, 1) {
-		return errBusy
+		return nil, errBusy
 	}
 	defer atomic.StoreInt32(&d.synchronising, 0)
 
@@ -505,9 +552,9 @@ func (d *Downloader) synchronise(id string, hash common.Hash, td *big.Int, mode 
 	// Retrieve the origin peer and initiate the downloading process
 	p := d.peers.Peer(id)
 	if p == nil {
-		return errUnknownPeer
+		return nil, errUnknownPeer
 	}
-	return d.syncWithPeer(p, hash, td, cancelCh)
+	return p, d.syncWithPeer(p, hash, td, cancelCh)
 }
 
 func (d *Downloader) getMode() SyncMode {
@@ -584,10 +631,35 @@ func (d *Downloader) syncWithPeer(p *peerConnection, hash common.Hash, td *big.I
 		d.syncInitHook(origin, height)
 	}
 
+	// Older protocols have no request ids and keep the sequential path.
+	concurrent := p.version >= eth.XDC166
+
+	// With a 166 origin the whole sync uses the request-sink fetchers, which
+	// only reserve 166 peers. A legacy peer that holds an outstanding body or
+	// receipt is not tried in this sync; if the 166 set cannot serve it, the
+	// fetcher returns errPeersUnavailable and the origin is dropped. Falling
+	// back would require running the legacy delivery path alongside the
+	// request-sink fetchers.
+
 	fetchers := []func() error{
-		func() error { return d.fetchHeaders(p, origin+1, pivot) }, // Headers are always retrieved
-		func() error { return d.fetchBodies(origin + 1) },          // Bodies are retrieved during normal and fast sync
-		func() error { return d.fetchReceipts(origin + 1) },        // Receipts are retrieved during fast sync
+		func() error {
+			if concurrent {
+				return d.fetchHeaders166(p, origin+1, pivot, height, latest.Hash())
+			}
+			return d.fetchHeaders(p, origin+1, pivot)
+		},
+		func() error {
+			if concurrent {
+				return d.fetchBodies166(origin + 1)
+			}
+			return d.fetchBodies(origin + 1)
+		},
+		func() error {
+			if concurrent {
+				return d.fetchReceipts166(origin + 1)
+			}
+			return d.fetchReceipts(origin + 1)
+		},
 		func() error { return d.processHeaders(origin+1, pivot, td) },
 	}
 	if mode == FastSync {
@@ -692,6 +764,13 @@ func syncCancelled(cancelCh chan struct{}) bool {
 func (d *Downloader) Cancel() {
 	d.blockchain.InterruptInsert(true)
 	d.cancel()
+	// Wait for deliveries that already passed the cancellation precheck. A
+	// reply admitted after this barrier could land in a channel the next sync
+	// has already drained, and the channel a delivery carries is either the one
+	// just closed here or an older, already closed one, so its send cannot
+	// block behind an open channel.
+	d.deliverGate.Lock()
+	d.deliverGate.Unlock()
 	d.cancelGate.Lock()
 	d.cancelWg.Wait()
 	d.cancelGate.Unlock()
@@ -717,8 +796,22 @@ func (d *Downloader) Terminate() {
 // fetchHeight retrieves the head header of the remote peer to aid in estimating
 // the total time a pending synchronisation would take.
 func (d *Downloader) fetchHeight(p *peerConnection, hash common.Hash) (*types.Header, error) {
+	// xdc/166 answers through the per-request sink, so fetch the head directly.
+	if p.version >= eth.XDC166 {
+		headers, err := d.fetchHeadersByHash(p, hash, 1, 0, false)
+		if err != nil {
+			return nil, err
+		}
+		if len(headers) != 1 {
+			p.log.Warn("Multiple headers for single request", "headers", len(headers))
+			return nil, fmt.Errorf("%w: multiple headers (%d) for single request", errBadPeer, len(headers))
+		}
+		head := headers[0]
+		p.log.Debug("Remote head header identified", "number", head.Number, "hash", head.Hash())
+		return head, nil
+	}
 	// Request the advertised remote head block and wait for the response
-	go p.peer.RequestHeadersByHash(hash, 1, 0, false)
+	p.requestHeadersByHash(hash, 1, 0, false)
 
 	ttl := d.requestTTL()
 	timeout := time.After(ttl)
@@ -859,7 +952,7 @@ func (d *Downloader) findAncestor(p *peerConnection, remoteHeader *types.Header)
 	from, spanMax := calculateRequestSpan(remoteHeight, localHeight)
 
 	p.log.Trace("Span searching for common ancestor", "count", spanSampleCount, "from", from, "skip", spanSampleSkip)
-	go p.peer.RequestHeadersByNumber(uint64(from), spanSampleCount, spanSampleSkip, false)
+	p.requestHeadersByNumber(uint64(from), spanSampleCount, spanSampleSkip, false)
 
 	// Wait for the remote response to the head fetch
 	number, hash := uint64(0), common.Hash{}
@@ -970,7 +1063,7 @@ func (d *Downloader) findAncestor(p *peerConnection, remoteHeader *types.Header)
 		ttl := d.requestTTL()
 		timeout := time.After(ttl)
 
-		go p.peer.RequestHeadersByNumber(check, 1, 0, false)
+		p.requestHeadersByNumber(check, 1, 0, false)
 
 		// Wait until a reply arrives to this request
 		for arrived := false; !arrived; {
@@ -1058,10 +1151,10 @@ func (d *Downloader) fetchHeaders(p *peerConnection, from uint64, pivot uint64) 
 
 		if skeleton {
 			p.log.Trace("Fetching skeleton headers", "count", MaxHeaderFetch, "from", from)
-			go p.peer.RequestHeadersByNumber(from+uint64(MaxHeaderFetch)-1, MaxSkeletonSize, MaxHeaderFetch-1, false)
+			p.requestHeadersByNumber(from+uint64(MaxHeaderFetch)-1, MaxSkeletonSize, MaxHeaderFetch-1, false)
 		} else {
 			p.log.Trace("Fetching full headers", "count", MaxHeaderFetch, "from", from)
-			go p.peer.RequestHeadersByNumber(from, MaxHeaderFetch, 0, false)
+			p.requestHeadersByNumber(from, MaxHeaderFetch, 0, false)
 		}
 	}
 	// Start pulling the header chain skeleton until all is done
@@ -1114,7 +1207,7 @@ func (d *Downloader) fetchHeaders(p *peerConnection, from uint64, pivot uint64) 
 
 			// If we received a skeleton batch, resolve internals concurrently
 			if skeleton {
-				filled, proced, err := d.fillHeaderSkeleton(from, headers)
+				filled, proced, err := d.fillHeaderSkeleton(p, from, headers)
 				if err != nil {
 					p.log.Debug("Skeleton chain invalid", "err", err)
 					return fmt.Errorf("%w: %v", errInvalidChain, err)
@@ -1182,7 +1275,7 @@ func (d *Downloader) fetchHeaders(p *peerConnection, from uint64, pivot uint64) 
 			// Header retrieval timed out, consider the peer bad and drop
 			p.log.Debug("Header request timed out", "elapsed", ttl)
 			headerTimeoutMeter.Mark(1)
-			d.dropPeer(p.id)
+			d.dropPeer(p.id, p.peer)
 
 			// Finish the sync gracefully instead of dumping the gathered data though
 			for _, ch := range []chan bool{d.bodyWakeCh, d.receiptWakeCh} {
@@ -1200,6 +1293,157 @@ func (d *Downloader) fetchHeaders(p *peerConnection, from uint64, pivot uint64) 
 	}
 }
 
+// fetchHeaders166 is the xdc/166 counterpart of fetchHeaders. Requests block
+// until reply, cancellation, teardown or timeout, and never use the legacy
+// delivery channel. headHash is the head fetched at sync start, used to tell
+// withholding from a head change on a short or empty header reply.
+func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint64, head uint64, headHash common.Hash) error {
+	p.log.Debug("Directing header downloads", "origin", from)
+	defer p.log.Debug("Header download terminated")
+
+	skeleton := true
+	mode := d.getMode()
+	sameHead := func() bool {
+		hash, _ := p.peer.Head()
+		return hash == headHash
+	}
+
+	getHeaders := func(from uint64) ([]*types.Header, error) {
+		if skeleton {
+			p.log.Trace("Fetching skeleton headers", "count", MaxHeaderFetch, "from", from)
+			return d.fetchHeadersByNumber(p, from+uint64(MaxHeaderFetch)-1, MaxSkeletonSize, MaxHeaderFetch-1, false)
+		}
+		p.log.Trace("Fetching full headers", "count", MaxHeaderFetch, "from", from)
+		return d.fetchHeadersByNumber(p, from, MaxHeaderFetch, 0, false)
+	}
+	for {
+		headers, err := getHeaders(from)
+		switch err {
+		case nil:
+		case errCanceled:
+			return err
+
+		default:
+			// Treat any retrieval failure as the master peer's fault.
+			if d.dropPeer == nil {
+				// dropPeer is nil with --copydb, where timeouts can be ignored.
+				p.log.Warn("Downloader wants to drop peer, but peerdrop-function is not set", "peer", shortPeerID(p.id))
+			} else {
+				d.dropPeer(p.id, p.peer)
+			}
+			for _, ch := range []chan bool{d.bodyWakeCh, d.receiptWakeCh} {
+				select {
+				case ch <- false:
+				case <-d.cancelCh:
+				}
+			}
+			select {
+			case d.headerProcCh <- nil:
+			case <-d.cancelCh:
+			}
+			return fmt.Errorf("%w: header request failed: %v", errBadPeer, err)
+		}
+		if skeleton && len(headers) == 0 {
+			// A malicious peer may withhold advertised headers indefinitely. If
+			// the advertised head changed, the short skeleton may be a reorg
+			// instead, so fall back to direct requests without dropping.
+			if from+uint64(MaxHeaderFetch)-1 <= head && sameHead() {
+				p.log.Warn("Peer withheld skeleton headers", "advertised", head, "withheld", from+uint64(MaxHeaderFetch)-1)
+				return fmt.Errorf("%w: withheld skeleton headers: advertised %d, withheld #%d", errStallingPeer, head, from+uint64(MaxHeaderFetch)-1)
+			}
+			p.log.Debug("No skeleton, fetching headers directly")
+			skeleton = false
+			continue
+		}
+		if len(headers) == 0 {
+			// A direct request below the advertised head must return at least
+			// one header. If the peer still advertises the head we fetched at
+			// sync start, an empty reply is withholding, not the end of sync.
+			// A changed head may mean the canonical chain moved below the old
+			// target, so don't drop an honest peer for the short reply.
+			if !skeleton && from <= head {
+				if sameHead() {
+					p.log.Warn("Peer withheld direct headers", "advertised", head, "from", from)
+					return fmt.Errorf("%w: withheld direct headers: advertised %d, from %d", errStallingPeer, head, from)
+				}
+				p.log.Debug("Peer head changed during sync, accepting short reply", "advertised", head, "from", from)
+			}
+			if atomic.LoadInt32(&d.committed) == 0 && pivot <= from {
+				p.log.Debug("No headers, waiting for pivot commit")
+				select {
+				case <-time.After(fsHeaderContCheck):
+					continue
+				case <-d.cancelCh:
+					return errCanceled
+				}
+			}
+			p.log.Debug("No more headers available")
+			select {
+			case d.headerProcCh <- nil:
+				return nil
+			case <-d.cancelCh:
+				return errCanceled
+			}
+		}
+		if skeleton {
+			filled, proced, err := d.fillHeaderSkeleton(p, from, headers)
+			if err != nil {
+				p.log.Debug("Skeleton chain invalid", "err", err)
+				return fmt.Errorf("%w: %v", errInvalidChain, err)
+			}
+			headers = filled[proced:]
+			from += uint64(proced)
+		} else {
+			// A malicious peer may withhold advertised headers indefinitely. A
+			// short reply is only withholding while the peer still advertises
+			// the head fetched at sync start; a changed head may be a reorg.
+			if n := len(headers); n < MaxHeaderFetch && headers[n-1].Number.Uint64() < head && sameHead() {
+				p.log.Warn("Peer withheld headers", "advertised", head, "delivered", headers[n-1].Number.Uint64())
+				return fmt.Errorf("%w: withheld headers: advertised %d, delivered %d", errStallingPeer, head, headers[n-1].Number.Uint64())
+			}
+			// Delay the last headers near the head so mini reorgs do not break
+			// hash continuity.
+			if n := len(headers); n > 0 {
+				head := uint64(0)
+				if mode == LightSync {
+					head = d.lightchain.CurrentHeader().Number.Uint64()
+				} else {
+					head = d.blockchain.CurrentSnapBlock().Number.Uint64()
+					if full := d.blockchain.CurrentBlock().Number.Uint64(); head < full {
+						head = full
+					}
+				}
+				if head+uint64(reorgProtThreshold) < headers[n-1].Number.Uint64() {
+					delay := reorgProtHeaderDelay
+					if n > delay {
+						p.log.Debug("[fetchHeaders166] reorg protection delaying headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n, "delaying", delay, "remaining", n-delay)
+						headers = headers[:n-delay]
+					} else {
+						p.log.Debug("[fetchHeaders166] reorg protection skipped: would remove all headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n)
+					}
+				}
+			}
+		}
+		if len(headers) > 0 {
+			p.log.Trace("Scheduling new headers", "count", len(headers), "from", from)
+			select {
+			case d.headerProcCh <- headers:
+			case <-d.cancelCh:
+				return errCanceled
+			}
+			from += uint64(len(headers))
+		} else {
+			p.log.Trace("All headers delayed, waiting")
+			select {
+			case <-time.After(fsHeaderContCheck):
+				continue
+			case <-d.cancelCh:
+				return errCanceled
+			}
+		}
+	}
+}
+
 // fillHeaderSkeleton concurrently retrieves headers from all our available peers
 // and maps them to the provided skeleton header chain.
 //
@@ -1209,29 +1453,37 @@ func (d *Downloader) fetchHeaders(p *peerConnection, from uint64, pivot uint64) 
 //
 // The method returs the entire filled skeleton and also the number of headers
 // already forwarded for processing.
-func (d *Downloader) fillHeaderSkeleton(from uint64, skeleton []*types.Header) ([]*types.Header, int, error) {
+func (d *Downloader) fillHeaderSkeleton(p *peerConnection, from uint64, skeleton []*types.Header) ([]*types.Header, int, error) {
 	log.Debug("Filling up skeleton", "from", from)
 	d.queue.ScheduleSkeleton(from, skeleton)
 
-	var (
-		deliver = func(packet dataPack) (int, error) {
-			pack := packet.(*headerPack)
-			return d.queue.DeliverHeaders(pack.peerId, pack.headers, d.headerProcCh)
+	var err error
+	if p.version >= eth.XDC166 {
+		// xdc/166 peers fill the skeleton through their per-request sinks.
+		err = d.concurrentFetch((*headerQueue)(d))
+		if err != nil {
+			log.Debug("Skeleton fill failed", "err", err)
 		}
-		expire  = func() map[string]int { return d.queue.ExpireHeaders(d.requestTTL()) }
-		reserve = func(p *peerConnection, count int) (*fetchRequest, bool, bool) {
-			return d.queue.ReserveHeaders(p, count), false, false
-		}
-		fetch    = func(p *peerConnection, req *fetchRequest) error { return p.FetchHeaders(req.From, MaxHeaderFetch) }
-		capacity = func(p *peerConnection) int { return p.HeaderCapacity(d.requestRTT()) }
-		setIdle  = func(p *peerConnection, accepted int, deliveryTime time.Time) {
-			p.SetHeadersIdle(accepted, deliveryTime)
-		}
-	)
-	err := d.fetchParts(d.headerCh, deliver, d.queue.headerContCh, expire,
-		d.queue.PendingHeaders, d.queue.InFlightHeaders, reserve,
-		nil, fetch, d.queue.CancelHeaders, capacity, d.peers.HeaderIdlePeers, setIdle, "headers")
-
+	} else {
+		var (
+			deliver = func(packet dataPack) (int, error) {
+				pack := packet.(*headerPack)
+				return d.queue.DeliverHeaders(pack.peerId, pack.headers, d.headerProcCh)
+			}
+			expire  = func() map[string]int { return d.queue.ExpireHeaders(d.requestTTL()) }
+			reserve = func(p *peerConnection, count int) (*fetchRequest, bool, bool) {
+				return d.queue.ReserveHeaders(p, count), false, false
+			}
+			fetch    = func(p *peerConnection, req *fetchRequest) error { return p.FetchHeaders(req.From, MaxHeaderFetch) }
+			capacity = func(p *peerConnection) int { return p.HeaderCapacity(d.requestRTT()) }
+			setIdle  = func(p *peerConnection, accepted int, deliveryTime time.Time) {
+				p.SetHeadersIdle(accepted, deliveryTime)
+			}
+		)
+		err = d.fetchParts(d.headerCh, deliver, d.queue.headerContCh, expire,
+			d.queue.PendingHeaders, d.queue.InFlightHeaders, reserve,
+			nil, fetch, d.queue.CancelHeaders, capacity, d.peers.HeaderIdlePeers, setIdle, "headers")
+	}
 	log.Debug("Skeleton fill terminated", "err", err)
 
 	filled, proced := d.queue.RetrieveHeaders()
@@ -1285,6 +1537,22 @@ func (d *Downloader) fetchReceipts(from uint64) error {
 		d.receiptFetchHook, fetch, d.queue.CancelReceipts, capacity, d.peers.ReceiptIdlePeers, setIdle, "receipts")
 
 	log.Debug("Transaction receipt download terminated", "err", err)
+	return err
+}
+
+func (d *Downloader) fetchBodies166(from uint64) error {
+	log.Debug("Downloading block bodies", "origin", from)
+	err := d.concurrentFetch((*bodyQueue)(d))
+
+	log.Debug("Block body download terminated", "err", err)
+	return err
+}
+
+func (d *Downloader) fetchReceipts166(from uint64) error {
+	log.Debug("Downloading receipts", "origin", from)
+	err := d.concurrentFetch((*receiptQueue)(d))
+
+	log.Debug("Receipt download terminated", "err", err)
 	return err
 }
 
@@ -1406,7 +1674,7 @@ func (d *Downloader) fetchParts(deliveryCh chan dataPack, deliver func(dataPack)
 							// Timeouts can occur if e.g. compaction hits at the wrong time, and can be ignored
 							peer.log.Warn("Downloader wants to drop peer, but peerdrop-function is not set", "peer", shortPeerID(pid))
 						} else {
-							d.dropPeer(pid)
+							d.dropPeer(pid, peer.peer)
 
 							// If this peer was the master peer, abort sync immediately
 							d.cancelLock.RLock()
@@ -1615,8 +1883,13 @@ func (d *Downloader) processHeaders(origin uint64, pivot uint64, td *big.Int) er
 						if n > 0 {
 							rollback = append(rollback, chunk[:n]...)
 						}
+						// A local condition says nothing about the peer that served the headers, so
+						// it must not become the errInvalidChain that drops it. See localInsertFailure.
+						if d.blockchain.IsLocalInsertError(err) {
+							return d.localInsertFailure(localInsertStop{where: whereHeaders, from: chunk[0].Number, index: n}, err)
+						}
 						log.Debug("Invalid header encountered", "number", chunk[n].Number, "hash", chunk[n].Hash(), "parent", chunk[n].ParentHash, "err", err)
-						return fmt.Errorf("%w: %v", errInvalidChain, err)
+						return fmt.Errorf("%w: %w", errInvalidChain, err)
 					}
 					// All verifications passed, store newly found uncertain headers
 					rollback = append(rollback, unknown...)
@@ -1681,6 +1954,7 @@ func flushAtBoundary(number, epoch, trigger uint64, hasGap bool) bool {
 func (d *Downloader) processFullSyncContent(height uint64) error {
 	for {
 		results := d.queue.Results(true)
+		d.wakeContentFetchers()
 		if len(results) == 0 {
 			return nil
 		}
@@ -1742,11 +2016,12 @@ func (d *Downloader) headNumber() uint64 {
 	return 0
 }
 
-// localInsertWhere names the batch an insert stopped on: block segments, receipt batches, or the
-// fast sync pivot.
+// localInsertWhere names the batch an insert stopped on: header-only batches, block segments,
+// receipt batches, or the fast sync pivot.
 type localInsertWhere string
 
 const (
+	whereHeaders  localInsertWhere = "headers"
 	whereBlocks   localInsertWhere = "blocks"
 	whereReceipts localInsertWhere = "receipts"
 	wherePivot    localInsertWhere = "pivot"
@@ -2024,6 +2299,7 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 		// Wait for the next batch of downloaded data to be available, and if the pivot
 		// block became stale, move the goalpost
 		results := d.queue.Results(oldPivot == nil) // Block if we're not monitoring pivot staleness
+		d.wakeContentFetchers()
 		if len(results) == 0 {
 			// If pivot sync is done, stop
 			if oldPivot == nil {
@@ -2317,6 +2593,18 @@ func (d *Downloader) DeliverNodeData(id string, data [][]byte) (err error) {
 
 // deliver injects a new batch of data received from a remote node.
 func (d *Downloader) deliver(id string, destCh chan dataPack, packet dataPack, inMeter, dropMeter *metrics.Meter) (err error) {
+	d.cancelLock.RLock()
+	cancel := d.cancelCh
+	d.cancelLock.RUnlock()
+
+	return d.deliverWithCancel(id, destCh, packet, inMeter, dropMeter, cancel)
+}
+
+// deliverWithCancel injects a packet into destCh, aborting if the sync that
+// issued the request was cancelled while queuing. The cancel channel is passed
+// in so a xdc/166 reply is judged against the sync that issued it, not against
+// whatever sync happens to be running when the reply arrives.
+func (d *Downloader) deliverWithCancel(id string, destCh chan dataPack, packet dataPack, inMeter, dropMeter *metrics.Meter, cancel <-chan struct{}) (err error) {
 	// Update the delivery metrics for both good and failed deliveries
 	inMeter.Mark(int64(packet.Items()))
 	defer func() {
@@ -2324,12 +2612,22 @@ func (d *Downloader) deliver(id string, destCh chan dataPack, packet dataPack, i
 			dropMeter.Mark(int64(packet.Items()))
 		}
 	}()
-	// Deliver or abort if the sync is canceled while queuing
-	d.cancelLock.RLock()
-	cancel := d.cancelCh
-	d.cancelLock.RUnlock()
+	// Deliver or abort if the sync is canceled while queuing. Check the
+	// cancellation first: a closed channel and a free slot are both ready for
+	// select, so a reply from an already cancelled sync must be rejected before
+	// the send is attempted. A cancellation landing between the check and the
+	// send is caught by the delivery gate: Cancel takes it exclusively and
+	// therefore cannot return while this reply is still being admitted.
 	if cancel == nil {
 		return errNoSyncActive
+	}
+	d.deliverGate.RLock()
+	defer d.deliverGate.RUnlock()
+
+	select {
+	case <-cancel:
+		return errNoSyncActive
+	default:
 	}
 	select {
 	case destCh <- packet:

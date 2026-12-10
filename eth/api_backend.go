@@ -30,7 +30,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/XDCx/tradingstate"
 	"github.com/XinFinOrg/XDPoSChain/XDCxlending"
 	"github.com/XinFinOrg/XDPoSChain/accounts"
-	"github.com/XinFinOrg/XDPoSChain/accounts/abi/bind"
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
@@ -362,8 +361,12 @@ func (b *EthAPIBackend) GetPoolTransaction(hash common.Hash) *types.Transaction 
 	return nil
 }
 
+func (b *EthAPIBackend) ReadTransaction(txHash common.Hash) (*types.Transaction, common.Hash, uint64, uint64) {
+	return b.eth.blockchain.ReadTransaction(txHash)
+}
+
 func (b *EthAPIBackend) GetTransaction(ctx context.Context, txHash common.Hash) (*types.Transaction, common.Hash, uint64, uint64, error) {
-	tx, blockHash, blockNumber, index := rawdb.ReadTransaction(b.eth.ChainDb(), txHash)
+	tx, blockHash, blockNumber, index := b.ReadTransaction(txHash)
 	return tx, blockHash, blockNumber, index, nil
 }
 
@@ -466,15 +469,6 @@ func (b *EthAPIBackend) StateAtTransaction(ctx context.Context, block *types.Blo
 	return b.eth.stateAtTransaction(ctx, block, txIndex, reexec)
 }
 
-func (b *EthAPIBackend) GetIPCClient() (bind.ContractBackend, error) {
-	client, err := b.eth.blockchain.GetClient()
-	if err != nil {
-		return nil, err
-	}
-
-	return client, nil
-}
-
 func (b *EthAPIBackend) CurrentHeader() *types.Header {
 	return b.eth.blockchain.CurrentHeader()
 }
@@ -530,11 +524,12 @@ func decodeRewardFile(data []byte) (map[string]map[string]map[string]*big.Int, e
 // 3. Find out the list signers_reward for input masternode's reward
 // 4. Calculate voters's rewards for input masternode
 func (b *EthAPIBackend) GetVotersRewards(masternodeAddr common.Address) map[common.Address]*big.Int {
+	engine, ok := b.Engine().(*XDPoS.XDPoS)
+	if !ok {
+		return nil
+	}
 	chain := b.eth.blockchain
 	header := chain.CurrentBlock()
-	number := header.Number.Uint64()
-	engine := b.Engine().(*XDPoS.XDPoS)
-	foundationWalletAddr := chain.Config().XDPoS.FoundationWalletAddr
 
 	// calculate for 2 epochs ago
 	currentCheckpointNumber, _, err := engine.GetCurrentEpochSwitchBlock(chain, header.Number)
@@ -559,6 +554,8 @@ func (b *EthAPIBackend) GetVotersRewards(masternodeAddr common.Address) map[comm
 		return nil
 	}
 
+	// The hook paid this checkpoint, so the wallet is the one active at that block.
+	foundationWalletAddr := chain.Config().FoundationWalletAddrAt(lastCheckpointBlock.Number())
 	if foundationWalletAddr == (common.Address{}) {
 		log.Error("Foundation Wallet Address is empty", "error", foundationWalletAddr)
 		return nil
@@ -571,7 +568,7 @@ func (b *EthAPIBackend) GetVotersRewards(masternodeAddr common.Address) map[comm
 	// Get signers in blockSigner smartcontract.
 	// Get reward inflation.
 	chainReward := new(big.Int).Mul(new(big.Int).SetUint64(chain.Config().XDPoS.Reward), new(big.Int).SetUint64(params.Ether))
-	chainReward = util.RewardInflation(chain, chainReward, number, common.BlocksPerYear)
+	chainReward = util.RewardInflation(chain, chainReward, lastCheckpointNumber, common.BlocksPerYear)
 	totalSigner := new(uint64)
 	signers, err := contracts.GetRewardForCheckpoint(engine, chain, lastCheckpointBlock.Header(), rCheckpoint, totalSigner)
 
@@ -594,7 +591,7 @@ func (b *EthAPIBackend) GetVotersRewards(masternodeAddr common.Address) map[comm
 	var voterResults map[common.Address]*big.Int
 	for signer, calcReward := range rewardSigners {
 		if signer == masternodeAddr {
-			rewards, err := contracts.CalculateRewardForHolders(chain.Config(), foundationWalletAddr, state, masternodeAddr, calcReward, header.Number)
+			rewards, err := contracts.CalculateRewardForHolders(chain.Config(), foundationWalletAddr, state, masternodeAddr, calcReward, lastCheckpointBlock.Number())
 			if err != nil {
 				log.Error("Fail to calculate reward for holders.", "error", err)
 				return nil
@@ -686,8 +683,9 @@ func (b *EthAPIBackend) GetPeer() int {
 	return b.eth.handler.peers.Len()
 }
 
-// ValidateMasternode checks if node's address is in set of masternodes
-func (b *EthAPIBackend) ValidateMasternode() (bool, error) {
+// ValidateMasternode reports whether the node's etherbase is an authorised signer;
+// known is false while the node is syncing. See Ethereum.ValidateMasternode.
+func (b *EthAPIBackend) ValidateMasternode() (authorised, known bool, err error) {
 	return b.eth.ValidateMasternode()
 }
 

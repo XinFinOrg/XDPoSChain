@@ -65,7 +65,7 @@ var (
 var (
 	testKey, _         = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	testAddr           = crypto.PubkeyToAddress(testKey.PublicKey)
-	testBalance        = big.NewInt(2e15)
+	testBalance        = big.NewInt(1e18)
 	revertContractAddr = common.HexToAddress("290f1b36649a61e369c6276f6d29463335b4400c")
 	revertCode         = common.FromHex("7f08c379a0000000000000000000000000000000000000000000000000000000006000526020600452600a6024527f75736572206572726f7200000000000000000000000000000000000000000000604452604e6000fd")
 )
@@ -143,7 +143,11 @@ func newTestBackend(config *node.Config) (*node.Node, []*types.Block, error) {
 		return nil, nil, fmt.Errorf("can't create new node: %v", err)
 	}
 	// Create XDCx and lending services required by eth.New
-	xdcx := XDCx.New(n, &XDCx.Config{DataDir: filepath.Join(config.DataDir, "XDCx")})
+	xdcx, err := XDCx.New(n, &XDCx.Config{DataDir: filepath.Join(config.DataDir, "XDCx")})
+	if err != nil {
+		n.Close()
+		return nil, nil, fmt.Errorf("can't create the XDCx service: %v", err)
+	}
 	lending := XDCxlending.New(n, xdcx)
 	// Create Ethereum Service
 	ecfg := &ethconfig.Config{Genesis: genesis, RPCGasCap: 1000000}
@@ -189,7 +193,7 @@ func TestEthClient(t *testing.T) {
 	log.SetDefault(log.NewLogger(log.DiscardHandler()))
 	defer log.SetDefault(prevLog)
 
-	backend, chain, err := newTestBackend(nil)
+	backend, chain, err := newTestBackend(&node.Config{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,14 +503,14 @@ func testCallContractAtHash(t *testing.T, client *rpc.Client) {
 	msg := ethereum.CallMsg{
 		From:  testAddr,
 		To:    &common.Address{},
-		Gas:   21000,
+		Gas:   1_000_000,
 		Value: big.NewInt(1),
 	}
 	gas, err := ec.EstimateGas(context.Background(), msg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 21000 {
+	if gas != 204_600 {
 		t.Fatalf("unexpected gas price: %v", gas)
 	}
 	block, err := ec.HeaderByNumber(context.Background(), big.NewInt(1))
@@ -526,14 +530,14 @@ func testCallContract(t *testing.T, client *rpc.Client) {
 	msg := ethereum.CallMsg{
 		From:  testAddr,
 		To:    &common.Address{},
-		Gas:   21000,
+		Gas:   1_000_000,
 		Value: big.NewInt(1),
 	}
 	gas, err := ec.EstimateGas(context.Background(), msg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 21000 {
+	if gas != 204_600 {
 		t.Fatalf("unexpected gas price: %v", gas)
 	}
 	// CallContract
@@ -669,14 +673,14 @@ func testAtFunctions(t *testing.T, client *rpc.Client) {
 	msg := ethereum.CallMsg{
 		From:  testAddr,
 		To:    &common.Address{},
-		Gas:   21000,
+		Gas:   1_000_000,
 		Value: big.NewInt(1),
 	}
 	gas, err := ec.EstimateGasAtBlock(context.Background(), msg, latestHeader.Number)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 21000 {
+	if gas != 204_600 {
 		t.Fatalf("unexpected gas limit: %v", gas)
 	}
 	// EstimateGasAtBlockHash
@@ -684,7 +688,7 @@ func testAtFunctions(t *testing.T, client *rpc.Client) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 21000 {
+	if gas != 204_600 {
 		t.Fatalf("unexpected gas limit: %v", gas)
 	}
 
@@ -859,7 +863,7 @@ func ExampleRevertErrorData() {
 
 // TestSimulateV1 tests simulate v 1.
 func TestSimulateV1(t *testing.T) {
-	backend, _, err := newTestBackend(nil)
+	backend, _, err := newTestBackend(&node.Config{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("Failed to create test backend: %v", err)
 	}
@@ -876,7 +880,7 @@ func TestSimulateV1(t *testing.T) {
 	from := testAddr
 	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
 	value := big.NewInt(100)
-	gas := uint64(100000)
+	gas := uint64(1_000_000)
 	maxFeePerGas := new(big.Int).Set(baseFee)
 
 	opts := ethclient.SimulateOptions{
@@ -927,7 +931,7 @@ func TestSimulateV1(t *testing.T) {
 
 // TestSimulateV1WithBlockOverrides tests simulate v 1 with block overrides.
 func TestSimulateV1WithBlockOverrides(t *testing.T) {
-	backend, _, err := newTestBackend(nil)
+	backend, _, err := newTestBackend(&node.Config{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("Failed to create test backend: %v", err)
 	}
@@ -943,7 +947,7 @@ func TestSimulateV1WithBlockOverrides(t *testing.T) {
 	from := testAddr
 	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
 	value := big.NewInt(100)
-	gas := uint64(100000)
+	gas := uint64(1_000_000)
 	maxFeePerGas := new(big.Int).Set(baseFee)
 
 	// Override timestamp only
@@ -986,7 +990,7 @@ func TestSimulateV1WithBlockOverrides(t *testing.T) {
 
 // TestSimulateV1WithStateOverrides tests simulate v 1 with state overrides.
 func TestSimulateV1WithStateOverrides(t *testing.T) {
-	backend, _, err := newTestBackend(nil)
+	backend, _, err := newTestBackend(&node.Config{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("Failed to create test backend: %v", err)
 	}
@@ -1002,7 +1006,7 @@ func TestSimulateV1WithStateOverrides(t *testing.T) {
 	from := testAddr
 	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
 	value := big.NewInt(1000000000000000000) // 1 ETH
-	gas := uint64(100000)
+	gas := uint64(1_000_000)
 	maxFeePerGas := new(big.Int).Set(baseFee)
 
 	// Override the balance of the 'from' address
@@ -1050,7 +1054,7 @@ func TestSimulateV1WithStateOverrides(t *testing.T) {
 
 // TestSimulateV1WithBlockNumberOrHash tests simulate v 1 with block number or hash.
 func TestSimulateV1WithBlockNumberOrHash(t *testing.T) {
-	backend, _, err := newTestBackend(nil)
+	backend, _, err := newTestBackend(&node.Config{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("Failed to create test backend: %v", err)
 	}
@@ -1066,7 +1070,7 @@ func TestSimulateV1WithBlockNumberOrHash(t *testing.T) {
 	from := testAddr
 	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
 	value := big.NewInt(100)
-	gas := uint64(100000)
+	gas := uint64(1_000_000)
 	maxFeePerGas := new(big.Int).Set(baseFee)
 
 	opts := ethclient.SimulateOptions{

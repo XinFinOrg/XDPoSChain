@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"os"
 	"reflect"
 	"runtime"
@@ -125,10 +127,78 @@ func defaultNodeConfig() node.Config {
 	cfg := node.DefaultConfig
 	cfg.Name = clientIdentifier
 	cfg.Version = version.WithCommit(git.Commit, git.Date)
-	cfg.HTTPModules = append(cfg.HTTPModules, "eth")
-	cfg.WSModules = append(cfg.WSModules, "eth")
+	cfg.HTTPModules = []string{"eth", "net", "txpool", "web3", "XDPoS"}
+	cfg.WSModules = []string{"eth", "net", "txpool", "web3", "XDPoS"}
 	cfg.IPCPath = "XDC.ipc"
 	return cfg
+}
+
+// pinnedLegacyRPCKeys returns the wide RPC settings that the config file
+// overrides the safe defaults with and that still take effect because their
+// flag is not set. The flag defaults themselves are safe, so a match can only
+// come from the file. The cross-origin, module and virtual-host settings only
+// matter once the corresponding server starts, which node.New decides on a
+// non-empty host.
+func pinnedLegacyRPCKeys(ctx *cli.Context, cfg *node.Config) []string {
+	httpServing := cfg.HTTPHost != ""
+	wsServing := cfg.WSHost != ""
+
+	// setHTTP and setWS only apply the address flags when the corresponding
+	// server is enabled. Without --http or --ws, an address flag is ignored and
+	// the host from the config file still starts the wide listener, so it must
+	// stay in the warning.
+	httpAddrApplied := ctx.Bool(utils.HTTPEnabledFlag.Name) && ctx.IsSet(utils.HTTPListenAddrFlag.Name)
+	wsAddrApplied := ctx.Bool(utils.WSEnabledFlag.Name) && ctx.IsSet(utils.WSListenAddrFlag.Name)
+
+	var keys []string
+	if !httpAddrApplied && cfg.HTTPHost != "" && !isLoopbackHost(cfg.HTTPHost) {
+		keys = append(keys, "HTTPHost")
+	}
+	if httpServing && !ctx.IsSet(utils.HTTPCORSDomainFlag.Name) && slices.Contains(cfg.HTTPCors, "*") {
+		keys = append(keys, "HTTPCors")
+	}
+	if httpServing && !ctx.IsSet(utils.HTTPApiFlag.Name) && hasModuleOutside(cfg.HTTPModules, utils.HTTPApiFlag.Value) {
+		keys = append(keys, "HTTPModules")
+	}
+	if httpServing && !ctx.IsSet(utils.HTTPVirtualHostsFlag.Name) && slices.Contains(cfg.HTTPVirtualHosts, "*") {
+		keys = append(keys, "HTTPVirtualHosts")
+	}
+	if !wsAddrApplied && cfg.WSHost != "" && !isLoopbackHost(cfg.WSHost) {
+		keys = append(keys, "WSHost")
+	}
+	if wsServing && !ctx.IsSet(utils.WSAllowedOriginsFlag.Name) && slices.Contains(cfg.WSOrigins, "*") {
+		keys = append(keys, "WSOrigins")
+	}
+	if wsServing && !ctx.IsSet(utils.WSApiFlag.Name) && hasModuleOutside(cfg.WSModules, utils.WSApiFlag.Value) {
+		keys = append(keys, "WSModules")
+	}
+	return keys
+}
+
+// isLoopbackHost reports whether host binds the loopback interface. The safe
+// defaults only listen on loopback, so any other pinned host widens the
+// listener.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// hasModuleOutside reports whether modules enables a namespace that the safe
+// flag default does not. An empty list enables every namespace.
+func hasModuleOutside(modules []string, safe string) bool {
+	if len(modules) == 0 {
+		return true
+	}
+	allowed := utils.SplitAndTrim(safe)
+	for _, module := range modules {
+		if !slices.Contains(allowed, module) {
+			return true
+		}
+	}
+	return false
 }
 
 // loadBaseConfig loads the gethConfig based on the given command line
@@ -161,9 +231,26 @@ func loadBaseConfig(ctx *cli.Context) XDCConfig {
 		common.Enable0xPrefix = false
 	}
 
-	// read passwords from environment
+	utils.SetNetworkFlagById(ctx, &cfg.Eth)
+
+	// Apply flags.
+	utils.SetNodeConfig(ctx, &cfg.Node)
+
+	if file := ctx.String(configFileFlag.Name); file != "" {
+		if keys := pinnedLegacyRPCKeys(ctx, &cfg.Node); len(keys) > 0 {
+			log.Warn("Config file sets RPC values that bypass the safe defaults",
+				"file", file, "keys", keys, "docs", "docs/upgrade.md")
+		}
+	}
+	return cfg
+}
+
+// resolvePasswordEnvs replaces each environment variable name in envs with the
+// passwords it holds. Only the node startup path resolves them: dumpconfig
+// keeps the names, so that it never prints the passwords.
+func resolvePasswordEnvs(envs []string) []string {
 	passwords := []string{}
-	for _, env := range cfg.Account.Passwords {
+	for _, env := range envs {
 		if trimmed := strings.TrimSpace(env); trimmed != "" {
 			value := os.Getenv(trimmed)
 			for info := range strings.SplitSeq(value, ",") {
@@ -173,13 +260,7 @@ func loadBaseConfig(ctx *cli.Context) XDCConfig {
 			}
 		}
 	}
-	cfg.Account.Passwords = passwords
-
-	utils.SetNetworkFlagById(ctx, &cfg.Eth)
-
-	// Apply flags.
-	utils.SetNodeConfig(ctx, &cfg.Node)
-	return cfg
+	return passwords
 }
 
 // makeConfigNode loads geth configuration and creates a blank node instance.
@@ -209,6 +290,7 @@ func makeConfigNode(ctx *cli.Context) (*node.Node, XDCConfig) {
 // makeFullNode loads geth configuration and creates the Ethereum backend.
 func makeFullNode(ctx *cli.Context) (*node.Node, ethapi.Backend, XDCConfig) {
 	stack, cfg := makeConfigNode(ctx)
+	cfg.Account.Passwords = resolvePasswordEnvs(cfg.Account.Passwords)
 
 	// Start metrics export if enabled
 	utils.SetupMetrics(&cfg.Metrics)
@@ -249,6 +331,22 @@ func dumpConfig(ctx *cli.Context) error {
 		cfg.Eth.Genesis = nil
 		comment += "# Note: this config doesn't contain the genesis block.\n\n"
 	}
+	// The default credentials are public, so only non-default values are worth
+	// a note; the fields are cleared either way so the dump carries none.
+	if hasNonDefaultInfluxDBCredentials(cfg.Metrics) {
+		comment += "# Note: this config doesn't contain the metrics InfluxDB credentials.\n\n"
+	}
+	cfg.Metrics.InfluxDBUsername = ""
+	cfg.Metrics.InfluxDBPassword = ""
+	cfg.Metrics.InfluxDBToken = ""
+	if stripped := stripEndpointCredentials(cfg.Metrics.InfluxDBEndpoint); stripped != cfg.Metrics.InfluxDBEndpoint {
+		cfg.Metrics.InfluxDBEndpoint = stripped
+		comment += "# Note: this config doesn't contain the credentials embedded in the metrics InfluxDB endpoint.\n\n"
+	}
+	if stripped := stripEthstatsSecret(cfg.Ethstats.URL); stripped != cfg.Ethstats.URL {
+		cfg.Ethstats.URL = stripped
+		comment += "# Note: this config doesn't contain the ethstats secret.\n\n"
+	}
 
 	out, err := tomlSettings.Marshal(&cfg)
 	if err != nil {
@@ -257,6 +355,91 @@ func dumpConfig(ctx *cli.Context) error {
 	io.WriteString(os.Stdout, comment)
 	os.Stdout.Write(out)
 	return nil
+}
+
+// hasNonDefaultInfluxDBCredentials reports whether cfg carries InfluxDB
+// credentials other than the public defaults, which are not secrets and would
+// otherwise make every dump print the omission note.
+func hasNonDefaultInfluxDBCredentials(cfg metrics.Config) bool {
+	return (cfg.InfluxDBUsername != "" && cfg.InfluxDBUsername != metrics.DefaultConfig.InfluxDBUsername) ||
+		(cfg.InfluxDBPassword != "" && cfg.InfluxDBPassword != metrics.DefaultConfig.InfluxDBPassword) ||
+		(cfg.InfluxDBToken != "" && cfg.InfluxDBToken != metrics.DefaultConfig.InfluxDBToken)
+}
+
+// stripEndpointCredentials removes the userinfo from an InfluxDB endpoint of
+// the form <scheme>://user:pass@host:port, keeping the scheme, host and port.
+// Scheme-less endpoints are parsed as an authority too, so user:pass@host:port
+// becomes host:port, which url.Parse alone would read as the scheme "user".
+func stripEndpointCredentials(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return stripEndpointUserinfo(endpoint)
+	}
+	if u.User == nil {
+		// url.Parse reads a scheme-less endpoint as an opaque URL, so only a
+		// "://" before the authority marks a scheme; one in the path or query
+		// does not, and the endpoint still needs its userinfo stripped.
+		if i := strings.Index(endpoint, "://"); i != -1 && !strings.ContainsAny(endpoint[:i], "/?#@") {
+			return endpoint
+		}
+		if u, err = url.Parse("//" + endpoint); err != nil {
+			return stripEndpointUserinfo(endpoint)
+		}
+		if u.User == nil {
+			return endpoint
+		}
+		u.User = nil
+		return strings.TrimPrefix(u.String(), "//")
+	}
+	u.User = nil
+	return u.String()
+}
+
+// stripEndpointUserinfo removes the userinfo from an endpoint that url.Parse
+// rejected, so a malformed endpoint cannot carry credentials into the dump.
+// The prefix is an optional scheme and a protocol-relative "//"; the authority
+// ends at the first '/', '?' or '#' after it, and the last '@' in it separates
+// the userinfo from the host, as in url.Parse.
+func stripEndpointUserinfo(endpoint string) string {
+	rest := endpoint
+	prefix := ""
+	if i := strings.Index(endpoint, "://"); i != -1 && !strings.ContainsAny(endpoint[:i], "/?#@") {
+		prefix, rest = endpoint[:i+3], endpoint[i+3:]
+	}
+	if strings.HasPrefix(rest, "//") {
+		prefix += "//"
+		rest = rest[2:]
+	}
+	authority, suffix := rest, ""
+	if i := strings.IndexAny(authority, "/?#"); i != -1 {
+		authority, suffix = authority[:i], authority[i:]
+	}
+	if at := strings.LastIndex(authority, "@"); at != -1 {
+		authority = authority[at+1:]
+	}
+	return prefix + authority + suffix
+}
+
+// stripEthstatsSecret removes the secret from an ethstats URL of the form
+// <nodename:secret@host:port>, keeping the node name and the host address.
+// It splits the URL the same way as ethstats.parseEthstatsURL, so the removed
+// part is exactly the password that client would have used.
+func stripEthstatsSecret(url string) string {
+	hostIndex := strings.LastIndex(url, "@")
+	if hostIndex == -1 {
+		return url
+	}
+	nodename := url[:hostIndex]
+	if passIndex := strings.LastIndex(nodename, ":"); passIndex != -1 {
+		nodename = nodename[:passIndex]
+		// parseEthstatsURL reads everything before the last colon as the
+		// node name, so a node name that still contains one needs an empty
+		// secret delimiter to survive a dump and reload.
+		if strings.Contains(nodename, ":") {
+			nodename += ":"
+		}
+	}
+	return nodename + url[hostIndex:]
 }
 
 func applyMetricConfig(ctx *cli.Context, cfg *XDCConfig) {

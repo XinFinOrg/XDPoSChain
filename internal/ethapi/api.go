@@ -36,7 +36,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/consensus/misc/eip1559"
 	"github.com/XinFinOrg/XDPoSChain/core"
-	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
@@ -68,7 +67,10 @@ const (
 // be requested in a single eth_getStorageValues call.
 const maxGetStorageSlots = 1024
 
-var errEmptyHeader = errors.New("empty header")
+var (
+	errEmptyHeader        = errors.New("empty header")
+	errXDPoSConfigMissing = errors.New("xdpos config is nil")
+)
 
 // EthereumAPI provides an API to access Ethereum related information.
 // It offers only methods that operate on public data that is freely available to anyone.
@@ -188,7 +190,7 @@ func NewTxPoolAPI(b Backend) *TxPoolAPI {
 func flattenTxs(txs types.Transactions, header *types.Header, cfg *params.ChainConfig) map[string]*RPCTransaction {
 	dump := make(map[string]*RPCTransaction, len(txs))
 	for _, tx := range txs {
-		dump[fmt.Sprintf("%d", tx.Nonce())] = newRPCPendingTransaction(tx, header, cfg)
+		dump[fmt.Sprintf("%d", tx.Nonce())] = NewRPCPendingTransaction(tx, header, cfg)
 	}
 	return dump
 }
@@ -330,7 +332,7 @@ func (api *BlockChainAPI) GetBalance(ctx context.Context, address common.Address
 
 // GetTransactionAndReceiptProof returns the Trie transaction and receipt proof of the given transaction hash.
 func (api *BlockChainAPI) GetTransactionAndReceiptProof(ctx context.Context, hash common.Hash) (map[string]interface{}, error) {
-	tx, blockHash, _, index := rawdb.ReadTransaction(api.b.ChainDb(), hash)
+	tx, blockHash, _, index := api.b.ReadTransaction(hash)
 	if tx == nil {
 		return nil, nil
 	}
@@ -662,6 +664,9 @@ func (api *BlockChainAPI) GetMasternodes(ctx context.Context, b *types.Block) ([
 
 // GetCandidateStatus returns status of the given candidate at a specified epochNumber
 func (api *BlockChainAPI) GetCandidateStatus(ctx context.Context, coinbaseAddress common.Address, epoch rpc.EpochNumber) (map[string]interface{}, error) {
+	if api.b.ChainConfig().XDPoS == nil {
+		return nil, errXDPoSConfigMissing
+	}
 	var (
 		block                    *types.Block
 		header                   *types.Header
@@ -682,7 +687,11 @@ func (api *BlockChainAPI) GetCandidateStatus(ctx context.Context, coinbaseAddres
 	epochConfig := api.b.ChainConfig().XDPoS.Epoch
 
 	// checkpoint block
-	checkpointNumber, epochNumber = api.GetCheckpointFromEpoch(ctx, epoch)
+	checkpointNumber, epochNumber, err = api.GetCheckpointFromEpoch(ctx, epoch)
+	if err != nil {
+		result[fieldSuccess] = false
+		return result, err
+	}
 	result[fieldEpoch] = epochNumber.Int64()
 
 	block, err = api.b.BlockByNumber(ctx, checkpointNumber)
@@ -809,6 +818,9 @@ func (api *BlockChainAPI) GetCandidateStatus(ctx context.Context, coinbaseAddres
 
 // GetCandidates returns status of all candidates at a specified epochNumber
 func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumber) (map[string]interface{}, error) {
+	if api.b.ChainConfig().XDPoS == nil {
+		return nil, errXDPoSConfigMissing
+	}
 	var (
 		block            *types.Block
 		header           *types.Header
@@ -825,7 +837,11 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 	}
 	epochConfig := api.b.ChainConfig().XDPoS.Epoch
 
-	checkpointNumber, epochNumber = api.GetCheckpointFromEpoch(ctx, epoch)
+	checkpointNumber, epochNumber, err = api.GetCheckpointFromEpoch(ctx, epoch)
+	if err != nil {
+		result[fieldSuccess] = false
+		return result, err
+	}
 	result[fieldEpoch] = epochNumber.Int64()
 
 	block, err = api.b.BlockByNumber(ctx, checkpointNumber)
@@ -958,7 +974,10 @@ func (api *BlockChainAPI) GetCandidates(ctx context.Context, epoch rpc.EpochNumb
 }
 
 // GetCheckpointFromEpoch returns header of the previous checkpoint
-func (api *BlockChainAPI) GetCheckpointFromEpoch(ctx context.Context, epochNum rpc.EpochNumber) (rpc.BlockNumber, rpc.EpochNumber) {
+func (api *BlockChainAPI) GetCheckpointFromEpoch(ctx context.Context, epochNum rpc.EpochNumber) (rpc.BlockNumber, rpc.EpochNumber, error) {
+	if api.b.ChainConfig().XDPoS == nil {
+		return 0, epochNum, errXDPoSConfigMissing
+	}
 	var checkpointNumber uint64
 	epoch := api.b.ChainConfig().XDPoS.Epoch
 
@@ -970,7 +989,7 @@ func (api *BlockChainAPI) GetCheckpointFromEpoch(ctx context.Context, epochNum r
 			checkpointNumber, currentEpoch, err = engine.GetCurrentEpochSwitchBlock(api.chainReader, blockNumer)
 			if err != nil {
 				log.Error("[GetCheckpointFromEpoch] Fail to get GetCurrentEpochSwitchBlock for current checkpoint block", "block", blockNumer, "err", err)
-				return 0, epochNum
+				return 0, 0, err
 			}
 
 			epochNum = rpc.EpochNumber(currentEpoch)
@@ -982,7 +1001,7 @@ func (api *BlockChainAPI) GetCheckpointFromEpoch(ctx context.Context, epochNum r
 		checkpointNumber = epoch * (uint64(epochNum) - 1)
 	}
 
-	return rpc.BlockNumber(checkpointNumber), epochNum
+	return rpc.BlockNumber(checkpointNumber), epochNum, nil
 }
 
 // getCandidatesFromState returns the voting contract's candidates and their capacities as they
@@ -1098,11 +1117,9 @@ func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.S
 	// A zero cap means unlimited, but a zero gas pool funds nothing:
 	// CallDefaults would hand out MaxUint64/2 gas, which buyGas then rejects
 	// against the empty pool before the EVM runs.
-	gp := new(core.GasPool)
+	gp := core.NewGasPool(globalGasCap)
 	if globalGasCap == 0 {
-		gp.AddGas(gomath.MaxUint64)
-	} else {
-		gp.AddGas(globalGasCap)
+		gp = core.NewGasPool(gomath.MaxUint64)
 	}
 	return applyMessage(ctx, b, args, state, block, timeout, gp, &blockCtx, &vm.Config{NoBaseFee: true}, precompiles)
 }
@@ -1118,8 +1135,11 @@ func applyMessage(ctx context.Context, b Backend, args TransactionArgs, state *s
 		return nil, err
 	}
 
-	// Get a new instance of the EVM.
-	if err := args.CallDefaults(gp.Gas(), blockContext.BaseFee, b.ChainConfig().ChainID); err != nil {
+	// Get a new instance of the EVM. Under Amsterdam the two-dimensional
+	// pool may hold more regular gas than the state dimension can cover; the
+	// call has to start from the smaller headroom, as upstream #35773 does.
+	available := gp.Available(b.ChainConfig().IsAmsterdam(header.Number))
+	if err := args.CallDefaults(available, blockContext.BaseFee, b.ChainConfig().ChainID); err != nil {
 		return nil, err
 	}
 	msg := args.ToMessage(b, header.BaseFee, true)
@@ -1220,20 +1240,12 @@ func (api *BlockChainAPI) SimulateV1(ctx context.Context, opts simOpts, blockNrO
 	if state == nil || err != nil {
 		return nil, err
 	}
-	// A zero cap means unlimited, but a zero gas pool funds nothing: without
-	// this buyGas rejects every simulated call.
-	gasCap := api.b.RPCGasCap()
-	if gasCap == 0 {
-		gasCap = gomath.MaxUint64
-	}
 	sim := &simulator{
-		b:           api.b,
-		state:       state,
-		base:        base,
-		chainConfig: api.b.ChainConfig(),
-		// Each tx and all the series of txes shouldn't consume more gas than the
-		// cap; a zero cap is MaxUint64 here, which leaves the run unbounded.
-		gp:             new(core.GasPool).AddGas(gasCap),
+		b:              api.b,
+		state:          state,
+		base:           base,
+		chainConfig:    api.b.ChainConfig(),
+		budget:         newGasBudget(api.b.RPCGasCap()),
 		traceTransfers: opts.TraceTransfers,
 		validate:       opts.Validation,
 		fullTx:         opts.ReturnFullTransactions,
@@ -1257,6 +1269,22 @@ func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNr
 	if blockOverrides != nil {
 		header = blockOverrides.MakeHeader(header)
 	}
+	// Bound the estimation (first run plus binary search) by the same RPC EVM
+	// timeout eth_call uses. The state and overrides are applied before the
+	// deadline is installed, like DoCall, so a slow read or override does not
+	// eat the execution budget. A zero timeout keeps the previous unlimited
+	// behaviour.
+	var (
+		cancel  context.CancelFunc
+		timeout = b.RPCEVMTimeout()
+	)
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
+	defer cancel()
+
 	// Construct the gas estimator option from the user input
 	opts := &gasestimator.Options{
 		Config: b.ChainConfig(),
@@ -1277,6 +1305,9 @@ func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNr
 	// Run the gas estimation andwrap any revertals into a custom return
 	estimate, revert, err := gasestimator.Estimate(ctx, call, opts, gasCap)
 	if err != nil {
+		if timeout > 0 && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			return 0, fmt.Errorf("execution aborted (timeout = %v)", timeout)
+		}
 		if len(revert) > 0 {
 			return 0, newRevertError(revert)
 		}
@@ -1401,6 +1432,7 @@ func (api *BlockChainAPI) findNearestSignedBlock(ctx context.Context, b *types.B
 	checkpointNumber, _, err := engine.GetCurrentEpochSwitchBlock(api.chainReader, big.NewInt(int64(signedBlockNumber)))
 	if err != nil {
 		log.Error("[findNearestSignedBlock] Error while trying to get current Epoch switch block", "Number", signedBlockNumber)
+		return nil
 	}
 
 	checkpointBlock, _ := api.b.BlockByNumber(ctx, rpc.BlockNumber(checkpointNumber))
@@ -1511,12 +1543,6 @@ func (api *BlockChainAPI) getSigners(ctx context.Context, block *types.Block, en
 }
 
 func (api *BlockChainAPI) rpcOutputBlockSigners(b *types.Block, ctx context.Context, masternodes []common.Address) ([]common.Address, error) {
-	_, err := api.b.GetIPCClient()
-	if err != nil {
-		log.Error("Fail to connect IPC client for block status", "error", err)
-		return []common.Address{}, err
-	}
-
 	engine, ok := api.b.Engine().(*XDPoS.XDPoS)
 	if !ok {
 		log.Error("Undefined XDPoS consensus engine")
@@ -1644,8 +1670,8 @@ func effectiveGasPrice(tx *types.Transaction, baseFee *big.Int) *big.Int {
 	return fee
 }
 
-// newRPCPendingTransaction returns a pending transaction that will serialize to the RPC representation
-func newRPCPendingTransaction(tx *types.Transaction, current *types.Header, config *params.ChainConfig) *RPCTransaction {
+// NewRPCPendingTransaction returns a pending transaction that will serialize to the RPC representation
+func NewRPCPendingTransaction(tx *types.Transaction, current *types.Header, config *params.ChainConfig) *RPCTransaction {
 	var (
 		baseFee     *big.Int
 		blockNumber = uint64(0)
@@ -1814,7 +1840,7 @@ func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrH
 		if msg.GasPrice.Sign() == 0 {
 			evm.Context.BaseFee = new(big.Int)
 		}
-		res, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(msg.GasLimit), common.Address{})
+		res, err := core.ApplyMessage(evm, msg, core.NewGasPool(msg.GasLimit), common.Address{})
 		if err != nil {
 			return nil, 0, nil, fmt.Errorf("failed to apply transaction: %v err: %v", args.ToTransaction(types.LegacyTxType).Hash(), err)
 		}
@@ -1912,7 +1938,7 @@ func (s *TransactionAPI) GetTransactionCount(ctx context.Context, address common
 // GetTransactionByHash returns the transaction for the given hash
 func (s *TransactionAPI) GetTransactionByHash(ctx context.Context, hash common.Hash) (*RPCTransaction, error) {
 	// Try to return an already finalized transaction
-	tx, blockHash, blockNumber, index := rawdb.ReadTransaction(s.b.ChainDb(), hash)
+	tx, blockHash, blockNumber, index := s.b.ReadTransaction(hash)
 	if tx != nil {
 		header, err := s.b.HeaderByHash(ctx, blockHash)
 		if err != nil {
@@ -1922,7 +1948,7 @@ func (s *TransactionAPI) GetTransactionByHash(ctx context.Context, hash common.H
 	}
 	// No finalized transaction, try to retrieve it from the pool
 	if tx := s.b.GetPoolTransaction(hash); tx != nil {
-		return newRPCPendingTransaction(tx, s.b.CurrentHeader(), s.b.ChainConfig()), nil
+		return NewRPCPendingTransaction(tx, s.b.CurrentHeader(), s.b.ChainConfig()), nil
 	}
 
 	// Transaction unknown, return as such
@@ -1932,7 +1958,7 @@ func (s *TransactionAPI) GetTransactionByHash(ctx context.Context, hash common.H
 // GetRawTransactionByHash returns the bytes of the transaction for the given hash.
 func (s *TransactionAPI) GetRawTransactionByHash(ctx context.Context, hash common.Hash) (hexutil.Bytes, error) {
 	// Retrieve a finalized transaction, or a pooled otherwise
-	tx, _, _, _ := rawdb.ReadTransaction(s.b.ChainDb(), hash)
+	tx, _, _, _ := s.b.ReadTransaction(hash)
 	if tx == nil {
 		if tx = s.b.GetPoolTransaction(hash); tx == nil {
 			// Transaction not found anywhere, abort
@@ -1945,7 +1971,7 @@ func (s *TransactionAPI) GetRawTransactionByHash(ctx context.Context, hash commo
 
 // GetTransactionReceipt returns the transaction receipt for the given transaction hash.
 func (s *TransactionAPI) GetTransactionReceipt(ctx context.Context, hash common.Hash) (map[string]interface{}, error) {
-	tx, blockHash, blockNumber, index := rawdb.ReadTransaction(s.b.ChainDb(), hash)
+	tx, blockHash, blockNumber, index := s.b.ReadTransaction(hash)
 	if tx == nil {
 		// When the transaction doesn't exist, the RPC method should return JSON null
 		// as per specification.
@@ -2258,7 +2284,7 @@ func (s *TransactionAPI) PendingTransactions() ([]*RPCTransaction, error) {
 	for _, tx := range pending {
 		from, _ := types.Sender(s.signer, tx)
 		if _, exists := accounts[from]; exists {
-			transactions = append(transactions, newRPCPendingTransaction(tx, curHeader, s.b.ChainConfig()))
+			transactions = append(transactions, NewRPCPendingTransaction(tx, curHeader, s.b.ChainConfig()))
 		}
 	}
 	return transactions, nil
@@ -2504,66 +2530,119 @@ func GetSignersFromBlocks(b Backend, blockNumber uint64, blockHash common.Hash, 
 	return addrs, nil
 }
 
-// GetStakerROI Estimate ROI for stakers using the last epoc reward
-// then multiple by epoch per year, if the address is not masternode of last epoch - return 0
-// Formular:
-//
-//	ROI = average_latest_epoch_reward_for_voters*number_of_epoch_per_year/latest_total_cap*100
-func (api *BlockChainAPI) GetStakerROI() float64 {
-	blockNumber := api.b.CurrentBlock().Number.Uint64()
-	lastCheckpointNumber := blockNumber - (blockNumber % api.b.ChainConfig().XDPoS.Epoch) - api.b.ChainConfig().XDPoS.Epoch // calculate for 2 epochs ago
-	totalCap := new(big.Int).SetUint64(0)
-
-	mastersCap := api.b.GetMasternodesCap(lastCheckpointNumber)
-	if mastersCap == nil {
+// stakerROI returns the annualised percentage return of a stake position.
+// rewardPerYear is the voter reward earned over a year and totalCap the stake
+// that earns it; a non-positive denominator has no defined ratio.
+func stakerROI(rewardPerYear, totalCap *big.Int) float64 {
+	if totalCap.Sign() <= 0 {
 		return 0
 	}
+	roi := new(big.Rat).SetFrac(new(big.Int).Mul(rewardPerYear, big.NewInt(100)), totalCap)
+	value, _ := roi.Float64()
+	if gomath.IsInf(value, 0) || gomath.IsNaN(value) {
+		return 0
+	}
+	return value
+}
 
-	masternodeReward := new(big.Int).Mul(new(big.Int).SetUint64(api.b.ChainConfig().XDPoS.Reward), new(big.Int).SetUint64(params.Ether))
+// epochsPerYear converts an epoch duration in seconds into epochs per year.
+// EthAPIBackend reports the duration as a signed difference, so the magnitude
+// matters; a zero or unusable duration yields 0.
+func epochsPerYear(epochDuration *big.Int) uint64 {
+	if epochDuration == nil {
+		return 0
+	}
+	duration := new(big.Int).Abs(epochDuration)
+	if !duration.IsUint64() || duration.Sign() == 0 {
+		return 0
+	}
+	return 365 * 86400 / duration.Uint64()
+}
 
+// GetStakerROI estimates the annualised ROI for stakers from the latest epoch
+// reward and the number of epochs per year.
+// The result is an estimate, not the on-chain payout: it assumes half of the
+// masternode reward is shared with voters, ignores reward inflation, and
+// includes the stake of standby candidates in the denominator.
+// Formula:
+//
+//	ROI = average_latest_epoch_reward_for_voters*number_of_epoch_per_year/latest_total_cap*100
+func (api *BlockChainAPI) GetStakerROI() (float64, error) {
+	config := api.b.ChainConfig().XDPoS
+	if config == nil {
+		return 0, errXDPoSConfigMissing
+	}
+	blockNumber := api.b.CurrentBlock().Number.Uint64()
+	// Below one epoch the two-epoch lookback underflows uint64 and asks for a
+	// block that does not exist.
+	if config.Epoch == 0 || blockNumber < config.Epoch {
+		return 0, nil
+	}
+	lastCheckpointNumber := blockNumber - (blockNumber % config.Epoch) - config.Epoch // calculate for 2 epochs ago
+	mastersCap := api.b.GetMasternodesCap(lastCheckpointNumber)
+	if mastersCap == nil {
+		return 0, nil
+	}
+
+	masternodeReward := new(big.Int).Mul(new(big.Int).SetUint64(config.Reward), new(big.Int).SetUint64(params.Ether))
+	totalCap := new(big.Int).SetUint64(0)
 	for _, cap := range mastersCap {
-		totalCap.Add(totalCap, cap)
+		if cap != nil {
+			totalCap.Add(totalCap, cap)
+		}
 	}
 
 	holderReward := new(big.Int).Rsh(masternodeReward, 1)
-	EpochPerYear := 365 * 86400 / api.b.GetEpochDuration().Uint64()
-	voterRewardAYear := new(big.Int).Mul(holderReward, new(big.Int).SetUint64(EpochPerYear))
-	return 100.0 / float64(totalCap.Div(totalCap, voterRewardAYear).Uint64())
+	voterRewardAYear := new(big.Int).Mul(holderReward, new(big.Int).SetUint64(epochsPerYear(api.b.GetEpochDuration())))
+	return stakerROI(voterRewardAYear, totalCap), nil
 }
 
-// GetStakerROIMasternode Estimate ROI for stakers of a specific masternode using the last epoc reward
-// then multiple by epoch per year, if the address is not masternode of last epoch - return 0
-// Formular:
+// GetStakerROIMasternode estimates the annualised ROI for the voters of one
+// masternode from the latest epoch reward and the number of epochs per year.
+// The result assumes half of the masternode reward is shared with its voters,
+// so it is an estimate rather than the on-chain payout.
+// Formula:
 //
 //	ROI = latest_epoch_reward_for_voters*number_of_epoch_per_year/latest_total_cap*100
-func (api *BlockChainAPI) GetStakerROIMasternode(masternode common.Address) float64 {
+func (api *BlockChainAPI) GetStakerROIMasternode(masternode common.Address) (float64, error) {
+	config := api.b.ChainConfig().XDPoS
+	if config == nil {
+		return 0, errXDPoSConfigMissing
+	}
+	blockNumber := api.b.CurrentBlock().Number.Uint64()
+	// GetEpochDuration looks two epochs back and underflows below one epoch.
+	if config.Epoch == 0 || blockNumber < config.Epoch {
+		return 0, nil
+	}
 	votersReward := api.b.GetVotersRewards(masternode)
 	if votersReward == nil {
-		return 0
+		return 0, nil
 	}
 
 	masternodeReward := new(big.Int).SetUint64(0) // this includes all reward for this masternode
 	voters := []common.Address{}
 	for voter, reward := range votersReward {
+		if reward == nil {
+			continue
+		}
 		voters = append(voters, voter)
 		masternodeReward.Add(masternodeReward, reward)
 	}
 
-	blockNumber := api.b.CurrentBlock().Number.Uint64()
-	lastCheckpointNumber := blockNumber - blockNumber%api.b.ChainConfig().XDPoS.Epoch
+	lastCheckpointNumber := blockNumber - blockNumber%config.Epoch
 	totalCap := new(big.Int).SetUint64(0)
 	votersCap := api.b.GetVotersCap(new(big.Int).SetUint64(lastCheckpointNumber), masternode, voters)
 
 	for _, cap := range votersCap {
-		totalCap.Add(totalCap, cap)
+		if cap != nil {
+			totalCap.Add(totalCap, cap)
+		}
 	}
 
 	// holder reward = 50% total reward of a masternode
 	holderReward := new(big.Int).Rsh(masternodeReward, 1)
-	EpochPerYear := 365 * 86400 / api.b.GetEpochDuration().Uint64()
-	voterRewardAYear := new(big.Int).Mul(holderReward, new(big.Int).SetUint64(EpochPerYear))
-
-	return 100.0 / float64(totalCap.Div(totalCap, voterRewardAYear).Uint64())
+	voterRewardAYear := new(big.Int).Mul(holderReward, new(big.Int).SetUint64(epochsPerYear(api.b.GetEpochDuration())))
+	return stakerROI(voterRewardAYear, totalCap), nil
 }
 
 type supplyV1 struct {
@@ -2586,6 +2665,10 @@ type tokenSupply struct {
 }
 
 func (api *BlockChainAPI) GetTokenStats(ctx context.Context, epochNr rpc.EpochNumber) (*tokenSupply, error) {
+	config := api.b.ChainConfig().XDPoS
+	if config == nil {
+		return nil, errXDPoSConfigMissing
+	}
 	engine, ok := api.b.Engine().(*XDPoS.XDPoS)
 	if !ok {
 		return nil, errors.New("undefined XDPoS consensus engine")
@@ -2618,10 +2701,6 @@ func (api *BlockChainAPI) GetTokenStats(ctx context.Context, epochNr rpc.EpochNu
 	targetHeader, err := api.b.HeaderByNumber(ctx, rpc.BlockNumber(number.Int64()))
 	if err != nil {
 		return nil, err
-	}
-	config := api.b.ChainConfig().XDPoS
-	if config == nil {
-		return nil, errors.New("xdpos config is nil")
 	}
 	preEpochMinted := new(big.Int).Mul(new(big.Int).SetUint64(config.Reward), new(big.Int).SetUint64(params.Ether))
 	onsetEpochMinus := onsetEpoch

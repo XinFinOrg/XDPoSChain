@@ -118,11 +118,11 @@ func TestIntrinsicGasCalldataPricing(t *testing.T) {
 			if tt.contractCreation {
 				to = nil
 			}
-			got, err := IntrinsicGas(tt.data, nil, nil, testSender, to, nil, rules)
+			got, err := IntrinsicGas(tt.data, nil, nil, testSender, to, nil, rules, params.CostPerStateByte)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got != tt.want {
+			if got.RegularGas != tt.want {
 				t.Fatalf("intrinsic gas = %d, want %d (IsPrague=%v)", got, tt.want, rules.IsPrague)
 			}
 		})
@@ -174,11 +174,11 @@ func TestIntrinsicGasAccessListAmsterdam(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := IntrinsicGas(tt.data, tt.accessList, nil, from, &to, nil, tt.rules)
+			got, err := IntrinsicGas(tt.data, tt.accessList, nil, from, &to, nil, tt.rules, params.CostPerStateByte)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got != tt.want {
+			if got.RegularGas != tt.want {
 				t.Fatalf("intrinsic gas = %d, want %d", got, tt.want)
 			}
 		})
@@ -205,11 +205,11 @@ func TestAccessListTokenPrice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	intrinsicBase, err := IntrinsicGas(nil, nil, nil, common.Address{}, nil, nil, amsterdam)
+	intrinsicBase, err := IntrinsicGas(nil, nil, nil, common.Address{}, nil, nil, amsterdam, params.CostPerStateByte)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	berlinBase, err := IntrinsicGas(nil, nil, nil, common.Address{}, nil, nil, berlin)
+	berlinBase, err := IntrinsicGas(nil, nil, nil, common.Address{}, nil, nil, berlin, params.CostPerStateByte)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -227,11 +227,11 @@ func TestAccessListTokenPrice(t *testing.T) {
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			berlinGas, err := IntrinsicGas(nil, tt.accessList, nil, common.Address{}, nil, nil, berlin)
+			berlinGas, err := IntrinsicGas(nil, tt.accessList, nil, common.Address{}, nil, nil, berlin, params.CostPerStateByte)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			amsterdamGas, err := IntrinsicGas(nil, tt.accessList, nil, common.Address{}, nil, nil, amsterdam)
+			amsterdamGas, err := IntrinsicGas(nil, tt.accessList, nil, common.Address{}, nil, nil, amsterdam, params.CostPerStateByte)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -241,7 +241,7 @@ func TestAccessListTokenPrice(t *testing.T) {
 			}
 			// The Berlin run also pays the EIP-2930 base charge, and the two
 			// runs differ in their base cost, so both cancel out here.
-			charge := (amsterdamGas - berlinGas) - (intrinsicBase - berlinBase)
+			charge := (amsterdamGas.RegularGas - berlinGas.RegularGas) - (intrinsicBase.RegularGas - berlinBase.RegularGas)
 			if want := floor - floorBase; charge != want {
 				t.Fatalf("access list charge = %d in intrinsic gas, %d in floor data gas", charge, want)
 			}
@@ -313,11 +313,11 @@ func TestIntrinsicGasEIP2780(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := IntrinsicGas(nil, nil, nil, from, tt.to, tt.value, rules)
+			got, err := IntrinsicGas(nil, nil, nil, from, tt.to, tt.value, rules, params.CostPerStateByte)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got != tt.want {
+			if got.RegularGas != tt.want {
 				t.Fatalf("intrinsic gas = %d, want %d", got, tt.want)
 			}
 		})
@@ -358,12 +358,12 @@ func TestFloorDataGasEIP2780(t *testing.T) {
 			if want := tt.base + dataCost; floor != want {
 				t.Fatalf("floor = %d, want %d", floor, want)
 			}
-			intrinsic, err := IntrinsicGas(data, nil, nil, from, tt.to, tt.value, rules)
+			intrinsic, err := IntrinsicGas(data, nil, nil, from, tt.to, tt.value, rules, params.CostPerStateByte)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if floor < intrinsic {
-				t.Fatalf("floor %d undercuts intrinsic gas %d", floor, intrinsic)
+			if floor < intrinsic.RegularGas {
+				t.Fatalf("floor %d undercuts intrinsic gas %d", floor, intrinsic.RegularGas)
 			}
 		})
 	}

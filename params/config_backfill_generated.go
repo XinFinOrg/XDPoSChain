@@ -207,6 +207,13 @@ var generatedChainConfigBuiltInBackfillForkBlockFields = []chainConfigBigIntFiel
 		bind:           func(c *ChainConfig) **big.Int { return &c.TIPTRC21FeeBlock },
 	},
 	{
+		name:        "TIPBaseFeeBurnBlock",
+		jsonKey:     "tipBaseFeeBurnBlock",
+		xdcSpecific: true,
+		get:         func(c *ChainConfig) *big.Int { return c.TIPBaseFeeBurnBlock },
+		bind:        func(c *ChainConfig) **big.Int { return &c.TIPBaseFeeBurnBlock },
+	},
+	{
 		name:           "Gas50xBlock",
 		jsonKey:        "gas50xBlock",
 		customMigrated: true,
@@ -269,6 +276,20 @@ var generatedChainConfigBuiltInBackfillForkBlockFields = []chainConfigBigIntFiel
 		xdcSpecific: true,
 		get:         func(c *ChainConfig) *big.Int { return c.TIPProportionalRewardBlock },
 		bind:        func(c *ChainConfig) **big.Int { return &c.TIPProportionalRewardBlock },
+	},
+	{
+		name:        "TIPFoundationWalletBlock",
+		jsonKey:     "tipFoundationWalletBlock",
+		xdcSpecific: true,
+		get:         func(c *ChainConfig) *big.Int { return c.TIPFoundationWalletBlock },
+		bind:        func(c *ChainConfig) **big.Int { return &c.TIPFoundationWalletBlock },
+	},
+	{
+		name:        "TIPValidatorOrderBlock",
+		jsonKey:     "tipValidatorOrderBlock",
+		xdcSpecific: true,
+		get:         func(c *ChainConfig) *big.Int { return c.TIPValidatorOrderBlock },
+		bind:        func(c *ChainConfig) **big.Int { return &c.TIPValidatorOrderBlock },
 	},
 }
 
@@ -440,10 +461,6 @@ var generatedChainConfigForkOrderFieldDefs = []struct {
 	},
 	{
 		name:     "TIPEpochHalvingBlock",
-		optional: alwaysOptionalChainConfigForkOrderField,
-	},
-	{
-		name:     "TIPProportionalRewardBlock",
 		optional: alwaysOptionalChainConfigForkOrderField,
 	},
 }
