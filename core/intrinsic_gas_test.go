@@ -324,6 +324,33 @@ func TestIntrinsicGasEIP2780(t *testing.T) {
 	}
 }
 
+// TestIntrinsicGasAuthRegularGas pins the EIP-8037/EIP-8038 authorization
+// tuple cost: 7,816 regular gas plus the 143-byte state prepayment.
+func TestIntrinsicGasAuthRegularGas(t *testing.T) {
+	t.Parallel()
+
+	var (
+		from  = common.HexToAddress("0x1111111111111111111111111111111111111111")
+		to    = common.HexToAddress("0x2222222222222222222222222222222222222222")
+		rules = params.Rules{IsHomestead: true, IsPrague: true, IsEIP1559: true, IsAmsterdam: true}
+		auths = []types.SetCodeAuthorization{{}}
+		noVal = uint256.NewInt(0)
+	)
+	if params.TxAuthTupleRegularGas != 7_816 {
+		t.Fatalf("auth regular gas = %d, want 7816", params.TxAuthTupleRegularGas)
+	}
+	got, err := IntrinsicGas(nil, nil, auths, from, &to, noVal, rules, params.CostPerStateByte)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxAuthTupleRegularGas; got.RegularGas != want {
+		t.Fatalf("regular gas = %d, want %d", got.RegularGas, want)
+	}
+	if want := uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte; got.StateGas != want {
+		t.Fatalf("state gas = %d, want %d", got.StateGas, want)
+	}
+}
+
 // TestFloorDataGasEIP2780 checks that the EIP-7623 floor sits on the EIP-2780
 // base, so it never undercuts the intrinsic base of the same transaction.
 func TestFloorDataGasEIP2780(t *testing.T) {
