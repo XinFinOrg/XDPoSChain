@@ -17,6 +17,9 @@ import (
 
 func (x *XDPoS_v2) timeoutHandler(blockChainReader consensus.ChainReader, timeout *types.Timeout) error {
 	// checkRoundNumber
+	if timeout.Round == x.currentRound+1 && timeout.GetSigner() != (common.Address{}) {
+		return x.bufferFutureTimeout(timeout)
+	}
 	if timeout.Round != x.currentRound {
 		return &utils.ErrIncomingMessageRoundNotEqualCurrentRound{
 			Type:          "timeout",
@@ -24,11 +27,26 @@ func (x *XDPoS_v2) timeoutHandler(blockChainReader consensus.ChainReader, timeou
 			CurrentRound:  x.currentRound,
 		}
 	}
-	// Collect timeout, generate TC
-	numberOfTimeoutsInPool, pooledTimeouts := x.timeoutPool.Add(timeout)
+	// Collect timeout, generate TC. One signer occupies one slot for this
+	// round, so signature variants cannot grow the pool.
+	numberOfTimeoutsInPool, pooledTimeouts, added := x.timeoutPool.Add(timeout)
+	if !added {
+		log.Debug("[timeoutHandler] duplicate signer, timeout not pooled", "signer", timeout.GetSigner().Hex(), "round", timeout.Round, "gapNumber", timeout.GapNumber)
+		return utils.ErrDuplicatePoolSigner
+	}
 	log.Debug("[timeoutHandler] collect timeout", "number", numberOfTimeoutsInPool)
 
-	epochInfo, err := x.getEpochSwitchInfo(blockChainReader, []*types.Header{blockChainReader.CurrentHeader()}, blockChainReader.CurrentHeader().Hash())
+	return x.checkTimeoutThreshold(blockChainReader, numberOfTimeoutsInPool, pooledTimeouts, timeout)
+}
+
+// checkTimeoutThreshold generates the TC for timeout's round and gap number
+// when pooledTimeouts, the pool entries under timeout's pool key, reach the
+// certificate threshold. The caller holds x.lock.
+func (x *XDPoS_v2) checkTimeoutThreshold(blockChainReader consensus.ChainReader, numberOfTimeoutsInPool int, pooledTimeouts map[common.Hash]utils.PoolObj, timeout *types.Timeout) error {
+	// Read the head once: a head change between two reads makes
+	// getEpochSwitchInfo reject the header for not matching the hash.
+	currentHeader := blockChainReader.CurrentHeader()
+	epochInfo, err := x.getEpochSwitchInfo(blockChainReader, []*types.Header{currentHeader}, currentHeader.Hash())
 	if err != nil {
 		log.Error("[timeoutHandler] Error when getting epoch switch Info", "error", err)
 		return fmt.Errorf("fail on timeoutHandler due to failure in getting epoch switch info, %s", err)
@@ -47,6 +65,89 @@ func (x *XDPoS_v2) timeoutHandler(blockChainReader consensus.ChainReader, timeou
 	return nil
 }
 
+// futureTimeoutKey is a slot in futureTimeouts: one per pool key (round and
+// gap number) and signer, as the timeout pool admits.
+type futureTimeoutKey struct {
+	poolKey string
+	signer  common.Address
+}
+
+// bufferFutureTimeout keeps a verified timeout for currentRound+1 until this
+// node reaches that round. A node one round behind would otherwise drop it,
+// and the hash is already marked known, so a resend would not get it into
+// the pool once the node catches up. Relay is decided apart, by RelayTimeout.
+//
+// A signer gets one slot per gap number, as in the timeout pool: a node whose
+// head crosses an epoch boundary within a round signs that round for a new gap.
+// It returns nil when the timeout is stored, or is the one already stored in
+// its slot. A different timeout for a slot already held returns
+// ErrDuplicatePoolSigner. The caller holds x.lock.
+func (x *XDPoS_v2) bufferFutureTimeout(timeout *types.Timeout) error {
+	if x.futureTimeouts == nil || x.futureTimeoutRound != timeout.Round {
+		x.futureTimeouts = make(map[futureTimeoutKey]*types.Timeout)
+		x.futureTimeoutRound = timeout.Round
+	}
+	signer := timeout.GetSigner()
+	key := futureTimeoutKey{poolKey: timeout.PoolKey(), signer: signer}
+	if held, ok := x.futureTimeouts[key]; ok {
+		if held.Hash() == timeout.Hash() {
+			return nil
+		}
+		log.Debug("[bufferFutureTimeout] duplicate signer, timeout not buffered", "signer", signer.Hex(), "round", timeout.Round, "gapNumber", timeout.GapNumber)
+		return utils.ErrDuplicatePoolSigner
+	}
+	x.futureTimeouts[key] = timeout
+	log.Debug("[bufferFutureTimeout] buffered timeout for the next round", "signer", signer.Hex(), "round", timeout.Round, "currentRound", x.currentRound, "buffered", len(x.futureTimeouts))
+	return nil
+}
+
+// replayFutureTimeouts moves the timeouts buffered for round into the timeout
+// pool and empties the buffer. Timeouts for any other round are dropped. The
+// caller holds x.lock.
+//
+// The threshold is checked by checkReplayedTimeouts once the caller releases
+// the lock, not here: setNewRound often runs inside processTC, and generating
+// a TC from here would re-enter it. Without that check the node would wait
+// for the next timeout it handles, at worst its own countdown a whole timeout
+// period after the round started.
+func (x *XDPoS_v2) replayFutureTimeouts(blockChainReader consensus.ChainReader, round types.Round) {
+	buffered, bufferedRound := x.futureTimeouts, x.futureTimeoutRound
+	x.futureTimeouts = nil
+	if len(buffered) == 0 || bufferedRound != round {
+		return
+	}
+	for _, timeout := range buffered {
+		x.timeoutPool.Add(timeout)
+	}
+	log.Debug("[replayFutureTimeouts] pooled timeouts buffered for this round", "round", round, "count", len(buffered))
+	go x.checkReplayedTimeouts(blockChainReader, round)
+}
+
+// checkReplayedTimeouts generates the TC for round from the pool if the
+// replayed timeouts reach the threshold. It takes x.lock, so it runs once the
+// round change that replayed them has finished, and does nothing if the node
+// has left round by then.
+func (x *XDPoS_v2) checkReplayedTimeouts(blockChainReader consensus.ChainReader, round types.Round) {
+	x.lock.Lock()
+	defer x.lock.Unlock()
+	for _, pooled := range x.timeoutPool.Get() {
+		if x.currentRound != round {
+			return
+		}
+		var sample *types.Timeout
+		for _, obj := range pooled {
+			sample = obj.(*types.Timeout)
+			break
+		}
+		if sample == nil || sample.Round != round {
+			continue
+		}
+		if err := x.checkTimeoutThreshold(blockChainReader, len(pooled), pooled, sample); err != nil {
+			log.Warn("[checkReplayedTimeouts] threshold check on replayed timeouts failed", "round", round, "gapNumber", sample.GapNumber, "error", err)
+		}
+	}
+}
+
 /*
 Function that will be called by timeoutPool when it reached threshold.
 In the engine v2, we will need to:
@@ -57,32 +158,15 @@ In the engine v2, we will need to:
 func (x *XDPoS_v2) onTimeoutPoolThresholdReached(blockChainReader consensus.ChainReader, pooledTimeouts map[common.Hash]utils.PoolObj, currentTimeoutMsg utils.PoolObj, gapNumber uint64) error {
 	timeoutRound := currentTimeoutMsg.(*types.Timeout).Round
 
-	emptySigner := common.Address{}
-	var signatures []types.Signature
-	for _, v := range pooledTimeouts {
-		t := v.(*types.Timeout)
-		if t.GetSigner() == emptySigner {
-			continue
-		}
-		signatures = append(signatures, t.Signature)
-	}
-
 	epochInfo, err := x.getTCEpochInfo(blockChainReader, timeoutRound)
 	if err != nil {
 		log.Error("[onTimeoutPoolThresholdReached] Fail to get epochInfo", "tcRound", timeoutRound, "tcGapNumber", gapNumber, "error", err)
 		return err
 	}
 
-	// verify and deduplicate; drop invalid/duplicate timeouts rather than bail,
-	// so a single byzantine sender cannot stall TC generation for a round
-	signedTimeoutObj := types.TimeoutSigHash(&types.TimeoutForSign{
-		Round:     timeoutRound,
-		GapNumber: gapNumber,
-	})
-	validSignatures, _, duplicates, err := x.verifyAllSignatures(signedTimeoutObj, signatures, epochInfo.Masternodes)
-	if err != nil {
-		log.Warn("[onTimeoutPoolThresholdReached] some timeout signatures failed verification, continuing with valid subset", "error", err)
-	}
+	// One signature per masternode, taken from the signer recovered when each
+	// timeout was admitted: the pool is not verified again on every insert.
+	validSignatures, _, duplicates := pooledSignatures(pooledTimeouts, epochInfo.Masternodes)
 	if len(duplicates) > 0 {
 		log.Warn("[onTimeoutPoolThresholdReached] duplicate signers in timeout pool, dropping duplicates", "duplicates", duplicates)
 	}
@@ -112,7 +196,8 @@ func (x *XDPoS_v2) onTimeoutPoolThresholdReached(blockChainReader consensus.Chai
 }
 
 func (x *XDPoS_v2) getTCEpochInfo(chain consensus.ChainReader, timeoutRound types.Round) (*types.EpochSwitchInfo, error) {
-	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{chain.CurrentHeader()}, chain.CurrentHeader().Hash())
+	currentHeader := chain.CurrentHeader()
+	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{currentHeader}, currentHeader.Hash())
 	if err != nil {
 		log.Error("[getTCEpochInfo] Error when getting epoch switch info", "error", err)
 		return nil, fmt.Errorf("fail on getTCEpochInfo due to failure in getting epoch switch info, %s", err)
@@ -155,6 +240,41 @@ func isBlankTC(timeoutCert *types.TimeoutCert) bool {
 	return timeoutCert != nil && timeoutCert.Round == types.Round(0) && len(timeoutCert.Signatures) == 0
 }
 
+// errGapNumberOutOfWindow marks a TC gap that is not a gap block within reach
+// of the head. Callers drop the certificate, not the QC.
+var errGapNumberOutOfWindow = errors.New("timeout certificate gap number out of window")
+
+// isLocalTCFailure reports a TC failure caused by this node's own chain or
+// database. verifyTC must keep wrapping these with %w, or callers drop the QC
+// along with the certificate.
+func isLocalTCFailure(err error) bool {
+	return errors.Is(err, consensus.ErrMissingCanonicalGapHeader) ||
+		errors.Is(err, consensus.ErrGapSnapshotUnavailable)
+}
+
+// tcGapNumberInWindow bounds the peer-supplied gap before verifyTC resolves a
+// snapshot for it: zero or a gap block of this schedule, at or below the head,
+// within the epoch*3 window Bfter.Timeout applies. A gap above the head has no
+// canonical header, and that snapshot miss is not the drop sentinel. Without a
+// head only the schedule judgement runs.
+func (x *XDPoS_v2) tcGapNumberInWindow(chain consensus.ChainReader, gap uint64) bool {
+	if _, ok := x.config.GapTrigger(); !ok {
+		return true
+	}
+	if gap != 0 && !x.config.IsGapBlock(gap) {
+		return false
+	}
+	header := chain.CurrentHeader()
+	if header == nil || header.Number == nil || !header.Number.IsUint64() {
+		return true
+	}
+	head := header.Number.Uint64()
+	if gap > head {
+		return false
+	}
+	return head-gap <= x.config.Epoch*3
+}
+
 func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.TimeoutCert) error {
 	/*
 		1. Get epoch master node list by gapNumber
@@ -168,11 +288,16 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 		log.Warn("[verifyTC] TC or TC signatures is Nil")
 		return utils.ErrInvalidTC
 	}
+	// Bound the peer-controlled gap before the snapshot lookup reads a header for it
+	if !x.tcGapNumberInWindow(chain, timeoutCert.GapNumber) {
+		log.Debug("[verifyTC] Disqualified TC, gap number is not a gap block within reach of the head", "tcGapNumber", timeoutCert.GapNumber, "tcRound", timeoutCert.Round)
+		return errGapNumberOutOfWindow
+	}
 
 	snap, err := x.getSnapshot(chain, timeoutCert.GapNumber, true)
 	if err != nil {
 		log.Error("[verifyTC] Fail to get snapshot when verifying TC!", "tcGapNumber", timeoutCert.GapNumber)
-		return fmt.Errorf("[verifyTC] Unable to get snapshot, %s", err)
+		return fmt.Errorf("[verifyTC] Unable to get snapshot, %w", err)
 	}
 	if snap == nil || len(snap.NextEpochCandidates) == 0 {
 		log.Error("[verifyTC] Something wrong with the snapshot from gapNumber", "messageGapNumber", timeoutCert.GapNumber, "snapshot", snap)
@@ -284,7 +409,7 @@ func (x *XDPoS_v2) sendTimeout(chain consensus.ChainReader) error {
 		log.Debug("[sendTimeout] non-epoch-switch block found its epoch block and calculated the gapNumber", "epochSwitchInfo.EpochSwitchBlockInfo.Number", epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64(), "gapNumber", gapNumber)
 	}
 
-	signedHash, err := x.signSignature(types.TimeoutSigHash(&types.TimeoutForSign{
+	signer, signedHash, err := x.signSignature(types.TimeoutSigHash(&types.TimeoutForSign{
 		Round:     x.currentRound,
 		GapNumber: gapNumber,
 	}))
@@ -298,10 +423,11 @@ func (x *XDPoS_v2) sendTimeout(chain consensus.ChainReader) error {
 		GapNumber: gapNumber,
 	}
 
-	timeoutMsg.SetSigner(x.signer)
+	timeoutMsg.SetSigner(signer)
 	log.Warn("[sendTimeout] Timeout message generated, ready to send!", "timeoutMsgRound", timeoutMsg.Round, "timeoutMsgGapNumber", timeoutMsg.GapNumber, "whosTurn", x.whosTurn)
 	err = x.timeoutHandler(chain, timeoutMsg)
-	if err != nil {
+	// Resend a duplicate so a stuck round still reaches TimeoutSyncThreshold.
+	if err != nil && !errors.Is(err, utils.ErrDuplicatePoolSigner) {
 		log.Error("TimeoutHandler error", "TimeoutRound", timeoutMsg.Round, "Error", err)
 		return err
 	}

@@ -1894,20 +1894,21 @@ func TestSimulateV1ZeroGasCap(t *testing.T) {
 
 	t.Run("non-zero cap still applies", func(t *testing.T) {
 		// Both calls fit the block gas limit but not the 21k request wide cap:
-		// the first one drains the pool, the second is rejected by buyGas.
+		// the first one drains the budget, the second is clamped to zero and
+		// rejected for intrinsic gas before the EVM runs.
 		firstGas, secondGas := hexutil.Uint64(21_000), hexutil.Uint64(21_000)
 		first, second := transfer(1), transfer(2)
 		first.Gas, second.Gas = &firstGas, &secondGas
 		_, err := newAPI(t, 21_000).SimulateV1(context.Background(), simOpts{BlockStateCalls: []simBlock{{
 			Calls: []TransactionArgs{first, second},
 		}}}, nil)
-		require.ErrorContains(t, err, "gas limit reached")
+		require.ErrorContains(t, err, "intrinsic gas too low")
 	})
 
 	t.Run("tiny non-zero cap still applies", func(t *testing.T) {
-		// The cap is a limit even at one gas: CallDefaults squeezes the call gas
-		// down to the pool, so the EVM rejects it for intrinsic gas. Treating
-		// small caps as unlimited would run the call instead.
+		// The cap is a limit even at one gas: the call gas is clamped to the
+		// budget before execution, so the call is rejected for intrinsic gas.
+		// Treating small caps as unlimited would run the call instead.
 		_, err := newAPI(t, 1).SimulateV1(context.Background(), simOpts{BlockStateCalls: []simBlock{{
 			Calls: []TransactionArgs{transfer(1)},
 		}}}, nil)
@@ -6345,6 +6346,7 @@ func TestCreateAccessListBeforeEIP1559(t *testing.T) {
 	config := params.TestChainConfig.Clone()
 	config.ChainID = big.NewInt(1338)
 	config.EIP1559Block = big.NewInt(1000)
+	config.TIPBaseFeeBurnBlock = big.NewInt(1000)
 	config.CancunBlock = big.NewInt(1000)
 	config.PragueBlock = big.NewInt(1000)
 	config.OsakaBlock = big.NewInt(1000)
@@ -6429,6 +6431,7 @@ func TestCreateAccessListBeforeEIP1559WithoutFeeFields(t *testing.T) {
 	config := params.TestChainConfig.Clone()
 	config.ChainID = big.NewInt(1338)
 	config.EIP1559Block = big.NewInt(1000)
+	config.TIPBaseFeeBurnBlock = big.NewInt(1000)
 	config.CancunBlock = big.NewInt(1000)
 	config.PragueBlock = big.NewInt(1000)
 	config.OsakaBlock = big.NewInt(1000)
@@ -6491,6 +6494,7 @@ func TestCreateAccessListRejectsCallerListBeforeEIP1559(t *testing.T) {
 	config := params.TestChainConfig.Clone()
 	config.ChainID = big.NewInt(1338)
 	config.EIP1559Block = big.NewInt(1000)
+	config.TIPBaseFeeBurnBlock = big.NewInt(1000)
 	config.CancunBlock = big.NewInt(1000)
 	config.PragueBlock = big.NewInt(1000)
 	config.OsakaBlock = big.NewInt(1000)
@@ -6778,7 +6782,10 @@ func TestDoCallZeroGasCap(t *testing.T) {
 
 			gasLeft := new(big.Int).SetBytes(result.ReturnData).Uint64()
 			if tt.unbounded {
-				require.Greater(t, gasLeft, uint64(math.MaxUint64)-1_000_000)
+				// Amsterdam caps the regular (execution) budget of a
+				// transaction at MaxTxGas; the rest of the gas limit is the
+				// EIP-8037 state-gas reservoir, which GAS does not report.
+				require.GreaterOrEqual(t, gasLeft, params.MaxTxGas-1_000_000)
 			} else {
 				require.Less(t, gasLeft, tt.gasCap)
 			}
@@ -6895,7 +6902,7 @@ func TestNewRPCPendingTransactionDynamicFee(t *testing.T) {
 		Value:     big.NewInt(9),
 	})
 
-	rpcTx := newRPCPendingTransaction(tx, nil, params.TestChainConfig)
+	rpcTx := NewRPCPendingTransaction(tx, nil, params.TestChainConfig)
 	require.NotNil(t, rpcTx)
 	require.EqualValues(t, types.DynamicFeeTxType, rpcTx.Type)
 	require.Nil(t, rpcTx.BlockHash)
@@ -6923,7 +6930,7 @@ func TestNewRPCPendingTransactionWithCurrentHeader(t *testing.T) {
 	})
 	current := &types.Header{Number: big.NewInt(1100), GasLimit: 10_000_000, BaseFee: big.NewInt(10)}
 
-	rpcTx := newRPCPendingTransaction(tx, current, params.TestChainConfig)
+	rpcTx := NewRPCPendingTransaction(tx, current, params.TestChainConfig)
 	require.NotNil(t, rpcTx)
 	require.Nil(t, rpcTx.BlockHash)
 	require.Nil(t, rpcTx.BlockNumber)
@@ -6946,7 +6953,7 @@ func TestNewRPCPendingTransactionLegacyNilCurrent(t *testing.T) {
 		Value:    big.NewInt(12),
 	})
 
-	rpcTx := newRPCPendingTransaction(tx, nil, params.TestChainConfig)
+	rpcTx := NewRPCPendingTransaction(tx, nil, params.TestChainConfig)
 	require.NotNil(t, rpcTx)
 	require.EqualValues(t, types.LegacyTxType, rpcTx.Type)
 	require.Nil(t, rpcTx.BlockHash)
@@ -7934,6 +7941,7 @@ func TestSimulateV1EmptyAccessListBeforeEIP1559(t *testing.T) {
 	config := params.TestChainConfig.Clone()
 	config.ChainID = big.NewInt(1338)
 	config.EIP1559Block = big.NewInt(1000)
+	config.TIPBaseFeeBurnBlock = big.NewInt(1000)
 	config.CancunBlock = big.NewInt(1000)
 	config.PragueBlock = big.NewInt(1000)
 	config.OsakaBlock = big.NewInt(1000)

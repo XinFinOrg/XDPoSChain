@@ -277,9 +277,8 @@ func RunPrecompiledContract(evm *EVM, p PrecompiledContract, input []byte, gas G
 	}
 
 	gasCost := p.RequiredGas(input)
-	prior, ok := gas.Charge(GasCosts{RegularGas: gasCost})
+	prior, ok := gas.ChargeRegular(gasCost)
 	if !ok {
-		gas.Exhaust()
 		return nil, gas, ErrOutOfGas
 	}
 	if logger.HasGasHook() {

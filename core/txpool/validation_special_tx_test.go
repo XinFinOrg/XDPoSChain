@@ -93,11 +93,11 @@ func TestValidateSpecialTx(t *testing.T) {
 		{"prague", prague.Rules(head.Number), 22_600, 25_000},
 		{"pre-prague", prePrague.Rules(head.Number), 27_800, 0},
 	} {
-		intr, err := core.IntrinsicGas(data, nil, nil, from, &to, value, tt.rules)
+		intr, err := core.IntrinsicGas(data, nil, nil, from, &to, value, tt.rules, params.CostPerStateByte)
 		if err != nil {
 			t.Fatalf("%s: failed to compute intrinsic gas: %v", tt.name, err)
 		}
-		if intr != tt.intr {
+		if intr.Sum() != tt.intr {
 			t.Fatalf("%s intrinsic gas = %d, want %d", tt.name, intr, tt.intr)
 		}
 		if !tt.rules.IsPrague {
