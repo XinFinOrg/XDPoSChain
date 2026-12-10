@@ -222,6 +222,13 @@ func (evm *EVM) SetPrecompiles(precompiles PrecompiledContracts) {
 	evm.precompiles = precompiles
 }
 
+// IsPrecompile reports whether addr is in the EVM's effective precompile set,
+// including any overrides installed with SetPrecompiles.
+func (evm *EVM) IsPrecompile(addr common.Address) bool {
+	_, ok := evm.precompile(addr)
+	return ok
+}
+
 // SetJumpDestCache configures the analysis cache.
 func (evm *EVM) SetJumpDestCache(jumpDests JumpDestCache) {
 	evm.jumpDests = jumpDests
@@ -682,6 +689,35 @@ func (evm *EVM) captureEnd(depth int, startGas GasBudget, leftOverGas GasBudget,
 	if tracer.OnExit != nil {
 		tracer.OnExit(depth, ret, startGas.RegularGas-leftOverGas.RegularGas, VMErrorFromErr(err), reverted)
 	}
+}
+
+// CaptureTopFrameHalt emits a balanced top-level frame for a transaction that
+// halts before the EVM enters its first call, e.g. when a pre-execution runtime
+// charge cannot be paid. The frame is entered with entryGas and exits with
+// exitGas, so live tracers always see one top-level OnEnter/OnExit pair.
+func (evm *EVM) CaptureTopFrameHalt(typ OpCode, from common.Address, to common.Address, input []byte, entryGas, exitGas GasBudget, value *big.Int, err error) {
+	if evm.Config.Tracer == nil {
+		return
+	}
+	evm.captureBegin(0, typ, from, to, input, entryGas, value)
+	// A rejection that hands the whole budget back has no failed-execution
+	// movement of its own; its leftover event is emitted by captureEnd. Compare
+	// the tracing balances: the usage counters can differ even when both
+	// dimensions end where they started.
+	if evm.Config.Tracer.HasGasHook() {
+		// The halt rolls the frame's state changes back, so its state dimension
+		// is a reservoir adjustment, not a burn. Report it under its own reason
+		// and leave the failed-execution event for the regular gas the halt
+		// burns.
+		rolledBack := tracing.Gas{Regular: entryGas.RegularGas, State: exitGas.StateGas}
+		if prior := entryGas.AsTracing(); prior != rolledBack {
+			evm.Config.Tracer.EmitGasChange(prior, rolledBack, tracing.GasChangeRefundRevertedState)
+		}
+		if rolledBack.Regular != exitGas.RegularGas {
+			evm.Config.Tracer.EmitGasChange(rolledBack, exitGas.AsTracing(), tracing.GasChangeCallFailedExecution)
+		}
+	}
+	evm.captureEnd(0, entryGas, exitGas, nil, err)
 }
 
 // GetVMContext provides context about the block being executed as well as state

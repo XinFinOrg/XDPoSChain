@@ -125,7 +125,7 @@ func TestValidateSpecialTx(t *testing.T) {
 	}{
 		{"amsterdam below floor", amsterdam, common.RandomizeSMCBinary, data, 18_399, 1, 0, false, core.ErrFloorDataGas},
 		{"amsterdam at floor", amsterdam, common.RandomizeSMCBinary, data, 18_400, 1, 0, false, nil},
-		{"sign route skips gas checks", amsterdam, common.BlockSignersBinary, data, 21_399, 0, 0, false, nil},
+		{"sign route skips gas checks", amsterdam, common.BlockSignersBinary, data, 18_399, 0, 0, false, nil},
 		{"prague below intrinsic", prague, common.RandomizeSMCBinary, data, 21_000, 1, 0, false, core.ErrIntrinsicGas},
 		{"prague between intrinsic and floor", prague, common.RandomizeSMCBinary, data, 24_000, 1, 0, false, core.ErrFloorDataGas},
 		{"pre-prague below intrinsic", prePrague, common.RandomizeSMCBinary, data, 21_000, 1, 0, false, core.ErrIntrinsicGas},
