@@ -376,9 +376,6 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 	}
 	eth.APIBackend.gpo = gasprice.NewOracle(eth.APIBackend, config.GPO, config.Miner.GasPrice)
 
-	// Set global ipc endpoint.
-	eth.blockchain.IPCEndpoint = stack.IPCEndpoint()
-
 	if chainConfig.XDPoS != nil {
 		c := eth.engine.(*XDPoS.XDPoS)
 		signHook := func(block *types.Block) error {
@@ -793,6 +790,12 @@ func (e *Ethereum) Stop() error {
 	log.Info("Stopping Ethereum miner start")
 	e.miner.Stop()
 	log.Info("Ethereum miner stopped")
+
+	log.Info("Stopping Ethereum consensus engine")
+	if err := e.engine.Close(); err != nil {
+		log.Error("Ethereum consensus engine stop failed", "err", err)
+	}
+	log.Info("Ethereum consensus engine stopped")
 
 	log.Info("Stopping Ethereum eventMux start")
 	e.eventMux.Stop()

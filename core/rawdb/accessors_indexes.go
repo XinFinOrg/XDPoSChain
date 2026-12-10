@@ -55,13 +55,19 @@ func ReadTxLookupEntry(db ethdb.Reader, hash common.Hash) *uint64 {
 	return &entry.BlockIndex
 }
 
+// WriteTxLookupEntry stores the positional metadata for a single transaction,
+// enabling hash based transaction and receipt lookups.
+func WriteTxLookupEntry(db ethdb.KeyValueWriter, hash common.Hash, number uint64) {
+	if err := db.Put(txLookupKey(hash), new(big.Int).SetUint64(number).Bytes()); err != nil {
+		log.Crit("Failed to store transaction lookup entry", "hash", hash, "err", err)
+	}
+}
+
 // WriteTxLookupEntriesByBlock stores a positional metadata for every transaction from
 // a block, enabling hash based transaction and receipt lookups.
 func WriteTxLookupEntriesByBlock(db ethdb.KeyValueWriter, block *types.Block) {
 	for _, tx := range block.Transactions() {
-		if err := db.Put(txLookupKey(tx.Hash()), block.Number().Bytes()); err != nil {
-			log.Crit("Failed to store transaction lookup entry", "err", err)
-		}
+		WriteTxLookupEntry(db, tx.Hash(), block.NumberU64())
 	}
 }
 

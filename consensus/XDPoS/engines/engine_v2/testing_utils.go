@@ -20,6 +20,7 @@ func (x *XDPoS_v2) SetNewRoundFaker(blockChainReader consensus.ChainReader, newR
 		x.timeoutWorker.Reset(blockChainReader, 0, 0)
 	}
 	x.currentRound = newRound
+	x.relayRound.Store(uint64(newRound))
 }
 
 // for test only
@@ -27,6 +28,13 @@ func (x *XDPoS_v2) ProcessQCFaker(chain consensus.ChainReader, qc *types.QuorumC
 	x.lock.Lock()
 	defer x.lock.Unlock()
 	return x.processQC(chain, qc)
+}
+
+// SetHighestCommitBlockFaker sets the committed block, for tests only.
+func (x *XDPoS_v2) SetHighestCommitBlockFaker(info *types.BlockInfo) {
+	x.lock.Lock()
+	defer x.lock.Unlock()
+	x.highestCommitBlock = info
 }
 
 // GetCurrentConfigFaker returns the v2 config the engine applies. The engine
@@ -66,6 +74,8 @@ func (x *XDPoS_v2) GetPropertiesFaker() (types.Round, *types.QuorumCert, *types.
 // WARN: This function is designed for testing purpose only!
 // Utils for tests to set engine specific values
 func (x *XDPoS_v2) SetPropertiesFaker(highestQC *types.QuorumCert, highestTC *types.TimeoutCert) {
+	x.lock.Lock()
+	defer x.lock.Unlock()
 	x.highestQuorumCert = highestQC
 	x.highestTimeoutCert = highestTC
 }

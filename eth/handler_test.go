@@ -1062,3 +1062,36 @@ func TestHandleVoteToleratesIncompleteVote(t *testing.T) {
 		})
 	}
 }
+
+func newIdentityPeer(t *testing.T, id enode.ID) *peer {
+	t.Helper()
+	wire := p2p.NewPeer(id, "identity-test", nil)
+	return &peer{Peer: ethproto.NewPeer(uint(ethproto.XDC166), wire, nil, nil)}
+}
+
+func TestRemovePeerIfCurrentIgnoresReconnect(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	defer pm.Stop()
+
+	var id enode.ID
+	rand.Read(id[:])
+
+	oldPeer := newIdentityPeer(t, id)
+	newPeer := newIdentityPeer(t, id)
+	defer newPeer.Close()
+
+	if err := pm.peers.Register(oldPeer); err != nil {
+		t.Fatalf("failed to register old peer: %v", err)
+	}
+	if err := pm.peers.Unregister(oldPeer.ID()); err != nil {
+		t.Fatalf("failed to unregister old peer: %v", err)
+	}
+	if err := pm.peers.Register(newPeer); err != nil {
+		t.Fatalf("failed to register reconnect: %v", err)
+	}
+	pm.removePeerIfCurrent(newPeer.ID(), downloader.Peer(oldPeer))
+
+	if got := pm.peers.Peer(newPeer.ID()); got != newPeer {
+		t.Fatalf("old verdict removed the reconnected peer")
+	}
+}

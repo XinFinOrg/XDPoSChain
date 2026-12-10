@@ -379,23 +379,28 @@ func (s *stateSync) loop() (err error) {
 				// 2 items are the minimum requested, if even that times out, we've no use of
 				// this peer at the moment.
 				log.Warn("Stalling state sync, dropping peer", "peer", shortPeerID(req.peer.id))
-				if s.d.dropPeer == nil {
-					// The dropPeer method is nil when `--copydb` is used for a local copy.
-					// Timeouts can occur if e.g. compaction hits at the wrong time, and can be ignored
-					req.peer.log.Warn("Downloader wants to drop peer, but peerdrop-function is not set", "peer", shortPeerID(req.peer.id))
-				} else {
-					s.d.dropPeer(req.peer.id)
-
-					// If this peer was the master peer, abort sync immediately
-					s.d.cancelLock.RLock()
-					master := req.peer.id == s.d.cancelPeer
-					s.d.cancelLock.RUnlock()
-
-					if master {
-						s.d.cancel()
-						return errTimeout
-					}
+				if err := s.dropStatePeer(req.peer, errTimeout); err != nil {
+					return err
 				}
+			}
+			// A response larger than its request but within MaxStateFetch is
+			// processed as usual: blobs are matched by hash, so the requested
+			// items are kept, unrequested ones are counted as unexpected, and
+			// hashing stays bounded by MaxStateFetch. Discarding it instead would
+			// let a peer that pads every reply stall the sync, since a discarded
+			// reply neither delivers the items nor counts as an attempt.
+			if n := len(req.response); n > MaxStateFetch {
+				// No request ever asks for more than MaxStateFetch items, so this
+				// response cannot answer any request: the peer is misbehaving.
+				log.Warn("Oversized node data response, dropping peer", "peer", shortPeerID(req.peer.id), "requested", req.nItems, "received", n)
+				if err := s.dropStatePeer(req.peer, fmt.Errorf("%w: oversized node data response (%d > %d)", errBadPeer, n, MaxStateFetch)); err != nil {
+					return err
+				}
+				// process hashes every blob in req.response. A nil response is the
+				// timeout shape: nothing is hashed, the peer's attempt is forgotten,
+				// and the requested items go back on the retry queue. fillTasks
+				// already removed them from the sync.
+				req.response = nil
 			}
 			// Process all the received blobs and check for stale delivery
 			delivered, err := s.process(req)
@@ -405,6 +410,30 @@ func (s *stateSync) loop() (err error) {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// dropStatePeer disconnects a peer that misbehaved during state sync. If the
+// peer is the master peer, the whole sync is cancelled and abortErr is returned
+// so the caller can abort; otherwise nil is returned and the sync continues.
+func (s *stateSync) dropStatePeer(p *peerConnection, abortErr error) error {
+	if s.d.dropPeer == nil {
+		// The dropPeer method is nil when `--copydb` is used for a local copy.
+		// Timeouts can occur if e.g. compaction hits at the wrong time, and can be ignored
+		p.log.Warn("Downloader wants to drop peer, but peerdrop-function is not set", "peer", shortPeerID(p.id))
+		return nil
+	}
+	s.d.dropPeer(p.id, p.peer)
+
+	// If this peer was the master peer, abort sync immediately
+	s.d.cancelLock.RLock()
+	master := p.id == s.d.cancelPeer
+	s.d.cancelLock.RUnlock()
+
+	if master {
+		s.d.cancel()
+		return abortErr
 	}
 	return nil
 }
@@ -547,8 +576,12 @@ func (s *stateSync) process(req *stateReq) (int, error) {
 			return successful, fmt.Errorf("invalid state node %s: %v", hash.TerminalString(), err)
 		}
 	}
-	// Put unfulfilled tasks back into the retry queue
-	npeers := s.d.peers.Len()
+	// Put unfulfilled tasks back into the retry queue. The peer count and the
+	// attempt counts come from one snapshot of the peer set: reading membership
+	// again per task would let a peer that disconnects mid-loop drop out of the
+	// attempts but not the count, requeueing a task no connected peer can take.
+	live := s.livePeers()
+	npeers := len(live)
 	for path, task := range req.trieTasks {
 		// If the node did deliver something, missing items may be due to a protocol
 		// limit or a previous timeout + delayed delivery. Both cases should permit
@@ -558,8 +591,8 @@ func (s *stateSync) process(req *stateReq) (int, error) {
 		}
 		// If we've requested the node too many times already, it may be a malicious
 		// sync where nobody has the right data. Abort.
-		if len(task.attempts) >= npeers {
-			return successful, fmt.Errorf("trie node %s failed with all peers (%d tries, %d peers)", task.hash.TerminalString(), len(task.attempts), npeers)
+		if tries := liveAttempts(task.attempts, live); tries >= npeers {
+			return successful, fmt.Errorf("trie node %s failed with all peers (%d tries, %d peers)", task.hash.TerminalString(), tries, npeers)
 		}
 		// Missing item, place into the retry queue.
 		s.trieTasks[path] = task
@@ -573,13 +606,40 @@ func (s *stateSync) process(req *stateReq) (int, error) {
 		}
 		// If we've requested the node too many times already, it may be a malicious
 		// sync where nobody has the right data. Abort.
-		if len(task.attempts) >= npeers {
-			return successful, fmt.Errorf("byte code %s failed with all peers (%d tries, %d peers)", hash.TerminalString(), len(task.attempts), npeers)
+		if tries := liveAttempts(task.attempts, live); tries >= npeers {
+			return successful, fmt.Errorf("byte code %s failed with all peers (%d tries, %d peers)", hash.TerminalString(), tries, npeers)
 		}
 		// Missing item, place into the retry queue.
 		s.codeTasks[hash] = task
 	}
 	return successful, nil
+}
+
+// livePeers returns the ids of the connected peers, read in one pass over the
+// peer set.
+func (s *stateSync) livePeers() map[string]struct{} {
+	peers := s.d.peers.AllPeers()
+	live := make(map[string]struct{}, len(peers))
+	for _, p := range peers {
+		live[p.id] = struct{}{}
+	}
+	return live
+}
+
+// liveAttempts counts the peers in attempts that are in the live snapshot.
+// Peers that have disconnected (or were dropped) no longer count towards the
+// peer set, so counting them could abort the sync while a connected peer has
+// not yet been asked for the item. The same snapshot gives the peer count, so
+// a task is reported exhausted exactly when every live peer has tried it, and
+// is requeued only when some live peer has not.
+func liveAttempts(attempts map[string]struct{}, live map[string]struct{}) int {
+	tries := 0
+	for id := range attempts {
+		if _, ok := live[id]; ok {
+			tries++
+		}
+	}
+	return tries
 }
 
 // processNodeData tries to inject a trie node data blob delivered from a remote

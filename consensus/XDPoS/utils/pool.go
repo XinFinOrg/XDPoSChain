@@ -13,16 +13,31 @@ type PoolObj interface {
 	DeepCopy() interface{}
 }
 
+// SignerScoped limits a signer to one entry across pool keys. Otherwise the scope is the pool key.
+type SignerScoped interface {
+	SignerScope() string
+}
+
 // Note: must use `NewPool()` to create `Pool` since field `objList` is a map
 type Pool struct {
 	objList map[string]map[common.Hash]PoolObj
+	// signers maps a signer scope to the pool key holding each signer's entry.
+	signers map[string]map[common.Address]string
 	lock    sync.RWMutex // Protects the pool fields
 }
 
 func NewPool() *Pool {
 	return &Pool{
 		objList: make(map[string]map[common.Hash]PoolObj),
+		signers: make(map[string]map[common.Address]string),
 	}
+}
+
+func signerScope(obj PoolObj) string {
+	if s, ok := obj.(SignerScoped); ok {
+		return s.SignerScope()
+	}
+	return obj.PoolKey()
 }
 
 func (p *Pool) Get() map[string]map[common.Hash]PoolObj {
@@ -39,16 +54,31 @@ func (p *Pool) Get() map[string]map[common.Hash]PoolObj {
 	return dataCopy
 }
 
-func (p *Pool) Add(obj PoolObj) (int, map[common.Hash]PoolObj) {
+// Add stores obj by hash under its pool key. The same hash reports added without a second copy.
+// A non-zero signer may hold one different message per scope; a zero signer is not indexed.
+func (p *Pool) Add(obj PoolObj) (int, map[common.Hash]PoolObj, bool) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 	poolKey := obj.PoolKey()
-	objListKeyed, ok := p.objList[poolKey]
-	if !ok {
-		p.objList[poolKey] = make(map[common.Hash]PoolObj)
-		objListKeyed = p.objList[poolKey]
+	hash := obj.Hash()
+	objListKeyed := p.objList[poolKey]
+	if _, known := objListKeyed[hash]; !known {
+		if signer := obj.GetSigner(); signer != (common.Address{}) {
+			scope := signerScope(obj)
+			if _, taken := p.signers[scope][signer]; taken {
+				return len(objListKeyed), nil, false
+			}
+			if p.signers[scope] == nil {
+				p.signers[scope] = make(map[common.Address]string)
+			}
+			p.signers[scope][signer] = poolKey
+		}
+		if objListKeyed == nil {
+			objListKeyed = make(map[common.Hash]PoolObj)
+			p.objList[poolKey] = objListKeyed
+		}
+		objListKeyed[hash] = obj
 	}
-	objListKeyed[obj.Hash()] = obj
 	numOfItems := len(objListKeyed)
 
 	dataCopy := make(map[common.Hash]PoolObj, len(objListKeyed))
@@ -56,7 +86,7 @@ func (p *Pool) Add(obj PoolObj) (int, map[common.Hash]PoolObj) {
 		dataCopy[k] = v.DeepCopy().(PoolObj)
 	}
 
-	return numOfItems, dataCopy
+	return numOfItems, dataCopy, true
 }
 
 func (p *Pool) Size(poolKey string) int {
@@ -81,13 +111,31 @@ func (p *Pool) PoolObjKeysList() []string {
 	return keyList
 }
 
+// deleteKeyLocked removes poolKey and releases its signers' scope entries.
+// The caller holds p.lock.
+func (p *Pool) deleteKeyLocked(poolKey string) {
+	for _, obj := range p.objList[poolKey] {
+		signer := obj.GetSigner()
+		if signer == (common.Address{}) {
+			continue
+		}
+		scope := signerScope(obj)
+		if p.signers[scope][signer] == poolKey {
+			delete(p.signers[scope], signer)
+			if len(p.signers[scope]) == 0 {
+				delete(p.signers, scope)
+			}
+		}
+	}
+	delete(p.objList, poolKey)
+}
+
 // Given the pool object, clear all object under the same pool key
 func (p *Pool) ClearPoolKeyByObj(obj PoolObj) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	poolKey := obj.PoolKey()
-	delete(p.objList, poolKey)
+	p.deleteKeyLocked(obj.PoolKey())
 }
 
 // Given the pool key, clean its content
@@ -95,7 +143,7 @@ func (p *Pool) ClearByPoolKey(poolKey string) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	delete(p.objList, poolKey)
+	p.deleteKeyLocked(poolKey)
 }
 
 func (p *Pool) Clear() {
@@ -103,6 +151,7 @@ func (p *Pool) Clear() {
 	defer p.lock.Unlock()
 
 	p.objList = make(map[string]map[common.Hash]PoolObj)
+	p.signers = make(map[string]map[common.Address]string)
 }
 
 func (p *Pool) GetObjsByKey(poolKey string) []PoolObj {

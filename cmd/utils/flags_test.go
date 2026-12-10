@@ -551,6 +551,64 @@ func TestSetBootstrapNodesV5UsesStrictEmptyDefaults(t *testing.T) {
 	}
 }
 
+// TestSetListenAddress pins the mapping from the listening-port flags to the
+// TCP and UDP addresses of the p2p config.
+func TestSetListenAddress(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		flags    map[string]string
+		wantTCP  string
+		wantDisc string
+	}{
+		{
+			name: "defaults leave both addresses unset",
+		},
+		{
+			name:    "only the listening port is set",
+			flags:   map[string]string{ListenPortFlag.Name: "30303"},
+			wantTCP: ":30303",
+		},
+		{
+			name:     "only the discovery port is set",
+			flags:    map[string]string{DiscoveryPortFlag.Name: "30304"},
+			wantDisc: ":30304",
+		},
+		{
+			name: "both ports are set",
+			flags: map[string]string{
+				ListenPortFlag.Name:    "30303",
+				DiscoveryPortFlag.Name: "30304",
+			},
+			wantTCP:  ":30303",
+			wantDisc: ":30304",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			set := flag.NewFlagSet("set-listen-address-test", flag.ContinueOnError)
+			set.Int(ListenPortFlag.Name, 0, "")
+			set.Int(DiscoveryPortFlag.Name, 0, "")
+			for name, value := range tt.flags {
+				if err := set.Set(name, value); err != nil {
+					t.Fatalf("failed to set flag %s: %v", name, err)
+				}
+			}
+
+			cfg := new(p2p.Config)
+			setListenAddress(cli.NewContext(cli.NewApp(), set, nil), cfg)
+
+			if cfg.ListenAddr != tt.wantTCP {
+				t.Errorf("ListenAddr = %q, want %q", cfg.ListenAddr, tt.wantTCP)
+			}
+			if cfg.DiscAddr != tt.wantDisc {
+				t.Errorf("DiscAddr = %q, want %q", cfg.DiscAddr, tt.wantDisc)
+			}
+		})
+	}
+}
+
 // newMakeChainTestCLIContext builds a minimal CLI context for MakeChain tests.
 func newMakeChainTestCLIContext(t *testing.T, values map[string]string) *cli.Context {
 	t.Helper()
@@ -754,5 +812,330 @@ func TestRemoveDenylistedPeers(t *testing.T) {
 	if len(cfg.BootstrapNodes) != 1 || len(cfg.BootstrapNodesV5) != 1 || len(cfg.StaticNodes) != 1 {
 		t.Fatalf("nodes dropped without denylist: bootstrap=%v bootstrap-v5=%v static=%v",
 			cfg.BootstrapNodes, cfg.BootstrapNodesV5, cfg.StaticNodes)
+	}
+}
+
+// cloneRPCFlag returns a shallow copy of the flag so parallel tests never write
+// to the package level flag definitions when Apply runs.
+func cloneRPCFlag(f cli.Flag) cli.Flag {
+	switch v := f.(type) {
+	case *cli.StringFlag:
+		c := *v
+		return &c
+	case *cli.BoolFlag:
+		c := *v
+		return &c
+	case *cli.IntFlag:
+		c := *v
+		return &c
+	case *cli.DurationFlag:
+		c := *v
+		return &c
+	}
+	return f
+}
+
+// rpcTestFlags returns copies of the flag definitions consumed by setHTTP and
+// setWS.
+func rpcTestFlags() []cli.Flag {
+	base := []cli.Flag{
+		HTTPEnabledFlag, HTTPListenAddrFlag, HTTPPortFlag,
+		HTTPCORSDomainFlag, HTTPApiFlag, HTTPVirtualHostsFlag,
+		HTTPPathPrefixFlag, HTTPReadTimeoutFlag, HTTPReadHeaderTimeoutFlag,
+		HTTPWriteTimeoutFlag, HTTPIdleTimeoutFlag,
+		AuthListenFlag, AuthPortFlag, AuthVirtualHostsFlag,
+		AllowUnprotectedTxsFlag, BatchRequestLimitFlag, BatchResponseMaxSizeFlag,
+		WSEnabledFlag, WSListenAddrFlag, WSPortFlag, WSApiFlag,
+		WSAllowedOriginsFlag, WSPathPrefixFlag,
+	}
+	out := make([]cli.Flag, len(base))
+	for i, f := range base {
+		out[i] = cloneRPCFlag(f)
+	}
+	return out
+}
+
+// newRPCFlagTestCLIContextWithFlags parses the values through urfave/cli so
+// that alias normalization behaves exactly like the real command line. Tests
+// using this helper must not call t.Parallel(): urfave/cli writes its package
+// level HelpFlag/VersionFlag while the app runs, which the race detector
+// reports when apps run concurrently.
+func newRPCFlagTestCLIContextWithFlags(t *testing.T, flags []cli.Flag, values map[string]string) *cli.Context {
+	t.Helper()
+
+	args := []string{"rpc-flags-test"}
+	for name, value := range values {
+		args = append(args, "--"+name+"="+value)
+	}
+	var captured *cli.Context
+	app := &cli.App{
+		Name:  "rpc-flags-test",
+		Flags: flags,
+		Action: func(ctx *cli.Context) error {
+			captured = ctx
+			return nil
+		},
+	}
+	if err := app.Run(args); err != nil {
+		t.Fatalf("failed to parse %v: %v", args, err)
+	}
+	if captured == nil {
+		t.Fatal("cli action was not invoked")
+	}
+	return captured
+}
+
+func newRPCFlagTestCLIContext(t *testing.T, values map[string]string) *cli.Context {
+	t.Helper()
+	return newRPCFlagTestCLIContextWithFlags(t, rpcTestFlags(), values)
+}
+
+// TestSetHTTPDefaultsAreLoopbackOnly pins the safe defaults of issue #2917:
+// enabling HTTP without an address must listen on loopback only, with no CORS
+// and with localhost as the only virtual host.
+func TestSetHTTPDefaultsAreLoopbackOnly(t *testing.T) {
+	cfg := node.DefaultConfig
+	setHTTP(newRPCFlagTestCLIContext(t, map[string]string{HTTPEnabledFlag.Name: "true"}), &cfg)
+
+	if cfg.HTTPHost != "127.0.0.1" {
+		t.Errorf("HTTPHost = %q, want 127.0.0.1", cfg.HTTPHost)
+	}
+	if len(cfg.HTTPCors) != 0 {
+		t.Errorf("HTTPCors = %v, want empty", cfg.HTTPCors)
+	}
+	if !reflect.DeepEqual(cfg.HTTPVirtualHosts, []string{"localhost"}) {
+		t.Errorf("HTTPVirtualHosts = %v, want [localhost]", cfg.HTTPVirtualHosts)
+	}
+}
+
+func TestSetWSDefaultsAreLoopbackOnly(t *testing.T) {
+	cfg := node.DefaultConfig
+	setWS(newRPCFlagTestCLIContext(t, map[string]string{WSEnabledFlag.Name: "true"}), &cfg)
+
+	if cfg.WSHost != "127.0.0.1" {
+		t.Errorf("WSHost = %q, want 127.0.0.1", cfg.WSHost)
+	}
+	if len(cfg.WSOrigins) != 0 {
+		t.Errorf("WSOrigins = %v, want empty", cfg.WSOrigins)
+	}
+}
+
+// TestSetHTTPDisabledLeavesConfigUntouched checks that leaving --http/--ws off
+// does not inject the flag defaults into the node config (issue #2917 F2).
+func TestSetHTTPDisabledLeavesConfigUntouched(t *testing.T) {
+	cfg := node.DefaultConfig
+	cfg.HTTPCors = []string{"keep.example"}
+	cfg.WSOrigins = []string{"keep.example"}
+
+	setHTTP(newRPCFlagTestCLIContext(t, nil), &cfg)
+	setWS(newRPCFlagTestCLIContext(t, nil), &cfg)
+
+	if cfg.HTTPHost != "" || cfg.WSHost != "" {
+		t.Errorf("hosts after disabled RPC: http=%q ws=%q, want empty", cfg.HTTPHost, cfg.WSHost)
+	}
+	if !reflect.DeepEqual(cfg.HTTPCors, []string{"keep.example"}) {
+		t.Errorf("HTTPCors = %v, want [keep.example]", cfg.HTTPCors)
+	}
+	if !reflect.DeepEqual(cfg.HTTPVirtualHosts, []string{"localhost"}) {
+		t.Errorf("HTTPVirtualHosts = %v, want [localhost]", cfg.HTTPVirtualHosts)
+	}
+	if !reflect.DeepEqual(cfg.WSOrigins, []string{"keep.example"}) {
+		t.Errorf("WSOrigins = %v, want [keep.example]", cfg.WSOrigins)
+	}
+}
+
+// TestSetHTTPAliasesStillApply guards the legacy flag names that existing
+// deployment scripts use.
+func TestSetHTTPAliasesStillApply(t *testing.T) {
+	cfg := node.DefaultConfig
+	setHTTP(newRPCFlagTestCLIContext(t, map[string]string{
+		HTTPEnabledFlag.Name: "true",
+		"rpcaddr":            "10.1.2.3",
+		"rpccorsdomain":      "app.example",
+		"rpcvhosts":          "rpc.example",
+	}), &cfg)
+
+	if cfg.HTTPHost != "10.1.2.3" {
+		t.Errorf("HTTPHost = %q, want 10.1.2.3", cfg.HTTPHost)
+	}
+	if !reflect.DeepEqual(cfg.HTTPCors, []string{"app.example"}) {
+		t.Errorf("HTTPCors = %v, want [app.example]", cfg.HTTPCors)
+	}
+	if !reflect.DeepEqual(cfg.HTTPVirtualHosts, []string{"rpc.example"}) {
+		t.Errorf("HTTPVirtualHosts = %v, want [rpc.example]", cfg.HTTPVirtualHosts)
+	}
+
+	cfg = node.DefaultConfig
+	setWS(newRPCFlagTestCLIContext(t, map[string]string{
+		WSEnabledFlag.Name: "true",
+		"wsaddr":           "10.4.5.6",
+		"wsorigins":        "https://app.example",
+	}), &cfg)
+
+	if cfg.WSHost != "10.4.5.6" {
+		t.Errorf("WSHost = %q, want 10.4.5.6", cfg.WSHost)
+	}
+	if !reflect.DeepEqual(cfg.WSOrigins, []string{"https://app.example"}) {
+		t.Errorf("WSOrigins = %v, want [https://app.example]", cfg.WSOrigins)
+	}
+}
+
+// TestSetHTTPExplicitFlagsStillApply covers the opt-in snippet documented in
+// docs/upgrade.md: the main flag names must override the safe defaults.
+func TestSetHTTPExplicitFlagsStillApply(t *testing.T) {
+	cfg := node.DefaultConfig
+	setHTTP(newRPCFlagTestCLIContext(t, map[string]string{
+		HTTPEnabledFlag.Name:      "true",
+		HTTPListenAddrFlag.Name:   "0.0.0.0",
+		HTTPCORSDomainFlag.Name:   "*",
+		HTTPVirtualHostsFlag.Name: "*",
+	}), &cfg)
+
+	if cfg.HTTPHost != "0.0.0.0" {
+		t.Errorf("HTTPHost = %q, want 0.0.0.0", cfg.HTTPHost)
+	}
+	if !reflect.DeepEqual(cfg.HTTPCors, []string{"*"}) {
+		t.Errorf("HTTPCors = %v, want [*]", cfg.HTTPCors)
+	}
+	if !reflect.DeepEqual(cfg.HTTPVirtualHosts, []string{"*"}) {
+		t.Errorf("HTTPVirtualHosts = %v, want [*]", cfg.HTTPVirtualHosts)
+	}
+
+	cfg = node.DefaultConfig
+	setWS(newRPCFlagTestCLIContext(t, map[string]string{
+		WSEnabledFlag.Name:        "true",
+		WSListenAddrFlag.Name:     "0.0.0.0",
+		WSAllowedOriginsFlag.Name: "*",
+	}), &cfg)
+
+	if cfg.WSHost != "0.0.0.0" {
+		t.Errorf("WSHost = %q, want 0.0.0.0", cfg.WSHost)
+	}
+	if !reflect.DeepEqual(cfg.WSOrigins, []string{"*"}) {
+		t.Errorf("WSOrigins = %v, want [*]", cfg.WSOrigins)
+	}
+}
+
+// TestSetHTTPEnvVarsStillApply checks that XDC_* environment variables count as
+// explicitly set values. Local flag copies carry the EnvVars so the package
+// level flag definitions are not mutated.
+func TestSetHTTPEnvVarsStillApply(t *testing.T) {
+	t.Setenv("XDC_TEST_HTTP_ADDR", "10.9.9.9")
+	t.Setenv("XDC_TEST_HTTP_CORSDOMAIN", "env.example")
+	t.Setenv("XDC_TEST_HTTP_VHOSTS", "env.example")
+
+	addr := *HTTPListenAddrFlag
+	addr.EnvVars = []string{"XDC_TEST_HTTP_ADDR"}
+	cors := *HTTPCORSDomainFlag
+	cors.EnvVars = []string{"XDC_TEST_HTTP_CORSDOMAIN"}
+	vhosts := *HTTPVirtualHostsFlag
+	vhosts.EnvVars = []string{"XDC_TEST_HTTP_VHOSTS"}
+
+	flags := rpcTestFlags()
+	replaceFlag := func(target string, repl cli.Flag) {
+		for i, f := range flags {
+			for _, n := range f.Names() {
+				if n == target {
+					flags[i] = repl
+					return
+				}
+			}
+		}
+	}
+	replaceFlag(HTTPListenAddrFlag.Name, &addr)
+	replaceFlag(HTTPCORSDomainFlag.Name, &cors)
+	replaceFlag(HTTPVirtualHostsFlag.Name, &vhosts)
+
+	cfg := node.DefaultConfig
+	setHTTP(newRPCFlagTestCLIContextWithFlags(t, flags, map[string]string{HTTPEnabledFlag.Name: "true"}), &cfg)
+
+	if cfg.HTTPHost != "10.9.9.9" {
+		t.Errorf("HTTPHost = %q, want 10.9.9.9", cfg.HTTPHost)
+	}
+	if !reflect.DeepEqual(cfg.HTTPCors, []string{"env.example"}) {
+		t.Errorf("HTTPCors = %v, want [env.example]", cfg.HTTPCors)
+	}
+	if !reflect.DeepEqual(cfg.HTTPVirtualHosts, []string{"env.example"}) {
+		t.Errorf("HTTPVirtualHosts = %v, want [env.example]", cfg.HTTPVirtualHosts)
+	}
+}
+
+// TestSetHTTPDoesNotOverrideTOML checks that values loaded from the config file
+// survive when the corresponding flag is absent.
+func TestSetHTTPDoesNotOverrideTOML(t *testing.T) {
+	cfg := node.DefaultConfig
+	cfg.HTTPHost = "10.0.0.1"
+	cfg.HTTPCors = []string{"toml.example"}
+	cfg.HTTPVirtualHosts = []string{"toml.example"}
+	cfg.HTTPModules = []string{"tomlapi"}
+	cfg.WSHost = "10.0.0.2"
+	cfg.WSOrigins = []string{"toml.example"}
+	cfg.WSModules = []string{"tomlapi"}
+
+	ctx := newRPCFlagTestCLIContext(t, map[string]string{
+		HTTPEnabledFlag.Name: "true",
+		WSEnabledFlag.Name:   "true",
+	})
+	setHTTP(ctx, &cfg)
+	setWS(ctx, &cfg)
+
+	if cfg.HTTPHost != "10.0.0.1" {
+		t.Errorf("HTTPHost = %q, want 10.0.0.1", cfg.HTTPHost)
+	}
+	if !reflect.DeepEqual(cfg.HTTPCors, []string{"toml.example"}) {
+		t.Errorf("HTTPCors = %v, want [toml.example]", cfg.HTTPCors)
+	}
+	if !reflect.DeepEqual(cfg.HTTPVirtualHosts, []string{"toml.example"}) {
+		t.Errorf("HTTPVirtualHosts = %v, want [toml.example]", cfg.HTTPVirtualHosts)
+	}
+	if !reflect.DeepEqual(cfg.HTTPModules, []string{"tomlapi"}) {
+		t.Errorf("HTTPModules = %v, want [tomlapi]", cfg.HTTPModules)
+	}
+	if cfg.WSHost != "10.0.0.2" {
+		t.Errorf("WSHost = %q, want 10.0.0.2", cfg.WSHost)
+	}
+	if !reflect.DeepEqual(cfg.WSOrigins, []string{"toml.example"}) {
+		t.Errorf("WSOrigins = %v, want [toml.example]", cfg.WSOrigins)
+	}
+	if !reflect.DeepEqual(cfg.WSModules, []string{"tomlapi"}) {
+		t.Errorf("WSModules = %v, want [tomlapi]", cfg.WSModules)
+	}
+}
+
+// TestRPCFlagDefaultsAreLoopbackOnly pins the flag defaults shown by --help.
+// It is the only test that catches a regression of the flag Value fields,
+// because setHTTP/setWS ignore the defaults when no flag is given.
+func TestRPCFlagDefaultsAreLoopbackOnly(t *testing.T) {
+	tests := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"http.addr default", HTTPListenAddrFlag.Value, rpcListenHost},
+		{"http.corsdomain default", HTTPCORSDomainFlag.Value, ""},
+		{"http.vhosts default", HTTPVirtualHostsFlag.Value, strings.Join(node.DefaultConfig.HTTPVirtualHosts, ",")},
+		{"ws.addr default", WSListenAddrFlag.Value, rpcListenHost},
+		{"ws.origins default", WSAllowedOriginsFlag.Value, ""},
+	}
+	for _, tt := range tests {
+		if tt.got != tt.want {
+			t.Errorf("%s = %q, want %q", tt.name, tt.got, tt.want)
+		}
+	}
+}
+
+// TestSetHTTPOnlyStillStartsServer makes sure the loopback fallback really
+// populates the host, because node.New only starts the servers when the host is
+// non-empty.
+func TestSetHTTPOnlyStillStartsServer(t *testing.T) {
+	cfg := node.DefaultConfig
+	setHTTP(newRPCFlagTestCLIContext(t, map[string]string{HTTPEnabledFlag.Name: "true"}), &cfg)
+	setWS(newRPCFlagTestCLIContext(t, map[string]string{WSEnabledFlag.Name: "true"}), &cfg)
+
+	if cfg.HTTPHost == "" {
+		t.Error("HTTPHost is empty; the node would not start the HTTP server")
+	}
+	if cfg.WSHost == "" {
+		t.Error("WSHost is empty; the node would not start the WS server")
 	}
 }

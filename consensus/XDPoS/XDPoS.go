@@ -113,12 +113,16 @@ func New(chainConfig *params.ChainConfig, db ethdb.Database) (*XDPoS, error) {
 	}, nil
 }
 
-// Stop stops the consensus engine:
-//   - close chanel MinePeriodCh
-//   - close chanel NewRoundCh
-func (x *XDPoS) Stop() {
-	close(x.MinePeriodCh)
-	close(x.NewRoundCh)
+// Close stops the background threads of the consensus engine. The miner
+// channels are deliberately left open: a closed channel would panic the next
+// sender, and no signal is sent after this point.
+func (x *XDPoS) Close() error {
+	// New and NewFaker always set EngineV2; an adaptor built as a bare literal
+	// has no background thread to stop.
+	if x.EngineV2 == nil {
+		return nil
+	}
+	return x.EngineV2.Close()
 }
 
 // NewFaker creates an XDPoS consensus engine with a full fake scheme that
