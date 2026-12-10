@@ -146,3 +146,38 @@ func TestRangeIncludesCountLast(t *testing.T) {
 	}()
 	empty.Last()
 }
+
+func TestRangeOverflow(t *testing.T) {
+	max32, max64 := ^uint32(0), ^uint64(0)
+
+	empty := NewRange[uint32](max32, 0)
+	if !empty.IsEmpty() || empty.First() != max32 || empty.AfterLast() != max32 {
+		t.Fatalf("wrong empty range at max: got [%d,%d)", empty.First(), empty.AfterLast())
+	}
+	r := NewRange[uint32](max32-1, 1)
+	if r.Count() != 1 || r.Last() != max32-1 {
+		t.Fatalf("wrong range ending at max: got [%d,%d)", r.First(), r.AfterLast())
+	}
+
+	panics := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s did not panic", name)
+			}
+		}()
+		fn()
+	}
+	panics("uint32 count overflow", func() { NewRange[uint32](max32, 1) })
+	panics("uint64 count overflow", func() { NewRange[uint64](max64, 1) })
+
+	r = NewRange[uint32](5, 5)
+	panics("SetLast max", func() { r.SetLast(max32) })
+	if r.First() != 5 || r.AfterLast() != 10 {
+		t.Fatalf("SetLast panic changed the range: got [%d,%d)", r.First(), r.AfterLast())
+	}
+	r.SetLast(max32 - 1)
+	if r.First() != 5 || r.AfterLast() != max32 {
+		t.Fatalf("wrong range after SetLast max-1: got [%d,%d)", r.First(), r.AfterLast())
+	}
+}
