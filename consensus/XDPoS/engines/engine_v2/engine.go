@@ -23,7 +23,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/consensus/clique"
 	"github.com/XinFinOrg/XDPoSChain/consensus/misc"
-	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
@@ -1167,6 +1166,15 @@ func (x *XDPoS_v2) processQC(blockChainReader consensus.ChainReader, incomingQuo
 		log.Error("[processQC] Refusing a QC that conflicts with the committed block", "qcNumber", incomingQuorumCert.ProposedBlockInfo.Number, "qcRound", incomingQuorumCert.ProposedBlockInfo.Round, "qcHash", incomingQuorumCert.ProposedBlockInfo.Hash, "committedNumber", x.highestCommitBlock.Number, "committedRound", x.highestCommitBlock.Round, "committedHash", x.highestCommitBlock.Hash)
 		return utils.ErrQCConflictsWithCommit
 	}
+	// A QC at or below the committed round can no longer move the commit, and
+	// one for a branch off the commit must not move highestQC or the lock onto
+	// that branch. processQC and the startup restore keep both above the
+	// commit, where such a QC changes nothing below, so skipping it keeps
+	// normal behaviour.
+	if x.highestCommitBlock != nil && incomingQuorumCert.ProposedBlockInfo.Round <= x.highestCommitBlock.Round {
+		log.Debug("[processQC] Skipping a QC at or below the committed round", "qcNumber", incomingQuorumCert.ProposedBlockInfo.Number, "qcRound", incomingQuorumCert.ProposedBlockInfo.Round, "committedRound", x.highestCommitBlock.Round)
+		return nil
+	}
 	// 1. Update HighestQC
 	if incomingQuorumCert.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round {
 		log.Debug("[processQC] update x.highestQuorumCert", "blockNum", incomingQuorumCert.ProposedBlockInfo.Number, "round", incomingQuorumCert.ProposedBlockInfo.Round, "hash", incomingQuorumCert.ProposedBlockInfo.Hash)
@@ -1302,14 +1310,11 @@ func (x *XDPoS_v2) conflictsWithCommittedBlock(chain consensus.ChainReader, qc *
 		return false
 	}
 	target := committed.Number.Uint64()
-	// A canonical header has only canonical ancestors, so once the walk meets
-	// one and the commit is canonical too, the answer is known. The parent walk
-	// below stays exact when the canonical index is mid-reorg.
-	committedIsCanonical := rawdb.ReadCanonicalHash(x.db, target) == committed.Hash
+	// Walk parent links only. The canonical index is no shortcut: reorgLocked
+	// writes one marker per height and drops the stale ones above the new head
+	// only at the end, so mid-reorg the committed height and a higher block of
+	// the branch being left can both read as canonical.
 	for header.Number.Uint64() > target {
-		if committedIsCanonical && rawdb.ReadCanonicalHash(x.db, header.Number.Uint64()) == header.Hash() {
-			return false
-		}
 		parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
 		if parent == nil {
 			// A stored header always has its parent, so an ancestry that stops
@@ -1361,7 +1366,7 @@ func (x *XDPoS_v2) restoreCommittedBlock(chain consensus.ChainReader, head *type
 			if grand == nil {
 				return
 			}
-			_, r0, _, err0 := x.getExtraFields(certified)
+			certifiedQC, r0, _, err0 := x.getExtraFields(certified)
 			_, r1, _, err1 := x.getExtraFields(parent)
 			_, r2, _, err2 := x.getExtraFields(grand)
 			if err0 != nil || err1 != nil || err2 != nil {
@@ -1370,10 +1375,31 @@ func (x *XDPoS_v2) restoreCommittedBlock(chain consensus.ChainReader, head *type
 			if r0 >= 2 && r1 == r0-1 && r2 == r0-2 {
 				x.highestCommitBlock = &types.BlockInfo{Number: grand.Number, Hash: grand.Hash(), Round: r2}
 				log.Info("[initial] Restored committed block", "number", grand.Number, "round", r2, "hash", grand.Hash())
+				x.raiseToRestoredCommit(chain, qc, certifiedQC)
 				return
 			}
 		}
 		child, certified = certified, parent
+	}
+}
+
+// raiseToRestoredCommit lifts highestQuorumCert, the lock and the round to the 3-chain that
+// restoreCommittedBlock just committed from, as processQC would have for that chain's QC.
+// initial took them from the head's QC, and a head verified on its own may carry a valid QC
+// for an older block than its parent, which leaves them below the restored commit. processQC
+// skips QCs at or below the committed round, so nothing would raise them later. qc certifies
+// the 3-chain's top block and certifiedQC, the QC that block carries, is its lock; neither
+// is lowered. The caller holds x.lock.
+func (x *XDPoS_v2) raiseToRestoredCommit(chain consensus.ChainReader, qc, certifiedQC *types.QuorumCert) {
+	if qc.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round {
+		x.highestQuorumCert = qc
+	}
+	if certifiedQC != nil && certifiedQC.ProposedBlockInfo != nil &&
+		(x.lockQuorumCert == nil || certifiedQC.ProposedBlockInfo.Round > x.lockQuorumCert.ProposedBlockInfo.Round) {
+		x.lockQuorumCert = certifiedQC
+	}
+	if qc.ProposedBlockInfo.Round >= x.currentRound {
+		x.setNewRound(chain, qc.ProposedBlockInfo.Round+1)
 	}
 }
 
