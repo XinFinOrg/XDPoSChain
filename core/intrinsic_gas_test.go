@@ -324,8 +324,37 @@ func TestIntrinsicGasEIP2780(t *testing.T) {
 	}
 }
 
-// TestFloorDataGasEIP2780 checks that the EIP-7623 floor sits on the EIP-2780
-// base, so it never undercuts the intrinsic base of the same transaction.
+// TestIntrinsicGasAuthRegularGas pins the EIP-8037/EIP-8038 authorization
+// tuple cost: 7,816 regular gas plus the 143-byte state prepayment.
+func TestIntrinsicGasAuthRegularGas(t *testing.T) {
+	t.Parallel()
+
+	var (
+		from  = common.HexToAddress("0x1111111111111111111111111111111111111111")
+		to    = common.HexToAddress("0x2222222222222222222222222222222222222222")
+		rules = params.Rules{IsHomestead: true, IsPrague: true, IsEIP1559: true, IsAmsterdam: true}
+		auths = []types.SetCodeAuthorization{{}}
+		noVal = uint256.NewInt(0)
+	)
+	if params.TxAuthTupleRegularGas != 7_816 {
+		t.Fatalf("auth regular gas = %d, want 7816", params.TxAuthTupleRegularGas)
+	}
+	got, err := IntrinsicGas(nil, nil, auths, from, &to, noVal, rules, params.CostPerStateByte)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxAuthTupleRegularGas; got.RegularGas != want {
+		t.Fatalf("regular gas = %d, want %d", got.RegularGas, want)
+	}
+	if want := uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte; got.StateGas != want {
+		t.Fatalf("state gas = %d, want %d", got.StateGas, want)
+	}
+}
+
+// TestFloorDataGasEIP2780 checks that the EIP-7623 floor is anchored to the
+// EIP-2780 sender base. The recipient, value-transfer and creation charges are
+// part of the intrinsic gas but not of the floor, so all four transaction
+// shapes below share the same floor.
 func TestFloorDataGasEIP2780(t *testing.T) {
 	t.Parallel()
 
@@ -334,7 +363,7 @@ func TestFloorDataGasEIP2780(t *testing.T) {
 		to    = common.HexToAddress("0x2222222222222222222222222222222222222222")
 		rules = params.Rules{IsHomestead: true, IsPrague: true, IsEIP1559: true, IsAmsterdam: true}
 		data  = []byte{0x01, 0x02, 0x03, 0x00, 0x00}
-		// 3 non-zero and 2 zero bytes, all charged four tokens at 16 gas.
+		// EIP-7976 counts every byte as four tokens at 16 gas.
 		dataCost = uint64(len(data)) * params.TxTokenPerNonZeroByte * params.TxCostFloorPerToken7976
 		noVal    = uint256.NewInt(0)
 		oneWei   = uint256.NewInt(1)
@@ -343,27 +372,19 @@ func TestFloorDataGasEIP2780(t *testing.T) {
 		name  string
 		to    *common.Address
 		value *uint256.Int
-		base  uint64
 	}{
-		{"self-transfer", &from, oneWei, params.TxBaseCost2780},
-		{"zero-value call", &to, noVal, params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam},
-		{"value transfer", &to, oneWei, params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxValueCost2780},
-		{"contract creation", nil, noVal, params.TxBaseCost2780 + params.CreateAccessAmsterdam},
+		{"self-transfer", &from, oneWei},
+		{"zero-value call", &to, noVal},
+		{"value transfer", &to, oneWei},
+		{"contract creation", nil, noVal},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			floor, err := FloorDataGas(rules, from, tt.to, tt.value, data, nil)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if want := tt.base + dataCost; floor != want {
+			if want := params.TxBaseCost2780 + dataCost; floor != want {
 				t.Fatalf("floor = %d, want %d", floor, want)
-			}
-			intrinsic, err := IntrinsicGas(data, nil, nil, from, tt.to, tt.value, rules, params.CostPerStateByte)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if floor < intrinsic.RegularGas {
-				t.Fatalf("floor %d undercuts intrinsic gas %d", floor, intrinsic.RegularGas)
 			}
 		})
 	}

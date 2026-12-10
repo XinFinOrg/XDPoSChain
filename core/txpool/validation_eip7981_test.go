@@ -50,11 +50,11 @@ func TestValidateTransactionAccessListAmsterdam(t *testing.T) {
 		berlinGas = params.TxGas + params.TxAccessListAddressGas + params.TxAccessListStorageKeyGas
 		// EIP-7981 adds (20 + 32) bytes * 4 tokens * 16 gas.
 		amsterdamGas = berlinGas + (common.AddressLength+common.HashLength)*params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976
-		// 100 non-zero calldata bytes put the floor above the intrinsic cost,
+		// 500 non-zero calldata bytes put the floor above the intrinsic cost,
 		// so the access-list tokens in the floor have to be priced.
-		data      = bytes.Repeat([]byte{0xff}, 100)
+		data      = bytes.Repeat([]byte{0xff}, 500)
 		dataGas   = amsterdamGas + uint64(len(data))*params.TxDataNonZeroGasEIP2028
-		dataFloor = params.TxGas + (uint64(len(data))+uint64(common.AddressLength+common.HashLength))*params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976
+		dataFloor = params.TxBaseCost2780 + (uint64(len(data))+uint64(common.AddressLength+common.HashLength))*params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976
 	)
 	amsterdam := params.TestChainConfig.Clone()
 	prague := params.TestChainConfig.Clone()
