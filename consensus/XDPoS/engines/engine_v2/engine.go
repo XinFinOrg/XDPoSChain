@@ -282,31 +282,14 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 	lastGapHeader := chain.GetHeaderByNumber(lastGapNum)
 	lastGapHash := lastGapHeader.Hash()
 
-	snap, err := loadSnapshot(x.db, lastGapHash)
+	_, err = loadSnapshot(x.db, lastGapHash)
 	reportBootstrapSnapshotLoad(x.db, lastGapNum, lastGapHash, err)
 
-	if snap == nil {
-		checkpointHeader := chain.GetHeaderByNumber(x.config.V2.SwitchBlock.Uint64())
-
-		log.Info("[initial] init first snapshot")
-		_, _, masternodes, err := x.getExtraFields(checkpointHeader)
-		if err != nil {
-			log.Error("[initial] Error while get masternodes", "error", err)
-			return err
-		}
-
-		if len(masternodes) == 0 {
-			log.Error("[initial] masternodes are empty", "v2switch", x.config.V2.SwitchBlock.Uint64())
-			return fmt.Errorf("masternodes are empty v2 switch number: %d", x.config.V2.SwitchBlock.Uint64())
-		}
-
-		snap := NewSnapshot(lastGapNum, lastGapHeader.Hash(), masternodes)
-		x.snapshots.Add(snap.Hash, snap)
-		err = StoreSnapshot(snap, x.db)
-		if err != nil {
-			log.Error("[initial] Error while store snapshot", "error", err)
-			return err
-		}
+	// A stored snapshot is used only while it matches the switch header; see
+	// bootstrapSnapshot, which getSnapshot goes through as well.
+	if _, err := x.bootstrapSnapshot(chain, lastGapNum, lastGapHash); err != nil {
+		log.Error("[initial] Error while preparing the first v2 snapshot", "v2switch", x.config.V2.SwitchBlock.Uint64(), "error", err)
+		return err
 	}
 
 	// Initial timeout

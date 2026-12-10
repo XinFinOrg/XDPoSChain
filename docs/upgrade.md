@@ -313,7 +313,7 @@ The policy reacts to a `ConfigCompatError`; a config rejected by `CheckConfigFor
 
 ## XDPoS Fast Sync Requires a Pinned Pivot
 
-Fast sync does not execute the blocks below its pivot and does not fully verify their headers. It never builds the gap snapshots that v2 epoch-switch validator lists are checked against, and the reduced v1 check does not compare checkpoint signer lists. Every validator list used to verify the blocks after the pivot, including the list the first v2 epoch starts from, descends from those headers, so a pivot below the v2 switch block is no safer than one above it. Below the pivot, the only thing that authenticates those lists is a pivot hash the operator pins: every canonical ancestor of that pivot is bound to it through the parent-hash chain.
+Fast sync does not execute the blocks below its pivot and does not fully verify their headers. It does not build gap snapshots by executing those blocks, so while their headers are imported there is no snapshot to check a v2 epoch-switch validator list against; a pinned sync derives the gap snapshots afterwards from the downloaded gap-block state, once the pivot hash has matched. The reduced v1 check does not compare checkpoint signer lists either. Every validator list used to verify the blocks after the pivot, including the list the first v2 epoch starts from, descends from those headers, so a pivot below the v2 switch block is no safer than one above it. Below the pivot, the only thing that authenticates those lists is a pivot hash the operator pins: every canonical ancestor of that pivot is bound to it through the parent-hash chain.
 
 ### What changes
 

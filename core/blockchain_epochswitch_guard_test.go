@@ -10,6 +10,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/consensus/tests/engine_v2_tests"
+	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/params"
@@ -198,4 +199,17 @@ func TestGuardRefusesSwitchWithOffCanonicalGap(t *testing.T) {
 	// The ancestry is resolved from the database as well as from the batch.
 	err = blockchain.GuardUnanchoredEpochSwitches(below[len(below)-1:])
 	assert.ErrorIs(t, err, consensus.ErrUnknownAncestor, "switch whose branch is neither stored nor in the batch")
+}
+
+// TestTrustFastSyncPivotFailureIsLocal checks that a failure to record the pinned
+// pivot is classified as this node's condition. The pivot hash already matched
+// the operator's pin, so the downloader must not back off the peer that served it.
+func TestTrustFastSyncPivotFailureIsLocal(t *testing.T) {
+	t.Parallel()
+	blockchain, _, _, _, _, _ := engine_v2_tests.PrepareXDCTestBlockChainForV2Engine(t, 910, params.TestXDPoSMockChainConfig, nil)
+
+	err := blockchain.TrustFastSyncPivot(nil)
+	require.Error(t, err)
+	assert.True(t, core.IsLocalInsertError(err), "anchor failure must be local: %v", err)
+	assert.True(t, blockchain.IsLocalInsertError(err))
 }

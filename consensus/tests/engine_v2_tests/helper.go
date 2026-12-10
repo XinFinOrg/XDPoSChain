@@ -563,11 +563,7 @@ func PrepareXDCTestBlockChainForV2Engine(t *testing.T, numOfBlocks int, chainCon
 
 	var currentForkBlock *types.Block
 
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
+	drainCheckpointCh(t, "[V2]")
 
 	// Insert initial blocks
 	for i := 1; i <= numOfBlocks; i++ {
@@ -642,11 +638,7 @@ func PrepareXDCTestBlockChainWithPenaltyForV2Engine(t *testing.T, numOfBlocks in
 
 	currentBlock := blockchain.Genesis()
 
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
+	drainCheckpointCh(t, "[V2]")
 
 	// Insert initial blocks
 	for i := 1; i <= numOfBlocks; i++ {
@@ -690,11 +682,7 @@ func PrepareXDCTestBlockChainWithPenaltyCustomized(t *testing.T, numOfBlocks int
 
 	currentBlock := blockchain.Genesis()
 
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
+	drainCheckpointCh(t, "[V2]")
 
 	penaltyCnt := 0
 	// Insert initial blocks
@@ -747,11 +735,7 @@ func PrepareXDCTestBlockChainWith128Candidates(t *testing.T, numOfBlocks int, ch
 
 	currentBlock := blockchain.Genesis()
 
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
+	drainCheckpointCh(t, "[V2]")
 
 	// Insert initial blocks
 	for i := 1; i <= numOfBlocks; i++ {
@@ -803,11 +787,7 @@ func PrepareXDCTestBlockChainWithProtectorObserver(t *testing.T, numOfBlocks int
 
 	currentBlock := blockchain.Genesis()
 
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
+	drainCheckpointCh(t, "[V2]")
 
 	// Insert initial blocks
 	for i := 1; i <= numOfBlocks; i++ {
@@ -1118,4 +1098,29 @@ func generateV2Extra(roundNumber int64, currentBlock *types.Block, signer common
 		panic(fmt.Errorf("error encode extra into bytes: %v", err))
 	}
 	return extraInBytes
+}
+
+// drainCheckpointCh stands in for the staking loop that consumes
+// core.CheckpointCh, until the test ends. The channel is global to the test
+// binary, so a receiver left running after its test would steal the signals
+// later tests in the same binary (core's checkpoint tests, -count runs) wait for.
+func drainCheckpointCh(t *testing.T, tag string) {
+	t.Helper()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case msg := <-core.CheckpointCh:
+				log.Info(tag+" Got a message from core CheckpointChan!", "msg", msg)
+			case <-stop:
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+	})
 }

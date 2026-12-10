@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -152,6 +153,11 @@ func (c *repairTestChain) addHeader(header *types.Header) {
 		c.headers = make(map[uint64]*types.Header)
 	}
 	c.headers[header.Number.Uint64()] = header
+	// A real chain's headers by number are its canonical ones, which the engine
+	// reads back from the database when it decides whether to persist.
+	if c.db != nil {
+		rawdb.WriteCanonicalHash(c.db, header.Hash(), header.Number.Uint64())
+	}
 	if c.head == nil || header.Number.Uint64() > c.head.Number.Uint64() {
 		c.head = header
 	}
@@ -1057,4 +1063,90 @@ func TestReportBootstrapSnapshotLoad(t *testing.T) {
 			t.Fatalf("a read failure was not reported: %v", logs.messages())
 		}
 	})
+}
+
+// TestBootstrapSnapshotFollowsSwitchHeader covers a fast sync whose peer served a
+// forged v2 switch header above an honest gap block. The bootstrap snapshot is
+// stored under the gap hash, which the forgery leaves unchanged, so once the
+// forged branch is rejected and an honest peer's switch header becomes canonical,
+// the snapshot built from the forgery must not be served again: it would reject
+// the honest first v2 epoch switch.
+func TestBootstrapSnapshotFollowsSwitchHeader(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	x := newRepairEngine(db)
+	gap := &types.Header{Number: new(big.Int).SetUint64(testRepairGap), Extra: []byte("gap")}
+	forgedNodes := []common.Address{{0xbb}}
+	honestNodes := []common.Address{{0x2}, {0x3}, {0x4}}
+
+	// The forged branch's headers were stored as canonical, and the engine cached
+	// and stored the bootstrap snapshot built from its switch header.
+	forged := &repairTestChain{db: db}
+	forged.addHeader(gap)
+	forged.addHeader(&types.Header{Number: new(big.Int).SetUint64(testRepairSwitchBlock), Extra: bootstrapExtra(forgedNodes)})
+	snap, err := x.getSnapshot(forged, testRepairGap, true)
+	if err != nil {
+		t.Fatalf("getSnapshot() on the forged branch = %v", err)
+	}
+	if !slices.Equal(snap.NextEpochCandidates, forgedNodes) {
+		t.Fatalf("candidates = %v, want %v", snap.NextEpochCandidates, forgedNodes)
+	}
+	assertSnapshotStored(t, db, gap.Hash(), forgedNodes)
+
+	// The branch is rejected and the honest switch header replaces it.
+	honest := &repairTestChain{db: db}
+	honest.addHeader(gap)
+	honest.addHeader(&types.Header{Number: new(big.Int).SetUint64(testRepairSwitchBlock), Extra: bootstrapExtra(honestNodes)})
+	snap, err = x.getSnapshot(honest, testRepairGap, true)
+	if err != nil {
+		t.Fatalf("getSnapshot() on the honest branch = %v", err)
+	}
+	if !slices.Equal(snap.NextEpochCandidates, honestNodes) {
+		t.Fatalf("candidates after the honest switch header = %v, want %v", snap.NextEpochCandidates, honestNodes)
+	}
+	assertSnapshotStored(t, db, gap.Hash(), honestNodes)
+	if cached, ok := x.snapshots.Get(gap.Hash()); !ok || !slices.Equal(cached.NextEpochCandidates, honestNodes) {
+		t.Fatalf("cached snapshot = %v, want %v", cached, honestNodes)
+	}
+}
+
+// TestBootstrapSnapshotNotPersistedFromBatchHeader checks that a switch header
+// still under verification cannot replace the stored bootstrap snapshot. The
+// reader VerifyHeaders passes returns the batch's own headers by number, so the
+// snapshot built from a batch header serves that check alone.
+func TestBootstrapSnapshotNotPersistedFromBatchHeader(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	x := newRepairEngine(db)
+	gap := &types.Header{Number: new(big.Int).SetUint64(testRepairGap), Extra: []byte("gap")}
+	honestNodes := []common.Address{{0x2}, {0x3}, {0x4}}
+	forgedNodes := []common.Address{{0xbb}}
+
+	honest := &repairTestChain{db: db}
+	honest.addHeader(gap)
+	honest.addHeader(&types.Header{Number: new(big.Int).SetUint64(testRepairSwitchBlock), Extra: bootstrapExtra(honestNodes)})
+	if _, err := x.getSnapshot(honest, testRepairGap, true); err != nil {
+		t.Fatalf("getSnapshot() = %v", err)
+	}
+	stored := storedSnapshotBlob(t, db, gap.Hash())
+
+	// A batch reader: its headers are not canonical in the database.
+	batch := &repairTestChain{}
+	batch.addHeader(gap)
+	batch.addHeader(&types.Header{Number: new(big.Int).SetUint64(testRepairSwitchBlock), Extra: bootstrapExtra(forgedNodes)})
+	snap, err := x.getSnapshot(batch, testRepairGap, true)
+	if err != nil {
+		t.Fatalf("getSnapshot() on the batch = %v", err)
+	}
+	if !slices.Equal(snap.NextEpochCandidates, forgedNodes) {
+		t.Fatalf("batch candidates = %v, want the batch switch header's %v", snap.NextEpochCandidates, forgedNodes)
+	}
+	if got := storedSnapshotBlob(t, db, gap.Hash()); !bytes.Equal(got, stored) {
+		t.Fatal("a batch switch header replaced the stored bootstrap snapshot")
+	}
+	if cached, ok := x.snapshots.Get(gap.Hash()); !ok || !slices.Equal(cached.NextEpochCandidates, honestNodes) {
+		t.Fatalf("cached snapshot = %v, want %v", cached, honestNodes)
+	}
+	snap, err = x.getSnapshot(honest, testRepairGap, true)
+	if err != nil || !slices.Equal(snap.NextEpochCandidates, honestNodes) {
+		t.Fatalf("getSnapshot() after the batch = %v, %v; want %v", snap, err, honestNodes)
+	}
 }
