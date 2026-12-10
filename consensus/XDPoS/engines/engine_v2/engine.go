@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/accounts"
@@ -65,7 +66,19 @@ type XDPoS_v2 struct {
 	timeoutWorker *countdown.CountdownTimer // Timer to generate broadcast timeout msg if threashold reached
 	timeoutCount  int                       // number of timeout being sent
 
-	timeoutPool           *utils.Pool
+	timeoutPool *utils.Pool
+	// futureTimeouts holds at most one verified timeout per signer and gap
+	// number for futureTimeoutRound, which is currentRound+1 when it was
+	// filled: the same slots the timeout pool gives. The timeout pool is
+	// cleared on every new round, so these are kept apart and moved into it
+	// by setNewRound. Protected by lock.
+	futureTimeouts     map[futureTimeoutKey]*types.Timeout
+	futureTimeoutRound types.Round
+	// relayRound mirrors currentRound for RelayVote and RelayTimeout, which
+	// run without lock. voteRelay and timeoutRelay hold what they relayed.
+	relayRound            atomic.Uint64
+	voteRelay             relaySeen
+	timeoutRelay          relaySeen
 	votePool              *utils.Pool
 	currentRound          types.Round
 	highestSelfMinedRound types.Round
@@ -278,6 +291,7 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 		}
 		// can not call processQC because round is equal to default
 		x.currentRound = 1
+		x.relayRound.Store(1)
 		x.highestQuorumCert = quorumCert
 	} else {
 		log.Info("[initial] highest QC from current header")
@@ -1185,9 +1199,11 @@ func (x *XDPoS_v2) processQC(blockChainReader consensus.ChainReader, incomingQuo
 func (x *XDPoS_v2) setNewRound(blockChainReader consensus.ChainReader, round types.Round) {
 	log.Info("[setNewRound] new round and reset pools and workers", "round", round)
 	x.currentRound = round
+	x.relayRound.Store(uint64(round))
 	x.timeoutCount = 0
 	x.timeoutWorker.Reset(blockChainReader, x.currentRound, x.highestQuorumCert.ProposedBlockInfo.Round)
 	x.timeoutPool.Clear()
+	x.replayFutureTimeouts(blockChainReader, round)
 	// don't need to clean vote pool, we have other process to clean and it's not good to clean here, some edge case may break
 	// for example round gets bump during collecting vote, so we have to keep vote.
 

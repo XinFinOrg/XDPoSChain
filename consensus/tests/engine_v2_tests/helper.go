@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	crand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -67,6 +68,59 @@ func SignHashByPK(pk *ecdsa.PrivateKey, itemToSign []byte) []byte {
 		panic(err)
 	}
 	return signedHash
+}
+
+// signVariant signs hash with a fresh random nonce, so repeated calls return
+// distinct valid low-S 65-byte signatures by the same key. crypto.Sign is
+// deterministic (RFC 6979), but any nonce gives a valid signature: this is how
+// one masternode makes many copies of the same vote or timeout.
+func signVariant(t *testing.T, key *ecdsa.PrivateKey, hash []byte) []byte {
+	t.Helper()
+	n := crypto.S256().Params().N
+	halfN := new(big.Int).Rsh(n, 1)
+	want := crypto.PubkeyToAddress(key.PublicKey)
+	z := new(big.Int).SetBytes(hash)
+	for {
+		k, err := crand.Int(crand.Reader, n)
+		if err != nil || k.Sign() == 0 {
+			continue
+		}
+		// R = k*G: the public key of k taken as a private key.
+		nonceKey, err := crypto.ToECDSA(k.FillBytes(make([]byte, 32)))
+		if err != nil {
+			continue
+		}
+		r := new(big.Int).Mod(nonceKey.PublicKey.X, n)
+		if r.Sign() == 0 {
+			continue
+		}
+		// s = k^-1 * (z + r*d) mod n
+		s := new(big.Int).Mul(r, key.D)
+		s.Add(s, z)
+		s.Mul(s, new(big.Int).ModInverse(k, n))
+		s.Mod(s, n)
+		if s.Sign() == 0 {
+			continue
+		}
+		if s.Cmp(halfN) > 0 {
+			s.Sub(n, s) // low-S, or verifyMsgSignature rejects it
+		}
+		sig := make([]byte, 65)
+		r.FillBytes(sig[:32])
+		s.FillBytes(sig[32:64])
+		for v := byte(0); v < 2; v++ { // find the recovery id
+			sig[64] = v
+			pub, err := crypto.Ecrecover(hash, sig)
+			if err != nil {
+				continue
+			}
+			var addr common.Address
+			copy(addr[:], crypto.Keccak256(pub[1:])[12:])
+			if addr == want {
+				return sig
+			}
+		}
+	}
 }
 
 // drainBroadcast drops everything already pending on ch without blocking.

@@ -56,6 +56,13 @@ func (v *Vote) PoolKey() string {
 	return fmt.Sprint(v.ProposedBlockInfo.Round, ":", v.GapNumber, ":", v.ProposedBlockInfo.Number, ":", v.ProposedBlockInfo.Hash.Hex())
 }
 
+// SignerScope lets a signer hold one vote per round in the vote pool: an
+// honest node votes once per round, so a second vote for another block is
+// equivocation.
+func (v *Vote) SignerScope() string {
+	return fmt.Sprint(v.ProposedBlockInfo.Round)
+}
+
 func (v *Vote) GetSigner() common.Address {
 	return v.signer
 }
