@@ -5,7 +5,14 @@
 - **Keep changes minimal and focused.** Only modify code directly related to the task at hand. Do not refactor unrelated code, rename existing variables or functions for style, or bundle unrelated fixes into the same commit or PR.
 - **Do not add, remove, or update dependencies** unless the task explicitly requires it.
 - **Reuse existing functions.** When a function almost does what you need, change it instead of adding a near-duplicate next to it. If callers need to know that it failed, add an error (or another) return value and update every caller to handle it. Do not add a parallel variant such as `GetFooStrict` just to avoid touching the existing callers; add a new function only when its behaviour really differs.
-- **Do not write comments that describe what the code does.** Clear names and the code already say that. Comment only on what the code cannot show: why it is done this way, a non-obvious constraint or invariant, a workaround, or a reference to an issue or spec. Do not add doc comments that only restate the function name and its body.
+- **Default to no comment.** Keep or add a comment only if a maintainer reading the code months later would lose non-obvious information without it.
+  - Worth a comment: why the code is done this way, an invariant or subtle edge case, an external or compatibility constraint, an ordering, concurrency or security constraint, a workaround, or why a simpler version would be wrong.
+  - Delete, do not polish, comments that restate the code, narrate control flow, label a declaration, or repeat its name, type or signature. Words like "Never" or "Important" do not make a comment necessary.
+  - Write doc comments only when they add contract information the signature cannot show, such as error behaviour, side effects, preconditions, units or special values.
+  - Never invent a rationale. Base it on the code, tests, specs or an issue; if there is none, leave the comment out.
+  - Describe the code as it is. Do not narrate history ("now", "previously", "no longer") or refer to the PR, review or conversation. Update or remove comments your change makes stale.
+  - When a comment covers for confusing code, prefer a small clarifying change such as a better local name.
+  - Keep machine-significant comments intact: build tags, `//go:` directives, `//nolint`, generated-code markers and license headers.
 
 ## Pre-Commit Checklist
 
