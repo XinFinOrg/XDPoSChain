@@ -62,7 +62,7 @@ const (
 // and associated subscription in the event system.
 type filter struct {
 	typ      Type
-	deadline *time.Timer // filter is inactiv when deadline triggers
+	deadline *time.Timer // filter is inactive when deadline triggers
 	hashes   []common.Hash
 	txs      []*types.Transaction
 	crit     FilterCriteria
