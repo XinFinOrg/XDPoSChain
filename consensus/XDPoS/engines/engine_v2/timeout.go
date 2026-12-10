@@ -440,8 +440,19 @@ Function that will be called by timer when countdown reaches its threshold.
 In the engine v2, we would need to broadcast timeout messages to other peers
 */
 func (x *XDPoS_v2) OnCountdownTimeout(time time.Time, chain interface{}) error {
+	// A callback armed before Close can outlive the engine. Leave before the
+	// chain cast below, or the nil reader a stopped chain hands over panics.
+	if x.quitClosed() {
+		return nil
+	}
 	x.lock.Lock()
 	defer x.lock.Unlock()
+	// Close waits for a callback that got this far under x.lock, so the check
+	// above can be stale by now: the engine may have shut down while this
+	// callback was waiting for the lock.
+	if x.quitClosed() {
+		return nil
+	}
 
 	// Check if we are within the master node list
 	allow := x.allowedToSend(chain.(consensus.ChainReader), chain.(consensus.ChainReader).CurrentHeader(), "timeout")

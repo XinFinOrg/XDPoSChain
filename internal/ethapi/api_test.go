@@ -349,6 +349,7 @@ func (testEngine) CalcDifficulty(consensus.ChainReader, uint64, *types.Header) *
 }
 
 func (testEngine) APIs(consensus.ChainReader) []rpc.API { return nil }
+func (testEngine) Close() error                         { return nil }
 
 type storageBackendMock struct {
 	*backendMock

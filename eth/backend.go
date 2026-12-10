@@ -791,6 +791,12 @@ func (e *Ethereum) Stop() error {
 	e.miner.Stop()
 	log.Info("Ethereum miner stopped")
 
+	log.Info("Stopping Ethereum consensus engine")
+	if err := e.engine.Close(); err != nil {
+		log.Error("Ethereum consensus engine stop failed", "err", err)
+	}
+	log.Info("Ethereum consensus engine stopped")
+
 	log.Info("Stopping Ethereum eventMux start")
 	e.eventMux.Stop()
 	log.Info("Ethereum eventMux stopped")
