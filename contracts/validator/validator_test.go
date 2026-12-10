@@ -49,10 +49,19 @@ var (
 	acc4Addr   = crypto.PubkeyToAddress(acc4Key.PublicKey)
 )
 
+// validatorTestConfig keeps the XDC mock chain with Amsterdam disabled: these
+// tests only exercise the validator bindings, and the Amsterdam account-creation
+// state gas does not fit the 10M block gas limit used by the simulated backend.
+var validatorTestConfig = func() *params.ChainConfig {
+	config := params.TestXDPoSMockChainConfig.Clone()
+	config.AmsterdamBlock = nil
+	return config
+}()
+
 // TestValidator tests validator.
 func TestValidator(t *testing.T) {
-	contractBackend := backends.NewXDCSimulatedBackend(types.GenesisAlloc{addr: {Balance: big.NewInt(0).Mul(big.NewInt(1e18), big.NewInt(1000))}}, 10000000, params.TestXDPoSMockChainConfig)
-	transactOpts, err := bind.NewKeyedTransactorWithChainID(key, params.TestXDPoSMockChainConfig.ChainID)
+	contractBackend := backends.NewXDCSimulatedBackend(types.GenesisAlloc{addr: {Balance: big.NewInt(0).Mul(big.NewInt(1e18), big.NewInt(1000))}}, 10000000, validatorTestConfig)
+	transactOpts, err := bind.NewKeyedTransactorWithChainID(key, validatorTestConfig.ChainID)
 	if err != nil {
 		t.Fatalf("can't create transactor: %v", err)
 	}
@@ -95,17 +104,17 @@ func TestRewardBalance(t *testing.T) {
 		acc1Addr: {Balance: big.NewInt(0).Mul(big.NewInt(1e18), big.NewInt(1000))},
 		acc2Addr: {Balance: big.NewInt(0).Mul(big.NewInt(1e18), big.NewInt(1000))},
 		acc4Addr: {Balance: big.NewInt(0).Mul(big.NewInt(1e18), big.NewInt(1000))},
-	}, 42000000, params.TestXDPoSMockChainConfig)
-	acc1Opts, err := bind.NewKeyedTransactorWithChainID(acc1Key, params.TestXDPoSMockChainConfig.ChainID)
+	}, 42000000, validatorTestConfig)
+	acc1Opts, err := bind.NewKeyedTransactorWithChainID(acc1Key, validatorTestConfig.ChainID)
 	if err != nil {
 		t.Fatalf("can't create acc1 transactor: %v", err)
 	}
-	acc2Opts, err := bind.NewKeyedTransactorWithChainID(acc2Key, params.TestXDPoSMockChainConfig.ChainID)
+	acc2Opts, err := bind.NewKeyedTransactorWithChainID(acc2Key, validatorTestConfig.ChainID)
 	if err != nil {
 		t.Fatalf("can't create acc2 transactor: %v", err)
 	}
 	accounts := []*bind.TransactOpts{acc1Opts, acc2Opts}
-	transactOpts, err := bind.NewKeyedTransactorWithChainID(acc1Key, params.TestXDPoSMockChainConfig.ChainID)
+	transactOpts, err := bind.NewKeyedTransactorWithChainID(acc1Key, validatorTestConfig.ChainID)
 	if err != nil {
 		t.Fatalf("can't create deploy transactor: %v", err)
 	}
@@ -131,7 +140,7 @@ func TestRewardBalance(t *testing.T) {
 	contractBackend.Commit()
 
 	// Propose master node acc3Addr.
-	opts, err := bind.NewKeyedTransactorWithChainID(acc4Key, params.TestXDPoSMockChainConfig.ChainID)
+	opts, err := bind.NewKeyedTransactorWithChainID(acc4Key, validatorTestConfig.ChainID)
 	if err != nil {
 		t.Fatalf("can't create proposer transactor: %v", err)
 	}
@@ -293,8 +302,8 @@ func TestStatedbUtils(t *testing.T) {
 		acc2Addr: {Balance: validatorCap},
 		acc4Addr: {Balance: validatorCap},
 	}
-	contractBackend := backends.NewXDCSimulatedBackend(genesisAlloc, 10000000, params.TestXDPoSMockChainConfig)
-	transactOpts, err := bind.NewKeyedTransactorWithChainID(key, params.TestXDPoSMockChainConfig.ChainID)
+	contractBackend := backends.NewXDCSimulatedBackend(genesisAlloc, 10000000, validatorTestConfig)
+	transactOpts, err := bind.NewKeyedTransactorWithChainID(key, validatorTestConfig.ChainID)
 	if err != nil {
 		t.Fatalf("can't create transactor: %v", err)
 	}
@@ -326,7 +335,7 @@ func TestStatedbUtils(t *testing.T) {
 		Code:    code,
 		Storage: storage,
 	}
-	contractBackendForValidator := backends.NewXDCSimulatedBackend(genesisAlloc, 10000000, params.TestXDPoSMockChainConfig)
+	contractBackendForValidator := backends.NewXDCSimulatedBackend(genesisAlloc, 10000000, validatorTestConfig)
 	validator, err := NewValidator(transactOpts, common.MasternodeVotingSMCBinary, contractBackendForValidator)
 	if err != nil {
 		t.Fatalf("can't get validator object: %v", err)

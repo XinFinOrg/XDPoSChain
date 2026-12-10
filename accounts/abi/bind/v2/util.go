@@ -19,6 +19,7 @@ package bind
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	ethereum "github.com/XinFinOrg/XDPoSChain"
@@ -80,11 +81,17 @@ func WaitDeployed(ctx context.Context, b DeployBackend, hash common.Hash) (commo
 // pending transactions in addition to the blockchain. A backend that only serves
 // mined transactions never reports a pending one, so when the backend also supports
 // receipt lookups, an existing receipt counts as acceptance too. It stops waiting
-// when the context is canceled, returning its error.
+// when the context is canceled.
+//
+// Pool rejections are indistinguishable from missing transactions: ContractBackend
+// exposes no verdict, and submission-time rejections surface from Deploy*. On
+// cancellation the error wraps the last lookup error unless a later poll found the
+// transaction absent; callers must use errors.Is to match cancellation.
 func WaitAccepted(ctx context.Context, d ContractBackend, txHash common.Hash) error {
 	queryTicker := time.NewTicker(time.Second)
 	defer queryTicker.Stop()
 	logger := log.New("hash", txHash)
+	var lastErr error
 	// Receipts are probed through a type assertion because widening ContractBackend
 	// would break the generated bindings passing themselves along. The probe costs one
 	// extra request per second while the transaction lookup keeps failing; the ticker is
@@ -95,9 +102,24 @@ func WaitAccepted(ctx context.Context, d ContractBackend, txHash common.Hash) er
 		logger.Trace("Backend does not support receipt lookups")
 	}
 	for {
+		// A poll with only not-found results makes earlier errors stale
+		allNotFound := true
+
 		_, _, err := d.TransactionByHash(ctx, txHash)
 		if err == nil {
 			return nil
+		}
+		// ErrNotFound means the transaction is absent; the context's own error
+		// says nothing about it. Record the error before the receipt probe so a
+		// later receipt error replaces it
+		if errors.Is(err, ethereum.ErrNotFound) {
+			logger.Trace("Transaction not yet accepted")
+		} else {
+			logger.Trace("Transaction lookup failed", "err", err)
+			allNotFound = false
+			if !isContextError(ctx, err) {
+				lastErr = err
+			}
 		}
 		if hasReceipts {
 			if _, err := receipts.TransactionReceipt(ctx, txHash); err == nil {
@@ -106,21 +128,29 @@ func WaitAccepted(ctx context.Context, d ContractBackend, txHash common.Hash) er
 				logger.Trace("Receipt not available yet")
 			} else {
 				logger.Trace("Receipt lookup failed", "err", err)
+				allNotFound = false
+				if !isContextError(ctx, err) {
+					lastErr = err
+				}
 			}
 		}
-
-		// ethclient's TransactionByHash reports unknown hashes as ErrNotFound.
-		if errors.Is(err, ethereum.ErrNotFound) {
-			logger.Trace("Transaction not yet accepted")
-		} else {
-			logger.Trace("Transaction lookup failed", "err", err)
+		if allNotFound {
+			lastErr = nil
 		}
 
 		// Wait for the next round.
 		select {
 		case <-ctx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("%w: lookup failed: %w", ctx.Err(), lastErr)
+			}
 			return ctx.Err()
 		case <-queryTicker.C:
 		}
 	}
+}
+
+func isContextError(ctx context.Context, err error) bool {
+	ctxErr := ctx.Err()
+	return ctxErr != nil && errors.Is(err, ctxErr)
 }

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -588,6 +589,79 @@ func TestDispatcherCloseAfterClosedSink(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("dispatchResponse hung waiting for the handler verdict")
 	}
+}
+
+// TestDispatcherSharedSinkNoSteal verifies that cancelling a request does not
+// drain a response another request is delivering on the shared sink.
+func TestDispatcherSharedSinkNoSteal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer, app := newDispatcherTestPeer(t)
+
+		// Both requests share one unbuffered sink, as the concurrent fetcher does.
+		sink := make(chan *Response)
+		reqB := &Request{id: 1, sink: sink, code: GetBlockHeadersMsg, want: BlockHeadersMsg, data: []common.Hash{}}
+		reqA := &Request{id: 2, sink: sink, code: GetBlockHeadersMsg, want: BlockHeadersMsg, data: []common.Hash{}}
+		dispatchTestRequest(t, peer, app, reqB)
+		dispatchTestRequest(t, peer, app, reqA)
+
+		// Take B's response; its dispatch now waits for the Done verdict.
+		resB := &Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}, accepted: make(chan struct{})}
+		verdictB := make(chan error, 1)
+		go func() { verdictB <- peer.dispatchResponse(resB) }()
+		select {
+		case <-resB.accepted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("response B was not accepted")
+		}
+		select {
+		case res := <-sink:
+			if res != resB {
+				t.Fatalf("received response %p, want %p", res, resB)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("response B was not delivered")
+		}
+		// A parks on the sink because no reader is waiting.
+		resA := &Response{id: 2, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}, accepted: make(chan struct{})}
+		verdictA := make(chan error, 1)
+		go func() { verdictA <- peer.dispatchResponse(resA) }()
+		select {
+		case <-resA.accepted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("response A was not accepted")
+		}
+		// Wait until A is durably blocked on the sink send. A received the
+		// dispatcher's acceptance hook before this select, so with no reader on the
+		// unbuffered sink the only remaining block is the send itself.
+		synctest.Wait()
+
+		// Cancel B; A's response must stay on the sink and B must keep waiting.
+		if err := reqB.Close(); err != nil {
+			t.Fatalf("failed to cancel request B: %v", err)
+		}
+		synctest.Wait() // let B process the cancellation before receiving A
+		select {
+		case err := <-verdictB:
+			t.Fatalf("cancelled request B returned (%v) instead of waiting for its verdict: response A was stolen", err)
+		default:
+		}
+		select {
+		case res := <-sink:
+			if res != resA {
+				t.Fatalf("received response %p, want %p", res, resA)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("response A is gone after cancelling request B")
+		}
+		resA.Done <- nil
+		resB.Done <- nil
+		if err := dispatchTestVerdict(t, verdictA); err != nil {
+			t.Fatalf("response A verdict: %v", err)
+		}
+		if err := dispatchTestVerdict(t, verdictB); err != nil {
+			t.Fatalf("response B verdict: %v", err)
+		}
+	})
 }
 
 // TestDispatcherDoubleClose checks that closing a request twice is a no-op

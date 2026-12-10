@@ -81,6 +81,7 @@ func TestTxGasChangeStream(t *testing.T) {
 					txev(100_000, 79_000, tracing.GasChangeTxIntrinsicGas),
 					txev(0, 79_000, tracing.GasChangeCallInitialBalance),
 					txev(79_000, 0, tracing.GasChangeCallLeftOverReturned),
+					txev(79_000, 79_000, tracing.GasChangeTxRefunds),
 					txev(79_000, 0, tracing.GasChangeTxLeftOverReturned),
 				},
 				true: {
@@ -88,6 +89,7 @@ func TestTxGasChangeStream(t *testing.T) {
 					txev(100_000, 85_000, tracing.GasChangeTxIntrinsicGas),
 					txev(0, 85_000, tracing.GasChangeCallInitialBalance),
 					txev(85_000, 0, tracing.GasChangeCallLeftOverReturned),
+					txev(85_000, 85_000, tracing.GasChangeTxRefunds),
 					txev(85_000, 0, tracing.GasChangeTxLeftOverReturned),
 				},
 			},
@@ -100,6 +102,7 @@ func TestTxGasChangeStream(t *testing.T) {
 					txev(100_000, 77_400, tracing.GasChangeTxIntrinsicGas),
 					txev(0, 77_400, tracing.GasChangeCallInitialBalance),
 					txev(77_400, 0, tracing.GasChangeCallLeftOverReturned),
+					txev(77_400, 77_400, tracing.GasChangeTxRefunds),
 					txev(77_400, 75_000, tracing.GasChangeTxDataFloor),
 					txev(75_000, 0, tracing.GasChangeTxLeftOverReturned),
 				},
@@ -108,6 +111,7 @@ func TestTxGasChangeStream(t *testing.T) {
 					txev(100_000, 83_400, tracing.GasChangeTxIntrinsicGas),
 					txev(0, 83_400, tracing.GasChangeCallInitialBalance),
 					txev(83_400, 0, tracing.GasChangeCallLeftOverReturned),
+					txev(83_400, 83_400, tracing.GasChangeTxRefunds),
 					txev(83_400, 78_600, tracing.GasChangeTxDataFloor),
 					txev(78_600, 0, tracing.GasChangeTxLeftOverReturned),
 				},
@@ -196,7 +200,7 @@ func TestTxGasChangeStream(t *testing.T) {
 					if tc.to != nil {
 						msg.To = tc.to
 					}
-					if _, err := ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), common.Address{}); err != nil {
+					if _, err := ApplyMessage(evm, msg, NewGasPool(gasLimit), common.Address{}); err != nil {
 						t.Fatalf("apply: %v", err)
 					}
 					return events
@@ -205,5 +209,70 @@ func TestTxGasChangeStream(t *testing.T) {
 				checkTxGasEvents(t, "V2", run(true), tc.want[fork.enable])
 			})
 		}
+	}
+}
+
+// TestGasPoolReceiptGasSplit pins the EIP-7778 split: after Amsterdam the
+// block gas is the pre-refund peak while the receipt carries the post-refund
+// amount, so the pool cannot hand the refund back to the next transaction.
+// Before Amsterdam the two figures are the same.
+func TestGasPoolReceiptGasSplit(t *testing.T) {
+	contract := common.HexToAddress("0x3333333333333333333333333333333333333333")
+	clearSlot := []byte{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.SSTORE), byte(vm.STOP)}
+
+	for _, fork := range []struct {
+		name      string
+		amsterdam bool
+	}{
+		{"pre-Amsterdam", false},
+		{"Amsterdam", true},
+	} {
+		t.Run(fork.name, func(t *testing.T) {
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+			if err != nil {
+				t.Fatalf("failed to open state: %v", err)
+			}
+			statedb.SetCode(contract, clearSlot)
+			statedb.SetState(contract, common.Hash{}, common.HexToHash("01"))
+			statedb.Finalise(true)
+
+			author := common.Address{}
+			header := &types.Header{
+				Number:     common.Big1,
+				Difficulty: new(big.Int),
+				GasLimit:   8_000_000,
+				BaseFee:    new(big.Int),
+			}
+			config := params.TestChainConfig.Clone()
+			if fork.amsterdam {
+				config.AmsterdamBlock = big.NewInt(0)
+			} else {
+				config.AmsterdamBlock = nil
+			}
+			evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, config, vm.Config{NoBaseFee: true})
+
+			msg := newTestMessage()
+			msg.To = &contract
+			gp := NewGasPool(msg.GasLimit)
+			result, err := ApplyMessage(evm, msg, gp, common.Address{})
+			if err != nil {
+				t.Fatalf("apply: %v", err)
+			}
+			if gp.CumulativeUsed() != result.UsedGas {
+				t.Fatalf("receipt gas mismatch: pool has %d, result has %d", gp.CumulativeUsed(), result.UsedGas)
+			}
+			if !fork.amsterdam {
+				if gp.Used() != result.UsedGas {
+					t.Fatalf("pre-Amsterdam block gas mismatch: pool has %d, receipt has %d", gp.Used(), result.UsedGas)
+				}
+				return
+			}
+			if result.UsedGas != 16_005 {
+				t.Fatalf("receipt gas mismatch: have %d, want %d", result.UsedGas, 16_005)
+			}
+			if gp.Used() != 20_006 {
+				t.Fatalf("block gas mismatch: have %d, want %d", gp.Used(), 20_006)
+			}
+		})
 	}
 }
