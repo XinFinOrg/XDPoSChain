@@ -32,12 +32,10 @@ func validatorsMatch(config *params.ChainConfig, number *big.Int, expected, actu
 	return utils.CompareSignersLists(expected, actual)
 }
 
-// Verify individual header
+// Verify individual header. Must not be called with x.lock held: ensureInitialised takes it.
 func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
-	if !x.isInitilised {
-		if err := x.initial(chain, header); err != nil {
-			return err
-		}
+	if err := x.ensureInitialised(chain, header); err != nil {
+		return err
 	}
 
 	_, ok := x.verifiedHeaders.Get(header.Hash())

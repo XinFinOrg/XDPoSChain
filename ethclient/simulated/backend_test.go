@@ -471,9 +471,10 @@ func TestEstimateGasWithPrice(t *testing.T) {
 	}
 	for i, c := range cases {
 		got, err := sim.EstimateGas(context.Background(), c)
-		// Amsterdam charges the account-creation state gas when value moves
-		// to an empty recipient: 21,000 regular + 183,600 state.
-		if err != nil || got != 204_600 {
+		// T16-c moves the account-creation state charge out of EVM.Call, so a
+		// top-level value transfer to an empty recipient costs only the
+		// regular 21,000 gas until the T18 runtime charge lands.
+		if err != nil || got != 21_000 {
 			t.Fatalf("case %d failed, gas=%d err=%v", i, got, err)
 		}
 	}

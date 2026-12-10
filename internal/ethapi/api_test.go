@@ -349,6 +349,7 @@ func (testEngine) CalcDifficulty(consensus.ChainReader, uint64, *types.Header) *
 }
 
 func (testEngine) APIs(consensus.ChainReader) []rpc.API { return nil }
+func (testEngine) Close() error                         { return nil }
 
 type storageBackendMock struct {
 	*backendMock
@@ -6902,7 +6903,7 @@ func TestNewRPCPendingTransactionDynamicFee(t *testing.T) {
 		Value:     big.NewInt(9),
 	})
 
-	rpcTx := newRPCPendingTransaction(tx, nil, params.TestChainConfig)
+	rpcTx := NewRPCPendingTransaction(tx, nil, params.TestChainConfig)
 	require.NotNil(t, rpcTx)
 	require.EqualValues(t, types.DynamicFeeTxType, rpcTx.Type)
 	require.Nil(t, rpcTx.BlockHash)
@@ -6930,7 +6931,7 @@ func TestNewRPCPendingTransactionWithCurrentHeader(t *testing.T) {
 	})
 	current := &types.Header{Number: big.NewInt(1100), GasLimit: 10_000_000, BaseFee: big.NewInt(10)}
 
-	rpcTx := newRPCPendingTransaction(tx, current, params.TestChainConfig)
+	rpcTx := NewRPCPendingTransaction(tx, current, params.TestChainConfig)
 	require.NotNil(t, rpcTx)
 	require.Nil(t, rpcTx.BlockHash)
 	require.Nil(t, rpcTx.BlockNumber)
@@ -6953,7 +6954,7 @@ func TestNewRPCPendingTransactionLegacyNilCurrent(t *testing.T) {
 		Value:    big.NewInt(12),
 	})
 
-	rpcTx := newRPCPendingTransaction(tx, nil, params.TestChainConfig)
+	rpcTx := NewRPCPendingTransaction(tx, nil, params.TestChainConfig)
 	require.NotNil(t, rpcTx)
 	require.EqualValues(t, types.LegacyTxType, rpcTx.Type)
 	require.Nil(t, rpcTx.BlockHash)

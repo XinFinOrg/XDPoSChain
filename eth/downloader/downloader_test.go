@@ -621,23 +621,30 @@ func (dlp *downloadTesterPeer) RequestReceipts(hashes []common.Hash, sink chan *
 // peer in the download tester. The returned function can be used to retrieve
 // batches of node state data from the particularly requested peer.
 func (dlp *downloadTesterPeer) RequestNodeData(hashes []common.Hash, sink chan *eth.Response) (*eth.Request, error) {
-	dlp.dl.lock.RLock()
-	defer dlp.dl.lock.RUnlock()
-
-	results := make([][]byte, 0, len(hashes))
-	for _, hash := range hashes {
-		if data, err := dlp.dl.peerDb.Get(hash.Bytes()); err == nil {
-			if !dlp.missingStates[hash] {
-				results = append(results, data)
-			}
-		}
-	}
+	results := dlp.dl.nodeData(hashes, dlp.missingStates)
 	if dlp.sink {
 		packet := eth.NodeDataPacket(results)
 		return dlp.replyPacket(&packet, sink)
 	}
 	go dlp.dl.downloader.DeliverNodeData(dlp.id, results)
 	return nil, eth.ErrLegacyRequest
+}
+
+// nodeData looks up the state entries for the requested hashes in the peers'
+// database, skipping unknown hashes and those listed in missing.
+func (dl *downloadTester) nodeData(hashes []common.Hash, missing map[common.Hash]bool) [][]byte {
+	dl.lock.RLock()
+	defer dl.lock.RUnlock()
+
+	results := make([][]byte, 0, len(hashes))
+	for _, hash := range hashes {
+		if data, err := dl.peerDb.Get(hash.Bytes()); err == nil {
+			if !missing[hash] {
+				results = append(results, data)
+			}
+		}
+	}
+	return results
 }
 
 // assertOwnChain checks if the local chain contains the correct number of items

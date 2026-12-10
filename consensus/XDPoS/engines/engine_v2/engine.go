@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/accounts"
@@ -62,10 +63,26 @@ type XDPoS_v2 struct {
 	minePeriodCh chan int
 	newRoundCh   chan types.Round
 
+	quit         chan struct{} // Closed by Close to stop the background goroutines
+	periodicDone chan struct{} // Closed by periodicJob on the way out
+	closeOnce    sync.Once
+
 	timeoutWorker *countdown.CountdownTimer // Timer to generate broadcast timeout msg if threashold reached
 	timeoutCount  int                       // number of timeout being sent
 
-	timeoutPool           *utils.Pool
+	timeoutPool *utils.Pool
+	// futureTimeouts holds at most one verified timeout per signer and gap
+	// number for futureTimeoutRound, which is currentRound+1 when it was
+	// filled: the same slots the timeout pool gives. The timeout pool is
+	// cleared on every new round, so these are kept apart and moved into it
+	// by setNewRound. Protected by lock.
+	futureTimeouts     map[futureTimeoutKey]*types.Timeout
+	futureTimeoutRound types.Round
+	// relayRound mirrors currentRound for RelayVote and RelayTimeout, which
+	// run without lock. voteRelay and timeoutRelay hold what they relayed.
+	relayRound            atomic.Uint64
+	voteRelay             relaySeen
+	timeoutRelay          relaySeen
 	votePool              *utils.Pool
 	currentRound          types.Round
 	highestSelfMinedRound types.Round
@@ -147,6 +164,8 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		BroadcastCh:     make(chan interface{}),
 		minePeriodCh:    minePeriodCh,
 		newRoundCh:      newRoundCh,
+		quit:            make(chan struct{}),
+		periodicDone:    make(chan struct{}),
 
 		round2epochBlockInfo: lru.NewCache[types.Round, *types.BlockInfo](utils.InMemoryRound2Epochs),
 
@@ -181,6 +200,38 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 	return engine, nil
 }
 
+// Close stops the periodic pool hygiene job and the countdown timer, and
+// returns once both have exited, including any timeout callback already
+// running. It is safe to call more than once.
+func (x *XDPoS_v2) Close() error {
+	x.closeOnce.Do(func() {
+		// newEngine sets quit, periodicDone and timeoutWorker together, so a nil
+		// quit means no goroutine was ever started for this engine.
+		if x.quit == nil {
+			return
+		}
+		close(x.quit)
+		x.timeoutWorker.StopTimer()
+		// StopTimer joins the timer loop, not the callback goroutines it
+		// spawned. A callback that passed its quit check before the close holds
+		// x.lock for the whole timeout, so taking the lock waits it out.
+		x.lock.Lock()
+		x.lock.Unlock()
+		<-x.periodicDone
+	})
+	return nil
+}
+
+// quitClosed reports whether Close has started shutting the engine down.
+func (x *XDPoS_v2) quitClosed() bool {
+	select {
+	case <-x.quit:
+		return true
+	default:
+		return false
+	}
+}
+
 func (x *XDPoS_v2) UpdateParams(header *types.Header) {
 	_, round, _, err := x.getExtraFields(header)
 	if err != nil {
@@ -197,7 +248,10 @@ func (x *XDPoS_v2) UpdateParams(header *types.Header) {
 	}
 	// avoid deadlock
 	go func() {
-		x.minePeriodCh <- currentConfig.MinePeriod
+		select {
+		case x.minePeriodCh <- currentConfig.MinePeriod:
+		case <-x.quit:
+		}
 	}()
 }
 
@@ -234,6 +288,26 @@ func (x *XDPoS_v2) Initial(chain consensus.ChainReader, header *types.Header) er
 	return nil
 }
 
+// ensureInitialised runs initial once, for the paths that reach the engine before Initial did:
+// a node started below the v2 switch block meets its first v2 header in header verification or
+// in YourTurn. Both run concurrently with each other, so the flag is checked again under the
+// write lock that initial requires, and only one of them initialises.
+// Must not be called with x.lock held: RWMutex is not reentrant.
+func (x *XDPoS_v2) ensureInitialised(chain consensus.ChainReader, header *types.Header) error {
+	x.lock.RLock()
+	initialised := x.isInitilised
+	x.lock.RUnlock()
+	if initialised {
+		return nil
+	}
+	x.lock.Lock()
+	defer x.lock.Unlock()
+	if x.isInitilised {
+		return nil
+	}
+	return x.initial(chain, header)
+}
+
 // initial sets the v2 parameters from the chain. It must only be called while
 // holding x.lock, from either the startup path (Initial) or header verification.
 // The startup-only gap snapshot repair is deliberately kept in Initial, not here.
@@ -264,6 +338,7 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 		}
 		// can not call processQC because round is equal to default
 		x.currentRound = 1
+		x.relayRound.Store(1)
 		x.highestQuorumCert = quorumCert
 	} else {
 		log.Info("[initial] highest QC from current header")
@@ -275,6 +350,7 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 		if err != nil {
 			return err
 		}
+		x.restoreCommittedBlock(chain, header)
 	}
 
 	// Initial first v2 snapshot
@@ -297,7 +373,10 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 	log.Warn("[initial] miner wait period", "period", currentConfig.MinePeriod)
 	// avoid deadlock
 	go func() {
-		x.minePeriodCh <- currentConfig.MinePeriod
+		select {
+		case x.minePeriodCh <- currentConfig.MinePeriod:
+		case <-x.quit:
+		}
 	}()
 
 	// Kick-off the countdown timer
@@ -327,16 +406,13 @@ func reportBootstrapSnapshotLoad(db ethdb.KeyValueReader, number uint64, hash co
 
 // Check if it's my turn to mine a block. Note: The second return value `preIndex` is useless in V2 engine
 func (x *XDPoS_v2) YourTurn(chain consensus.ChainReader, parent *types.Header, signer common.Address) (bool, error) {
+	if err := x.ensureInitialised(chain, parent); err != nil {
+		log.Error("[YourTurn] Error while initialising last v2 variables", "ParentBlockHash", parent.Hash(), "Error", err)
+		return false, err
+	}
+
 	x.lock.RLock()
 	defer x.lock.RUnlock()
-
-	if !x.isInitilised {
-		err := x.initial(chain, parent)
-		if err != nil {
-			log.Error("[YourTurn] Error while initialising last v2 variables", "ParentBlockHash", parent.Hash(), "Error", err)
-			return false, err
-		}
-	}
 
 	waitedTime := time.Now().Unix() - int64(parent.Time)
 	minePeriod := x.config.V2.Config(uint64(x.currentRound)).MinePeriod
@@ -1156,9 +1232,11 @@ func (x *XDPoS_v2) processQC(blockChainReader consensus.ChainReader, incomingQuo
 func (x *XDPoS_v2) setNewRound(blockChainReader consensus.ChainReader, round types.Round) {
 	log.Info("[setNewRound] new round and reset pools and workers", "round", round)
 	x.currentRound = round
+	x.relayRound.Store(uint64(round))
 	x.timeoutCount = 0
 	x.timeoutWorker.Reset(blockChainReader, x.currentRound, x.highestQuorumCert.ProposedBlockInfo.Round)
 	x.timeoutPool.Clear()
+	x.replayFutureTimeouts(blockChainReader, round)
 	// don't need to clean vote pool, we have other process to clean and it's not good to clean here, some edge case may break
 	// for example round gets bump during collecting vote, so we have to keep vote.
 
@@ -1171,7 +1249,10 @@ func (x *XDPoS_v2) setNewRound(blockChainReader consensus.ChainReader, round typ
 
 func (x *XDPoS_v2) broadcastToBftChannel(msg interface{}) {
 	go func() {
-		x.BroadcastCh <- msg
+		select {
+		case x.BroadcastCh <- msg:
+		case <-x.quit:
+		}
 	}()
 }
 
@@ -1236,6 +1317,62 @@ func (x *XDPoS_v2) commitBlocks(blockChainReader consensus.ChainReader, proposed
 	headerQcToBeCommitted := []types.Header{*parentBlock, *proposedBlockHeader}
 	go x.ForensicsProcessor.ForensicsMonitoring(blockChainReader, x, headerQcToBeCommitted, *incomingQc)
 	return true, nil
+}
+
+// restoreCommittedBlock recovers highestCommitBlock at startup when processing the head's QC
+// did not set it. commitBlocks applies the 3-chain rule to that one QC only, so a timeout among
+// the three blocks below the head leaves the value nil. Every v2 header carries the QC of its
+// parent, so walking down from the head finds the most recent 3-chain on disk.
+//
+// The walk applies exactly the rule commitBlocks applies: the certified block, its parent and
+// its grandparent must have consecutive rounds. Committing on anything weaker would mark a block
+// final that is not, and the side-chain gate and reorg would then refuse a legitimate fork.
+// A block counts as certified only when its child's QC names it: ParentHash alone is no proof,
+// because verifyHeader ties the QC to the parent only within a batch, so a header verified on
+// its own may carry a valid QC for another block.
+// It walks at most Epoch blocks, a count of blocks rather than rounds; a chain with no 3-chain
+// in that many blocks leaves the value nil, and the gate keeps today's behaviour. It does not
+// run the forensics monitor that commitBlocks starts, because no new QC is being processed.
+// The caller holds x.lock.
+func (x *XDPoS_v2) restoreCommittedBlock(chain consensus.ChainReader, head *types.Header) {
+	if x.highestCommitBlock != nil || head.Number.Sign() == 0 {
+		return
+	}
+	// commitBlocks skips a certified block at or below SwitchBlock+2; so does this walk.
+	floor := new(big.Int).Add(x.config.V2.SwitchBlock, big.NewInt(2))
+
+	// Each candidate is the parent of child, and is certified only if child's QC names it; each
+	// further step moves down one block.
+	child := head
+	certified := chain.GetHeader(head.ParentHash, head.Number.Uint64()-1)
+	for i := uint64(0); certified != nil && certified.Number.Cmp(floor) > 0 && i < x.config.Epoch; i++ {
+		parent := chain.GetHeader(certified.ParentHash, certified.Number.Uint64()-1)
+		if parent == nil {
+			return
+		}
+		qc, _, _, err := x.getExtraFields(child)
+		if err != nil {
+			return
+		}
+		if qc != nil && qc.ProposedBlockInfo != nil && qc.ProposedBlockInfo.Hash == certified.Hash() {
+			grand := chain.GetHeader(parent.ParentHash, parent.Number.Uint64()-1)
+			if grand == nil {
+				return
+			}
+			_, r0, _, err0 := x.getExtraFields(certified)
+			_, r1, _, err1 := x.getExtraFields(parent)
+			_, r2, _, err2 := x.getExtraFields(grand)
+			if err0 != nil || err1 != nil || err2 != nil {
+				return
+			}
+			if r0 >= 2 && r1 == r0-1 && r2 == r0-2 {
+				x.highestCommitBlock = &types.BlockInfo{Number: grand.Number, Hash: grand.Hash(), Round: r2}
+				log.Info("[initial] Restored committed block", "number", grand.Number, "round", r2, "hash", grand.Hash())
+				return
+			}
+		}
+		child, certified = certified, parent
+	}
 }
 
 // Get master nodes over extra data of epoch switch block.
@@ -1393,17 +1530,27 @@ func (x *XDPoS_v2) allowedToSend(chain consensus.ChainReader, blockHeader *types
 // Periodlly execution(Attached to engine initialisation during "new"). Used for pool cleaning etc
 func (x *XDPoS_v2) periodicJob() {
 	go func() {
+		defer close(x.periodicDone)
 		ticker := time.NewTicker(utils.PeriodicJobPeriod * time.Second)
 		defer ticker.Stop()
 		for {
-			<-ticker.C
-			x.hygieneVotePool()
-			x.hygieneTimeoutPool()
+			select {
+			case <-ticker.C:
+				x.hygieneVotePool()
+				x.hygieneTimeoutPool()
+			case <-x.quit:
+				return
+			}
 		}
 	}()
 }
 
+// GetLatestCommittedBlockInfo returns the highest committed block. It reads under x.lock because
+// commitBlocks writes the value under it, and it is called from outside the engine only, so no
+// caller already holds the lock.
 func (x *XDPoS_v2) GetLatestCommittedBlockInfo() *types.BlockInfo {
+	x.lock.RLock()
+	defer x.lock.RUnlock()
 	return x.highestCommitBlock
 }
 

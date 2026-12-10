@@ -177,39 +177,210 @@ func testTableDatabase(t *testing.T, prefix string) {
 	}
 }
 
-// TestTableDeleteRangeUnboundedBound pins what an unbounded table deletion
-// actually covers. A nil end becomes ethdb.MaximumKey after the table prefix,
-// so table-relative keys at or beyond 32 0xFF bytes are outside the range.
+// TestTableDeleteRangeUnboundedBound checks that a nil end covers the whole
+// table namespace, including keys at or beyond 32 0xFF bytes, without touching
+// a neighbouring table. The truncated case exercises a successor shorter than
+// its prefix.
 func TestTableDeleteRangeUnboundedBound(t *testing.T) {
-	db := NewTable(NewMemoryDatabase(), "p")
-
-	ff := func(n int) []byte { return bytes.Repeat([]byte{0xff}, n) }
-	entries := []struct {
-		name     string
-		key      []byte
-		survives bool
+	for _, tc := range []struct {
+		name         string
+		prefix, next string
 	}{
-		{"ordinary", []byte("ordinary"), false},
-		{"ff31_fe", append(ff(31), 0xfe), false},
-		{"ff32", ff(32), true},
-		{"ff32_00", append(ff(32), 0x00), true},
-		{"ff33", ff(33), true},
+		{"ascii", "p", "q"},
+		{"truncated", "\x01\xff", "\x02"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, batched := range []bool{false, true} {
+				t.Run(map[bool]string{false: "direct", true: "batch"}[batched], func(t *testing.T) {
+					base := NewMemoryDatabase()
+					db, other := NewTable(base, tc.prefix), NewTable(base, tc.next)
+
+					ff := func(n int) []byte { return bytes.Repeat([]byte{0xff}, n) }
+					entries := []struct {
+						name string
+						key  []byte
+					}{
+						{"ordinary", []byte("ordinary")},
+						{"ff31_fe", append(ff(31), 0xfe)},
+						{"ff32", ff(32)},
+						{"ff32_00", append(ff(32), 0x00)},
+						{"ff33", ff(33)},
+					}
+					for _, entry := range entries {
+						if err := db.Put(entry.key, []byte(entry.name)); err != nil {
+							t.Fatalf("Failed to seed %s: %v", entry.name, err)
+						}
+						if err := other.Put(entry.key, []byte(entry.name)); err != nil {
+							t.Fatalf("Failed to seed neighbouring %s: %v", entry.name, err)
+						}
+					}
+					// A padded successor would sort after and delete this bound key
+					if err := base.Put([]byte(tc.next), []byte("bound")); err != nil {
+						t.Fatalf("Failed to seed bound key: %v", err)
+					}
+
+					if batched {
+						batch := db.NewBatch()
+						if err := batch.DeleteRange(nil, nil); err != nil {
+							t.Fatalf("Failed to queue range: %v", err)
+						}
+						if err := batch.Write(); err != nil {
+							t.Fatalf("Failed to write batch: %v", err)
+						}
+					} else if err := db.DeleteRange(nil, nil); err != nil {
+						t.Fatalf("Failed to delete range: %v", err)
+					}
+
+					for _, entry := range entries {
+						has, err := db.Has(entry.key)
+						if err != nil {
+							t.Fatalf("%s: %v", entry.name, err)
+						}
+						if has {
+							t.Fatalf("%s survived an unbounded table deletion", entry.name)
+						}
+						has, err = other.Has(entry.key)
+						if err != nil {
+							t.Fatalf("neighbouring %s: %v", entry.name, err)
+						}
+						if !has {
+							t.Fatalf("neighbouring table key %s was deleted", entry.name)
+						}
+					}
+					if has, err := base.Has([]byte(tc.next)); err != nil || !has {
+						t.Fatalf("raw key %q at the table bound was deleted (has %v, err %v)", tc.next, has, err)
+					}
+				})
+			}
+		})
 	}
-	for _, entry := range entries {
-		if err := db.Put(entry.key, []byte(entry.name)); err != nil {
-			t.Fatalf("Failed to seed %s: %v", entry.name, err)
+}
+
+// TestTableDeleteRangeNoPrefixSuccessor checks that an all-0xFF prefix, which
+// has no finite successor, still covers the whole table namespace.
+func TestTableDeleteRangeNoPrefixSuccessor(t *testing.T) {
+	base := NewMemoryDatabase()
+	db, other := NewTable(base, string([]byte{0xff, 0xff})), NewTable(base, "p")
+	high := bytes.Repeat([]byte{0xff}, 33)
+	for _, key := range [][]byte{[]byte("a"), high} {
+		if err := db.Put(key, []byte("v")); err != nil {
+			t.Fatalf("Failed to seed table key: %v", err)
 		}
+	}
+	if err := other.Put([]byte("a"), []byte("v")); err != nil {
+		t.Fatalf("Failed to seed neighbouring key: %v", err)
+	}
+	if err := base.Put([]byte("unrelated"), []byte("v")); err != nil {
+		t.Fatalf("Failed to seed unrelated key: %v", err)
 	}
 	if err := db.DeleteRange(nil, nil); err != nil {
 		t.Fatalf("Failed to delete range: %v", err)
 	}
-	for _, entry := range entries {
-		has, err := db.Has(entry.key)
-		if err != nil {
-			t.Fatalf("%s: %v", entry.name, err)
+	for _, key := range [][]byte{[]byte("a"), high} {
+		if has, err := db.Has(key); err != nil || has {
+			t.Fatalf("table key %x survived (has %v, err %v)", key, has, err)
 		}
-		if has != entry.survives {
-			t.Fatalf("%s: has %v, want %v, the unbounded end is prefix||MaximumKey", entry.name, has, entry.survives)
+	}
+	for _, key := range [][]byte{[]byte("pa"), []byte("unrelated")} {
+		if has, err := base.Has(key); err != nil || !has {
+			t.Fatalf("unrelated key %q was deleted (has %v, err %v)", key, has, err)
+		}
+	}
+}
+
+// TestTableDeleteRangeReplay checks that range boundaries survive replay into
+// another table: finite bounds keep keys outside the range, and an unbounded
+// range is resolved in the destination namespace.
+func TestTableDeleteRangeReplay(t *testing.T) {
+	base := NewMemoryDatabase()
+	src, dst, other := NewTable(base, "src"), NewTable(base, "dst"), NewTable(base, "other")
+	high := bytes.Repeat([]byte{0xff}, 32)
+	keys := [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("d"), high}
+
+	seed := func() {
+		t.Helper()
+		for _, key := range keys {
+			if err := dst.Put(key, []byte("v")); err != nil {
+				t.Fatalf("Failed to seed destination key %x: %v", key, err)
+			}
+			if err := other.Put(key, []byte("v")); err != nil {
+				t.Fatalf("Failed to seed neighbouring key %x: %v", key, err)
+			}
+		}
+	}
+
+	seed()
+	batch := src.NewBatch()
+	if err := batch.DeleteRange([]byte("b"), []byte("d")); err != nil {
+		t.Fatalf("Failed to queue range: %v", err)
+	}
+	if err := batch.Replay(dst); err != nil {
+		t.Fatalf("Failed to replay range: %v", err)
+	}
+	for i, key := range keys {
+		has, err := dst.Has(key)
+		if err != nil {
+			t.Fatalf("Failed to check destination key %x: %v", key, err)
+		}
+		want := i == 0 || i >= 3
+		if has != want {
+			t.Fatalf("destination key %x has %v, want %v", key, has, want)
+		}
+		has, err = other.Has(key)
+		if err != nil || !has {
+			t.Fatalf("neighbouring key %x was deleted (has %v, err %v)", key, has, err)
+		}
+	}
+
+	seed()
+	batch = src.NewBatch()
+	if err := batch.DeleteRange(nil, nil); err != nil {
+		t.Fatalf("Failed to queue unbounded range: %v", err)
+	}
+	if err := batch.Replay(dst); err != nil {
+		t.Fatalf("Failed to replay unbounded range: %v", err)
+	}
+	for _, key := range keys {
+		if has, err := dst.Has(key); err != nil || has {
+			t.Fatalf("destination key %x survived (has %v, err %v)", key, has, err)
+		}
+		if has, err := other.Has(key); err != nil || !has {
+			t.Fatalf("neighbouring key %x was deleted (has %v, err %v)", key, has, err)
+		}
+	}
+
+	// The successor is shorter than the source prefix, so replay must translate
+	// it back to nil before stripping the prefix length
+	seed()
+	batch = NewTable(base, "\x01\xff").NewBatch()
+	if err := batch.DeleteRange(nil, nil); err != nil {
+		t.Fatalf("Failed to queue truncated range: %v", err)
+	}
+	if err := batch.Replay(dst); err != nil {
+		t.Fatalf("Failed to replay truncated range: %v", err)
+	}
+	for _, key := range keys {
+		if has, err := dst.Has(key); err != nil || has {
+			t.Fatalf("destination key %x survived (has %v, err %v)", key, has, err)
+		}
+		if has, err := other.Has(key); err != nil || !has {
+			t.Fatalf("neighbouring key %x was deleted (has %v, err %v)", key, has, err)
+		}
+	}
+
+	// An explicit empty end must stay finite even though the empty prefix has no
+	// successor and could be mistaken for an unbounded end
+	seed()
+	batch = NewTable(base, "").NewBatch()
+	if err := batch.DeleteRange(nil, []byte{}); err != nil {
+		t.Fatalf("Failed to queue empty range: %v", err)
+	}
+	if err := batch.Replay(dst); err != nil {
+		t.Fatalf("Failed to replay empty range: %v", err)
+	}
+	for _, key := range keys {
+		if has, err := dst.Has(key); err != nil || !has {
+			t.Fatalf("destination key %x deleted by empty range (has %v, err %v)", key, has, err)
 		}
 	}
 }

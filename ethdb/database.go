@@ -27,16 +27,9 @@ var (
 	// MaximumKey is a special marker representing the largest possible key
 	// in the database.
 	//
-	// All prefixed database entries will be smaller than this marker.
 	// For trie nodes in hash mode we use a 32-byte slice filled with 0xFF,
 	// because shared prefixes may start with multiple 0xFF bytes; only a hash
 	// collision could match or exceed it.
-	//
-	// The marker stays relative under a table prefix, which a computed
-	// next-prefix bound does not, so table wrappers can add the prefix and
-	// strip it back off on replay. Table-relative keys at or beyond 32 0xFF
-	// bytes therefore fall outside an "unbounded" table range and survive
-	// deletion.
 	MaximumKey = bytes.Repeat([]byte{0xff}, 32)
 )
 
@@ -69,10 +62,7 @@ type KeyValueRangeDeleter interface {
 	//
 	// A nil start is treated as a key before all keys in the data store; a nil
 	// end is treated as a key after all keys in the data store. If both is nil
-	// then the entire data store will be purged. On a core/rawdb table the nil
-	// end is rewritten to MaximumKey after the table prefix, so there an
-	// unbounded range covers only table-relative keys smaller than 32 0xFF
-	// bytes.
+	// then the entire data store will be purged.
 	//
 	// Some implementations of DeleteRange may return ErrTooManyKeys after
 	// partially deleting entries in the given range. A batch that returns it has
