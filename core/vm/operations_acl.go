@@ -358,10 +358,7 @@ func makeCallVariantGasCallEIP8037(regularFunc regularGasFunc, stateGasFunc stat
 			eip7702Cost uint64
 			addr        = common.Address(stack.Back(1).Bytes20())
 		)
-		// The direct charges below only price the nested call. Restore the
-		// budget before returning and let the interpreter charge the returned
-		// vector, which reports the whole movement in one event; an error also
-		// leaves the failed-frame event starting from the untouched budget.
+		// Restore the direct charges; see makeCallVariantGasCallEIP7702.
 		defer func() { contract.Gas = gasCopy }()
 
 		// EIP-2929 cold access check.

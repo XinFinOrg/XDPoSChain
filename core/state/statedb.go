@@ -1368,7 +1368,10 @@ func (s *StateDB) Commit(block uint64, deleteEmptyObjects bool) (common.Hash, er
 // - Add coinbase to access list (EIP-3651)
 // - Reset transient storage (EIP-1153)
 func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, dst *common.Address, precompiles []common.Address, list types.AccessList) {
-	if rules.IsEIP1559 {
+	// Amsterdam activates warm/cold access accounting even on configurations
+	// that never scheduled EIP-1559, so a reused StateDB still needs a fresh
+	// access list per invocation.
+	if rules.IsEIP1559 || rules.IsAmsterdam {
 		// Clear out any leftover from previous executions
 		al := newAccessList()
 		s.accessList = al

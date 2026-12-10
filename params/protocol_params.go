@@ -89,6 +89,7 @@ const (
 
 	// EIP-8038 state-access prices, referenced by the EIP-2780 intrinsic base.
 	ColdAccountAccessAmsterdam uint64 = 3000  // COLD_ACCOUNT_ACCESS
+	WarmAccountAccessAmsterdam uint64 = 100   // WARM_ACCESS
 	CreateAccessAmsterdam      uint64 = 12000 // CREATE_ACCESS = ACCOUNT_WRITE + COLD_ACCOUNT_ACCESS
 
 	TxDataNonZeroGas uint64 = 68 // Per byte of data attached to a transaction that is not equal to zero. NOTE: Not payable on data of calls between transactions.

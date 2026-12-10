@@ -180,6 +180,71 @@ func TestAbsorbRepaysSpillBeforeReservoir(t *testing.T) {
 	assertBudgetSane(t, initial, b)
 }
 
+// AbsorbTransaction keeps the transaction's returned reservoir in the state
+// dimension: a top-level halt burns only the regular gas, so the reservoir
+// must not be converted into regular gas first.
+func TestAbsorbTransactionKeepsReservoir(t *testing.T) {
+	initial := NewGasBudget(1000, 0)
+	b := initial
+	b.ChargeState(150)            // intrinsic state all borrowed from regular gas
+	b.RefundStateToReservoir(150) // e.g. an authorization refund
+	if b.StateGas != 150 || b.Spilled != 150 {
+		t.Fatalf("after refund: state=%d spilled=%d, want 150/150", b.StateGas, b.Spilled)
+	}
+
+	child := b.ForwardAll()
+	child = child.ExitHalt() // top-level INVALID: the reservoir survives
+	b.AbsorbTransaction(child)
+
+	if b.RegularGas != 0 || b.StateGas != 150 || b.Spilled != 150 {
+		t.Fatalf("absorbed: regular=%d state=%d spilled=%d, want 0/150/150",
+			b.RegularGas, b.StateGas, b.Spilled)
+	}
+	b.DrainRegular()
+	if got := b.Used(initial); got != 850 {
+		t.Fatalf("used = %d, want 850 (the refund must survive the halt)", got)
+	}
+}
+
+// RefundStateExact reverses a recipient-creation charge by the amounts it
+// debited from each dimension, leaving an earlier authorization spill in place
+// instead of repaying it into regular gas for the halt drain.
+func TestRefundStateExact(t *testing.T) {
+	const (
+		intrinsicRegular = 28_816
+		execution        = 1_000
+	)
+	var (
+		auth     = uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
+		creation = uint64(params.AccountCreationSize) * params.CostPerStateByte
+	)
+	initial := NewGasBudget(intrinsicRegular+auth+execution, 0)
+	b := initial
+	b.ChargeState(auth)            // intrinsic auth state spills into regular
+	b.RefundStateToReservoir(auth) // wrong-chain-ID authorization refund
+	b.ChargeState(creation)        // recipient creation, paid from the reservoir
+
+	child := b.ForwardAll()
+	child = child.ExitHalt() // the precompile halts: regular gas burnt, reservoir kept
+	b.AbsorbTransaction(child)
+	if b.Spilled != auth || b.StateGas != auth-creation || b.UsedStateGas != int64(creation) {
+		t.Fatalf("after halt: spilled=%d state=%d used=%d, want %d/%d/%d",
+			b.Spilled, b.StateGas, b.UsedStateGas, auth, auth-creation, creation)
+	}
+
+	// Undo only the creation charge: the authorization refund stays banked.
+	b.RefundStateExact(creation, 0)
+	if b.StateGas != auth || b.UsedStateGas != 0 || b.Spilled != auth {
+		t.Fatalf("after refund: state=%d used=%d spilled=%d, want %d/0/%d",
+			b.StateGas, b.UsedStateGas, b.Spilled, auth, auth)
+	}
+	b.DrainRegular()
+	if got := b.Used(initial); got != intrinsicRegular+execution {
+		t.Fatalf("used = %d, want %d (creation refunded, execution burnt)", got, intrinsicRegular+execution)
+	}
+	assertBudgetSane(t, initial, b)
+}
+
 // RefundStateToReservoir credits the refund to the state reservoir without
 // repaying the regular gas borrowed for the original charge.
 func TestRefundStateToReservoir(t *testing.T) {

@@ -387,6 +387,27 @@ const (
 	// pre-charged account-creation cost when no account is created.
 	GasChangeRefundAccountCreation GasChangeReason = 20
 
+	// GasChangeTxRuntimeGas is the gas charged for the state-dependent costs of
+	// the transaction per EIP-2780. It always precedes top-level frame entry,
+	// but follows intrinsic gas only on paths that emit an intrinsic event;
+	// the runtime helpers emit only this transaction-level event. At most one
+	// per transaction.
+	GasChangeTxRuntimeGas GasChangeReason = 21
+
+	// GasChangeRefundRevertedState is the net state-gas adjustment when the
+	// top-level pre-execution phase is rolled back by a halt (EIP-8037): the
+	// reservoir refill of state gas the phase had paid for, and the reversal of
+	// earlier state refunds. Nested frames keep their whole halt movement,
+	// including any reservoir refill, under GasChangeCallFailedExecution.
+	GasChangeRefundRevertedState GasChangeReason = 23
+
+	// GasChangeRefundAuthorization is the net unused part of the EIP-7702
+	// authorization state-gas prepayment charged with the intrinsic gas,
+	// including the prepayment of tuples that are rejected without applying a
+	// delegation. It is emitted at most once, when applying the authorizations
+	// changes the balance, and always before the top-level recipient charge.
+	GasChangeRefundAuthorization GasChangeReason = 24
+
 	// GasChangeIgnored is a special value that can be used to indicate that the gas change should be ignored as
 	// it will be "manually" tracked by a direct emit of the gas change event.
 	GasChangeIgnored GasChangeReason = 0xFF
@@ -413,7 +434,9 @@ const (
 	// NonceChangeAuthorization is the nonce change due to a EIP-7702 authorization.
 	NonceChangeAuthorization NonceChangeReason = 5
 
-	// NonceChangeRevert is emitted when the nonce is reverted back to a previous value due to call failure.
-	// It is only emitted when the tracer has opted in to use the journaling wrapper (WrapWithJournal).
+	// NonceChangeRevert is emitted when the nonce is reverted back to a previous
+	// value due to call failure. The journaling wrapper (WrapWithJournal) emits
+	// it on snapshot reverts, and the top-level pre-execution rollback emits it
+	// directly because reverting a snapshot produces no journal events.
 	NonceChangeRevert NonceChangeReason = 6
 )

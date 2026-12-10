@@ -633,9 +633,8 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 
 		// After the cold account charge the balance covers the value transfer
 		// exactly, but not the cold delegation charge that follows. The intrinsic
-		// has to be deducted before the lookup, so the lookup's charge is rejected
-		// against the reduced balance; on the pre-#35279 order it ran against the
-		// full balance and the call went through.
+		// is deducted before the lookup, so the lookup's charge is rejected
+		// against the reduced balance.
 		coldCost := params.ColdAccountAccessCostEIP2929 - params.WarmStorageReadCostEIP2929
 		initial := coldCost + params.CallValueTransferGas + params.ColdAccountAccessCostEIP2929 - 1
 		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int),
