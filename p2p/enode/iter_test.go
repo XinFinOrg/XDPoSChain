@@ -134,6 +134,40 @@ func TestFairMixNextFromAll(t *testing.T) {
 	}
 }
 
+// This test checks that Next waits for the selected source's own timeout
+// instead of the configured mixer timeout.
+func TestFairMixPerSourceTimeout(t *testing.T) {
+	const (
+		mixTimeout = 2 * time.Second
+		srcTimeout = 2 * time.Millisecond
+	)
+	mix := NewFairMix(mixTimeout)
+	defer mix.Close()
+	mix.AddSource(CycleNodes([]*Node{testNode(1, 1)})) // always delivers
+	mix.AddSource(make(blockingIter))                  // never delivers
+
+	mix.mu.Lock()
+	mix.sources[1].timeout = srcTimeout
+	mix.mu.Unlock()
+
+	// pickSource increments m.last (initially zero) before indexing, so the
+	// first pick is sources[1], the blocking source.
+	start := time.Now()
+	if !mix.Next() {
+		t.Fatal("Next returned false")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Next waited %v, want about %v (the per-source timeout)", elapsed, srcTimeout)
+	}
+
+	mix.mu.Lock()
+	got := mix.sources[1].timeout
+	mix.mu.Unlock()
+	if got != srcTimeout/2 {
+		t.Fatalf("source timeout = %v, want %v", got, srcTimeout/2)
+	}
+}
+
 // This test ensures FairMix works for Next with no sources.
 func TestFairMixEmpty(t *testing.T) {
 	var (
