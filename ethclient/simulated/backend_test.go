@@ -380,8 +380,8 @@ func TestEstimateGas(t *testing.T) {
 
 	// A data heavy call whose calldata floor prices it above the intrinsic gas,
 	// so the estimate must land on the floor. After Amsterdam every byte is four
-	// tokens at 16 gas per token, and a zero-value call bases at 15,000:
-	// 15000 + 204*4*16 = 28056.
+	// tokens at 16 gas per token, and a zero-value call bases at 12,000:
+	// 12000 + 204*4*16 = 25056.
 	floorData := append(common.Hex2Bytes("e09fface"), make([]byte, 200)...)
 
 	cases := []struct {
@@ -398,7 +398,7 @@ func TestEstimateGas(t *testing.T) {
 		{ethereum.CallMsg{From: addr, To: &contractAddr, Gas: 100000, GasPrice: big.NewInt(0), Data: common.Hex2Bytes("b9b046f9")}, 0, errors.New("invalid opcode: INVALID"), nil},
 		{ethereum.CallMsg{From: addr, To: &contractAddr, Gas: params.TxBaseCost2780, GasPrice: big.NewInt(0), Data: common.Hex2Bytes("e09fface")}, 0, errors.New("gas required exceeds allowance (12000)"), nil},
 		{ethereum.CallMsg{From: addr, To: &contractAddr, Gas: 100000, GasPrice: big.NewInt(0), Data: common.Hex2Bytes("e09fface")}, 15275, nil, nil},
-		{ethereum.CallMsg{From: addr, To: &contractAddr, Gas: 100000, GasPrice: big.NewInt(0), Data: floorData}, 28056, nil, nil},
+		{ethereum.CallMsg{From: addr, To: &contractAddr, Gas: 100000, GasPrice: big.NewInt(0), Data: floorData}, 25056, nil, nil},
 	}
 	for _, c := range cases {
 		got, err := sim.EstimateGas(context.Background(), c.message)
@@ -471,11 +471,12 @@ func TestEstimateGasWithPrice(t *testing.T) {
 	}
 	for i, c := range cases {
 		got, err := sim.EstimateGas(context.Background(), c)
-		// T16-c moves the account-creation state charge out of EVM.Call, so a
-		// top-level value transfer to an empty recipient costs only the
-		// regular 21,000 gas until the T18 runtime charge lands.
-		if err != nil || got != 21_000 {
-			t.Fatalf("case %d failed, gas=%d err=%v", i, got, err)
+		// The recipient is empty, so the estimate includes the
+		// account-creation state gas on top of the regular transfer cost.
+		want := params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxValueCost2780 +
+			params.AccountCreationSize*params.CostPerStateByte
+		if err != nil || got != want {
+			t.Fatalf("case %d failed, gas=%d want=%d err=%v", i, got, want, err)
 		}
 	}
 }

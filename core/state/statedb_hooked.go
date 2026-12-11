@@ -44,6 +44,10 @@ func NewHookedState(stateDb *StateDB, hooks *tracing.Hooks) *hookedStateDB {
 	return s
 }
 
+func (s *hookedStateDB) StateHooks() *tracing.Hooks {
+	return s.hooks
+}
+
 func (s *hookedStateDB) CreateAccount(addr common.Address) {
 	s.inner.CreateAccount(addr)
 }

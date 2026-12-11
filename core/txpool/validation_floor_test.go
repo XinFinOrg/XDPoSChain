@@ -30,8 +30,9 @@ import (
 )
 
 // TestValidateTransactionCalldataFloor checks that the pool prices the calldata
-// floor with the rules of the head block: Amsterdam charges 64 gas per byte, so
-// a transaction whose gas limit only covers the Prague floor must be rejected.
+// floor with the rules of the head block: Amsterdam charges 64 gas per byte
+// from the 12,000 base, so a transaction that covers the Prague floor but not
+// the Amsterdam one must be rejected.
 func TestValidateTransactionCalldataFloor(t *testing.T) {
 	t.Parallel()
 
@@ -40,8 +41,8 @@ func TestValidateTransactionCalldataFloor(t *testing.T) {
 		t.Fatalf("failed to generate key: %v", err)
 	}
 	var (
-		data           = bytes.Repeat([]byte{0xff}, 100)
-		amsterdamFloor = uint64(27_400) // 21000 + 100*4*16
+		data           = bytes.Repeat([]byte{0xff}, 500)
+		amsterdamFloor = uint64(44_000) // 12000 + 500*4*16
 	)
 	amsterdam := params.TestChainConfig.Clone()
 	prague := params.TestChainConfig.Clone()
@@ -55,7 +56,7 @@ func TestValidateTransactionCalldataFloor(t *testing.T) {
 	}{
 		{"amsterdam below floor", amsterdam, amsterdamFloor - 1, core.ErrFloorDataGas},
 		{"amsterdam at floor", amsterdam, amsterdamFloor, nil},
-		{"prague below amsterdam floor", prague, amsterdamFloor - 1, nil},
+		{"prague at its floor but below the amsterdam floor", prague, 41_000, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			signer := types.LatestSigner(tt.config)

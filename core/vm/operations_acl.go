@@ -279,10 +279,17 @@ func gasCallEIP8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory, mem
 func makeCallVariantGasCallEIP7702(intrinsicFunc intrinsicGasFunc) gasFunc {
 	return func(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
 		var (
+			gasCopy     = contract.Gas
 			eip2929Cost uint64
 			eip7702Cost uint64
 			addr        = common.Address(stack.Back(1).Bytes20())
 		)
+		// The direct charges below only price the nested call. Restore the
+		// budget before returning and let the interpreter charge the returned
+		// vector, which reports the whole movement in one event; an error also
+		// leaves the failed-frame event starting from the untouched budget.
+		defer func() { contract.Gas = gasCopy }()
+
 		if !evm.StateDB.AddressInAccessList(addr) {
 			evm.StateDB.AddAddressToAccessList(addr)
 
@@ -301,7 +308,7 @@ func makeCallVariantGasCallEIP7702(intrinsicFunc intrinsicGasFunc) gasFunc {
 		}
 		// Reject before the delegation lookup below; the intrinsic's own guard
 		// covers only its stateless half
-		if contract.Gas.RegularGas < intrinsicCost {
+		if !contract.chargeRegular(intrinsicCost, evm.Config.Tracer, tracing.GasChangeIgnored) {
 			return GasCosts{}, ErrOutOfGas
 		}
 
@@ -317,16 +324,10 @@ func makeCallVariantGasCallEIP7702(intrinsicFunc intrinsicGasFunc) gasFunc {
 			}
 		}
 		// Nested budget: the EIP-2929 and EIP-7702 charges are already applied
-		evm.callGasTemp, err = callGas(evm.chainRules.IsEIP150, contract.Gas.RegularGas, intrinsicCost, stack.Back(0))
+		evm.callGasTemp, err = callGas(evm.chainRules.IsEIP150, contract.Gas.RegularGas, 0, stack.Back(0))
 		if err != nil {
 			return GasCosts{}, err
 		}
-		// Return the charges as part of the cost so the tracer sees them once
-		contract.Gas.RegularGas += eip2929Cost + eip7702Cost
-		// Undo the RegularGasUsed increments from the direct UseGas charges,
-		// since this gas will be re-charged via the returned cost.
-		contract.Gas.UsedRegularGas -= eip2929Cost
-		contract.Gas.UsedRegularGas -= eip7702Cost
 
 		var (
 			overflow  bool
@@ -352,10 +353,14 @@ func makeCallVariantGasCallEIP7702(intrinsicFunc intrinsicGasFunc) gasFunc {
 func makeCallVariantGasCallEIP8037(regularFunc regularGasFunc, stateGasFunc stateGasFunc) gasFunc {
 	return func(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
 		var (
+			gasCopy     = contract.Gas
 			eip2929Cost uint64
 			eip7702Cost uint64
 			addr        = common.Address(stack.Back(1).Bytes20())
 		)
+		// Restore the direct charges; see makeCallVariantGasCallEIP7702.
+		defer func() { contract.Gas = gasCopy }()
+
 		// EIP-2929 cold access check.
 		if !evm.StateDB.AddressInAccessList(addr) {
 			evm.StateDB.AddAddressToAccessList(addr)
@@ -410,11 +415,6 @@ func makeCallVariantGasCallEIP8037(regularFunc regularGasFunc, stateGasFunc stat
 			return GasCosts{}, err
 		}
 
-		// Temporarily undo direct regular charges for tracer reporting.
-		// The interpreter will charge the returned totalCost.
-		contract.Gas.RegularGas += eip2929Cost + eip7702Cost + regularCost
-		contract.Gas.UsedRegularGas -= eip2929Cost + eip7702Cost + regularCost
-
 		// Aggregate total cost.
 		var (
 			overflow  bool
@@ -429,6 +429,6 @@ func makeCallVariantGasCallEIP8037(regularFunc regularGasFunc, stateGasFunc stat
 		if totalCost, overflow = math.SafeAdd(totalCost, evm.callGasTemp); overflow {
 			return GasCosts{}, ErrGasUintOverflow
 		}
-		return GasCosts{RegularGas: totalCost}, nil
+		return GasCosts{RegularGas: totalCost, StateGas: stateGas}, nil
 	}
 }

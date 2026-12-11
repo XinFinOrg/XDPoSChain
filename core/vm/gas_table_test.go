@@ -302,15 +302,22 @@ type callGasCountingStateDB struct {
 	StateDB
 	emptyReads int
 	codeReads  int
+	firstRead  string
 }
 
 func (s *callGasCountingStateDB) Empty(addr common.Address) bool {
 	s.emptyReads++
+	if s.firstRead == "" {
+		s.firstRead = "empty"
+	}
 	return s.StateDB.Empty(addr)
 }
 
 func (s *callGasCountingStateDB) GetCode(addr common.Address) []byte {
 	s.codeReads++
+	if s.firstRead == "" {
+		s.firstRead = "code"
+	}
 	return s.StateDB.GetCode(addr)
 }
 
@@ -513,6 +520,10 @@ func TestCallVariantGasEIP7702(t *testing.T) {
 		{"call, warm account and cold target", gasCallEIP7702, delegated, noValue, true, false, 100000, 2600 + 95879, 95879},
 		{"call, no delegation", gasCallEIP7702, plainAddr, noValue, false, false, 100000, 2500 + 95977, 95977},
 		{"call code, value", gasCallCodeEIP7702, plainAddr, oneWei, false, false, 17900, 2500 + params.CallValueTransferGas + 6300, 6300},
+		// The delegated-call intrinsic is charged before the delegation lookup,
+		// so the cold account charge, the value transfer and the cold delegation
+		// charge all have to fit: an exact fit leaves nothing for the nested call.
+		{"call code, value, cold delegation", gasCallCodeEIP7702, delegated, oneWei, false, false, 2500 + params.CallValueTransferGas + 2600, 2500 + params.CallValueTransferGas + 2600, 0},
 		{"delegate call", gasDelegateCallEIP7702, plainAddr, noValue, false, false, 8900, 2500 + 6300, 6300},
 		{"static call", gasStaticCallEIP7702, plainAddr, noValue, false, false, 8900, 2500 + 6300, 6300},
 	}
@@ -546,6 +557,9 @@ func TestCallVariantGasEIP7702(t *testing.T) {
 			if contract.Gas.RegularGas != tt.contractGas {
 				t.Errorf("contract gas not restored: have %d, want %d", contract.Gas.RegularGas, tt.contractGas)
 			}
+			if contract.Gas.UsedRegularGas != 0 {
+				t.Errorf("contract usage not restored: have %d, want 0", contract.Gas.UsedRegularGas)
+			}
 		})
 	}
 }
@@ -559,6 +573,7 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 	var (
 		emptyAddr   = common.HexToAddress("0xaa")
 		fundedAddr  = common.HexToAddress("0xbb")
+		delegated   = common.HexToAddress("0xcc")
 		oneWei      = uint256.NewInt(1)
 		rules       = params.Rules{IsEIP150: true, IsEIP158: true}
 		berlinRules = params.Rules{IsEIP150: true, IsEIP158: true, IsBerlin: true}
@@ -609,6 +624,36 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 		}
 		if statedb.codeReads != 0 {
 			t.Errorf("target code read before the intrinsic cost was covered: %d reads", statedb.codeReads)
+		}
+	})
+	t.Run("7702 charges the intrinsic before the delegation lookup", func(t *testing.T) {
+		statedb := &callGasCountingStateDB{StateDB: newCallGasTestStateDB(t)}
+		statedb.SetCode(delegated, types.AddressToDelegation(fundedAddr))
+		evm := newCallGasTestEVM(t, statedb, rules)
+
+		// After the cold account charge the balance covers the value transfer
+		// exactly, but not the cold delegation charge that follows. The intrinsic
+		// is deducted before the lookup, so the lookup's charge is rejected
+		// against the reduced balance.
+		coldCost := params.ColdAccountAccessCostEIP2929 - params.WarmStorageReadCostEIP2929
+		initial := coldCost + params.CallValueTransferGas + params.ColdAccountAccessCostEIP2929 - 1
+		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int),
+			NewGasBudget(initial, 0), nil)
+		stack := callGasTestStack(0, delegated, oneWei)
+		defer returnStack(stack)
+
+		if _, err := gasCallEIP7702(evm, contract, stack, NewMemory(), 0); !errors.Is(err, ErrOutOfGas) {
+			t.Fatalf("error mismatch: have %v, want %v", err, ErrOutOfGas)
+		}
+		// The intrinsic reads the recipient before the delegation lookup reads
+		// the authority's code.
+		if statedb.firstRead != "empty" {
+			t.Errorf("first state read = %q, want the intrinsic's account check", statedb.firstRead)
+		}
+		// The temporary charges are undone before returning, so the failed-frame
+		// event sees the untouched budget.
+		if contract.Gas.RegularGas != initial || contract.Gas.UsedRegularGas != 0 {
+			t.Errorf("contract gas not restored: %s", contract.Gas)
 		}
 	})
 	t.Run("7702 write protection before the access list", func(t *testing.T) {

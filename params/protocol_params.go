@@ -81,7 +81,7 @@ const (
 	TxAccessListAddressGas    uint64 = 2400  // Per address specified in EIP 2930 access list
 	TxAccessListStorageKeyGas uint64 = 1900  // Per storage key specified in EIP 2930 access list
 	TxAuthTupleGas            uint64 = 12500 // Per auth tuple code specified in EIP-7702
-	TxAuthTupleRegularGas     uint64 = 7500  // Per auth tuple regular gas specified in EIP-8037
+	TxAuthTupleRegularGas     uint64 = 7816  // Per auth tuple regular gas as defined by EIP-8037 and EIP-8038
 
 	// EIP-2780: resource-based intrinsic transaction gas.
 	TxBaseCost2780  uint64 = 12000 // Sender cost: signature recovery, account access and write, transaction inclusion.
@@ -89,6 +89,7 @@ const (
 
 	// EIP-8038 state-access prices, referenced by the EIP-2780 intrinsic base.
 	ColdAccountAccessAmsterdam uint64 = 3000  // COLD_ACCOUNT_ACCESS
+	WarmAccountAccessAmsterdam uint64 = 100   // WARM_ACCESS
 	CreateAccessAmsterdam      uint64 = 12000 // CREATE_ACCESS = ACCOUNT_WRITE + COLD_ACCOUNT_ACCESS
 
 	TxDataNonZeroGas uint64 = 68 // Per byte of data attached to a transaction that is not equal to zero. NOTE: Not payable on data of calls between transactions.

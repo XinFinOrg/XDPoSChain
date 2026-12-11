@@ -26,6 +26,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
+	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
@@ -150,5 +151,86 @@ func TestCreateTxCollisionConsumesGasLeft(t *testing.T) {
 	newAccountState := uint64(params.AccountCreationSize * params.CostPerStateByte)
 	if want := uint64(gas) - newAccountState; gp.cumulativeRegular != want {
 		t.Fatalf("regular gas = %d, want %d", gp.cumulativeRegular, want)
+	}
+}
+
+// TestAuthRefundCreditsReservoir pins that the per-auth account-creation refund
+// is credited to the state reservoir and not to the regular balance. With a gas
+// limit below MaxTxGas the authorization prepayment spills into regular gas;
+// repaying that spill would hand the top frame 183,600 extra execution gas.
+func TestAuthRefundCreditsReservoir(t *testing.T) {
+	config := eip8037CreateConfig()
+
+	authKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate authority key: %v", err)
+	}
+	auth, err := types.SignSetCode(authKey, types.SetCodeAuthorization{
+		ChainID: *uint256.MustFromBig(config.ChainID),
+		Address: common.HexToAddress("0x00000000000000000000000000000000000000c1"),
+		Nonce:   0,
+	})
+	if err != nil {
+		t.Fatalf("failed to sign authorization: %v", err)
+	}
+	// GAS; MSTORE(0, gas); RETURN(0, 32)
+	code := []byte{
+		byte(vm.GAS),
+		byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+		byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	}
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+	if err != nil {
+		t.Fatalf("failed to open state: %v", err)
+	}
+	authority := crypto.PubkeyToAddress(authKey.PublicKey)
+	statedb.SetBalance(testSender, big.NewInt(1_000_000_000), 0)
+	statedb.SetBalance(authority, big.NewInt(1), 0)
+	statedb.SetCode(testReceiver, code)
+
+	header := &types.Header{
+		Number:     common.Big1,
+		Difficulty: new(big.Int),
+		GasLimit:   30_000_000,
+		BaseFee:    new(big.Int),
+	}
+	author := common.Address{}
+	var frameEntry []tracing.Gas
+	tracer := &tracing.Hooks{
+		OnGasChangeV2: func(_, next tracing.Gas, reason tracing.GasChangeReason) {
+			if reason == tracing.GasChangeCallInitialBalance {
+				frameEntry = append(frameEntry, next)
+			}
+		},
+	}
+	evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, config, vm.Config{NoBaseFee: true, Tracer: tracer})
+
+	const gasLimit = 1_000_000 // below MaxTxGas: no state reservoir
+	msg := newTestMessage()
+	msg.GasLimit = gasLimit
+	msg.SetCodeAuthorizations = []types.SetCodeAuthorization{auth}
+	res, err := ApplyMessage(evm, msg, NewGasPool(gasLimit), common.Address{})
+	if err != nil {
+		t.Fatalf("ApplyMessage failed: %v", err)
+	}
+	if res.Err != nil {
+		t.Fatalf("execution failed: %v", res.Err)
+	}
+	var (
+		intrinsicRegular = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxAuthTupleRegularGas
+		authPrepay       = uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
+		want             = gasLimit - intrinsicRegular - authPrepay - vm.GasQuickStep
+	)
+	if have := new(big.Int).SetBytes(res.ReturnData).Uint64(); have != want {
+		t.Fatalf("top-frame GAS = %d, want %d", have, want)
+	}
+	// The GAS opcode reads only the regular dimension, so it cannot see the
+	// refund. The frame entry pins that the authorization refund reached the
+	// state reservoir the frame can spend.
+	if len(frameEntry) != 1 {
+		t.Fatalf("initial balance events = %d, want 1", len(frameEntry))
+	}
+	if want := uint64(params.AccountCreationSize * params.CostPerStateByte); frameEntry[0].State != want {
+		t.Fatalf("frame-entry state reservoir = %d, want %d", frameEntry[0].State, want)
 	}
 }
