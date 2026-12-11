@@ -39,6 +39,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/event"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/metrics"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/trie"
 )
@@ -494,7 +495,7 @@ func (dlp *downloadTesterPeer) Head() (common.Hash, *big.Int) {
 // same request pointer the fetcher tracks.
 func (dlp *downloadTesterPeer) replyPacket(res interface{}, sink chan *eth.Response) (*eth.Request, error) {
 	req := &eth.Request{Peer: dlp.id, Sent: time.Now()}
-	packet := &eth.Response{Req: req, Res: res, Time: 1, Done: make(chan error, 1)}
+	packet := &eth.Response{Req: req, Res: res, Meta: responseMeta(res), Time: 1, Done: make(chan error, 1)}
 
 	// The sink is unbuffered and the sync may end before the consumer reads
 	// the reply; pair the send with its cancellation signal so the producer
@@ -507,6 +508,40 @@ func (dlp *downloadTesterPeer) replyPacket(res interface{}, sink chan *eth.Respo
 		}
 	}()
 	return req, nil
+}
+
+// responseMeta derives the precomputed hashes the real xdc/166 handlers attach
+// to a response before the downloader consumes it.
+func responseMeta(res interface{}) interface{} {
+	switch res := res.(type) {
+	case *eth.BlockHeadersPacket:
+		hashes := make([]common.Hash, len(*res))
+		for i, header := range *res {
+			hashes[i] = header.Hash()
+		}
+		return hashes
+
+	case *eth.BlockBodiesPacket:
+		var (
+			txsHashes   = make([]common.Hash, len(*res))
+			uncleHashes = make([]common.Hash, len(*res))
+		)
+		hasher := trie.NewStackTrie(nil)
+		for i, body := range *res {
+			txsHashes[i] = types.DeriveSha(types.Transactions(body.Transactions), hasher)
+			uncleHashes[i] = types.CalcUncleHash(body.Uncles)
+		}
+		return [][]common.Hash{txsHashes, uncleHashes}
+
+	case *eth.ReceiptsPacket:
+		hasher := trie.NewStackTrie(nil)
+		hashes := make([]common.Hash, len(*res))
+		for i, receipt := range *res {
+			hashes[i] = types.DeriveSha(types.Receipts(receipt), hasher)
+		}
+		return hashes
+	}
+	return nil
 }
 
 // replyHeaders routes a header response through the xdc/166 sink or the legacy
@@ -1587,6 +1622,210 @@ func TestInactiveDownloader100(t *testing.T) {
 	}
 	if err := tester.downloader.DeliverReceipts("bad peer", [][]*types.Receipt{}); err != errNoSyncActive {
 		t.Errorf("error mismatch: have %v, want %v", err, errNoSyncActive)
+	}
+}
+
+// TestDeliveryCancelInactive checks that a delivery with no active sync is
+// rejected before local preprocessing and counted exactly once.
+func TestDeliveryCancelInactive(t *testing.T) {
+	d := &Downloader{}
+
+	var (
+		inMeter   = metrics.NewInactiveMeter()
+		dropMeter = metrics.NewInactiveMeter()
+		packet    = &headerPack{headers: make([]*types.Header, 2)}
+	)
+	if _, err := d.deliveryCancel(packet, inMeter, dropMeter); !errors.Is(err, errNoSyncActive) {
+		t.Fatalf("error mismatch: have %v, want %v", err, errNoSyncActive)
+	}
+	if have, want := inMeter.Snapshot().Count(), int64(2); have != want {
+		t.Fatalf("in meter count mismatch: have %d, want %d", have, want)
+	}
+	if have, want := dropMeter.Snapshot().Count(), int64(2); have != want {
+		t.Fatalf("drop meter count mismatch: have %d, want %d", have, want)
+	}
+}
+
+// TestDeliveryCancelActive checks that an active sync is returned untouched and
+// the meters are left to deliverWithCancel.
+func TestDeliveryCancelActive(t *testing.T) {
+	cancel := make(chan struct{})
+	d := &Downloader{cancelCh: cancel}
+
+	var (
+		inMeter   = metrics.NewInactiveMeter()
+		dropMeter = metrics.NewInactiveMeter()
+		packet    = &receiptPack{receipts: make([][]*types.Receipt, 3)}
+	)
+	got, err := d.deliveryCancel(packet, inMeter, dropMeter)
+	if err != nil {
+		t.Fatalf("active delivery rejected: %v", err)
+	}
+	if got != cancel {
+		t.Fatal("active delivery returned the wrong cancellation channel")
+	}
+	if inMeter.Snapshot().Count() != 0 || dropMeter.Snapshot().Count() != 0 {
+		t.Fatal("active delivery accounted meters before deliverWithCancel")
+	}
+}
+
+// TestDeliveryCancelClosed checks that a closed (finished) sync is treated like
+// an inactive one.
+func TestDeliveryCancelClosed(t *testing.T) {
+	cancel := make(chan struct{})
+	close(cancel)
+	d := &Downloader{cancelCh: cancel}
+
+	var (
+		inMeter   = metrics.NewInactiveMeter()
+		dropMeter = metrics.NewInactiveMeter()
+		packet    = &bodyPack{transactions: make([][]*types.Transaction, 4), uncles: make([][]*types.Header, 4)}
+	)
+	if _, err := d.deliveryCancel(packet, inMeter, dropMeter); !errors.Is(err, errNoSyncActive) {
+		t.Fatalf("error mismatch: have %v, want %v", err, errNoSyncActive)
+	}
+	if have, want := inMeter.Snapshot().Count(), int64(4); have != want {
+		t.Fatalf("in meter count mismatch: have %d, want %d", have, want)
+	}
+	if have, want := dropMeter.Snapshot().Count(), int64(4); have != want {
+		t.Fatalf("drop meter count mismatch: have %d, want %d", have, want)
+	}
+}
+
+// TestDeliverUnsolicited checks that a legacy body or receipt reply with no
+// pending request is rejected before it is hashed and never reaches the
+// delivery channel.
+func TestDeliverUnsolicited(t *testing.T) {
+	cancel := make(chan struct{})
+	q := newQueue(10, 10)
+	q.Prepare(1, FastSync)
+	d := &Downloader{queue: q, bodyCh: make(chan dataPack, 1), receiptCh: make(chan dataPack, 1), cancelCh: cancel}
+
+	peer := dummyPeer("peer-1")
+	if err := d.DeliverBodies(peer.id, make([][]*types.Transaction, 4), make([][]*types.Header, 4)); !errors.Is(err, errNoFetchesPending) {
+		t.Fatalf("body delivery error = %v, want %v", err, errNoFetchesPending)
+	}
+	if err := d.DeliverReceipts(peer.id, make([][]*types.Receipt, 4)); !errors.Is(err, errNoFetchesPending) {
+		t.Fatalf("receipt delivery error = %v, want %v", err, errNoFetchesPending)
+	}
+	select {
+	case packet := <-d.bodyCh:
+		t.Fatalf("unsolicited bodies delivered: %v", packet)
+	default:
+	}
+	select {
+	case packet := <-d.receiptCh:
+		t.Fatalf("unsolicited receipts delivered: %v", packet)
+	default:
+	}
+}
+
+// TestDeliverBodiesHashesRequestedPrefix checks that an overlong body reply is
+// delivered whole but only hashed up to the pending request, so the queue still
+// validates every requested body.
+func TestDeliverBodiesHashesRequestedPrefix(t *testing.T) {
+	headers := chain.headers()[:8]
+	q, peer, req, txs, _, uncles, _ := reserveBodyBatch(t, headers)
+
+	// Append two bodies no pending request can cover.
+	txs = append(txs, txs[len(txs)-1], txs[len(txs)-1])
+	uncles = append(uncles, uncles[len(uncles)-1], uncles[len(uncles)-1])
+
+	d := &Downloader{queue: q, bodyCh: make(chan dataPack, 1), cancelCh: make(chan struct{})}
+	if err := d.DeliverBodies(peer.id, txs, uncles); err != nil {
+		t.Fatalf("delivery failed: %v", err)
+	}
+	pack := (<-d.bodyCh).(*bodyPack)
+	if len(pack.transactions) != len(txs) {
+		t.Fatalf("delivered %d bodies, want the whole packet of %d", len(pack.transactions), len(txs))
+	}
+	if len(pack.txHashes) != len(req.Headers) || len(pack.uncleHashes) != len(req.Headers) {
+		t.Fatalf("hashed %d/%d bodies, want %d", len(pack.txHashes), len(pack.uncleHashes), len(req.Headers))
+	}
+	for i, header := range req.Headers {
+		if pack.txHashes[i] != header.TxHash || pack.uncleHashes[i] != header.UncleHash {
+			t.Fatalf("body %d hash mismatch", i)
+		}
+	}
+	accepted, err := q.DeliverBodies(peer.id, pack.transactions, pack.txHashes, pack.uncles, pack.uncleHashes)
+	if err != nil || accepted != len(req.Headers) {
+		t.Fatalf("queue delivery failed: accepted %d/%d, err %v", accepted, len(req.Headers), err)
+	}
+}
+
+// TestDeliverReceiptsHashesRequestedPrefix is the receipt counterpart of
+// TestDeliverBodiesHashesRequestedPrefix.
+func TestDeliverReceiptsHashesRequestedPrefix(t *testing.T) {
+	blocks, receipts := makeChain(8, 0, testGenesis, false)
+	headers := make([]*types.Header, len(blocks))
+	for i, block := range blocks {
+		headers[i] = block.Header()
+	}
+
+	q := newQueue(10, 10)
+	q.Prepare(1, FastSync)
+	q.Schedule(headers, headersToHashes(headers), 1)
+
+	peer := dummyPeer("peer-1")
+	req, _, _ := q.ReserveReceipts(peer, len(headers))
+	if req == nil {
+		t.Fatal("failed to reserve receipts")
+	}
+	rcs := make([][]*types.Receipt, 0, len(req.Headers)+2)
+	for _, header := range req.Headers {
+		rcs = append(rcs, receipts[header.Number.Uint64()-1])
+	}
+	// Append two receipts no pending request can cover.
+	rcs = append(rcs, rcs[len(rcs)-1], rcs[len(rcs)-1])
+
+	d := &Downloader{queue: q, receiptCh: make(chan dataPack, 1), cancelCh: make(chan struct{})}
+	if err := d.DeliverReceipts(peer.id, rcs); err != nil {
+		t.Fatalf("delivery failed: %v", err)
+	}
+	pack := (<-d.receiptCh).(*receiptPack)
+	if len(pack.receipts) != len(rcs) {
+		t.Fatalf("delivered %d receipts, want the whole packet of %d", len(pack.receipts), len(rcs))
+	}
+	if len(pack.hashes) != len(req.Headers) {
+		t.Fatalf("hashed %d receipts, want %d", len(pack.hashes), len(req.Headers))
+	}
+	for i, header := range req.Headers {
+		if pack.hashes[i] != header.ReceiptHash {
+			t.Fatalf("receipt %d hash mismatch", i)
+		}
+	}
+	accepted, err := q.DeliverReceipts(peer.id, pack.receipts, pack.hashes)
+	if err != nil || accepted != len(req.Headers) {
+		t.Fatalf("queue delivery failed: accepted %d/%d, err %v", accepted, len(req.Headers), err)
+	}
+}
+
+// TestDeliverHeadersKeepsExcess checks that a header reply longer than the
+// protocol's serve cap is delivered intact with a hash per header. Clipping the
+// packet would undercount the delivery meters and let the queue accept an
+// overlong skeleton fill.
+func TestDeliverHeadersKeepsExcess(t *testing.T) {
+	blocks, _ := makeChain(MaxHeaderFetch+4, 0, testGenesis, false)
+	headers := make([]*types.Header, len(blocks))
+	for i, block := range blocks {
+		headers[i] = block.Header()
+	}
+
+	d := &Downloader{headerCh: make(chan dataPack, 1), cancelCh: make(chan struct{})}
+	if err := d.DeliverHeaders("peer-1", headers); err != nil {
+		t.Fatalf("delivery failed: %v", err)
+	}
+	pack := (<-d.headerCh).(*headerPack)
+	if len(pack.headers) != len(headers) {
+		t.Fatalf("delivered %d headers, want %d", len(pack.headers), len(headers))
+	}
+	if len(pack.hashes) != len(headers) {
+		t.Fatalf("hashed %d headers, want %d", len(pack.hashes), len(headers))
+	}
+	for i, header := range pack.headers {
+		if pack.hashes[i] != header.Hash() {
+			t.Fatalf("header %d hash mismatch", i)
+		}
 	}
 }
 
