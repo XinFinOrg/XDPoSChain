@@ -3058,7 +3058,7 @@ func TestSetPivotBlockStoresFields(t *testing.T) {
 //
 // With TestXDPoSMockChainConfig (Epoch=900, Gap=450):
 //
-//	epochBase = pivot - pivot%900
+//	epochBase = pivot - pivot%900 - 2*900  (0 when that underflows)
 //	baseGap   = epochBase-450  (or 900-450=450 when epochBase < 450)
 //	gaps      = { baseGap + 900*i  |  i=0,1,…  while value < pivot }
 func TestSetPivotBlockGapCalculation(t *testing.T) {
@@ -3079,20 +3079,17 @@ func TestSetPivotBlockGapCalculation(t *testing.T) {
 		{pivot: 450, wantGaps: nil},
 		// first gap (450) is below pivot for the first time
 		{pivot: 451, wantGaps: []uint64{450}},
-		// pivot at exact epoch boundary (900): only gap at 450
-		// epochBase=900, baseGap=900-450=450; 450<900→add, 1350≥900→stop
+		// within the first two epochs the list always starts at the trigger (450)
 		{pivot: 900, wantGaps: []uint64{450}},
-		// pivot at baseGap+epoch (1350): 450<1350→add, 1350≥1350→stop
 		{pivot: 1350, wantGaps: []uint64{450}},
-		// pivot just above 1350: both 450 and 1350 qualify
-		// epochBase=900, baseGap=450; 450<1351→add, 1350<1351→add, 2250≥1351→stop
 		{pivot: 1351, wantGaps: []uint64{450, 1350}},
-		// pivot at 2*epoch (1800): epochBase=1800, baseGap=1800-450=1350;
-		// 1350<1800→add, 2250≥1800→stop → only [1350]
-		{pivot: 1800, wantGaps: []uint64{1350}},
-		// pivot just above 2250 to get two gaps in a different epoch window:
-		// epochBase=1800, baseGap=1350; 1350<2251→add, 2250<2251→add, 3150≥2251→stop
-		{pivot: 2251, wantGaps: []uint64{1350, 2250}},
+		{pivot: 1800, wantGaps: []uint64{450, 1350}},
+		{pivot: 2251, wantGaps: []uint64{450, 1350, 2250}},
+		{pivot: 2700, wantGaps: []uint64{450, 1350, 2250}},
+		{pivot: 3600, wantGaps: []uint64{1350, 2250, 3150}},
+		// Apothem pivot from the v3.0.0-testnet-2 report: the checkpoint after it
+		// (85912455) rewards the epoch of 85910668, whose gap block is 85909950.
+		{pivot: 85911566, wantGaps: []uint64{85909050, 85909950, 85910850}},
 	}
 
 	for _, tc := range tests {

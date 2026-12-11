@@ -95,7 +95,7 @@ type MasternodesStatus struct {
 	Observernodes   []common.Address `json:",omitempty"`
 	StandbynodesLen int              `json:",omitempty"`
 	Standbynodes    []common.Address `json:",omitempty"`
-	Error           error
+	Error           string           `json:",omitempty"`
 }
 
 type AccountEpochReward struct {
@@ -227,7 +227,7 @@ func (api *API) GetMasternodesByNumber(number *rpc.BlockNumber) MasternodesStatu
 		}
 	} else if number.Int64() < 0 {
 		return MasternodesStatus{
-			Error: fmt.Errorf("invalid block number %d", number.Int64()),
+			Error: fmt.Sprintf("invalid block number %d", number.Int64()),
 		}
 	} else {
 		header = api.chain.GetHeaderByNumber(uint64(number.Int64()))
@@ -236,25 +236,30 @@ func (api *API) GetMasternodesByNumber(number *rpc.BlockNumber) MasternodesStatu
 	if header == nil {
 		if number == nil {
 			return MasternodesStatus{
-				Error: errors.New("can not get header by nil number"),
+				Error: "can not get header by nil number",
 			}
 		}
 		return MasternodesStatus{
-			Error: fmt.Errorf("can not get header by number %d", number.Int64()),
+			Error: fmt.Sprintf("can not get header by number %d", number.Int64()),
 		}
 	}
 
 	round, err := api.XDPoS.EngineV2.GetRoundNumber(header)
 	if err != nil {
 		return MasternodesStatus{
-			Error: err,
+			Error: err.Error(),
 		}
 	}
 
 	epochNum := api.XDPoS.config.V2.SwitchEpoch + uint64(round)/api.XDPoS.config.Epoch
 	masterNodes := api.XDPoS.EngineV2.GetMasternodes(api.chain, header)
 	penalties := api.XDPoS.EngineV2.GetPenalties(api.chain, header)
-	standbyPool := api.XDPoS.EngineV2.GetStandbynodes(api.chain, header)
+	standbyPool, err := api.XDPoS.EngineV2.GetStandbynodes(api.chain, header)
+	if err != nil {
+		return MasternodesStatus{
+			Error: err.Error(),
+		}
+	}
 
 	info := MasternodesStatus{
 		Epoch:           epochNum,

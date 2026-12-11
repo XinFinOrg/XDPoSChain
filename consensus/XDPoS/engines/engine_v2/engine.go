@@ -1420,13 +1420,25 @@ func (x *XDPoS_v2) GetPenalties(chain consensus.ChainReader, header *types.Heade
 	return epochSwitchInfo.Penalties
 }
 
-func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.Header) []common.Address {
+// GetStandbynodes reads the gap snapshot again instead of trusting
+// epochSwitchInfo.Standbynodes, which is cached empty when the snapshot was
+// missing (e.g. below the fast-sync pivot). A missing snapshot is an error, not
+// an empty pool: the reward checkpoint pays protectors and observers from it,
+// and paying no one would diverge from the network's state root.
+func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.Header) ([]common.Address, error) {
 	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{header}, header.Hash())
 	if err != nil {
-		log.Error("[GetStandbynodes] Adaptor v2 getEpochSwitchInfo has error", "err", err)
-		return []common.Address{}
+		return nil, err
 	}
-	return epochSwitchInfo.Standbynodes
+	number := epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()
+	if number == 0 {
+		return []common.Address{}, nil
+	}
+	snap, err := x.getSnapshot(chain, number, false)
+	if err != nil {
+		return nil, fmt.Errorf("cannot derive the standby pool of epoch switch block %d: %w", number, err)
+	}
+	return standbynodesFromSnapshot(snap, epochSwitchInfo.Masternodes, epochSwitchInfo.Penalties), nil
 }
 
 // Calculate masternodes for a block number and parent hash. In V2, truncating candidates[:MaxMasternodes] is done in this function.
