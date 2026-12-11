@@ -39,7 +39,9 @@ import (
 func (bc *BlockChain) reorgForTest(oldHead, newHead *types.Header) ([]*types.Block, []*types.Block, error) {
 	bc.txLookupLock.Lock()
 	defer bc.txLookupLock.Unlock()
-	return bc.reorgLocked(oldHead, newHead)
+	committed, release := bc.holdCommittedBlock()
+	defer release()
+	return bc.reorgLocked(oldHead, newHead, committed)
 }
 
 // TestReorgLeavesNewHeadToCaller pins the contract documented on BlockChain.reorgLocked: the new head
