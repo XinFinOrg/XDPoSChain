@@ -34,9 +34,16 @@ func (x *XDPoS_v2) anchor() epochAnchor {
 // TrustFastSyncPivot records pivot as the hash-bound head of a fast sync. The
 // record is durable: a restart still has to recognise the ancestors it covers
 // when a pruned range is executed again.
+//
+// A pivot that the current anchor already covers leaves the anchor in place:
+// lowering it would stop covering the blocks between the two pivots. This
+// happens when a sync resumes above a pivot the operator has since moved lower.
 func (x *XDPoS_v2) TrustFastSyncPivot(header *types.Header) error {
 	if header == nil || header.Number == nil {
 		return errors.New("nil fast sync pivot")
+	}
+	if x.HeaderOnFastSyncAnchor(header) {
+		return nil
 	}
 	anchor := epochAnchor{hash: header.Hash(), number: header.Number.Uint64()}
 	if err := rawdb.WriteFastSyncEpochAnchor(x.db, anchor.number, anchor.hash); err != nil {

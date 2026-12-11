@@ -194,6 +194,10 @@ func (x *XDPoS_v2) bootstrapGapNumber() uint64 {
 // chain reader returns, and a cached or stored snapshot that names other
 // masternodes is rebuilt from that header.
 //
+// Where the chain config pins the switch block's hash (Apothem, whose v1
+// headers are not fully verified), a switch header with another hash is
+// refused.
+//
 // The rebuilt snapshot is cached and stored only when that switch header is the
 // canonical one in the database. The reader VerifyHeaders passes returns the
 // batch's own headers by number, so a switch header still under verification
@@ -211,6 +215,12 @@ func (x *XDPoS_v2) bootstrapSnapshot(chain consensus.ChainReader, gapBlockNum ui
 	switchHeader := chain.GetHeaderByNumber(switchBlock)
 	if switchHeader == nil {
 		return nil, fail(fmt.Errorf("missing v2 switch header %d", switchBlock))
+	}
+	// Where the chain pins the switch block, no other header may supply the
+	// masternodes. Header verification refuses such a header too. This check
+	// also covers a header that reached the database by another path.
+	if err := x.switchPin.Check(switchHeader); err != nil {
+		return nil, fail(err)
 	}
 	_, _, masternodes, err := x.getExtraFields(switchHeader)
 	if err != nil {

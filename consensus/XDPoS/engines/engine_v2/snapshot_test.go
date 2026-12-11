@@ -1150,3 +1150,41 @@ func TestBootstrapSnapshotNotPersistedFromBatchHeader(t *testing.T) {
 		t.Fatalf("getSnapshot() after the batch = %v, %v; want %v", snap, err, honestNodes)
 	}
 }
+
+// TestBootstrapSnapshotRefusesUnpinnedSwitchHeader covers a chain that pins its
+// v2 switch block, as Apothem does. A switch header with another hash supplies
+// no masternodes, and no snapshot is cached or stored from it. The pinned
+// header builds the bootstrap snapshot as usual.
+func TestBootstrapSnapshotRefusesUnpinnedSwitchHeader(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	x := newRepairEngine(db)
+	gap := &types.Header{Number: new(big.Int).SetUint64(testRepairGap), Extra: []byte("gap")}
+	honestNodes := []common.Address{{0x2}, {0x3}, {0x4}}
+	honestSwitch := &types.Header{Number: new(big.Int).SetUint64(testRepairSwitchBlock), Extra: bootstrapExtra(honestNodes)}
+	x.switchPin = utils.SwitchBlockPin{Number: testRepairSwitchBlock, Hash: honestSwitch.Hash(), Set: true}
+
+	forged := &repairTestChain{db: db}
+	forged.addHeader(gap)
+	forged.addHeader(&types.Header{Number: new(big.Int).SetUint64(testRepairSwitchBlock), Extra: bootstrapExtra([]common.Address{{0xbb}})})
+	if _, err := x.getSnapshot(forged, testRepairGap, true); !errors.Is(err, utils.ErrV2SwitchBlockMismatch) {
+		t.Fatalf("getSnapshot() on an unpinned switch header = %v, want %v", err, utils.ErrV2SwitchBlockMismatch)
+	}
+	if !snapshotNotStored(db, gap.Hash()) {
+		t.Fatal("a bootstrap snapshot was stored from an unpinned switch header")
+	}
+	if _, ok := x.snapshots.Get(gap.Hash()); ok {
+		t.Fatal("a bootstrap snapshot was cached from an unpinned switch header")
+	}
+
+	honest := &repairTestChain{db: db}
+	honest.addHeader(gap)
+	honest.addHeader(honestSwitch)
+	snap, err := x.getSnapshot(honest, testRepairGap, true)
+	if err != nil {
+		t.Fatalf("getSnapshot() on the pinned switch header = %v", err)
+	}
+	if !slices.Equal(snap.NextEpochCandidates, honestNodes) {
+		t.Fatalf("candidates = %v, want %v", snap.NextEpochCandidates, honestNodes)
+	}
+	assertSnapshotStored(t, db, gap.Hash(), honestNodes)
+}

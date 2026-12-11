@@ -291,16 +291,40 @@ func (pm *handler) stopUntrustedFastSync(err error) {
 // snap-head recovery: that recovery is for a rewind that was not this refusal,
 // and applying it after the refusal would ask the downloader for the same fast
 // sync on every cycle.
+//
+// An unpinned XDPoS fast sync, whether configured or resumed from the snap
+// head, is refused here, before synchronise or the downloader reads the snap
+// head. The refusal is then recorded, as one from the downloader would be.
 func (pm *handler) syncMode(currentBlock *types.Header) downloader.SyncMode {
 	if pm.fastSyncRefused.Load() {
 		// The fetcher drops propagated blocks while snapSync is set.
 		atomic.StoreUint32(&pm.snapSync, 0)
 		return downloader.FullSync
 	}
+	snapAhead := currentBlock.Number.Sign() == 0 && pm.chain.CurrentSnapBlock().Number.Sign() > 0
+	if atomic.LoadUint32(&pm.snapSync) == 1 || snapAhead {
+		// An unpinned XDPoS fast sync is refused before fast sync is chosen.
+		// Otherwise stale snap data could stop the cycle before the downloader
+		// refuses: synchronise skips any peer no heavier than the snap head, and
+		// the ancestor search starts from the snap head. The refusal also drops
+		// that snap data, so the full sync starts from the genesis.
+		if err := pm.downloader.RefuseUnpinnedFastSync(); err != nil {
+			if err != downloader.ErrFastSyncUntrustedEpochSwitch {
+				log.Error("Failed to drop snap data left by an unpinned fast sync", "err", err)
+			}
+			if atomic.LoadUint32(&pm.snapSync) == 0 {
+				log.Warn("Not resuming an unpinned XDPoS fast sync, using full sync",
+					"hint", "set --fastsyncpivotnumber, --fastsyncpivothash and --fastsyncpivotroot to fast sync")
+			}
+			pm.stopUntrustedFastSync(err)
+			atomic.StoreUint32(&pm.snapSync, 0)
+			return downloader.FullSync
+		}
+	}
 	if atomic.LoadUint32(&pm.snapSync) == 1 {
 		return downloader.FastSync
 	}
-	if currentBlock.Number.Sign() == 0 && pm.chain.CurrentSnapBlock().Number.Sign() > 0 {
+	if snapAhead {
 		// Genesis head with a snap head ahead: resume fast sync after a rewind.
 		log.Warn("[synchronise] Head block is at genesis but the snap head (highest block with stored body and receipts) is ahead: this node was likely rolled back to a block without state, re-enabling fast sync",
 			"snapHead", pm.chain.CurrentSnapBlock().Number)

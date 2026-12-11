@@ -103,3 +103,28 @@ func TestFastSyncAnchorRejectsSideHeaders(t *testing.T) {
 	err = adaptor.VerifyHeader(snapshotHidden(side), side, true)
 	assert.True(t, isUnavailable(err), "side switch in a VerifyHeaders batch: have %v", err)
 }
+
+// TestTrustFastSyncPivotKeepsCoveringAnchor checks that recording a pivot the
+// anchor already covers leaves the anchor in place. A fast sync that resumes
+// above a pivot the operator has since moved lower records that lower pivot.
+// Lowering the anchor would stop covering the blocks between the two pivots. A
+// pivot above the anchor still raises it.
+func TestTrustFastSyncPivotKeepsCoveringAnchor(t *testing.T) {
+	t.Parallel()
+	blockchain, _, _, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 930, params.TestXDPoSMockChainConfig, nil)
+	engine := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+	header := func(n uint64) *types.Header {
+		h := blockchain.GetHeaderByNumber(n)
+		require.NotNil(t, h, "header %d", n)
+		return h
+	}
+
+	require.NoError(t, engine.TrustFastSyncPivot(header(920)))
+	require.NoError(t, engine.TrustFastSyncPivot(header(910)))
+	assert.True(t, engine.HeaderOnFastSyncAnchor(header(920)), "a covered pivot lowered the anchor")
+	assert.True(t, engine.HeaderOnFastSyncAnchor(header(915)))
+	assert.False(t, engine.HeaderOnFastSyncAnchor(header(925)))
+
+	require.NoError(t, engine.TrustFastSyncPivot(header(925)))
+	assert.True(t, engine.HeaderOnFastSyncAnchor(header(925)), "a higher pivot did not raise the anchor")
+}

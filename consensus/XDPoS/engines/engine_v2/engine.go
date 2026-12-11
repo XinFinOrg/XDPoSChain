@@ -45,6 +45,10 @@ type XDPoS_v2 struct {
 	isInitilised bool                // status of v2 variables
 	whosTurn     common.Address      // Record waiting for who to mine
 
+	// switchPin is the hash the chain config pins for the v2 switch block. The
+	// bootstrap snapshot is built only from a switch header that matches it.
+	switchPin utils.SwitchBlockPin
+
 	snapshots       *lru.Cache[common.Hash, *SnapshotV2]            // Snapshots for gap block
 	signatures      *utils.SigLRU                                   // Signatures of recent blocks to speed up mining
 	epochSwitches   *lru.Cache[common.Hash, *types.EpochSwitchInfo] // infos of epoch: master nodes, epoch switch block info, parent of that info
@@ -154,6 +158,7 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		config:       config,
 		db:           db,
 		isInitilised: false,
+		switchPin:    utils.NewSwitchBlockPin(chainConfig),
 
 		signatures: lru.NewCache[common.Hash, common.Address](utils.InMemorySnapshots),
 

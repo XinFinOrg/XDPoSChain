@@ -446,6 +446,18 @@ func (dl *downloadTester) SetHead(head uint64) error {
 	return nil
 }
 
+// GetCanonicalHash returns the hash of the local block at number, or the zero
+// hash when there is none.
+func (dl *downloadTester) GetCanonicalHash(number uint64) common.Hash {
+	dl.lock.RLock()
+	defer dl.lock.RUnlock()
+
+	if number >= uint64(len(dl.ownHashes)) {
+		return common.Hash{}
+	}
+	return dl.ownHashes[number]
+}
+
 // TrustFastSyncPivot records the pinned pivot the downloader registers, and
 // whether its block had already been committed at that moment.
 func (dl *downloadTester) TrustFastSyncPivot(header *types.Header) error {
@@ -3784,5 +3796,114 @@ func TestDownloaderUnregisterPeerNeverRegistered(t *testing.T) {
 
 	if err := dl.downloader.UnregisterPeer("ghost"); err != errNotRegistered {
 		t.Fatalf("unregistering a never-registered peer error mismatch: got %v want %v", err, errNotRegistered)
+	}
+}
+
+// TestRefuseUnpinnedFastSync checks the refusal the handler runs before it
+// picks fast sync. On XDPoS without a pinned pivot hash, it refuses and drops
+// snap data above an executed genesis head. A pinned hash or a chain without
+// XDPoS changes nothing.
+func TestRefuseUnpinnedFastSync(t *testing.T) {
+	t.Parallel()
+
+	chain := testChainBase.shorten(400)
+	tests := []struct {
+		name      string
+		xdpos     bool
+		pinned    bool
+		wantErr   bool
+		wantHeads []uint64
+		wantChain int
+	}{
+		{name: "unpinned XDPoS", xdpos: true, wantErr: true, wantHeads: []uint64{0}, wantChain: 1},
+		{name: "pinned XDPoS", xdpos: true, pinned: true, wantChain: 301},
+		{name: "no XDPoS", wantChain: 301},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tester := newTester()
+			if tt.xdpos {
+				tester.configOverride = params.TestXDPoSMockChainConfig
+			}
+			defer tester.terminate()
+
+			storeSnapBlocks(tester, chain, 300)
+			if tt.pinned {
+				pivot := chain.headerm[chain.chain[335]]
+				tester.downloader.SetPivotBlock(335, pivot.Hash(), pivot.Root)
+			}
+			err := tester.downloader.RefuseUnpinnedFastSync()
+			if got := errors.Is(err, ErrFastSyncUntrustedEpochSwitch); got != tt.wantErr {
+				t.Fatalf("refusal error = %v, want refusal %v", err, tt.wantErr)
+			}
+			if !slices.Equal(tester.setHeadCalls, tt.wantHeads) {
+				t.Fatalf("SetHead calls = %v, want %v", tester.setHeadCalls, tt.wantHeads)
+			}
+			if got := len(tester.ownHashes); got != tt.wantChain {
+				t.Fatalf("local chain length = %d, want %d", got, tt.wantChain)
+			}
+		})
+	}
+}
+
+// TestFastSyncResumeAtOrAbovePinnedPivot covers a fast sync that resumes with
+// the common ancestor at or above the configured pivot. Retrieval then starts
+// above the pivot, so processFastSyncContent never sees it. The stored pivot
+// block is checked against the pinned hash instead: a match records it as the
+// anchor, and a mismatch stops the sync before anything is imported.
+func TestFastSyncResumeAtOrAbovePinnedPivot(t *testing.T) {
+	t.Parallel()
+
+	const chainLen = 300
+	chain := testChainBase.shorten(chainLen)
+	pivotNum := uint64(chainLen - 1 - fsMinFullBlocks) // 235
+	pivot := chain.headerm[chain.chain[pivotNum]]
+
+	tests := []struct {
+		name    string
+		stored  int // blocks stored, with state at the top one
+		pinHash common.Hash
+		wantErr string
+	}{
+		{name: "resume at the pivot", stored: int(pivotNum), pinHash: pivot.Hash()},
+		{name: "resume above the pivot", stored: 250, pinHash: pivot.Hash()},
+		{name: "stored pivot contradicts the pin", stored: 250, pinHash: common.HexToHash("0xbad"), wantErr: "pivot block hash mismatch"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tester := newTester()
+			tester.configOverride = params.TestXDPoSMockChainConfig
+			defer tester.terminate()
+
+			storeSnapBlocks(tester, chain, tt.stored)
+			tester.stateDb.Put(chain.blockm[chain.chain[tt.stored]].Root().Bytes(), []byte{0x00})
+			tester.newPeer("peer", xdc100, chain)
+			tester.downloader.SetPivotBlock(pivotNum, tt.pinHash, pivot.Root)
+
+			err := tester.sync("peer", nil, FastSync)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("fast sync error = %v, want %q", err, tt.wantErr)
+				}
+				if len(tester.trustedPivots) != 0 {
+					t.Fatalf("trusted pivots = %v, want none after a mismatch", tester.trustedPivots)
+				}
+				if got := len(tester.ownHashes); got != tt.stored+1 {
+					t.Fatalf("local chain length = %d, want %d: nothing may be imported", got, tt.stored+1)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resumed fast sync failed: %v", err)
+			}
+			// assertOwnChain expects receipts only up to the pivot; the blocks
+			// stored before the resume carry theirs, so check the head instead.
+			if head := tester.CurrentBlock().Number.Uint64(); head != chainLen-1 {
+				t.Fatalf("head block = %d, want %d", head, chainLen-1)
+			}
+			if len(tester.trustedPivots) != 1 || tester.trustedPivots[0].hash != pivot.Hash() {
+				t.Fatalf("trusted pivots = %v, want the stored pivot %x", tester.trustedPivots, pivot.Hash())
+			}
+		})
 	}
 }

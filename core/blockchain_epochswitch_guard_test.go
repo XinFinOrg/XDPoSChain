@@ -94,6 +94,11 @@ func TestGuardUnanchoredEpochSwitches(t *testing.T) {
 	err = blockchain.GuardUnanchoredEpochSwitches(types.Blocks{sideBlock})
 	assert.True(t, isUnavailable(err), "unanchored side switch: have %v", err)
 
+	// A pivot pinned below the switch does not cover it.
+	require.NoError(t, engine.TrustFastSyncPivot(blockchain.GetHeaderByNumber(switchNumber-1)))
+	err = blockchain.GuardUnanchoredEpochSwitches(batch)
+	assert.True(t, isUnavailable(err), "switch above the pinned pivot: have %v", err)
+
 	// A pinned pivot above the switch authenticates the canonical switch, and
 	// only that one: the side block at the same height is still refused.
 	pivot := blockchain.GetHeaderByNumber(switchNumber + 5)
@@ -105,10 +110,10 @@ func TestGuardUnanchoredEpochSwitches(t *testing.T) {
 	err = blockchain.GuardUnanchoredEpochSwitches(append(batch, sideBlock))
 	assert.True(t, isUnavailable(err), "batch carrying a side switch: have %v", err)
 
-	// A pivot pinned below the switch does not cover it.
+	// Pinning a pivot the anchor already covers keeps the anchor, so the
+	// switch stays covered.
 	require.NoError(t, engine.TrustFastSyncPivot(blockchain.GetHeaderByNumber(switchNumber-1)))
-	err = blockchain.GuardUnanchoredEpochSwitches(batch)
-	assert.True(t, isUnavailable(err), "switch above the pinned pivot: have %v", err)
+	assert.NoError(t, blockchain.GuardUnanchoredEpochSwitches(batch))
 }
 
 // TestGuardRefusesSwitchWithOffCanonicalGap checks that the guard checks an
