@@ -405,10 +405,14 @@ func (r *mapRenderer) writeFinishedMaps(pauseCb func() bool) error {
 	renderedView := r.f.targetView // pauseCb callback might still change targetView while writing finished maps
 
 	batch := r.f.db.NewBatch()
+	batchRows := rowsPerBatch
+	if r.f.testRowsPerBatch > 0 {
+		batchRows = r.f.testRowsPerBatch
+	}
 	var writeCnt int
 	checkWriteCnt := func() {
 		writeCnt++
-		if writeCnt == rowsPerBatch {
+		if writeCnt == batchRows {
 			writeCnt = 0
 			if err := batch.Write(); err != nil {
 				log.Crit("Error writing log index update batch", "error", err)

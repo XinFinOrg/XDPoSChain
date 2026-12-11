@@ -43,6 +43,12 @@ func (f *FilterMaps) indexerLoop() {
 	log.Info("Started log indexer")
 
 	for !f.stop {
+		if f.blockProcessing {
+			// An interrupted tail deletion may leave block processing active;
+			// wait for it here, after indexLock has been released.
+			f.processEvents()
+			continue
+		}
 		// Note: acquiring the indexLock read lock is unnecessary here,
 		// as the `indexedRange` is accessed within the indexerLoop.
 		if !f.indexedRange.initialized {

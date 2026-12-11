@@ -132,6 +132,7 @@ type FilterMaps struct {
 
 	// test hooks
 	testDisableSnapshots, testSnapshotUsed bool
+	testRowsPerBatch                       int
 	testProcessEventsHook                  func()
 }
 
@@ -343,13 +344,15 @@ func (f *FilterMaps) checkRevertRange() {
 // entire database has been cleaned.
 func (f *FilterMaps) reset() {
 	f.indexLock.Lock()
+	defer f.indexLock.Unlock()
+
 	f.indexedRange = filterMapsRange{}
 	f.indexedView = nil
 	f.filterMapCache.Purge()
 	f.renderSnapshots.Purge()
 	f.lastBlockCache.Purge()
 	f.lvPointerCache.Purge()
-	f.indexLock.Unlock()
+
 	// deleting the range first ensures that resetDb will be called again at next
 	// startup and any leftover data will be removed even if it cannot finish now.
 	rawdb.DeleteFilterMapsRange(f.db)
@@ -368,13 +371,13 @@ func (f *FilterMaps) isShuttingDown() bool {
 
 // init initializes an empty log index according to the current targetView.
 func (f *FilterMaps) init() error {
+	f.indexLock.Lock()
+	defer f.indexLock.Unlock()
+
 	// ensure that there is no remaining data in the filter maps key range
 	if err := f.safeDeleteWithLogs(rawdb.DeleteFilterMapsDb, "Resetting log index database", f.isShuttingDown); err != nil {
 		return err
 	}
-
-	f.indexLock.Lock()
-	defer f.indexLock.Unlock()
 
 	var bestIdx, bestLen int
 	for idx, checkpointList := range checkpoints {
@@ -848,8 +851,12 @@ func (f *FilterMaps) deleteTailEpoch(epoch uint32) (bool, error) {
 	}
 	action := fmt.Sprintf("Deleting tail epoch #%d", epoch)
 	stopFn := func() bool {
-		f.processEvents()
-		return f.stop || !f.targetHeadIndexed()
+		// Drain pending events without blocking. This callback runs while
+		// indexLock is held, so waiting for block processing here would also
+		// block matcher row reads until the deletion resumes.
+		for f.processSingleEvent(false) {
+		}
+		return f.stop || f.blockProcessing || !f.targetHeadIndexed()
 	}
 	if err := f.safeDeleteWithLogs(deleteFn, action, stopFn); err == nil {
 		// everything removed; mark as cleaned and report success
