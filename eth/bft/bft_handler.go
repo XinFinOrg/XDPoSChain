@@ -136,7 +136,7 @@ func (b *Bfter) Vote(peer string, vote *types.Vote) error {
 	verified, err := b.consensus.verifyVote(b.blockChainReader, vote)
 
 	if err != nil {
-		log.Error("[Vote] Verify BFT Vote", "error", err)
+		verifyErrorLog(err)("[Vote] Verify BFT Vote", "error", err)
 		return err
 	}
 
@@ -185,7 +185,7 @@ func (b *Bfter) Timeout(peer string, timeout *types.Timeout) error {
 
 	verified, err := b.consensus.verifyTimeout(b.blockChainReader, timeout)
 	if err != nil {
-		log.Error("[Timeout] Verify BFT Timeout", "timeoutRound", timeout.Round, "timeoutGapNum", gapNum, "error", err)
+		verifyErrorLog(err)("[Timeout] Verify BFT Timeout", "timeoutRound", timeout.Round, "timeoutGapNum", gapNum, "error", err)
 		return err
 	}
 	log.Debug("[Timeout] Received Timeout", "gap", gapNum, "hash", timeout.Hash().Hex(), "round", timeout.Round, "signer", timeout.GetSigner().Hex()) //get signer after verifyTimeout
@@ -237,7 +237,7 @@ func (b *Bfter) SyncInfo(peer string, syncInfo *types.SyncInfo) error {
 
 	verified, err := b.consensus.verifySyncInfo(b.blockChainReader, syncInfo)
 	if err != nil {
-		log.Error("[SyncInfo] Verify BFT SyncInfo", "error", err)
+		verifyErrorLog(err)("[SyncInfo] Verify BFT SyncInfo", "error", err)
 		return err
 	}
 
@@ -291,4 +291,19 @@ func (b *Bfter) loop() {
 			}
 		}
 	}
+}
+
+// verifyErrorLog picks the level for a verification error. A bad signature,
+// or one by a key outside the committee, is the sending peer's doing, so it
+// is logged at Debug: a peer could otherwise make one Error line per message
+// it sends, and the eth handler already reports the peer it disconnects for
+// an unrecoverable one. Other errors, such as a missing snapshot, are this
+// node's and stay at Error.
+func verifyErrorLog(err error) func(msg string, ctx ...interface{}) {
+	if errors.Is(err, utils.ErrUnrecoverableSignature) ||
+		errors.Is(err, utils.ErrInvalidSignature) ||
+		errors.Is(err, utils.ErrSignerNotMasternode) {
+		return log.Debug
+	}
+	return log.Error
 }

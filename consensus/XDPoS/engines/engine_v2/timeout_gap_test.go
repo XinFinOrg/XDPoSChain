@@ -90,7 +90,7 @@ func TestTCGapNumberInWindow(t *testing.T) {
 		{name: "schedule without a gap block admits everything", engine: noSchedule, chain: bigHead, gap: 12345, want: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, test.engine.tcGapNumberInWindow(test.chain, test.gap))
+			assert.Equal(t, test.want, test.engine.gapNumberInWindow(test.chain, test.gap))
 		})
 	}
 }

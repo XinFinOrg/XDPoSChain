@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/common/lru"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/eth/fetcher"
@@ -287,27 +288,41 @@ func (pm *handler) handleVote(peer string, vote *types.Vote, hash common.Hash) {
 		return
 	}
 	pm.knownVotes.Add(hash, struct{}{})
-	go pm.bft.Vote(peer, vote)
+	pm.dispatchBFT(peer, "vote", hash, pm.knownVotes, func() error { return pm.bft.Vote(peer, vote) })
 }
 
 // handleTimeout passes a timeout to the BFT handler unless it is already known.
 func (pm *handler) handleTimeout(peer string, timeout *types.Timeout) {
-	if pm.knownTimeouts.Contains(timeout.Hash()) {
-		log.Trace("Discarded Timeout, known Timeout", "Signature", timeout.Signature, "hash", timeout.Hash(), "round", timeout.Round)
+	hash := timeout.Hash()
+	if pm.knownTimeouts.Contains(hash) {
+		log.Trace("Discarded Timeout, known Timeout", "Signature", timeout.Signature, "hash", hash, "round", timeout.Round)
 		return
 	}
-	pm.knownTimeouts.Add(timeout.Hash(), struct{}{})
-	go pm.bft.Timeout(peer, timeout)
+	pm.knownTimeouts.Add(hash, struct{}{})
+	pm.dispatchBFT(peer, "timeout", hash, pm.knownTimeouts, func() error { return pm.bft.Timeout(peer, timeout) })
 }
 
 // handleSyncInfo passes a syncInfo to the BFT handler unless it is already known.
 func (pm *handler) handleSyncInfo(peer string, syncInfo *types.SyncInfo) {
-	if pm.knownSyncInfos.Contains(syncInfo.Hash()) {
-		log.Trace("Discarded SyncInfo, known SyncInfo", "hash", syncInfo.Hash())
+	hash := syncInfo.Hash()
+	if pm.knownSyncInfos.Contains(hash) {
+		log.Trace("Discarded SyncInfo, known SyncInfo", "hash", hash)
 		return
 	}
-	pm.knownSyncInfos.Add(syncInfo.Hash(), struct{}{})
-	go pm.bft.SyncInfo(peer, syncInfo)
+	pm.knownSyncInfos.Add(hash, struct{}{})
+	pm.dispatchBFT(peer, "syncInfo", hash, pm.knownSyncInfos, func() error { return pm.bft.SyncInfo(peer, syncInfo) })
+}
+
+// dispatchBFT queues run on the BFT workers. If the queue or the peer's limit
+// is full, the message is dropped and its hash forgotten, so the same message
+// relayed by another peer is still handled.
+func (pm *handler) dispatchBFT(peer, kind string, hash common.Hash, known *lru.Cache[common.Hash, struct{}], run func() error) {
+	if pm.bftDispatch.submit(peer, run) {
+		return
+	}
+	known.Remove(hash)
+	bftDroppedMeter.Mark(1)
+	log.Debug("Dropped BFT message, too many waiting", "peer", peer, "kind", kind, "hash", hash)
 }
 
 // drainBFTQueue processes the BFT messages queued during a sync. It does

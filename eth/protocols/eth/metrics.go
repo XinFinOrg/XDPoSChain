@@ -55,6 +55,8 @@ var (
 	miscOutPacketsMeter       = metrics.NewRegisteredMeter("eth/misc/out/packets", nil)
 	miscOutTrafficMeter       = metrics.NewRegisteredMeter("eth/misc/out/traffic", nil)
 	propHashInRejectedMeter   = metrics.NewRegisteredMeter("eth/prop/hashes/in/rejected", nil)
+	bftInOversizedMeter       = metrics.NewRegisteredMeter("eth/bft/in/oversized", nil)
+	bftInRateLimitedMeter     = metrics.NewRegisteredMeter("eth/bft/in/ratelimited", nil)
 )
 
 // meteredMsgReadWriter is a wrapper around a p2p.MsgReadWriter, capable of

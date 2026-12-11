@@ -2,7 +2,9 @@ package bft
 
 import (
 	"errors"
+	"fmt"
 	"math/big"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/stretchr/testify/assert"
 )
@@ -711,4 +714,18 @@ func TestSyncInfoToleratesMissingProposedBlockInfo(t *testing.T) {
 	if err := tester.bfter.SyncInfo(peerID, &types.SyncInfo{HighestQuorumCert: &types.QuorumCert{}}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestVerifyErrorLog checks that signature failures a peer causes log at
+// Debug, and that this node's own failures stay at Error.
+func TestVerifyErrorLog(t *testing.T) {
+	ptr := func(f func(string, ...interface{})) uintptr { return reflect.ValueOf(f).Pointer() }
+	for _, err := range []error{
+		utils.ErrUnrecoverableSignature,
+		utils.ErrInvalidSignature,
+		fmt.Errorf("fail to verify TC due to signature mis-match: %w", utils.ErrSignerNotMasternode),
+	} {
+		assert.Equal(t, ptr(log.Debug), ptr(verifyErrorLog(err)), err.Error())
+	}
+	assert.Equal(t, ptr(log.Error), ptr(verifyErrorLog(errors.New("snapshot not found"))))
 }
