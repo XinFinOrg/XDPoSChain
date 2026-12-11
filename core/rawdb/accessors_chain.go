@@ -527,6 +527,25 @@ func WriteFastTrieProgress(db ethdb.KeyValueWriter, count uint64) error {
 	return nil
 }
 
+// ReadFastSyncEpochAnchor retrieves the pinned fast-sync pivot, if one was stored.
+func ReadFastSyncEpochAnchor(db ethdb.KeyValueReader) (uint64, common.Hash, bool) {
+	data, _ := db.Get(fastSyncEpochAnchorKey)
+	if len(data) != 8+common.HashLength {
+		return 0, common.Hash{}, false
+	}
+	var hash common.Hash
+	copy(hash[:], data[8:])
+	return binary.BigEndian.Uint64(data[:8]), hash, true
+}
+
+// WriteFastSyncEpochAnchor stores the pinned fast-sync pivot.
+func WriteFastSyncEpochAnchor(db ethdb.KeyValueWriter, number uint64, hash common.Hash) error {
+	buf := make([]byte, 8+common.HashLength)
+	binary.BigEndian.PutUint64(buf[:8], number)
+	copy(buf[8:], hash[:])
+	return db.Put(fastSyncEpochAnchorKey, buf)
+}
+
 // ReadHeaderRLP retrieves a block header in its raw RLP database encoding.
 func ReadHeaderRLP(db ethdb.Reader, hash common.Hash, number uint64) rlp.RawValue {
 	// First try to look up the data in ancient database. Extra hash

@@ -311,6 +311,31 @@ The policy reacts to a `ConfigCompatError`; a config rejected by `CheckConfigFor
 - A genesis that only omits `expTimeoutConfig` needs no recovery: it starts as is.
 - A genesis whose `timeoutPeriod` is not positive must declare one. The genesis hash does not change, and a period correction is not a historical schedule change (`v2ConsensusConfigEqual` does not compare the timeout fields), so re-running `XDC init --datadir <dir> <genesis.json>` with the corrected genesis rewrites the stored config without a rewind. If a `ConfigCompatError` is reported for other reasons, follow the mismatch-policy section above; resynchronise when the correction has to change history.
 
+## XDPoS Fast Sync Requires a Pinned Pivot
+
+Fast sync does not execute the blocks below its pivot and does not fully verify their headers. It does not build gap snapshots by executing those blocks, so while their headers are imported there is no snapshot to check a v2 epoch-switch validator list against; a pinned sync derives the gap snapshots afterwards from the downloaded gap-block state, once the pivot hash has matched. The reduced v1 check does not compare checkpoint signer lists either. Every validator list used to verify the blocks after the pivot, including the list the first v2 epoch starts from, descends from those headers, so a pivot below the v2 switch block is no safer than one above it. Below the pivot, the only thing that authenticates those lists is a pivot hash the operator pins: every canonical ancestor of that pivot is bound to it through the parent-hash chain.
+
+### What changes
+
+- On an XDPoS chain, a fast sync with a pivot above the genesis is refused unless `--fastsyncpivotnumber`, `--fastsyncpivothash` and `--fastsyncpivotroot` are all set, wherever the pivot lies relative to the v2 switch block. The node logs `XDPoS fast sync needs a pinned pivot, falling back to full sync` and continues with a full sync, which executes every block and needs no pivot. A chain short enough that fast sync picks no pivot (at most 64 blocks) is imported in full and is not affected.
+- The refusal happens before anything is downloaded. It is checked again whenever an automatic pivot moves during a sync, before anything below the new pivot is committed, and again before the pivot's gap block states are synced.
+- When the block head is still the genesis and headers or snap-synced blocks are stored above it, for example from a fast sync that was interrupted or that ran on an earlier binary, the refusal drops them (`SetHead(0)`) before the full sync starts. The node decides this when it picks the sync mode, before it compares that stored data with any peer, so a stored branch heavier than every peer, or one forked deeper than the ancestor search reaches, cannot hold the node in place. This also applies after a restart with `--syncmode full`, and the node logs `Not resuming an unpinned XDPoS fast sync, using full sync`.
+- A fast sync that resumes with the pinned pivot already stored, at or below the common ancestor, compares the stored block's hash with `--fastsyncpivothash` before it continues, and records it as the pinned pivot. A mismatch, for example after the pin was changed between runs, is refused with `pivot block hash mismatch`. A pivot below the one already recorded leaves the record in place.
+- The pinned pivot is recorded in the database. An epoch switch at or below it on the canonical chain keeps the validator list in its header when its gap snapshot is missing. A side-chain header at the same height does not: it is refused at verification and before any re-execution that skips the seal check. Such a re-execution also refuses an epoch switch whose own gap block is not the canonical one: its branch diverges at or below the gap height, including a fork of the gap block itself, and the node has no snapshot for that gap block. A branch that diverges above the gap block shares the canonical snapshot and is checked against it.
+
+### Who is affected
+
+- Nodes started with `--syncmode fast` (`SYNC_MODE=fast` in the start scripts) without the three pivot values. They now run a full sync, which takes longer. The start scripts default to `full`.
+- Nodes that completed a fast sync with an earlier binary have no pinned pivot recorded. If such a node has to re-execute pruned blocks across an epoch switch whose gap snapshot it lacks, for example to reorganise onto a side chain, that re-execution is refused. Resynchronise it with a pinned pivot or with a full sync.
+
+### Apothem v2 switch block
+
+Apothem (chain ID 51) imports its v1 headers without full verification, so even a full sync does not compare checkpoint signer lists, and the first v2 epoch starts from the masternode list in the v2 switch header. The hash of that header, block 56828700, is now built in: `0x5ac967a20d0826edb4e50d0d6ceb6c2f3ae3356b43b28b307756e42e0bd35905`. Header verification refuses any other block at that height with `v2 switch block does not match the pinned hash`, and the first v2 snapshot is built only from the pinned header. Nodes on the canonical Apothem chain are not affected.
+
+### How to fast sync
+
+Read the pivot's number, hash and state root from a node you trust, for example with `eth_getBlockByNumber` on your own synced node, and start an empty data directory with all three flags. A pivot whose hash differs from `--fastsyncpivothash` is refused with `pivot block hash mismatch`.
+
 ## Startup API Semantics
 
 The startup helpers now have distinct writable vs. readonly roles:

@@ -474,3 +474,33 @@ func TestBuiltInBootnodesWellFormed(t *testing.T) {
 		})
 	}
 }
+
+// TestPinnedV2SwitchBlock checks that only Apothem pins its v2 switch block,
+// and only at its own switch height.
+func TestPinnedV2SwitchBlock(t *testing.T) {
+	number, hash, ok := TestnetChainConfig.PinnedV2SwitchBlock()
+	if !ok || number != testnetV2SwitchBlock || hash != TestnetV2SwitchBlockHash {
+		t.Fatalf("Apothem pin = (%d, %x, %v), want (%d, %x, true)", number, hash, ok, testnetV2SwitchBlock, TestnetV2SwitchBlockHash)
+	}
+	for name, cfg := range map[string]*ChainConfig{
+		"xdc mainnet": XDCMainnetChainConfig,
+		"mainnet":     MainnetChainConfig,
+		"devnet":      DevnetChainConfig,
+		"mock":        TestXDPoSMockChainConfig,
+		"no XDPoS":    TestChainConfig,
+		"nil":         nil,
+	} {
+		if _, _, ok := cfg.PinnedV2SwitchBlock(); ok {
+			t.Errorf("%s pins a v2 switch block", name)
+		}
+	}
+	// Chain ID 51 with another switch height is not Apothem's switch.
+	moved := TestnetChainConfig.Clone()
+	moved.XDPoS.V2.SwitchBlock = new(big.Int).SetUint64(testnetV2SwitchBlock + 900)
+	if _, _, ok := moved.PinnedV2SwitchBlock(); ok {
+		t.Error("a chain ID 51 config with another switch block is pinned")
+	}
+	if _, _, ok := TestnetChainConfig.PinnedV2SwitchBlock(); !ok {
+		t.Fatal("changing the clone changed the Apothem config")
+	}
+}

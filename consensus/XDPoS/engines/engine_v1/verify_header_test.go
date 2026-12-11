@@ -176,3 +176,36 @@ func TestFutureTimestampCheckPrecedesParentLookup(t *testing.T) {
 		}
 	}
 }
+
+// TestVerifyHeaderEnforcesV2SwitchPin checks that v1 header verification
+// refuses a v2 switch header whose hash differs from the pinned one, at either
+// verification level. Apothem skips full v1 verification, so this check is
+// all that authenticates the masternode list the first v2 epoch reads. Other
+// heights are not affected, and only Apothem's config sets the pin.
+func TestVerifyHeaderEnforcesV2SwitchPin(t *testing.T) {
+	config := *params.TestXDPoSMockChainConfig
+	engine := New(&config, nil)
+	if engine.switchPin.Set {
+		t.Fatal("the mock config pins a v2 switch block")
+	}
+	switchBlock := config.XDPoS.V2.SwitchBlock.Int64()
+	now := uint64(time.Now().Unix())
+	pinned := futureTestHeader(&config, switchBlock, common.Hash{}, now)
+	forged := types.CopyHeader(pinned)
+	forged.Extra = append(make([]byte, utils.ExtraVanity), append(common.Address{0xbb}.Bytes(), make([]byte, utils.ExtraSeal)...)...)
+	engine.switchPin = utils.SwitchBlockPin{Number: uint64(switchBlock), Hash: pinned.Hash(), Set: true}
+	chain := &futureTestChainReader{config: &config}
+
+	for _, full := range []bool{false, true} {
+		err := engine.verifyHeader(chain, forged, nil, full)
+		assert.ErrorIs(t, err, utils.ErrV2SwitchBlockMismatch, "forged switch header, fullVerify=%v", full)
+		err = engine.verifyHeader(chain, pinned, nil, full)
+		assert.NotErrorIs(t, err, utils.ErrV2SwitchBlockMismatch, "pinned switch header, fullVerify=%v", full)
+	}
+	other := futureTestHeader(&config, switchBlock-1, common.Hash{}, now)
+	assert.NotErrorIs(t, engine.verifyHeader(chain, other, nil, false), utils.ErrV2SwitchBlockMismatch)
+
+	apothem := New(params.TestnetChainConfig, nil)
+	want := utils.SwitchBlockPin{Number: params.TestnetChainConfig.XDPoS.V2.SwitchBlock.Uint64(), Hash: params.TestnetV2SwitchBlockHash, Set: true}
+	assert.Equal(t, want, apothem.switchPin)
+}

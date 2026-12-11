@@ -56,7 +56,29 @@ var (
 	MainnetGenesisHash = common.HexToHash("0x4a9d748bd78a8d0385b67788c2435dcdb914f98a96250b68863a1f8b7642d6b1") // XDC Mainnet genesis hash to enforce below configs on
 	TestnetGenesisHash = common.HexToHash("0xbdea512b4f12ff1135ec92c00dc047ffb93890c2ea1aa0eefe9b013d80640075") // XDC Testnet genesis hash to enforce below configs on
 	DevnetGenesisHash  = common.HexToHash("0x50e63112ebf55bba9115ea875eedc3f6c62b42440d23786323e2678a9848b7ac") // XDC Devnet genesis hash to enforce below configs on
+
+	// TestnetV2SwitchBlockHash is the canonical hash of the Apothem v2 switch
+	// block, testnetV2SwitchBlock. See ChainConfig.PinnedV2SwitchBlock.
+	TestnetV2SwitchBlockHash = common.HexToHash("0x5ac967a20d0826edb4e50d0d6ceb6c2f3ae3356b43b28b307756e42e0bd35905")
 )
+
+// PinnedV2SwitchBlock returns the number and hash the v2 switch block of this
+// chain must have. It returns false when the chain pins none.
+//
+// Apothem pins it. Its v1 headers are verified without the checkpoint
+// signer-list comparison: engine_v1 skips full verification on chain ID 51. The
+// first v2 epoch is bootstrapped from the masternode list in the switch header,
+// so without the pin, a full sync would take that list from whichever peer
+// served the header. The hash binds the header and every ancestor of it.
+func (c *ChainConfig) PinnedV2SwitchBlock() (uint64, common.Hash, bool) {
+	if c == nil || c.ChainID == nil || c.XDPoS == nil || c.XDPoS.V2 == nil || c.XDPoS.V2.SwitchBlock == nil {
+		return 0, common.Hash{}, false
+	}
+	if c.ChainID.Cmp(TestnetChainConfig.ChainID) != 0 || !c.XDPoS.V2.SwitchBlock.IsUint64() || c.XDPoS.V2.SwitchBlock.Uint64() != testnetV2SwitchBlock {
+		return 0, common.Hash{}, false
+	}
+	return testnetV2SwitchBlock, TestnetV2SwitchBlockHash, true
+}
 
 var (
 	MainnetV2Configs = map[uint64]*V2Config{

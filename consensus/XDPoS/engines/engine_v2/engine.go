@@ -45,6 +45,10 @@ type XDPoS_v2 struct {
 	isInitilised bool                // status of v2 variables
 	whosTurn     common.Address      // Record waiting for who to mine
 
+	// switchPin is the hash the chain config pins for the v2 switch block. The
+	// bootstrap snapshot is built only from a switch header that matches it.
+	switchPin utils.SwitchBlockPin
+
 	snapshots       *lru.Cache[common.Hash, *SnapshotV2]            // Snapshots for gap block
 	signatures      *utils.SigLRU                                   // Signatures of recent blocks to speed up mining
 	epochSwitches   *lru.Cache[common.Hash, *types.EpochSwitchInfo] // infos of epoch: master nodes, epoch switch block info, parent of that info
@@ -107,6 +111,12 @@ type XDPoS_v2 struct {
 	ForensicsProcessor *Forensics
 
 	votePoolCollectionTime time.Time
+
+	// fastSyncAnchor is the pivot of a fast sync whose hash the operator pinned.
+	// fastSyncAnchorMu guards it. Header verification reads it without holding
+	// x.lock, so it has its own mutex.
+	fastSyncAnchor   epochAnchor
+	fastSyncAnchorMu sync.Mutex
 }
 
 func New(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh chan int, newRoundCh chan types.Round) (*XDPoS_v2, error) {
@@ -148,6 +158,7 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		config:       config,
 		db:           db,
 		isInitilised: false,
+		switchPin:    utils.NewSwitchBlockPin(chainConfig),
 
 		signatures: lru.NewCache[common.Hash, common.Address](utils.InMemorySnapshots),
 
@@ -352,31 +363,14 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 	lastGapHeader := chain.GetHeaderByNumber(lastGapNum)
 	lastGapHash := lastGapHeader.Hash()
 
-	snap, err := loadSnapshot(x.db, lastGapHash)
+	_, err = loadSnapshot(x.db, lastGapHash)
 	reportBootstrapSnapshotLoad(x.db, lastGapNum, lastGapHash, err)
 
-	if snap == nil {
-		checkpointHeader := chain.GetHeaderByNumber(x.config.V2.SwitchBlock.Uint64())
-
-		log.Info("[initial] init first snapshot")
-		_, _, masternodes, err := x.getExtraFields(checkpointHeader)
-		if err != nil {
-			log.Error("[initial] Error while get masternodes", "error", err)
-			return err
-		}
-
-		if len(masternodes) == 0 {
-			log.Error("[initial] masternodes are empty", "v2switch", x.config.V2.SwitchBlock.Uint64())
-			return fmt.Errorf("masternodes are empty v2 switch number: %d", x.config.V2.SwitchBlock.Uint64())
-		}
-
-		snap := NewSnapshot(lastGapNum, lastGapHeader.Hash(), masternodes)
-		x.snapshots.Add(snap.Hash, snap)
-		err = StoreSnapshot(snap, x.db)
-		if err != nil {
-			log.Error("[initial] Error while store snapshot", "error", err)
-			return err
-		}
+	// A stored snapshot is used only while it matches the switch header; see
+	// bootstrapSnapshot, which getSnapshot goes through as well.
+	if _, err := x.bootstrapSnapshot(chain, lastGapNum, lastGapHash); err != nil {
+		log.Error("[initial] Error while preparing the first v2 snapshot", "v2switch", x.config.V2.SwitchBlock.Uint64(), "error", err)
+		return err
 	}
 
 	// Initial timeout
