@@ -46,6 +46,8 @@ const (
 	hashLimit    = 256 // Maximum number of unique blocks a peer may have announced
 	blockLimit   = 64  // Maximum number of unique blocks a peer may have delivered
 
+	maxAnnounceRetries = 3 // Maximum times a refused delivery is re-armed before it is dropped
+
 	// maxFutureBlockSeconds bounds how far ahead of the local clock a propagated
 	// block's timestamp may be before the block is dropped instead of awaited. It
 	// matches core.maxTimeFutureBlocks, the window in which the chain parks a block
@@ -189,6 +191,8 @@ type blockAnnounce struct {
 
 	origin string // Identifier of the peer originating the notification
 
+	retries int // Fetch retries after allowance refusals
+
 	fetchHeader headerRequesterFn // Fetcher function to retrieve the header of an announced block
 	fetchBodies bodyRequesterFn   // Fetcher function to retrieve the body of an announced block
 }
@@ -211,8 +215,9 @@ type bodyFilterTask struct {
 
 // blockInject represents a schedules import operation.
 type blockInject struct {
-	origin string
-	block  *types.Block
+	origin     string
+	block      *types.Block
+	queueIndex int // Position in the import queue, -1 until pushed
 }
 
 type parkedBlock struct {
@@ -263,6 +268,7 @@ type BlockFetcher struct {
 	fetching   map[common.Hash]*blockAnnounce   // Announced blocks, currently fetching
 	fetched    map[common.Hash][]*blockAnnounce // Blocks with headers fetched, scheduled for body retrieval
 	completing map[common.Hash]*blockAnnounce   // Blocks with headers, currently body-completing
+	fetchTimer *time.Timer                      // Fetch timer of the running loop, nil before Start
 
 	// Block cache
 	queue  *prque.Prque[int64, *blockInject] // Queue containing the import operations (block number sorted)
@@ -319,7 +325,7 @@ func NewBlockFetcher(getBlock blockRetrievalFn, verifyHeader headerVerifierFn, h
 		fetching:            make(map[common.Hash]*blockAnnounce),
 		fetched:             make(map[common.Hash][]*blockAnnounce),
 		completing:          make(map[common.Hash]*blockAnnounce),
-		queue:               prque.New[int64, *blockInject](nil),
+		queue:               prque.New[int64, *blockInject](func(op *blockInject, index int) { op.queueIndex = index }),
 		queues:              make(map[string]int),
 		queued:              make(map[common.Hash]*blockInject),
 		knowns:              lru.NewCache[common.Hash, struct{}](blockLimit),
@@ -375,8 +381,9 @@ func (f *BlockFetcher) Notify(peer string, hash common.Hash, number uint64, time
 // Enqueue tries to fill gaps the fetcher's future import queue.
 func (f *BlockFetcher) Enqueue(peer string, block *types.Block) error {
 	op := &blockInject{
-		origin: peer,
-		block:  block,
+		origin:     peer,
+		block:      block,
+		queueIndex: -1,
 	}
 	select {
 	case f.inject <- op:
@@ -487,6 +494,7 @@ func (f *BlockFetcher) loop() {
 	// Iterate the block fetching until a quit is requested
 	fetchTimer := time.NewTimer(0)
 	completeTimer := time.NewTimer(0)
+	f.fetchTimer = fetchTimer
 
 	for {
 		// Clean up any expired block fetches
@@ -541,8 +549,7 @@ func (f *BlockFetcher) loop() {
 			// A block was announced, make sure the peer isn't DOSing us
 			blockAnnounceInMeter.Mark(1)
 
-			count := f.announces[notification.origin] + 1
-			if count > hashLimit {
+			if f.announces[notification.origin]+1 > hashLimit {
 				log.Debug("Peer exceeded outstanding announces", "peer", notification.origin, "limit", hashLimit)
 				blockAnnounceDOSMeter.Mark(1)
 				break
@@ -567,14 +574,7 @@ func (f *BlockFetcher) loop() {
 				}
 				f.forgetHash(notification.hash)
 			}
-			f.announces[notification.origin] = count
-			f.announced[notification.hash] = append(f.announced[notification.hash], notification)
-			if f.announceChangeHook != nil && len(f.announced[notification.hash]) == 1 {
-				f.announceChangeHook(notification.hash, true)
-			}
-			if len(f.announced) == 1 {
-				f.rescheduleFetch(fetchTimer)
-			}
+			f.scheduleAnnounce(notification)
 
 		case op := <-f.inject:
 			// A direct block insertion was requested, try and fill any pending gaps
@@ -891,15 +891,6 @@ func (f *BlockFetcher) enqueue(peer string, block *types.Block) {
 		f.reportDrop(peer, hash, dropReasonKnown)
 		return
 	}
-	// Ensure the peer isn't DOSing us
-	count := f.queues[peer] + 1
-	if count > blockLimit {
-		log.Debug("Discarded propagated block, exceeded allowance", "peer", peer, "number", block.Number(), "hash", hash, "limit", blockLimit)
-		blockBroadcastDOSMeter.Mark(1)
-		f.reportDrop(peer, hash, dropReasonAllowance)
-		f.forgetHash(hash)
-		return
-	}
 	// Discard any past or too distant blocks, using the same overflow-safe
 	// plausibility window as block announcements so a far-future number (e.g.
 	// MaxUint64) cannot wrap to a small distance and slip into the queue.
@@ -910,22 +901,134 @@ func (f *BlockFetcher) enqueue(peer string, block *types.Block) {
 		f.forgetHash(hash)
 		return
 	}
-	// Schedule the block for future importing
-	if _, ok := f.queued[hash]; !ok {
-		op := &blockInject{
-			origin: peer,
-			block:  block,
-		}
-		f.queues[peer] = count
-		f.queued[hash] = op
-		f.knowns.Add(hash, struct{}{})
-		f.queue.Push(op, -int64(block.NumberU64()))
-		if f.queueChangeHook != nil {
-			f.queueChangeHook(op.block.Hash(), true)
-		}
-		log.Debug("Queued propagated block", "peer", peer, "number", block.Number(), "hash", hash, "queued", f.queue.Size())
-	} else {
+	// A block already queued cannot be queued twice; check before the allowance
+	// so a duplicate is not counted against an eviction.
+	if _, ok := f.queued[hash]; ok {
 		f.reportDrop(peer, hash, dropReasonDuplicate)
+		return
+	}
+	// Ensure the peer isn't DOSing us. A block the importer is waiting for makes
+	// room by evicting one of the peer's stuck blocks above it; any other refusal
+	// keeps the retry path, since admitting it cannot advance the chain.
+	if f.queues[peer]+1 > blockLimit {
+		if !f.makeRoomForNext(peer, block.NumberU64()) {
+			log.Debug("Refused block, exceeded allowance", "peer", peer, "number", block.Number(), "hash", hash, "limit", blockLimit)
+			blockBroadcastDOSMeter.Mark(1)
+			f.reportDrop(peer, hash, dropReasonAllowance)
+			f.retryAnnounce(peer, hash)
+			return
+		}
+	}
+	// Schedule the block for future importing
+	op := &blockInject{
+		origin:     peer,
+		block:      block,
+		queueIndex: -1,
+	}
+	f.queues[peer]++
+	f.queued[hash] = op
+	f.knowns.Add(hash, struct{}{})
+	f.queue.Push(op, -int64(block.NumberU64()))
+	if f.queueChangeHook != nil {
+		f.queueChangeHook(op.block.Hash(), true)
+	}
+	log.Debug("Queued propagated block", "peer", peer, "number", block.Number(), "hash", hash, "queued", f.queue.Size())
+}
+
+// scheduleAnnounce records an announcement for fetching and re-arms the fetch
+// timer. Callers must keep the peer's announce count within hashLimit.
+func (f *BlockFetcher) scheduleAnnounce(announce *blockAnnounce) {
+	f.announces[announce.origin]++
+	f.announced[announce.hash] = append(f.announced[announce.hash], announce)
+	if f.announceChangeHook != nil && len(f.announced[announce.hash]) == 1 {
+		f.announceChangeHook(announce.hash, true)
+	}
+	// Only the first pending hash needs the timer armed. Afterwards it already
+	// points at an earlier deadline, so rescanning the whole map per announce
+	// would be wasted work under a full peer allowance.
+	if f.fetchTimer != nil && len(f.announced) == 1 {
+		f.rescheduleFetch(f.fetchTimer)
+	}
+}
+
+// retryAnnounce re-arms the fetch of a refused block whose body already arrived.
+// The earlier stages already schedule another retrieval, so only the refusing
+// peer's completing entry needs the help; another peer's pipeline is left alone.
+// A propagated-only delivery has nothing to re-arm and is dropped, and the
+// per-peer announce limit and the retry bound still apply.
+func (f *BlockFetcher) retryAnnounce(peer string, hash common.Hash) {
+	announce := f.completing[hash]
+	if announce == nil || announce.origin != peer {
+		return
+	}
+	f.forgetHash(hash)
+	if f.announces[peer] >= hashLimit {
+		log.Debug("Dropped block retry, peer exceeded outstanding announces", "peer", peer, "limit", hashLimit)
+		blockAnnounceDOSMeter.Mark(1)
+		return
+	}
+	if announce.retries >= maxAnnounceRetries {
+		log.Debug("Dropped block retry, delivery refused too often", "peer", peer, "number", announce.number, "hash", hash, "retries", announce.retries)
+		return
+	}
+	if !IsPlausibleAnnouncement(announce.number, f.chainHeight()) {
+		return
+	}
+	announce.retries++
+	announce.time = time.Now()
+	f.scheduleAnnounce(announce)
+}
+
+// makeRoomForNext frees one of the peer's queued slots for the block the importer
+// is waiting for by evicting the peer's furthest queued block above it. It reports
+// false if the refused block is not the next height or the peer holds no block
+// above it. The blockLimit bound holds: one slot is released before the next is
+// taken.
+func (f *BlockFetcher) makeRoomForNext(peer string, number uint64) bool {
+	if number != f.chainHeight()+1 {
+		return false
+	}
+	var (
+		evict   common.Hash
+		highest uint64
+	)
+	for hash, insert := range f.queued {
+		// An operation the loop already popped is no longer in the queue and
+		// carries index -1, so removing it there would panic. It is being imported,
+		// not stuck, and must not be evicted.
+		if insert.origin != peer || insert.queueIndex < 0 || insert.block.NumberU64() <= number {
+			continue
+		}
+		if evict == (common.Hash{}) || insert.block.NumberU64() > highest {
+			evict, highest = hash, insert.block.NumberU64()
+		}
+	}
+	if evict == (common.Hash{}) {
+		return false
+	}
+	f.removeQueued(evict)
+	if announce := f.completing[evict]; announce != nil {
+		f.retryAnnounce(announce.origin, evict)
+	}
+	return true
+}
+
+// removeQueued drops a queued block without importing it. forgetBlock only
+// releases the peer's slot: the priority queue entry and the known-cache entry have
+// to go with it, or the loop would pop and insert a block with no slot behind it
+// and a later delivery of the same block would be refused as known.
+func (f *BlockFetcher) removeQueued(hash common.Hash) {
+	op := f.queued[hash]
+	if op == nil {
+		return
+	}
+	if op.queueIndex >= 0 {
+		f.queue.Remove(op.queueIndex)
+	}
+	f.forgetBlock(hash)
+	f.knowns.Remove(hash)
+	if f.queueChangeHook != nil {
+		f.queueChangeHook(hash, false)
 	}
 }
 
