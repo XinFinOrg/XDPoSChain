@@ -4,9 +4,11 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/XinFinOrg/XDPoSChain/accounts"
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/engines/engine_v2"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/params"
@@ -132,4 +134,100 @@ func TestInitialDoesNotCommitOnUncertifiedParent(t *testing.T) {
 	// A running node never sees a QC for 906, and no QC'd block below it completes a 3-chain.
 	engine := restartEngine(t, blockchain)
 	assert.Nil(t, engine.GetLatestCommittedBlockInfo())
+}
+
+// embeddedQC returns the QC a v2 block carries.
+func embeddedQC(t *testing.T, block *types.Block) *types.QuorumCert {
+	t.Helper()
+	var extra types.ExtraFields_v2
+	if err := utils.DecodeBytesExtraFields(block.Extra(), &extra); err != nil {
+		t.Fatal("Fail to decode extra data", err)
+	}
+	return extra.QuorumCert
+}
+
+// staleForkChain builds main blocks 901..906 at rounds 1..6 and a fork 902'..906' off 901 at
+// rounds 3..7. It returns the QC that 903' carries: it certifies 902' at round 3, a block that
+// no commit on the main chain at or above 902 descends from.
+func staleForkChain(t *testing.T) (*core.BlockChain, *types.Block, common.Address, func(accounts.Account, []byte) ([]byte, error), *types.QuorumCert) {
+	t.Helper()
+	numOfForks, roundDifference := 5, 1
+	blockchain, _, currentBlock, signer, signFn, forkHead := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, &ForkedBlockOptions{numOfForkedBlocks: &numOfForks, forkedRoundDifference: &roundDifference})
+	fork := forkHead
+	for fork.NumberU64() > 903 {
+		fork = blockchain.GetBlock(fork.ParentHash(), fork.NumberU64()-1)
+	}
+	staleQC := embeddedQC(t, fork)
+	assert.Equal(t, uint64(902), staleQC.ProposedBlockInfo.Number.Uint64())
+	assert.Equal(t, types.Round(3), staleQC.ProposedBlockInfo.Round)
+	assert.NotEqual(t, blockchain.GetHeaderByNumber(902).Hash(), staleQC.ProposedBlockInfo.Hash, "the stale QC must certify the fork")
+	return blockchain, currentBlock, signer, signFn, staleQC
+}
+
+// TestRestartRaisesHighestQCToRestoredCommit covers a head whose QC certifies an old block
+// rather than its parent, which single-header verification lets through. initial takes
+// highestQC from that QC, below the commit the restore walk then finds, and a QC for a fork
+// block between the two rounds used to replace highestQC with a branch off the commit.
+func TestRestartRaisesHighestQCToRestoredCommit(t *testing.T) {
+	t.Parallel()
+	blockchain, currentBlock, signer, signFn, staleQC := staleForkChain(t)
+
+	// 907 extends 906 but carries the QC from 902, which certifies 901 at round 1.
+	oldQC := embeddedQC(t, blockchain.GetBlockByNumber(902))
+	assert.Equal(t, types.Round(1), oldQC.ProposedBlockInfo.Round)
+	base := CreateBlock(blockchain, params.TestXDPoSMockChainConfig, currentBlock, 907, 8, "0x111000000000000000000000000000000123", signer, signFn, nil, nil, "")
+	header := base.Header()
+	extra := types.ExtraFields_v2{Round: 8, QuorumCert: oldQC}
+	extraBytes, err := extra.EncodeToBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	header.Extra = extraBytes
+	leader, leaderSignFn := findSignerAndSignFn(blockchain, header, signer, signFn, params.TestXDPoSMockChainConfig)
+	sealHeader(blockchain, header, leader, leaderSignFn)
+	if err := blockchain.InsertBlock(types.NewBlockWithHeader(header)); err != nil {
+		t.Fatal(err)
+	}
+
+	engine := restartEngine(t, blockchain)
+	round, lock, highestQC, _, _, committed := engine.GetPropertiesFaker()
+	if !assert.NotNil(t, committed) {
+		return
+	}
+	// The restore walk commits 903 from the 3-chain 903, 904, 905 that 906's QC certifies.
+	assert.Equal(t, blockchain.GetHeaderByNumber(903).Hash(), committed.Hash)
+	assert.Equal(t, blockchain.GetHeaderByNumber(905).Hash(), highestQC.ProposedBlockInfo.Hash)
+	assert.Equal(t, blockchain.GetHeaderByNumber(904).Hash(), lock.ProposedBlockInfo.Hash)
+	assert.Greater(t, round, highestQC.ProposedBlockInfo.Round)
+
+	assert.NoError(t, engine.ProcessQCFaker(blockchain, staleQC))
+	_, lockAfter, highestQCAfter, _, _, commitAfter := engine.GetPropertiesFaker()
+	assert.Equal(t, highestQC.ProposedBlockInfo.Hash, highestQCAfter.ProposedBlockInfo.Hash)
+	assert.Equal(t, lock.ProposedBlockInfo.Hash, lockAfter.ProposedBlockInfo.Hash)
+	assert.Equal(t, committed.Hash, commitAfter.Hash)
+}
+
+// TestProcessQCSkipsQCAtOrBelowCommit pins the processQC side on its own: with highestQC
+// below the commit, a QC at or below the committed round for a branch off the commit must
+// leave highestQC, the lock and the commit where they are.
+func TestProcessQCSkipsQCAtOrBelowCommit(t *testing.T) {
+	t.Parallel()
+	blockchain, currentBlock, _, _, staleQC := staleForkChain(t)
+	engine := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+
+	// 906's QC certifies 905 and commits 903 at round 3.
+	assert.NoError(t, engine.ProcessQCFaker(blockchain, embeddedQC(t, currentBlock)))
+	_, lock, _, highestTC, _, committed := engine.GetPropertiesFaker()
+	assert.Equal(t, blockchain.GetHeaderByNumber(903).Hash(), committed.Hash)
+	assert.Equal(t, types.Round(3), committed.Round)
+
+	// Put highestQC below the commit, where a restart onto a head with an old QC left it.
+	lowQC := embeddedQC(t, blockchain.GetBlockByNumber(902))
+	engine.SetPropertiesFaker(lowQC, highestTC)
+
+	assert.NoError(t, engine.ProcessQCFaker(blockchain, staleQC))
+	_, lockAfter, highestQCAfter, _, _, commitAfter := engine.GetPropertiesFaker()
+	assert.Equal(t, lowQC.ProposedBlockInfo.Hash, highestQCAfter.ProposedBlockInfo.Hash)
+	assert.Equal(t, lock.ProposedBlockInfo.Hash, lockAfter.ProposedBlockInfo.Hash)
+	assert.Equal(t, committed.Hash, commitAfter.Hash)
 }

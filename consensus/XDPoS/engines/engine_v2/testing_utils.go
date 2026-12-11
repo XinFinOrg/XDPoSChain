@@ -34,7 +34,7 @@ func (x *XDPoS_v2) ProcessQCFaker(chain consensus.ChainReader, qc *types.QuorumC
 func (x *XDPoS_v2) SetHighestCommitBlockFaker(info *types.BlockInfo) {
 	x.lock.Lock()
 	defer x.lock.Unlock()
-	x.highestCommitBlock = info
+	x.publishCommittedBlock(info)
 }
 
 // GetCurrentConfigFaker returns the v2 config the engine applies. The engine
@@ -68,7 +68,7 @@ func (x *XDPoS_v2) GetTimeoutPoolSizeFaker(timeout *types.Timeout) int {
 func (x *XDPoS_v2) GetPropertiesFaker() (types.Round, *types.QuorumCert, *types.QuorumCert, *types.TimeoutCert, types.Round, *types.BlockInfo) {
 	x.lock.RLock()
 	defer x.lock.RUnlock()
-	return x.currentRound, x.lockQuorumCert, x.highestQuorumCert, x.highestTimeoutCert, x.highestVotedRound, x.highestCommitBlock
+	return x.currentRound, x.lockQuorumCert, x.highestQuorumCert, x.highestTimeoutCert, x.highestVotedRound, x.highestCommitBlock.Load()
 }
 
 // WARN: This function is designed for testing purpose only!
@@ -125,4 +125,12 @@ func (x *XDPoS_v2) OnTimeoutPoolThresholdReachedFaker(chain consensus.ChainReade
 	x.lock.Lock()
 	defer x.lock.Unlock()
 	return x.onTimeoutPoolThresholdReached(chain, pooledTimeouts, currentTimeoutMsg, gapNumber)
+}
+
+// ConflictsWithCommittedBlockFaker runs the committed-ancestry check of processQC on its own,
+// for tests only.
+func (x *XDPoS_v2) ConflictsWithCommittedBlockFaker(chain consensus.ChainReader, qc *types.QuorumCert, header *types.Header) bool {
+	x.lock.Lock()
+	defer x.lock.Unlock()
+	return x.conflictsWithCommittedBlock(chain, qc, header)
 }
