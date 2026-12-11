@@ -17,6 +17,7 @@
 package rawdb
 
 import (
+	"errors"
 	"math/big"
 	"slices"
 	"testing"
@@ -137,6 +138,51 @@ func TestFilterMapRowsRoundtrip(t *testing.T) {
 		if !slices.Equal(gotRows[i], rows[i]) {
 			t.Fatalf("base row %d mismatch: have %v, want %v", i, gotRows[i], rows[i])
 		}
+	}
+}
+
+// notFoundReader reports every key as missing without calling Has, which
+// models a filter map row removed by a concurrent range delete after the
+// reader decided to fetch it.
+type notFoundReader struct{}
+
+func (notFoundReader) Has(key []byte) (bool, error) {
+	return false, errors.New("unexpected Has call")
+}
+
+func (notFoundReader) Get(key []byte) ([]byte, error) {
+	return nil, ethdb.ErrNotFound
+}
+
+// TestFilterMapRowsMissing checks that absent rows are read as empty rows, not
+// as errors.
+func TestFilterMapRowsMissing(t *testing.T) {
+	for _, name := range []string{"empty database", "concurrent delete"} {
+		t.Run(name, func(t *testing.T) {
+			var reader ethdb.KeyValueReader = NewMemoryDatabase()
+			if name == "concurrent delete" {
+				reader = notFoundReader{}
+			}
+			row, err := ReadFilterMapExtRow(reader, 0, 32)
+			if err != nil {
+				t.Fatalf("failed to read missing extended row: %v", err)
+			}
+			if row != nil {
+				t.Fatalf("missing extended row not empty: %v", row)
+			}
+			rows, err := ReadFilterMapBaseRows(reader, 0, 3, 32)
+			if err != nil {
+				t.Fatalf("failed to read missing base rows: %v", err)
+			}
+			if len(rows) != 3 {
+				t.Fatalf("base row count mismatch: have %d, want 3", len(rows))
+			}
+			for i, row := range rows {
+				if row != nil {
+					t.Fatalf("missing base row %d not empty: %v", i, row)
+				}
+			}
+		})
 	}
 }
 

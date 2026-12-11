@@ -18,6 +18,7 @@ package dbtest
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -236,6 +237,10 @@ func TestDatabaseSuite(t *testing.T, New func() ethdb.KeyValueStore) {
 			t.Error(err)
 		} else if got {
 			t.Errorf("wrong value: %t", got)
+		}
+
+		if _, err := db.Get(key); !errors.Is(err, ethdb.ErrNotFound) {
+			t.Errorf("wrong error for missing key: have %v, want %v", err, ethdb.ErrNotFound)
 		}
 	})
 
