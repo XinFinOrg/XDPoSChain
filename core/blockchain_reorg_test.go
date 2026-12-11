@@ -17,6 +17,7 @@
 package core
 
 import (
+	"errors"
 	"math/big"
 	"strings"
 	"testing"
@@ -337,7 +338,7 @@ func TestRefuseCommittedReorg(t *testing.T) {
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), refusal) {
+			if !errors.Is(err, errCommittedReorg) || !strings.Contains(err.Error(), refusal) {
 				t.Fatalf("have %v, want the forking-attack refusal", err)
 			}
 		})

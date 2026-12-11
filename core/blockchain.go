@@ -129,6 +129,11 @@ var (
 	errInvalidOldChain = errors.New("invalid old chain")
 	errInvalidNewChain = errors.New("invalid new chain")
 
+	// errCommittedReorg is raised by reorg when the chain it would produce does not carry the
+	// XDPoS committed block at its height. It is a verdict this node reached on its own commit,
+	// not on the blocks, so every adoption path hands it out wrapped in ErrLocalInsertRefused.
+	errCommittedReorg = errors.New("stop reorg, blockchain is under forking attack")
+
 	// errBlockStoredDuringTracing reports that a committed single-block insertion found the
 	// block executed and on disk after it had acquired traceMu, i.e. a concurrent import
 	// stored it between the look at the top of insertBlock and the tracer lifecycle. The
@@ -3154,6 +3159,12 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 		// travels with the head write inside adoptHead, so a gap block becomes canonical
 		// together with the set its epoch switch reads.
 		if err := bc.adoptHead(block, currentBlock, snap, "Fail to update masternodes during writeBlockWithState"); err != nil {
+			// A reorg refused over the committed block judges this node's commit, not the
+			// block: classify it as writeKnownBlock does, so the downloader does not turn it
+			// into errInvalidChain and drop the peer, and the block is not recorded as bad.
+			if errors.Is(err, errCommittedReorg) {
+				return NonStatTy, fmt.Errorf("%w: %w", ErrLocalInsertRefused, err)
+			}
 			return NonStatTy, err
 		}
 	}
@@ -4985,7 +4996,7 @@ func refuseCommittedReorg(commonBlock *types.Header, oldChain, newChain []*types
 			return nil
 		}
 		log.Error("Impossible reorg, please file an issue", "OldNum", commonBlock.Number.Uint64(), "OldHash", commonBlock.Hash().Hex(), "LatestCommittedHash", committed.Hash.Hex())
-		return fmt.Errorf("stop reorg, blockchain is under forking attack. OldCommitted num %d, hash %s, committed hash %s", commonBlock.Number, commonBlock.Hash().Hex(), committed.Hash.Hex())
+		return fmt.Errorf("%w. OldCommitted num %d, hash %s, committed hash %s", errCommittedReorg, commonBlock.Number, commonBlock.Hash().Hex(), committed.Hash.Hex())
 	}
 	newBlock := headerAtNumber(newChain, committed.Number)
 	oldBlock := headerAtNumber(oldChain, committed.Number)
@@ -4998,18 +5009,18 @@ func refuseCommittedReorg(commonBlock *types.Header, oldChain, newChain []*types
 	switch {
 	case newBlock != nil:
 		log.Error("Refusing reorg to a block that conflicts with the committed block", "number", committed.Number, "newHash", newBlock.Hash().Hex(), "committedHash", committed.Hash.Hex())
-		return fmt.Errorf("stop reorg, blockchain is under forking attack. New num %d, hash %s, committed hash %s", newBlock.Number, newBlock.Hash().Hex(), committed.Hash.Hex())
+		return fmt.Errorf("%w. New num %d, hash %s, committed hash %s", errCommittedReorg, newBlock.Number, newBlock.Hash().Hex(), committed.Hash.Hex())
 	case oldBlock == nil:
 		// Neither chain reaches the committed height.
 		return nil
 	case oldBlock.Hash() == committed.Hash:
 		log.Warn("Stop reorg, blockchain is under forking attack", "OldCommittedNum", oldBlock.Number, "OldCommittedHash", oldBlock.Hash().Hex())
-		return fmt.Errorf("stop reorg, blockchain is under forking attack. OldCommitted num %d, hash %s", oldBlock.Number, oldBlock.Hash().Hex())
+		return fmt.Errorf("%w. OldCommitted num %d, hash %s", errCommittedReorg, oldBlock.Number, oldBlock.Hash().Hex())
 	default:
 		// The canonical block at the committed height is not the commit, and
 		// the new chain is too short to put the commit there.
 		log.Error("Impossible reorg, please file an issue", "OldNum", oldBlock.Number, "OldHash", oldBlock.Hash().Hex(), "LatestCommittedHash", committed.Hash.Hex())
-		return fmt.Errorf("stop reorg, blockchain is under forking attack. OldCommitted num %d, hash %s, committed hash %s", oldBlock.Number, oldBlock.Hash().Hex(), committed.Hash.Hex())
+		return fmt.Errorf("%w. OldCommitted num %d, hash %s, committed hash %s", errCommittedReorg, oldBlock.Number, oldBlock.Hash().Hex(), committed.Hash.Hex())
 	}
 }
 

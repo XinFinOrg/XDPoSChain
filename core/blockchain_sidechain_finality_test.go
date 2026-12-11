@@ -23,6 +23,7 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 )
 
@@ -145,5 +146,49 @@ func TestSideChainCanonicalAboveHeadPassesGate(t *testing.T) {
 	block, it := sidechainSegmentIterator(t, chain, types.Blocks{top})
 	if _, _, _, err := chain.insertSideChain(block, it, true); errors.Is(err, errSideChainBelowFinality) {
 		t.Fatalf("the gate refused a canonical block above the full head: %v", err)
+	}
+}
+
+// TestFreshBlockCommittedReorgRefusalIsLocal covers a freshly executed block that wins fork
+// choice but whose reorg would drop the committed block. writeBlockWithState used to hand the
+// refusal out unclassified, so the downloader read it as errInvalidChain and dropped the peer
+// that served an otherwise valid block. It must be the same local refusal writeKnownBlock
+// reports for a stored block.
+func TestFreshBlockCommittedReorgRefusalIsLocal(t *testing.T) {
+	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
+	t.Cleanup(chain.Stop)
+
+	// main is #1..#4, fork is #2' and #3' off #1. The fork goes in first and becomes the
+	// canonical chain, then #2 and #3 are executed as side blocks: equal total difficulty keeps
+	// the head. Both branches therefore hold state, so #4 takes the fresh-block path.
+	main, fork := makeSealedPrefixAndFork(t, cfg, genesis, engine, 4, 1, 2)
+	if n, err := chain.InsertChain(append(types.Blocks{main[0]}, fork...)); err != nil {
+		t.Fatalf("block %d: failed to insert the fork: %v", n, err)
+	}
+	if n, err := chain.InsertChain(main[1:3]); err != nil {
+		t.Fatalf("block %d: failed to insert the side blocks: %v", n, err)
+	}
+	head := chain.CurrentBlock()
+	if head.Hash() != fork[1].Hash() {
+		t.Fatalf("precondition: head is #%d %x, want the fork's #3", head.Number.Uint64(), head.Hash())
+	}
+	if !chain.HasBlockAndExecutedState(main[2].Hash(), main[2].NumberU64()) {
+		t.Fatal("precondition: the side block #3 has no state")
+	}
+	// The engine committed the canonical #2', which #4's reorg would drop.
+	engine.EngineV2.SetHighestCommitBlockFaker(&types.BlockInfo{Number: fork[0].Number(), Hash: fork[0].Hash()})
+
+	_, err := chain.InsertChain(main[3:])
+	if !errors.Is(err, errCommittedReorg) {
+		t.Fatalf("unexpected error: have %v want %v", err, errCommittedReorg)
+	}
+	if !errors.Is(err, ErrLocalInsertRefused) || !chain.IsLocalInsertError(err) {
+		t.Fatalf("the refusal is not a local insert error: %v", err)
+	}
+	if rawdb.ReadBadBlock(chain.db, main[3].Hash()) != nil {
+		t.Fatal("the refused block was recorded as a bad block")
+	}
+	if h := chain.CurrentBlock(); h.Hash() != head.Hash() {
+		t.Fatalf("unexpected head: have #%d want the unchanged #%d", h.Number.Uint64(), head.Number.Uint64())
 	}
 }
