@@ -112,6 +112,7 @@ func newTestBackend(t *testing.T, eip1559Block *big.Int, pending bool) *testBack
 		eip1559Block = big.NewInt(1_000_000_000)
 	}
 	config.EIP1559Block = eip1559Block
+	config.TIPBaseFeeBurnBlock = common.CloneBigInt(eip1559Block)
 	config.CancunBlock = common.CloneBigInt(eip1559Block)
 	config.PragueBlock = common.CloneBigInt(eip1559Block)
 	config.OsakaBlock = common.CloneBigInt(eip1559Block)

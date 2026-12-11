@@ -36,6 +36,9 @@ func TestIsLocalInsertError(t *testing.T) {
 		{fmt.Errorf("insertion aborted: %w", ErrChainStopped), true},
 		{ErrLocalInsertCondition, true},
 		{fmt.Errorf("a block ahead of our clock: %w", ErrLocalInsertCondition), true},
+		// A local condition a hook reports through Finalize keeps its local class:
+		// the sentinel matches its own row before the ErrFinalize row.
+		{fmt.Errorf("%w: %w", ErrFinalize, fmt.Errorf("%w: receipts unavailable", ErrLocalInsertCondition)), true},
 		// The reorg refusal writeKnownBlock reports. Local like the condition above, but
 		// unlike it not retryable, which the downloader does not have to care about.
 		{ErrLocalInsertRefused, true},

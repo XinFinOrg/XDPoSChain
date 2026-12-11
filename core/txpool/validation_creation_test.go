@@ -55,10 +55,10 @@ func TestValidateContractCreationIntrinsicGas(t *testing.T) {
 	}{
 		{"prague below creation intrinsic", prague, nil, 52_999, core.ErrIntrinsicGas},
 		{"prague at creation intrinsic", prague, nil, 53_000, nil},
-		{"amsterdam below creation base", amsterdam, nil, 23_999, core.ErrIntrinsicGas},
-		{"amsterdam at creation base", amsterdam, nil, 24_000, nil},
-		{"amsterdam initcode below floor", amsterdam, initcode, 25_608, core.ErrFloorDataGas},
-		{"amsterdam initcode at floor", amsterdam, initcode, 30_400, nil},
+		{"amsterdam below creation base", amsterdam, nil, 207_599, core.ErrIntrinsicGas},
+		{"amsterdam at creation base", amsterdam, nil, 207_600, nil},
+		{"amsterdam initcode below intrinsic", amsterdam, initcode, 209_207, core.ErrIntrinsicGas},
+		{"amsterdam initcode at floor", amsterdam, initcode, 209_208, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

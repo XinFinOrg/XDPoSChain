@@ -101,6 +101,7 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 		petersburgBlock             *big.Int
 		istanbulBlock               *big.Int
 		tipTRC21Fee                 *big.Int
+		tipBaseFeeBurnBlock         *big.Int
 		berlinBlock                 *big.Int
 		londonBlock                 *big.Int
 		mergeBlock                  *big.Int
@@ -134,6 +135,7 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 			petersburgBlock:             big.NewInt(38383838),
 			istanbulBlock:               big.NewInt(38383838),
 			tipTRC21Fee:                 big.NewInt(38383838),
+			tipBaseFeeBurnBlock:         nil,
 			berlinBlock:                 big.NewInt(76321000),
 			londonBlock:                 big.NewInt(76321000),
 			mergeBlock:                  big.NewInt(76321000),
@@ -167,6 +169,7 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 			petersburgBlock:             big.NewInt(23779191),
 			istanbulBlock:               big.NewInt(23779191),
 			tipTRC21Fee:                 big.NewInt(23779191),
+			tipBaseFeeBurnBlock:         nil,
 			berlinBlock:                 big.NewInt(61290000),
 			londonBlock:                 big.NewInt(61290000),
 			mergeBlock:                  big.NewInt(61290000),
@@ -175,14 +178,14 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 			tipXDCXReceiverDisable:      big.NewInt(66825000),
 			eip1559Block:                big.NewInt(71550000),
 			cancunBlock:                 big.NewInt(71551800),
-			pragueBlock:                 big.NewInt(87633000),
+			pragueBlock:                 big.NewInt(84333000),
 			osakaBlock:                  nil,
 			amsterdamBlock:              nil,
 			dynamicGasLimitBlock:        big.NewInt(83600000),
 			tipFixedRewardBlock:         big.NewInt(83600000),
 			tipUpgradePenaltyBlock:      big.NewInt(83600000),
 			tipEpochHalvingBlock:        nil,
-			tipProportionalRewardBlock:  nil,
+			tipProportionalRewardBlock:  big.NewInt(84733000),
 		},
 		{
 			name:                        "devnet",
@@ -200,6 +203,7 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 			petersburgBlock:             big.NewInt(0),
 			istanbulBlock:               big.NewInt(0),
 			tipTRC21Fee:                 big.NewInt(0),
+			tipBaseFeeBurnBlock:         big.NewInt(1782900),
 			berlinBlock:                 big.NewInt(0),
 			londonBlock:                 big.NewInt(0),
 			mergeBlock:                  big.NewInt(0),
@@ -233,6 +237,7 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 			petersburgBlock:             nil,
 			istanbulBlock:               nil,
 			tipTRC21Fee:                 big.NewInt(0),
+			tipBaseFeeBurnBlock:         nil,
 			berlinBlock:                 big.NewInt(0),
 			londonBlock:                 big.NewInt(0),
 			mergeBlock:                  big.NewInt(0),
@@ -281,6 +286,7 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 			assertBlock(t, "Petersburg", test.config.PetersburgBlock, test.petersburgBlock)
 			assertBlock(t, "Istanbul", test.config.IstanbulBlock, test.istanbulBlock)
 			assertBlock(t, "TIPTRC21Fee", test.config.TIPTRC21FeeBlock, test.tipTRC21Fee)
+			assertBlock(t, "TIPBaseFeeBurn", test.config.TIPBaseFeeBurnBlock, test.tipBaseFeeBurnBlock)
 			assertBlock(t, "Berlin", test.config.BerlinBlock, test.berlinBlock)
 			assertBlock(t, "London", test.config.LondonBlock, test.londonBlock)
 			assertBlock(t, "Merge", test.config.MergeBlock, test.mergeBlock)
@@ -315,6 +321,25 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 				assert.Contains(t, active, "Constantinople")
 			}
 		})
+	}
+}
+
+func TestAllProtocolChangesActivateBaseFeeBurn(t *testing.T) {
+	configs := map[string]*ChainConfig{
+		"AllEthashProtocolChanges":   AllEthashProtocolChanges,
+		"AllDevChainProtocolChanges": AllDevChainProtocolChanges,
+		"AllCliqueProtocolChanges":   AllCliqueProtocolChanges,
+		"TestXDPoSMockChainConfig":   TestXDPoSMockChainConfig,
+		"TestChainConfig":            TestChainConfig,
+		"MergedTestChainConfig":      MergedTestChainConfig,
+	}
+	for name, config := range configs {
+		if config.TIPBaseFeeBurnBlock == nil || config.TIPBaseFeeBurnBlock.Sign() != 0 {
+			t.Fatalf("%s TIPBaseFeeBurnBlock must be 0, have %v", name, config.TIPBaseFeeBurnBlock)
+		}
+		if !config.IsTIPBaseFeeBurn(big.NewInt(0)) {
+			t.Fatalf("%s burn fork must be active from genesis", name)
+		}
 	}
 }
 

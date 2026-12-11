@@ -16,6 +16,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/p2p"
 	"github.com/XinFinOrg/XDPoSChain/p2p/rlpx"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
+	"github.com/golang/snappy"
 )
 
 // handshakeDisconnectCases must disconnect. The node still sends its own Hello
@@ -607,9 +608,15 @@ func TestDisconnectSnappyDiscMsg(t *testing.T) {
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			client, peer, _, peerHello, clientID := newScriptedPeer(t)
-			reason, err := rlp.EncodeToBytes([1]p2p.DiscReason{p2p.DiscRequested})
+			reason, err := rlp.EncodeToBytes([]any{p2p.DiscRequested})
 			if err != nil {
 				t.Fatalf("failed to encode disconnect reason: %v", err)
+			}
+			// The uncompressed-frame guard below only fires when the payload is
+			// not a valid snappy block: a bare 0x00 decodes to an empty payload
+			// and would be accepted, silently disabling the guard.
+			if _, err := snappy.Decode(nil, reason); err == nil {
+				t.Fatalf("disconnect payload %x is a valid snappy block, the framing guard cannot fire", reason)
 			}
 			go func() {
 				time.Sleep(100 * time.Millisecond)

@@ -173,6 +173,12 @@
     "forkOrderOptional": true
   },
   {
+    "name": "TIPBaseFeeBurnBlock",
+    "jsonKey": "tipBaseFeeBurnBlock",
+    "backfillSet": "builtin",
+    "xdcSpecific": true
+  },
+  {
     "name": "BerlinBlock",
     "jsonKey": "berlinBlock",
     "backfillSet": "builtin",
@@ -312,6 +318,18 @@
   {
     "name": "TIPProportionalRewardBlock",
     "jsonKey": "tipProportionalRewardBlock",
+    "backfillSet": "builtin",
+    "xdcSpecific": true
+  },
+  {
+    "name": "TIPFoundationWalletBlock",
+    "jsonKey": "tipFoundationWalletBlock",
+    "backfillSet": "builtin",
+    "xdcSpecific": true
+  },
+  {
+    "name": "TIPValidatorOrderBlock",
+    "jsonKey": "tipValidatorOrderBlock",
     "backfillSet": "builtin",
     "xdcSpecific": true
   },

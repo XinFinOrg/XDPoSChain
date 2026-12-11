@@ -51,6 +51,10 @@ func newTester() *bfterTester {
 	tester.bfter = New(broadcasts, blockChain, chainHeight)
 	tester.bfter.InitEpochNumber()
 	tester.bfter.SetConsensusFuns(testConsensus)
+	// The engine here is empty: relay every verified message unless a test
+	// sets its own relay check.
+	tester.bfter.consensus.relayVote = func(*types.Vote) bool { return true }
+	tester.bfter.consensus.relayTimeout = func(*types.Timeout) bool { return true }
 	tester.bfter.broadcastCh = make(chan interface{})
 	tester.bfter.Start()
 
@@ -540,5 +544,171 @@ func TestSyncInfoRejectsOversizedBlockNumber(t *testing.T) {
 	}
 	if n := atomic.LoadUint32(&verifyCounter); n != 0 {
 		t.Fatalf("verifySyncInfo called %d times for a 2^64+1350 QC block number, want 0", n)
+	}
+}
+
+// TestVoteNotForwardedWhenRelayRefuses checks that relay follows the relay
+// check, not the handler: a vote the check refuses (a repeat signer, or a
+// round out of relay range) is still handled but not relayed, and a
+// duplicate-signer result from the handler is not an error.
+func TestVoteNotForwardedWhenRelayRefuses(t *testing.T) {
+	tester := newTester()
+	handlerCounter := uint32(0)
+	broadcastCounter := uint32(0)
+
+	tester.bfter.consensus.verifyVote = func(chain consensus.ChainReader, vote *types.Vote) (bool, error) {
+		return true, nil
+	}
+	tester.bfter.consensus.relayVote = func(*types.Vote) bool { return false }
+	tester.bfter.consensus.voteHandler = func(chain consensus.ChainReader, vote *types.Vote) error {
+		atomic.AddUint32(&handlerCounter, 1)
+		return utils.ErrDuplicatePoolSigner
+	}
+	tester.bfter.broadcast.Vote = func(*types.Vote) {
+		atomic.AddUint32(&broadcastCounter, 1)
+	}
+
+	vote := types.Vote{
+		ProposedBlockInfo: &types.BlockInfo{Number: big.NewInt(1350)},
+		Signature:         []byte{1},
+		GapNumber:         450,
+	}
+	if err := tester.bfter.Vote(peerID, &vote); err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if atomic.LoadUint32(&handlerCounter) != 1 {
+		t.Fatalf("vote handler calls: have %d, want 1", handlerCounter)
+	}
+	if atomic.LoadUint32(&broadcastCounter) != 0 {
+		t.Fatalf("refused vote was broadcast %d times", broadcastCounter)
+	}
+}
+
+// TestTimeoutNotForwardedWhenRelayRefuses is TestVoteNotForwardedWhenRelayRefuses
+// for timeouts.
+func TestTimeoutNotForwardedWhenRelayRefuses(t *testing.T) {
+	tester := newTester()
+	handlerCounter := uint32(0)
+	broadcastCounter := uint32(0)
+
+	tester.bfter.consensus.verifyTimeout = func(chain consensus.ChainReader, timeout *types.Timeout) (bool, error) {
+		return true, nil
+	}
+	tester.bfter.consensus.relayTimeout = func(*types.Timeout) bool { return false }
+	tester.bfter.consensus.timeoutHandler = func(chain consensus.ChainReader, timeout *types.Timeout) error {
+		atomic.AddUint32(&handlerCounter, 1)
+		return utils.ErrDuplicatePoolSigner
+	}
+	tester.bfter.broadcast.Timeout = func(*types.Timeout) {
+		atomic.AddUint32(&broadcastCounter, 1)
+	}
+
+	timeout := types.Timeout{Round: 1, Signature: []byte{1}, GapNumber: 450}
+	if err := tester.bfter.Timeout(peerID, &timeout); err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if atomic.LoadUint32(&handlerCounter) != 1 {
+		t.Fatalf("timeout handler calls: have %d, want 1", handlerCounter)
+	}
+	if atomic.LoadUint32(&broadcastCounter) != 0 {
+		t.Fatalf("refused timeout was broadcast %d times", broadcastCounter)
+	}
+}
+
+// TestVoteForwardedWhenPoolRefusesRound checks that a vote the relay check
+// admits is relayed even when the handler does not pool its round, and that
+// the handler's round error is still returned. A node behind its peers keeps
+// relaying their votes this way.
+func TestVoteForwardedWhenPoolRefusesRound(t *testing.T) {
+	tester := newTester()
+	broadcastCounter := uint32(0)
+
+	tester.bfter.consensus.verifyVote = func(chain consensus.ChainReader, vote *types.Vote) (bool, error) {
+		return true, nil
+	}
+	tester.bfter.consensus.voteHandler = func(chain consensus.ChainReader, vote *types.Vote) error {
+		return &utils.ErrIncomingMessageRoundTooFarFromCurrentRound{Type: "vote", IncomingRound: 9, CurrentRound: 5}
+	}
+	tester.bfter.broadcast.Vote = func(*types.Vote) {
+		atomic.AddUint32(&broadcastCounter, 1)
+	}
+
+	vote := types.Vote{
+		ProposedBlockInfo: &types.BlockInfo{Number: big.NewInt(1350), Round: 9},
+		Signature:         []byte{1},
+		GapNumber:         450,
+	}
+	var roundErr *utils.ErrIncomingMessageRoundTooFarFromCurrentRound
+	assert.ErrorAs(t, tester.bfter.Vote(peerID, &vote), &roundErr)
+
+	assert.Eventually(t, func() bool { return atomic.LoadUint32(&broadcastCounter) == 1 }, time.Second, 5*time.Millisecond)
+}
+
+// TestTimeoutForwardedWhenPoolRefusesRound is TestVoteForwardedWhenPoolRefusesRound
+// for timeouts.
+func TestTimeoutForwardedWhenPoolRefusesRound(t *testing.T) {
+	tester := newTester()
+	broadcastCounter := uint32(0)
+
+	tester.bfter.consensus.verifyTimeout = func(chain consensus.ChainReader, timeout *types.Timeout) (bool, error) {
+		return true, nil
+	}
+	tester.bfter.consensus.timeoutHandler = func(chain consensus.ChainReader, timeout *types.Timeout) error {
+		return &utils.ErrIncomingMessageRoundNotEqualCurrentRound{Type: "timeout", IncomingRound: 9, CurrentRound: 5}
+	}
+	tester.bfter.broadcast.Timeout = func(*types.Timeout) {
+		atomic.AddUint32(&broadcastCounter, 1)
+	}
+
+	timeout := types.Timeout{Round: 9, Signature: []byte{1}, GapNumber: 450}
+	var roundErr *utils.ErrIncomingMessageRoundNotEqualCurrentRound
+	assert.ErrorAs(t, tester.bfter.Timeout(peerID, &timeout), &roundErr)
+
+	assert.Eventually(t, func() bool { return atomic.LoadUint32(&broadcastCounter) == 1 }, time.Second, 5*time.Millisecond)
+}
+
+// TestRelayDoesNotWaitForHandler checks that a vote and a timeout are relayed
+// while their handlers are still blocked, as they are while the engine lock is
+// held for block or QC processing.
+func TestRelayDoesNotWaitForHandler(t *testing.T) {
+	tester := newTester()
+	release := make(chan struct{})
+	defer close(release)
+	var relayedVotes, relayedTimeouts atomic.Int32
+
+	tester.bfter.consensus.verifyVote = func(consensus.ChainReader, *types.Vote) (bool, error) { return true, nil }
+	tester.bfter.consensus.verifyTimeout = func(consensus.ChainReader, *types.Timeout) (bool, error) { return true, nil }
+	tester.bfter.consensus.voteHandler = func(consensus.ChainReader, *types.Vote) error {
+		<-release
+		return nil
+	}
+	tester.bfter.consensus.timeoutHandler = func(consensus.ChainReader, *types.Timeout) error {
+		<-release
+		return nil
+	}
+	tester.bfter.broadcast.Vote = func(*types.Vote) { relayedVotes.Add(1) }
+	tester.bfter.broadcast.Timeout = func(*types.Timeout) { relayedTimeouts.Add(1) }
+
+	vote := types.Vote{ProposedBlockInfo: &types.BlockInfo{Number: big.NewInt(1350)}, Signature: []byte{1}, GapNumber: 450}
+	timeout := types.Timeout{Round: 1, Signature: []byte{1}, GapNumber: 450}
+	go tester.bfter.Vote(peerID, &vote)
+	go tester.bfter.Timeout(peerID, &timeout)
+
+	assert.Eventually(t, func() bool {
+		return relayedVotes.Load() == 1 && relayedTimeouts.Load() == 1
+	}, time.Second, 5*time.Millisecond, "relay waited for the handler")
+}
+
+// A direct SyncInfo call with no QC block info must not crash the log line
+func TestSyncInfoToleratesMissingProposedBlockInfo(t *testing.T) {
+	tester := newTester()
+	defer tester.bfter.Stop()
+
+	if err := tester.bfter.SyncInfo(peerID, &types.SyncInfo{HighestQuorumCert: &types.QuorumCert{}}); err != nil {
+		t.Fatal(err)
 	}
 }

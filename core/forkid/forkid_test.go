@@ -142,11 +142,14 @@ func TestCreation(t *testing.T) {
 				{71551800, ID{Hash: checksumToBytes(0xebce6795), Next: 83600000}}, // After fork 71551800
 				// Fork at block 83600000
 				{83599999, ID{Hash: checksumToBytes(0xebce6795), Next: 83600000}}, // Just before fork 83600000
-				{83600000, ID{Hash: checksumToBytes(0x7fcfc8b0), Next: 87633000}}, // After fork 83600000
-				// Final fork at block 87633000 (Prague)
-				{87632999, ID{Hash: checksumToBytes(0x7fcfc8b0), Next: 87633000}}, // Just before final fork
-				{87633000, ID{Hash: checksumToBytes(0xb126afb4), Next: 0}},        // After final fork
-				{90000000, ID{Hash: checksumToBytes(0xb126afb4), Next: 0}},        // Future block after all forks
+				{83600000, ID{Hash: checksumToBytes(0x7fcfc8b0), Next: 84333000}}, // After fork 83600000
+				// Fork at block 84333000 (Prague)
+				{84332999, ID{Hash: checksumToBytes(0x7fcfc8b0), Next: 84333000}}, // Just before fork 84333000
+				{84333000, ID{Hash: checksumToBytes(0xe9d53101), Next: 84733000}}, // After fork 84333000
+				// Final fork at block 84733000 (TIPProportionalReward)
+				{84732999, ID{Hash: checksumToBytes(0xe9d53101), Next: 84733000}}, // Just before final fork
+				{84733000, ID{Hash: checksumToBytes(0x74a32537), Next: 0}},        // After final fork
+				{90000000, ID{Hash: checksumToBytes(0x74a32537), Next: 0}},        // Future block after all forks
 			},
 		},
 	}
@@ -373,6 +376,31 @@ func TestNewID(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			assert.Equal(t, test.want, NewID(config, genesis, test.head))
 		})
+	}
+}
+
+func TestNewIDIncludesBaseFeeBurnFork(t *testing.T) {
+	genesis := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(0)})
+	config := &params.ChainConfig{TIPBaseFeeBurnBlock: big.NewInt(2000)}
+	genesisChecksum := crc32.ChecksumIEEE(genesis.Hash().Bytes())
+
+	assert.Equal(t, ID{Hash: checksumToBytes(genesisChecksum), Next: 2000}, NewID(config, genesis, 1999))
+	assert.Equal(t, ID{Hash: checksumToBytes(checksumUpdate(genesisChecksum, 2000)), Next: 0}, NewID(config, genesis, 2000))
+}
+
+// TestNewIDSameHeightForkDoesNotChangeChecksum pins the EIP-2124 limitation: fork
+// IDs hash block numbers only, so a fork at a height the old binary already knows
+// is invisible to the handshake; block and state validation separate the versions.
+func TestNewIDSameHeightForkDoesNotChangeChecksum(t *testing.T) {
+	genesis := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(0)})
+	oldConfig := &params.ChainConfig{EIP1559Block: big.NewInt(100)}
+	newConfig := oldConfig.Clone()
+	newConfig.TIPBaseFeeBurnBlock = big.NewInt(100)
+
+	for _, head := range []uint64{99, 100, 101} {
+		oldID := NewID(oldConfig, genesis, head)
+		newID := NewID(newConfig, genesis, head)
+		assert.Equal(t, oldID, newID, "head %d", head)
 	}
 }
 

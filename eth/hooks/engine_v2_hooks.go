@@ -229,6 +229,12 @@ func AttachConsensusV2Hooks(adaptor *XDPoS.XDPoS, bc *core.BlockChain, chainConf
 				// Loop for each block to check missing sign. with comeback nodes
 				mapBlockHash := map[common.Hash]bool{}
 				txSignerMap := map[common.Address]int{}
+				// A signer counts once per signed block toward the parole threshold.
+				type signedBlock struct {
+					signer common.Address
+					block  common.Hash
+				}
+				counted := map[signedBlock]struct{}{}
 				startRange := int(chain.Config().XDPoS.Epoch) - 1
 				// to prevent visiting outside index of listBlockHash
 				if startRange >= len(listBlockHash) {
@@ -248,14 +254,19 @@ func AttachConsensusV2Hooks(adaptor *XDPoS.XDPoS, bc *core.BlockChain, chainConf
 							signingTxs = adaptor.CacheSigningTxs(bhash, txs)
 						}
 					}
-					// Check signer signed?
-					// TODO: check here needs dedup?
+					// Count the distinct signed blocks of each signer.
 					for _, tx := range signingTxs {
 						blkHash := common.BytesToHash(tx.Data()[len(tx.Data())-32:])
 						from := *tx.From()
-						if mapBlockHash[blkHash] {
-							txSignerMap[from]++
+						if !mapBlockHash[blkHash] {
+							continue
 						}
+						key := signedBlock{signer: from, block: blkHash}
+						if _, ok := counted[key]; ok {
+							continue
+						}
+						counted[key] = struct{}{}
+						txSignerMap[from]++
 					}
 				}
 				// check addr in lastPenalty, and if they does not meet condition, add them to penalty
@@ -282,7 +293,7 @@ func AttachConsensusV2Hooks(adaptor *XDPoS.XDPoS, bc *core.BlockChain, chainConf
 	// Hook calculates reward for masternodes
 	adaptor.EngineV2.HookReward = func(chain consensus.ChainReader, stateBlock vm.StateDB, parentState *state.StateDB, header *types.Header) (map[string]interface{}, error) {
 		number := header.Number.Uint64()
-		foundationWalletAddr := chain.Config().XDPoS.FoundationWalletAddr
+		foundationWalletAddr := chain.Config().FoundationWalletAddrAt(header.Number)
 		if foundationWalletAddr == (common.Address{}) {
 			log.Error("Foundation Wallet Address is empty", "error", foundationWalletAddr)
 			return nil, errors.New("foundation wallet address is empty")
@@ -433,6 +444,34 @@ func AttachConsensusV2Hooks(adaptor *XDPoS.XDPoS, bc *core.BlockChain, chainConf
 	}
 }
 
+// receiptsReader is implemented by chain readers that can load a block's receipts.
+type receiptsReader interface {
+	GetReceiptsByHash(common.Hash) types.Receipts
+}
+
+// blockBurn returns the EIP-1559 base fee burnt by a block. Before Amsterdam
+// the header and the receipts record the same gas, so the header is used
+// directly. From Amsterdam on the header counts gas before refunds, and the
+// receipts are required; an unavailable receipt store must fail instead of
+// producing a burn a node with the receipts would not agree with. The failure
+// is marked local: the block may be valid while this node lacks the receipts,
+// so the peer must not be blamed for it.
+func blockBurn(amsterdam bool, h *types.Header, reader receiptsReader) (*big.Int, error) {
+	if !amsterdam {
+		return new(big.Int).Mul(h.BaseFee, new(big.Int).SetUint64(h.GasUsed)), nil
+	}
+	if reader != nil {
+		if receipts := reader.GetReceiptsByHash(h.Hash()); receipts != nil {
+			var gasUsed uint64
+			for _, receipt := range receipts {
+				gasUsed += receipt.GasUsed
+			}
+			return new(big.Int).Mul(h.BaseFee, new(big.Int).SetUint64(gasUsed)), nil
+		}
+	}
+	return nil, fmt.Errorf("%w: receipts unavailable for Amsterdam block %d (%s)", core.ErrLocalInsertCondition, h.Number, h.Hash())
+}
+
 // GetSigningTxCount counts, per beneficiary, how many signing txs each address
 // sent for the epoch being rewarded. header should be a new epoch switch block.
 // It also returns signSlots, the number of MergeSignRange blocks in the rewarded
@@ -481,6 +520,7 @@ func GetSigningTxCount(c *XDPoS.XDPoS, chain consensus.ChainReader, header *type
 
 	nodesToKeep := make(map[Beneficiary][]common.Address)
 
+	reader, _ := chain.(receiptsReader)
 	h := header
 	for i := number - 1; ; i-- {
 		parentHash := h.ParentHash
@@ -491,7 +531,11 @@ func GetSigningTxCount(c *XDPoS.XDPoS, chain consensus.ChainReader, header *type
 		}
 		if epochCount == 0 && h.BaseFee != nil {
 			// add burned for the first epoch during loop
-			burnedInOneEpoch.Add(burnedInOneEpoch, new(big.Int).Mul(h.BaseFee, new(big.Int).SetUint64(h.GasUsed)))
+			burn, err := blockBurn(chain.Config().IsAmsterdam(h.Number), h, reader)
+			if err != nil {
+				return nil, signSlots, burnedInOneEpoch, err
+			}
+			burnedInOneEpoch.Add(burnedInOneEpoch, burn)
 		}
 		isEpochSwitch, _, err := c.IsEpochSwitch(h)
 		if err != nil {

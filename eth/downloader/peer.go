@@ -29,6 +29,8 @@ import (
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/core/types"
+	eth "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
 	"github.com/XinFinOrg/XDPoSChain/event"
 	"github.com/XinFinOrg/XDPoSChain/log"
 )
@@ -56,6 +58,16 @@ type peerConnection struct {
 	receiptIdle int32 // Current receipt activity state of the peer (idle = 0, active = 1)
 	stateIdle   int32 // Current node data activity state of the peer (idle = 0, active = 1)
 
+	// Reservation generations of the idle slots above, bumped when a slot is
+	// reserved. A failed request releases its slot only while its generation is
+	// still the current one, so a stale worker cannot clear a slot that a later
+	// sync has reserved again. See releaseIdleSlot. The state slot has no
+	// generation: a failed node-data send leaves it busy for the state
+	// scheduler's request timer to retire.
+	headerEpoch  uint64
+	blockEpoch   uint64
+	receiptEpoch uint64
+
 	headerThroughput  float64 // Number of headers measured to be retrievable per second
 	blockThroughput   float64 // Number of blocks (bodies) measured to be retrievable per second
 	receiptThroughput float64 // Number of receipts measured to be retrievable per second
@@ -72,6 +84,9 @@ type peerConnection struct {
 
 	peer Peer
 
+	deliver func(dataPack, <-chan struct{}) error // Injects xdc/166 responses into the downloader queue
+	cancel  func() <-chan struct{}                // Current sync cancellation channel
+
 	version uint       // Eth protocol version number to switch strategies
 	log     log.Logger // Contextual logger to add extra infos to peer logs
 	lock    sync.RWMutex
@@ -80,16 +95,16 @@ type peerConnection struct {
 // LightPeer encapsulates the methods required to synchronise with a remote light peer.
 type LightPeer interface {
 	Head() (common.Hash, *big.Int)
-	RequestHeadersByHash(common.Hash, int, int, bool) error
-	RequestHeadersByNumber(uint64, int, int, bool) error
+	RequestHeadersByHash(common.Hash, int, int, bool, chan *eth.Response) (*eth.Request, error)
+	RequestHeadersByNumber(uint64, int, int, bool, chan *eth.Response) (*eth.Request, error)
 }
 
 // Peer encapsulates the methods required to synchronise with a remote full peer.
 type Peer interface {
 	LightPeer
-	RequestBodies([]common.Hash) error
-	RequestReceipts([]common.Hash) error
-	RequestNodeData([]common.Hash) error
+	RequestBodies([]common.Hash, chan *eth.Response) (*eth.Request, error)
+	RequestReceipts([]common.Hash, chan *eth.Response) (*eth.Request, error)
+	RequestNodeData([]common.Hash, chan *eth.Response) (*eth.Request, error)
 }
 
 // lightPeerWrapper wraps a LightPeer struct, stubbing out the Peer-only methods.
@@ -98,19 +113,19 @@ type lightPeerWrapper struct {
 }
 
 func (w *lightPeerWrapper) Head() (common.Hash, *big.Int) { return w.peer.Head() }
-func (w *lightPeerWrapper) RequestHeadersByHash(h common.Hash, amount int, skip int, reverse bool) error {
-	return w.peer.RequestHeadersByHash(h, amount, skip, reverse)
+func (w *lightPeerWrapper) RequestHeadersByHash(h common.Hash, amount int, skip int, reverse bool, sink chan *eth.Response) (*eth.Request, error) {
+	return w.peer.RequestHeadersByHash(h, amount, skip, reverse, sink)
 }
-func (w *lightPeerWrapper) RequestHeadersByNumber(i uint64, amount int, skip int, reverse bool) error {
-	return w.peer.RequestHeadersByNumber(i, amount, skip, reverse)
+func (w *lightPeerWrapper) RequestHeadersByNumber(i uint64, amount int, skip int, reverse bool, sink chan *eth.Response) (*eth.Request, error) {
+	return w.peer.RequestHeadersByNumber(i, amount, skip, reverse, sink)
 }
-func (w *lightPeerWrapper) RequestBodies([]common.Hash) error {
+func (w *lightPeerWrapper) RequestBodies([]common.Hash, chan *eth.Response) (*eth.Request, error) {
 	panic("RequestBodies not supported in light client mode sync")
 }
-func (w *lightPeerWrapper) RequestReceipts([]common.Hash) error {
+func (w *lightPeerWrapper) RequestReceipts([]common.Hash, chan *eth.Response) (*eth.Request, error) {
 	panic("RequestReceipts not supported in light client mode sync")
 }
-func (w *lightPeerWrapper) RequestNodeData([]common.Hash) error {
+func (w *lightPeerWrapper) RequestNodeData([]common.Hash, chan *eth.Response) (*eth.Request, error) {
 	panic("RequestNodeData not supported in light client mode sync")
 }
 
@@ -124,12 +139,16 @@ func shortPeerID(id string) string {
 	return id[:16]
 }
 
-// newPeerConnection creates a new downloader peer.
-func newPeerConnection(id string, version uint, peer Peer, logger log.Logger) *peerConnection {
+// newPeerConnection creates a new downloader peer. The deliver and cancel
+// callbacks bridge xdc/166 request sinks back into the downloader; they are
+// unused by the legacy request path.
+func newPeerConnection(id string, version uint, peer Peer, logger log.Logger, deliver func(dataPack, <-chan struct{}) error, cancel func() <-chan struct{}) *peerConnection {
 	return &peerConnection{
 		id:      id,
 		lacking: make(map[common.Hash]struct{}),
 		peer:    peer,
+		deliver: deliver,
+		cancel:  cancel,
 		version: version,
 		log:     logger,
 	}
@@ -159,11 +178,26 @@ func (p *peerConnection) FetchHeaders(from uint64, count int) error {
 	if !atomic.CompareAndSwapInt32(&p.headerIdle, 0, 1) {
 		return errAlreadyFetching
 	}
+	epoch := atomic.AddUint64(&p.headerEpoch, 1)
 	p.headerStarted = time.Now()
+	cancel := p.cancelChannel()
 
-	// Issue the header retrieval request (absolut upwards without gaps)
-	go p.peer.RequestHeadersByNumber(from, count, 0, false)
-
+	go func() {
+		resCh := make(chan *eth.Response)
+		req, err := p.peer.RequestHeadersByNumber(from, count, 0, false, resCh)
+		if errors.Is(err, eth.ErrLegacyRequest) {
+			return // Reply arrives through the node layer.
+		}
+		if err != nil {
+			// fetchParts panics when fetch returns an error; release the peer
+			// so a later scheduling round can retry it and let the queue time
+			// the reservation out.
+			releaseIdleSlot(&p.headerIdle, &p.headerEpoch, epoch)
+			p.log.Debug("Failed to request headers", "err", err)
+			return
+		}
+		p.waitResponse(req, resCh, p.packHeaders, cancel)
+	}()
 	return nil
 }
 
@@ -173,17 +207,31 @@ func (p *peerConnection) FetchBodies(request *fetchRequest) error {
 	if !atomic.CompareAndSwapInt32(&p.blockIdle, 0, 1) {
 		return errAlreadyFetching
 	}
+	epoch := atomic.AddUint64(&p.blockEpoch, 1)
 	p.blockStarted = time.Now()
 
-	go func() {
-		// Convert the header set to a retrievable slice
-		hashes := make([]common.Hash, 0, len(request.Headers))
-		for _, header := range request.Headers {
-			hashes = append(hashes, header.Hash())
-		}
-		p.peer.RequestBodies(hashes)
-	}()
+	hashes := make([]common.Hash, 0, len(request.Headers))
+	for _, header := range request.Headers {
+		hashes = append(hashes, header.Hash())
+	}
+	cancel := p.cancelChannel()
 
+	go func() {
+		resCh := make(chan *eth.Response)
+		req, err := p.peer.RequestBodies(hashes, resCh)
+		if errors.Is(err, eth.ErrLegacyRequest) {
+			return
+		}
+		if err != nil {
+			releaseIdleSlot(&p.blockIdle, &p.blockEpoch, epoch)
+			p.log.Debug("Failed to request bodies", "err", err)
+			return
+		}
+		p.waitResponse(req, resCh, func(res *eth.Response) dataPack {
+			txs, uncles := res.Res.(*eth.BlockBodiesPacket).Unpack()
+			return &bodyPack{p.id, txs, uncles}
+		}, cancel)
+	}()
 	return nil
 }
 
@@ -193,17 +241,30 @@ func (p *peerConnection) FetchReceipts(request *fetchRequest) error {
 	if !atomic.CompareAndSwapInt32(&p.receiptIdle, 0, 1) {
 		return errAlreadyFetching
 	}
+	epoch := atomic.AddUint64(&p.receiptEpoch, 1)
 	p.receiptStarted = time.Now()
 
-	go func() {
-		// Convert the header set to a retrievable slice
-		hashes := make([]common.Hash, 0, len(request.Headers))
-		for _, header := range request.Headers {
-			hashes = append(hashes, header.Hash())
-		}
-		p.peer.RequestReceipts(hashes)
-	}()
+	hashes := make([]common.Hash, 0, len(request.Headers))
+	for _, header := range request.Headers {
+		hashes = append(hashes, header.Hash())
+	}
+	cancel := p.cancelChannel()
 
+	go func() {
+		resCh := make(chan *eth.Response)
+		req, err := p.peer.RequestReceipts(hashes, resCh)
+		if errors.Is(err, eth.ErrLegacyRequest) {
+			return
+		}
+		if err != nil {
+			releaseIdleSlot(&p.receiptIdle, &p.receiptEpoch, epoch)
+			p.log.Debug("Failed to request receipts", "err", err)
+			return
+		}
+		p.waitResponse(req, resCh, func(res *eth.Response) dataPack {
+			return &receiptPack{p.id, [][]*types.Receipt(*res.Res.(*eth.ReceiptsPacket))}
+		}, cancel)
+	}()
 	return nil
 }
 
@@ -214,10 +275,118 @@ func (p *peerConnection) FetchNodeData(hashes []common.Hash) error {
 		return errAlreadyFetching
 	}
 	p.stateStarted = time.Now()
+	cancel := p.cancelChannel()
 
-	go p.peer.RequestNodeData(hashes)
-
+	go func() {
+		resCh := make(chan *eth.Response)
+		req, err := p.peer.RequestNodeData(hashes, resCh)
+		if errors.Is(err, eth.ErrLegacyRequest) {
+			return
+		}
+		if err != nil {
+			// The state scheduler owns this slot until its request timer
+			// retires the stateReq: reopening it here would let the scheduler
+			// assign a second request while the first is still tracked.
+			p.log.Debug("Failed to request state data", "err", err)
+			return
+		}
+		p.waitResponse(req, resCh, func(res *eth.Response) dataPack {
+			return &statePack{p.id, [][]byte(*res.Res.(*eth.NodeDataPacket))}
+		}, cancel)
+	}()
 	return nil
+}
+
+// requestHeadersByHash issues a header request whose reply is injected into
+// the downloader without reserving an idle slot (the ancestor search does not
+// use fetchParts).
+func (p *peerConnection) requestHeadersByHash(hash common.Hash, amount int, skip int, reverse bool) {
+	cancel := p.cancelChannel()
+
+	go func() {
+		resCh := make(chan *eth.Response)
+		req, err := p.peer.RequestHeadersByHash(hash, amount, skip, reverse, resCh)
+		if err != nil {
+			return // Legacy replies arrive through the node layer.
+		}
+		p.waitResponse(req, resCh, p.packHeaders, cancel)
+	}()
+}
+
+// requestHeadersByNumber issues a numbered header request without reserving an
+// idle slot (see requestHeadersByHash).
+func (p *peerConnection) requestHeadersByNumber(origin uint64, amount int, skip int, reverse bool) {
+	cancel := p.cancelChannel()
+
+	go func() {
+		resCh := make(chan *eth.Response)
+		req, err := p.peer.RequestHeadersByNumber(origin, amount, skip, reverse, resCh)
+		if err != nil {
+			return
+		}
+		p.waitResponse(req, resCh, p.packHeaders, cancel)
+	}()
+}
+
+// packHeaders converts a xdc/166 header response into a downloader packet.
+func (p *peerConnection) packHeaders(res *eth.Response) dataPack {
+	return &headerPack{p.id, []*types.Header(*res.Res.(*eth.BlockHeadersPacket))}
+}
+
+// waitResponse bridges one xdc/166 request sink into the downloader. A
+// response taken from the sink must always be acknowledged on Done, including
+// when delivery fails; the peer-teardown and sync-cancel paths took no
+// response and therefore owe no verdict.
+//
+// cancel is the cancellation channel of the sync that issued the request. The
+// caller reads it before starting its request goroutine: the reply belongs to
+// that sync and must not be delivered into a later sync's shared channel. The
+// goroutine is not covered by the downloader's cancellation barrier, so reading
+// the current channel here could pick up a sync that started after this one was
+// cancelled.
+func (p *peerConnection) waitResponse(req *eth.Request, resCh chan *eth.Response, pack func(*eth.Response) dataPack, cancel <-chan struct{}) {
+	if req == nil {
+		return
+	}
+	defer req.Close()
+
+	select {
+	case res := <-resCh:
+		if res == nil {
+			return
+		}
+		var err error
+		if p.deliver != nil {
+			err = p.deliver(pack(res), cancel)
+		}
+		// A cancelled sync is a local condition, not a peer fault: acknowledge
+		// it so the reader keeps the connection instead of disconnecting an
+		// honest peer.
+		if errors.Is(err, errNoSyncActive) {
+			err = nil
+		}
+		res.Done <- err
+	case <-req.Terminated():
+	case <-cancel:
+	}
+}
+
+// cancelChannel returns the downloader's current sync cancellation channel.
+func (p *peerConnection) cancelChannel() <-chan struct{} {
+	if p.cancel == nil {
+		return nil
+	}
+	return p.cancel()
+}
+
+// releaseIdleSlot releases a request slot only if the reservation that failed is
+// still the current one. A resync may reset the slot and reserve it for a new
+// request before the failed request's goroutine runs; that newer reservation
+// must not be cleared by the stale worker.
+func releaseIdleSlot(idle *int32, epoch *uint64, reserved uint64) {
+	if atomic.LoadUint64(epoch) == reserved {
+		atomic.StoreInt32(idle, 0)
+	}
 }
 
 // SetHeadersIdle sets the peer to idle, allowing it to execute new header retrieval
@@ -248,12 +417,28 @@ func (p *peerConnection) SetNodeDataIdle(delivered int, deliveryTime time.Time) 
 	p.setIdle(deliveryTime.Sub(p.stateStarted), delivered, &p.stateThroughput, &p.stateIdle)
 }
 
+func (p *peerConnection) UpdateHeaderRate(delivered int, elapsed time.Duration) {
+	p.updateThroughput(elapsed, delivered, &p.headerThroughput)
+}
+
+func (p *peerConnection) UpdateBodyRate(delivered int, elapsed time.Duration) {
+	p.updateThroughput(elapsed, delivered, &p.blockThroughput)
+}
+
+func (p *peerConnection) UpdateReceiptRate(delivered int, elapsed time.Duration) {
+	p.updateThroughput(elapsed, delivered, &p.receiptThroughput)
+}
+
 // setIdle sets the peer to idle, allowing it to execute new retrieval requests.
 // Its estimated retrieval throughput is updated with that measured just now.
 func (p *peerConnection) setIdle(elapsed time.Duration, delivered int, throughput *float64, idle *int32) {
 	// Irrelevant of the scaling, make sure the peer ends up idle
 	defer atomic.StoreInt32(idle, 0)
 
+	p.updateThroughput(elapsed, delivered, throughput)
+}
+
+func (p *peerConnection) updateThroughput(elapsed time.Duration, delivered int, throughput *float64) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
@@ -339,12 +524,18 @@ func (p *peerConnection) Lacks(hash common.Hash) bool {
 	return ok
 }
 
+type peeringEvent struct {
+	peer *peerConnection
+	join bool
+}
+
 // peerSet represents the collection of active peer participating in the chain
 // download procedure.
 type peerSet struct {
 	peers        map[string]*peerConnection
 	newPeerFeed  event.Feed
 	peerDropFeed event.Feed
+	events       event.Feed
 	lock         sync.RWMutex
 }
 
@@ -363,6 +554,10 @@ func (ps *peerSet) SubscribeNewPeers(ch chan<- *peerConnection) event.Subscripti
 // SubscribePeerDrops subscribes to peer departure events.
 func (ps *peerSet) SubscribePeerDrops(ch chan<- *peerConnection) event.Subscription {
 	return ps.peerDropFeed.Subscribe(ch)
+}
+
+func (ps *peerSet) SubscribeEvents(ch chan<- *peeringEvent) event.Subscription {
+	return ps.events.Subscribe(ch)
 }
 
 // Reset iterates over the current peer set, and resets each of the known peers
@@ -412,6 +607,7 @@ func (ps *peerSet) Register(p *peerConnection) error {
 	ps.lock.Unlock()
 
 	ps.newPeerFeed.Send(p)
+	ps.events.Send(&peeringEvent{peer: p, join: true})
 	return nil
 }
 
@@ -428,6 +624,7 @@ func (ps *peerSet) Unregister(id string) error {
 	ps.lock.Unlock()
 
 	ps.peerDropFeed.Send(p)
+	ps.events.Send(&peeringEvent{peer: p, join: false})
 	return nil
 }
 
@@ -455,6 +652,21 @@ func (ps *peerSet) AllPeers() []*peerConnection {
 	list := make([]*peerConnection, 0, len(ps.peers))
 	for _, p := range ps.peers {
 		list = append(list, p)
+	}
+	return list
+}
+
+// ConcurrentPeers returns only xdc/166 peers; older protocols have no request
+// ids and reply on the shared legacy delivery channels.
+func (ps *peerSet) ConcurrentPeers() []*peerConnection {
+	ps.lock.RLock()
+	defer ps.lock.RUnlock()
+
+	list := make([]*peerConnection, 0, len(ps.peers))
+	for _, p := range ps.peers {
+		if p.version >= eth.XDC166 {
+			list = append(list, p)
+		}
 	}
 	return list
 }
@@ -587,6 +799,24 @@ func (ps *peerThroughputSort) Less(i, j int) bool {
 }
 
 func (ps *peerThroughputSort) Swap(i, j int) {
+	ps.p[i], ps.p[j] = ps.p[j], ps.p[i]
+	ps.tp[i], ps.tp[j] = ps.tp[j], ps.tp[i]
+}
+
+type peerCapacitySort struct {
+	p  []*peerConnection
+	tp []int
+}
+
+func (ps *peerCapacitySort) Len() int {
+	return len(ps.p)
+}
+
+func (ps *peerCapacitySort) Less(i, j int) bool {
+	return ps.tp[i] > ps.tp[j]
+}
+
+func (ps *peerCapacitySort) Swap(i, j int) {
 	ps.p[i], ps.p[j] = ps.p[j], ps.p[i]
 	ps.tp[i], ps.tp[j] = ps.tp[j], ps.tp[i]
 }

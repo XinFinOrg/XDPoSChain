@@ -101,8 +101,8 @@ func TestEIP2200(t *testing.T) {
 		}
 		evm := NewEVM(vmctx, statedb, nil, params.AllEthashProtocolChanges, Config{ExtraEips: []int{2200}})
 
-		initialGas := NewGasBudget(tt.gaspool)
-		_, leftOver, err := evm.Call(common.Address{}, address, nil, initialGas.Copy(), new(uint256.Int))
+		initialGas := NewGasBudget(tt.gaspool, 0)
+		_, leftOver, err := evm.Call(common.Address{}, address, nil, initialGas, new(uint256.Int))
 		if !errors.Is(err, tt.failure) {
 			t.Errorf("test %d: failure mismatch: have %v, want %v", i, err, tt.failure)
 		}
@@ -153,7 +153,7 @@ func TestEIP2200UsesCombinedStateGetter(t *testing.T) {
 	}
 	evm := NewEVM(vmctx, countingDB, nil, params.AllEthashProtocolChanges, Config{ExtraEips: []int{2200}})
 
-	_, _, err := evm.Call(common.Address{}, address, nil, NewGasBudget(math.MaxUint64), new(uint256.Int))
+	_, _, err := evm.Call(common.Address{}, address, nil, NewGasBudget(math.MaxUint64, 0), new(uint256.Int))
 	if err != nil {
 		t.Fatalf("call failed: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestEIP2200UsesCombinedStateGetter(t *testing.T) {
 // The ceiling must therefore exceed what the creation itself costs, otherwise a
 // creation that runs out of gas is indistinguishable from one rejected by the
 // size check, and the case stops pinning the check.
-const createGasSearchCeiling = 200_000
+const createGasSearchCeiling = 1_000_000
 
 var createGasTests = []struct {
 	code       string
@@ -184,17 +184,17 @@ var createGasTests = []struct {
 	// legacy create(0, 0, 0xc000) without 3860 used
 	{"0x61C00060006000f0" + "600052" + "60206000F3", false, 41237, 41237},
 	// legacy create(0, 0, 0xc000) _with_ 3860
-	{"0x61C00060006000f0" + "600052" + "60206000F3", true, 44309, 44309},
+	{"0x61C00060006000f0" + "600052" + "60206000F3", true, 204909, 204909},
 	// create2(0, 0, 0xc001, 0) without 3860
 	{"0x600061C00160006000f5" + "600052" + "60206000F3", false, 50471, 50471},
 	// create2(0, 0, 0x20001, 0) (too large), with 3860
 	{"0x60006202000160006000f5" + "600052" + "60206000F3", true, 32012, createGasSearchCeiling},
 	// create2(0, 0, 0xc000, 0)
 	// This case is trying to deploy code at (within) the Osaka limit
-	{"0x600061C00060006000f5" + "600052" + "60206000F3", true, 53528, 53528},
+	{"0x600061C00060006000f5" + "600052" + "60206000F3", true, 214128, 214128},
 	// create2(0, 0, 0x10001, 0)
 	// This case exceeds the Osaka initcode limit but stays within the Amsterdam one
-	{"0x60006201000160006000f5" + "600052" + "60206000F3", true, 62763, 62763},
+	{"0x60006201000160006000f5" + "600052" + "60206000F3", true, 223363, 223363},
 	// create2(0, 0, 0x20001, 0)
 	// This case is trying to deploy code exceeding the Amsterdam limit
 	{"0x60006202000160006000f5" + "600052" + "60206000F3", true, 32024, createGasSearchCeiling}}
@@ -210,9 +210,10 @@ func TestCreateGas(t *testing.T) {
 			statedb.SetCode(address, hexutil.MustDecode(tt.code))
 			statedb.Finalise(true)
 			vmctx := BlockContext{
-				CanTransfer: func(StateDB, common.Address, *uint256.Int) bool { return true },
-				Transfer:    func(StateDB, common.Address, common.Address, *uint256.Int, *params.Rules) {},
-				BlockNumber: big.NewInt(0),
+				CanTransfer:      func(StateDB, common.Address, *uint256.Int) bool { return true },
+				Transfer:         func(StateDB, common.Address, common.Address, *uint256.Int, *params.Rules) {},
+				BlockNumber:      big.NewInt(0),
+				CostPerStateByte: params.CostPerStateByte,
 			}
 			config := Config{}
 			legacyConfig := *params.AllEthashProtocolChanges
@@ -223,13 +224,15 @@ func TestCreateGas(t *testing.T) {
 			legacyConfig.AmsterdamBlock = nil
 			chainConfig := &legacyConfig
 			if tt.eip3860 {
+				// ExtraEips re-enables EIP-3860; the Amsterdam guard in
+				// gasCreateEip3860 keeps gasCreateEip8037 in place.
 				config.ExtraEips = []int{3860}
 				chainConfig = params.MergedTestChainConfig
 			}
 
 			evm := NewEVM(vmctx, statedb, nil, chainConfig, config)
-			initialGas := NewGasBudget(uint64(testGas))
-			ret, leftOver, err := evm.Call(common.Address{}, address, nil, initialGas.Copy(), new(uint256.Int))
+			initialGas := NewGasBudget(uint64(testGas), 0)
+			ret, leftOver, err := evm.Call(common.Address{}, address, nil, initialGas, new(uint256.Int))
 			if err != nil {
 				return false
 			}
@@ -247,8 +250,13 @@ func TestCreateGas(t *testing.T) {
 		if uint64(minGas) != tt.minimumGas {
 			t.Fatalf("test %d: min gas error, want %d, have %d", i, tt.minimumGas, minGas)
 		}
-		// If the deployment succeeded, we also check the gas used
+		// If the deployment succeeded, we also check the gas used. The search
+		// records it from the last probe it ran, which can be the failing limit
+		// just below minGas, so rerun the successful execution.
 		if minGas < createGasSearchCeiling {
+			if !doCheck(minGas) {
+				t.Fatalf("test %d: creation failed at the reported minimum gas %d", i, minGas)
+			}
 			if gasUsed != tt.gasUsed {
 				t.Errorf("test %d: gas used mismatch: have %v, want %v", i, gasUsed, tt.gasUsed)
 			}
@@ -318,7 +326,7 @@ func TestCallVariantIntrinsicGas(t *testing.T) {
 	)
 	tests := []struct {
 		name        string
-		gasFunc     gasFunc
+		gasFunc     intrinsicGasFunc
 		rules       params.Rules
 		value       *uint256.Int
 		target      common.Address
@@ -355,7 +363,7 @@ func TestCallVariantIntrinsicGas(t *testing.T) {
 			evm := newCallGasTestEVM(t, statedb, tt.rules)
 			evm.readOnly = tt.readOnly
 
-			contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(tt.contractGas), nil)
+			contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(tt.contractGas, 0), nil)
 			stack := callGasTestStack(0, tt.target, tt.value)
 			defer returnStack(stack)
 
@@ -363,8 +371,8 @@ func TestCallVariantIntrinsicGas(t *testing.T) {
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("error mismatch: have %v, want %v", err, tt.wantErr)
 			}
-			if want := (GasCosts{RegularGas: tt.want}); got != want {
-				t.Errorf("gas mismatch: have %v, want %v", got, want)
+			if got != tt.want {
+				t.Errorf("gas mismatch: have %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -408,7 +416,7 @@ func TestCallVariantGasBinding(t *testing.T) {
 			evm := newCallGasTestEVM(t, statedb, rules)
 			evm.readOnly = tt.readOnly
 
-			contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(100000), nil)
+			contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(100000, 0), nil)
 			stack := callGasTestStack(0, emptyAddr, oneWei)
 			defer returnStack(stack)
 
@@ -459,7 +467,7 @@ func TestCallVariantGasCost(t *testing.T) {
 			statedb.SetCode(fundedAddr, []byte{byte(STOP)})
 			evm := newCallGasTestEVM(t, statedb, tt.rules)
 
-			contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(tt.contractGas), nil)
+			contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(tt.contractGas, 0), nil)
 			stack := callGasTestStack(tt.requested, fundedAddr, tt.value)
 			defer returnStack(stack)
 
@@ -521,7 +529,7 @@ func TestCallVariantGasEIP7702(t *testing.T) {
 			}
 			evm := newCallGasTestEVM(t, statedb, eip150And158)
 
-			contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(tt.contractGas), nil)
+			contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(tt.contractGas, 0), nil)
 			stack := callGasTestStack(huge, tt.account, tt.value)
 			defer returnStack(stack)
 
@@ -560,7 +568,7 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 		evm := newCallGasTestEVM(t, statedb, rules)
 
 		// One unit short of the value transfer charge
-		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(params.CallValueTransferGas-1), nil)
+		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(params.CallValueTransferGas-1, 0), nil)
 		stack := callGasTestStack(0, emptyAddr, oneWei)
 		defer returnStack(stack)
 
@@ -575,7 +583,7 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 		statedb := &callGasCountingStateDB{StateDB: newCallGasTestStateDB(t)}
 		evm := newCallGasTestEVM(t, statedb, rules)
 
-		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(100000), nil)
+		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(100000, 0), nil)
 		stack := callGasTestStack(0, emptyAddr, oneWei)
 		defer returnStack(stack)
 
@@ -592,7 +600,7 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 
 		// Enough for the cold charge and the stateless half, but not for the
 		// new-account charge on an empty target
-		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(36000), nil)
+		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(36000, 0), nil)
 		stack := callGasTestStack(0, emptyAddr, oneWei)
 		defer returnStack(stack)
 
@@ -610,7 +618,7 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 
 		// Rejected before the access-list write and cold charge; the intrinsic
 		// check would fire only after both
-		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(100000), nil)
+		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(100000, 0), nil)
 		stack := callGasTestStack(0, emptyAddr, oneWei)
 		defer returnStack(stack)
 
@@ -631,7 +639,7 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 		// After the cold charge, one unit short of the value transfer charge, so
 		// the stateless half is uncovered and the target must stay unread
 		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int),
-			NewGasBudget(params.ColdAccountAccessCostEIP2929-params.WarmStorageReadCostEIP2929+params.CallValueTransferGas-1), nil)
+			NewGasBudget(params.ColdAccountAccessCostEIP2929-params.WarmStorageReadCostEIP2929+params.CallValueTransferGas-1, 0), nil)
 		stack := callGasTestStack(0, emptyAddr, oneWei)
 		defer returnStack(stack)
 
@@ -649,7 +657,7 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 
 		// An existing account with value costs exactly the transfer charge, and
 		// an exact fit is accepted; only a shortfall is rejected
-		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(params.CallValueTransferGas), nil)
+		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(params.CallValueTransferGas, 0), nil)
 		stack := callGasTestStack(0, fundedAddr, oneWei)
 		defer returnStack(stack)
 
@@ -669,7 +677,7 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 		// After the cold charge, what is left covers the intrinsic exactly
 		coldCost := params.ColdAccountAccessCostEIP2929 - params.WarmStorageReadCostEIP2929
 		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int),
-			NewGasBudget(coldCost+params.CallValueTransferGas), nil)
+			NewGasBudget(coldCost+params.CallValueTransferGas, 0), nil)
 		stack := callGasTestStack(0, fundedAddr, oneWei)
 		defer returnStack(stack)
 
@@ -743,7 +751,7 @@ func TestCallVariantGasOpcodeCost(t *testing.T) {
 					}
 				},
 			}})
-			if _, _, err := evm.Call(common.Address{}, caller, nil, NewGasBudget(1000000), new(uint256.Int)); err != nil {
+			if _, _, err := evm.Call(common.Address{}, caller, nil, NewGasBudget(1000000, 0), new(uint256.Int)); err != nil {
 				t.Fatalf("call failed: %v", err)
 			}
 			if !traced {
@@ -765,7 +773,7 @@ func TestCallVariantGasColdAccessTracerReason(t *testing.T) {
 		evm.Config.Tracer = &tracing.Hooks{OnGasChange: func(_, _ uint64, reason tracing.GasChangeReason) {
 			reasons = append(reasons, reason)
 		}}
-		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(100000), nil)
+		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(100000, 0), nil)
 		stack := callGasTestStack(0, common.HexToAddress("0xaa"), new(uint256.Int))
 		defer returnStack(stack)
 
@@ -774,6 +782,11 @@ func TestCallVariantGasColdAccessTracerReason(t *testing.T) {
 		}
 		if len(reasons) != 0 {
 			t.Errorf("cold access reported to the tracer: %v", reasons)
+		}
+		// The cold charge is part of the returned cost, so the temporary
+		// direct charge must not stay in the usage accumulator.
+		if contract.Gas.UsedRegularGas != 0 {
+			t.Errorf("cold charge counted twice: used regular %d, want 0", contract.Gas.UsedRegularGas)
 		}
 	})
 	t.Run("EIP-7702 wrapper", func(t *testing.T) {
@@ -785,7 +798,7 @@ func TestCallVariantGasColdAccessTracerReason(t *testing.T) {
 		evm.Config.Tracer = &tracing.Hooks{OnGasChange: func(_, _ uint64, reason tracing.GasChangeReason) {
 			reasons = append(reasons, reason)
 		}}
-		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(100000), nil)
+		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(100000, 0), nil)
 		stack := callGasTestStack(0, target, new(uint256.Int))
 		defer returnStack(stack)
 
@@ -794,6 +807,10 @@ func TestCallVariantGasColdAccessTracerReason(t *testing.T) {
 		}
 		if len(reasons) != 0 {
 			t.Errorf("cold access reported to the tracer: %v", reasons)
+		}
+		// The direct charges are undone and re-charged through the returned cost.
+		if contract.Gas.UsedRegularGas != 0 {
+			t.Errorf("direct charge counted twice: used regular %d, want 0", contract.Gas.UsedRegularGas)
 		}
 	})
 	t.Run("interpreter reports the whole budget once", func(t *testing.T) {
@@ -804,7 +821,7 @@ func TestCallVariantGasColdAccessTracerReason(t *testing.T) {
 			wantCost uint64
 		}{
 			// Cancun is the newest fork the mainnet schedules and runs the
-			// EIP-2929 wrapper; apothem schedules Prague at 87633000 and the
+			// EIP-2929 wrapper; apothem schedules Prague at 84333000 and the
 			// devnet at 50000, where the EIP-7702 wrapper takes over.
 			{"Cancun (EIP-2929 wrapper)", func(c *params.ChainConfig) {
 				c.PragueBlock = nil
@@ -854,7 +871,7 @@ func TestCallVariantGasColdAccessTracerReason(t *testing.T) {
 					},
 				}})
 				const startGas = uint64(1000000)
-				if _, _, err := evm.Call(common.Address{}, caller, nil, NewGasBudget(startGas), new(uint256.Int)); err != nil {
+				if _, _, err := evm.Call(common.Address{}, caller, nil, NewGasBudget(startGas, 0), new(uint256.Int)); err != nil {
 					t.Fatalf("call failed: %v", err)
 				}
 				if coldReported != 0 {
@@ -899,7 +916,7 @@ func TestCallVariantGasEIP2929BindingPosition(t *testing.T) {
 			statedb.SetCode(target, []byte{byte(STOP)})
 			evm := newCallGasTestEVM(t, statedb, params.Rules{IsEIP150: true, IsEIP158: true, IsBerlin: true})
 			const startGas = uint64(100000)
-			contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(startGas), nil)
+			contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), NewGasBudget(startGas, 0), nil)
 
 			var got [2]GasCosts
 			for i, requested := range []uint64{0, 1} {

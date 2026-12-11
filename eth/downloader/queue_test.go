@@ -406,3 +406,74 @@ func (n *network) headers(from int) []*types.Header {
 	}
 	return hdrs
 }
+
+func TestExpirePeerRequeuesTasks(t *testing.T) {
+	q := newQueue(10, 10)
+	q.Prepare(1, FastSync)
+	q.Schedule(chain.headers(), 1)
+
+	// Empty-body blocks are dropped from the task queue during the first
+	// reservation, so pin the counts relative to the post-reservation state.
+	before := q.PendingBlocks()
+
+	peer := dummyPeer("peer-1")
+	req, _, _ := q.ReserveBodies(peer, 5)
+	if req == nil || len(req.Headers) == 0 {
+		t.Fatal("failed to reserve bodies")
+	}
+	after := q.PendingBlocks()
+	if got, exp := before-after, len(req.Headers); got < exp {
+		t.Fatalf("reservation consumed %d tasks, want at least %d", got, exp)
+	}
+	if fails := q.ExpireBodiesPeer(peer.id); fails != len(req.Headers) {
+		t.Fatalf("expiry reported %d failed items, want %d", fails, len(req.Headers))
+	}
+	if got := q.PendingBlocks(); got != after+len(req.Headers) {
+		t.Fatalf("pending bodies after expiry = %d, want %d", got, after+len(req.Headers))
+	}
+	if q.InFlightBlocks() {
+		t.Fatal("expired reservation still in flight")
+	}
+	if fails := q.ExpireBodiesPeer(peer.id); fails != 0 {
+		t.Fatalf("missing reservation reported %d failed items, want 0", fails)
+	}
+}
+
+func TestExpireHeaderPeerRequeuesSkeleton(t *testing.T) {
+	q := newQueue(10, 10)
+	q.ScheduleSkeleton(1, []*types.Header{chain.blocks[0].Header()})
+	if got := q.PendingHeaders(); got != 1 {
+		t.Fatalf("pending headers = %d, want 1", got)
+	}
+	peer := dummyPeer("peer-1")
+	req := q.ReserveHeaders(peer, 1)
+	if req == nil || req.From != 1 {
+		t.Fatalf("failed to reserve skeleton task: %+v", req)
+	}
+	if fails := q.ExpireHeadersPeer(peer.id); fails != 0 {
+		t.Fatalf("header expiry reported %d failed items, want 0", fails)
+	}
+	if q.InFlightHeaders() {
+		t.Fatal("expired header reservation still in flight")
+	}
+	if got := q.PendingHeaders(); got != 1 {
+		t.Fatalf("pending headers after expiry = %d, want 1", got)
+	}
+}
+
+func TestRevokeHeadersRequeuesSkeleton(t *testing.T) {
+	q := newQueue(10, 10)
+	q.ScheduleSkeleton(1, []*types.Header{chain.blocks[0].Header()})
+
+	peer := dummyPeer("peer-1")
+	if req := q.ReserveHeaders(peer, 1); req == nil {
+		t.Fatal("failed to reserve skeleton task")
+	}
+	q.Revoke(peer.id)
+	if q.InFlightHeaders() {
+		t.Fatal("revoked header reservation still in flight")
+	}
+	if got := q.PendingHeaders(); got != 1 {
+		t.Fatalf("pending headers after revoke = %d, want 1", got)
+	}
+}

@@ -31,6 +31,7 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
+	"github.com/XinFinOrg/XDPoSChain/consensus/misc/eip1559"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
@@ -216,6 +217,109 @@ func TestDemoteUnexecutablesUsesNextBlockGasSchedule(t *testing.T) {
 				t.Fatalf("unexpected drop decision at head %d: have %v want %v", tt.head, dropped, tt.dropped)
 			}
 		})
+	}
+}
+
+// TestAddTRC21TxValueAboveBalance checks that the TRC21 fee capacity pays for
+// gas only: execution takes the value from the sender's own balance, so the
+// pool does not admit a sponsored transaction whose value the sender cannot
+// hold.
+func TestAddTRC21TxValueAboveBalance(t *testing.T) {
+	t.Parallel()
+
+	token := common.HexToAddress("0x00000000000000000000000000000000000000cc")
+	// Far more fee capacity than the transaction cost, value included.
+	capacity := new(big.Int).Mul(big.NewInt(params.Ether), big.NewInt(1000))
+
+	for _, tc := range []struct {
+		name    string
+		balance int64
+		value   int64
+		wantErr error
+	}{
+		{name: "no value, no balance", balance: 0, value: 0},
+		{name: "value held by sender", balance: 5, value: 5},
+		{name: "value above sender balance", balance: 4, value: 5, wantErr: core.ErrInsufficientFundsForTransfer},
+		{name: "value with empty sender", balance: 0, value: 1, wantErr: core.ErrInsufficientFundsForTransfer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool, key := setupPool()
+			defer pool.Close()
+
+			pool.mu.Lock()
+			pool.trc21FeeCapacity = map[common.Address]*big.Int{token: capacity}
+			pool.mu.Unlock()
+			testAddBalance(pool, crypto.PubkeyToAddress(key.PublicKey), big.NewInt(tc.balance))
+
+			tx, err := types.SignTx(types.NewTransaction(0, token, big.NewInt(tc.value), 50000, big.NewInt(common.DefaultMinGasPrice), []byte{0x01, 0x02, 0x03, 0x04}), types.HomesteadSigner{}, key)
+			if err != nil {
+				t.Fatalf("failed to sign transaction: %v", err)
+			}
+			err = pool.addRemotesSync([]*types.Transaction{tx})[0]
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("unexpected error: have %v want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestDemoteUnexecutablesDropsTRC21TxValueAboveBalance checks that a TRC21
+// transaction admitted while its sender held the value is evicted once the
+// sender's own balance drops below the value, although the issuer's fee
+// capacity still covers fee and value together. A sender who still holds the
+// value keeps its transaction.
+func TestDemoteUnexecutablesDropsTRC21TxValueAboveBalance(t *testing.T) {
+	t.Parallel()
+
+	pool, key := setupPool()
+	defer pool.Close()
+	honestKey, _ := crypto.GenerateKey()
+
+	var (
+		token    = common.HexToAddress("0x00000000000000000000000000000000000000cc")
+		capacity = new(big.Int).Mul(big.NewInt(params.Ether), big.NewInt(1000))
+		value    = big.NewInt(1000)
+		from     = crypto.PubkeyToAddress(key.PublicKey)
+		honest   = crypto.PubkeyToAddress(honestKey.PublicKey)
+	)
+	pool.mu.Lock()
+	pool.trc21FeeCapacity = map[common.Address]*big.Int{token: capacity}
+	pool.mu.Unlock()
+	testAddBalance(pool, from, value)
+	testAddBalance(pool, honest, value)
+
+	sign := func(key *ecdsa.PrivateKey) *types.Transaction {
+		tx, err := types.SignTx(types.NewTransaction(0, token, value, 50000, big.NewInt(common.DefaultMinGasPrice), []byte{0x01, 0x02, 0x03, 0x04}), types.HomesteadSigner{}, key)
+		if err != nil {
+			t.Fatalf("failed to sign transaction: %v", err)
+		}
+		return tx
+	}
+	tx, honestTx := sign(key), sign(honestKey)
+	for i, err := range pool.addRemotesSync([]*types.Transaction{tx, honestTx}) {
+		if err != nil {
+			t.Fatalf("failed to add transaction %d: %v", i, err)
+		}
+	}
+	if pending, _ := pool.Stats(); pending != 2 {
+		t.Fatalf("pending transactions mismatched: have %d want 2", pending)
+	}
+
+	// The sender spends part of its own XDC: the fee capacity still covers
+	// fee and value together, but execution takes the value from the sender.
+	pool.mu.Lock()
+	pool.currentState.SubBalance(from, big.NewInt(1), tracing.BalanceChangeUnspecified)
+	pool.demoteUnexecutables()
+	pool.mu.Unlock()
+
+	if pool.all.Get(tx.Hash()) != nil {
+		t.Fatal("transaction with value above the sender's balance still pooled")
+	}
+	if pool.all.Get(honestTx.Hash()) == nil {
+		t.Fatal("transaction with value held by the sender evicted")
+	}
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatalf("pool internal state corrupted: %v", err)
 	}
 }
 
@@ -485,6 +589,20 @@ func (statelessBlockChain) StateAt(common.Hash) (*state.StateDB, error) {
 	return nil, errors.New("missing state")
 }
 
+// missingBlockChain wraps a BlockChain and has no block for one hash, so a reset
+// whose new head is that block aborts before opening any state.
+type missingBlockChain struct {
+	BlockChain
+	missing common.Hash
+}
+
+func (bc missingBlockChain) GetBlock(hash common.Hash, number uint64) *types.Block {
+	if hash == bc.missing {
+		return nil
+	}
+	return bc.BlockChain.GetBlock(hash, number)
+}
+
 // TestSweepUnderpricedAfterAbortedReset verifies that the fork is still caught by
 // the reset that follows an aborted one, even though the head it is asked to move
 // from is already past the fork: the pool never got there, so its transactions
@@ -532,6 +650,186 @@ func TestSweepUnderpricedAfterAbortedReset(t *testing.T) {
 	if pool.all.Get(cheap.Hash()) != nil {
 		t.Fatal("underpriced transaction survived the reset that recovered from an abort")
 	}
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatalf("pool internal state corrupted: %v", err)
+	}
+}
+
+// TestAbortedResetKeepsPoolOnPreviousHead verifies that a reset aborted because
+// the requested head's state cannot be opened, or because the new head block is
+// missing, leaves the pool exactly on its previous head: no repricing for the
+// requested head and no pending set changes.
+func TestAbortedResetKeepsPoolOnPreviousHead(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		abort func(BlockChain) BlockChain
+	}{
+		{"state unavailable", func(bc BlockChain) BlockChain { return statelessBlockChain{bc} }},
+		{"new head missing", func(bc BlockChain) BlockChain {
+			return missingBlockChain{bc, newTestHeader(199).Hash()}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			testAbortedResetKeepsPoolOnPreviousHead(t, tt.abort)
+		})
+	}
+}
+
+func testAbortedResetKeepsPoolOnPreviousHead(t *testing.T, abort func(BlockChain) BlockChain) {
+	config := gasTierTestConfig()
+	config.EIP1559Block = common.Big0
+	pool, key := setupPoolWithConfig(config)
+	defer pool.Close()
+
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	testAddBalance(pool, addr, big.NewInt(1000000000000000000))
+
+	// Head 198 makes 199 the pending block, the last one on the gas50x tier;
+	// head 199 would make 200, on the gas2500x tier, the pending block.
+	<-pool.requestReset(nil, newTestHeader(198))
+	keptFee := eip1559.CalcBaseFeeForBlockNumber(pool.chainconfig, big.NewInt(199))
+	requestedFee := eip1559.CalcBaseFeeForBlockNumber(pool.chainconfig, big.NewInt(200))
+	if keptFee.Cmp(requestedFee) == 0 {
+		t.Fatalf("test needs distinct base fees around the fork, both are %v", keptFee)
+	}
+	tx := pricedTransaction(0, 100000, scaledGasPrice(2500), key)
+	if err := pool.addRemotesSync([]*types.Transaction{tx})[0]; err != nil {
+		t.Fatalf("failed to add transaction: %v", err)
+	}
+	baseFee := func() *big.Int {
+		pool.mu.RLock()
+		defer pool.mu.RUnlock()
+		return pool.priced.urgent.baseFee.ToBig()
+	}
+	if have := baseFee(); have.Cmp(keptFee) != 0 {
+		t.Fatalf("base fee before the aborted reset: have %v want %v", have, keptFee)
+	}
+
+	pool.mu.Lock()
+	chain := pool.chain
+	pool.chain = abort(chain)
+	pool.mu.Unlock()
+
+	<-pool.requestReset(newTestHeader(198), newTestHeader(199))
+
+	if head := pool.currentHead.Load(); head.Number.Uint64() != 198 {
+		t.Fatalf("head advanced past an aborted reset: have %d want 198", head.Number)
+	}
+	if have := baseFee(); have.Cmp(keptFee) != 0 {
+		t.Fatalf("aborted reset repriced the pool for the requested head: have %v want %v", have, keptFee)
+	}
+	if pending, queued := pool.Stats(); pending != 1 || queued != 0 {
+		t.Fatalf("pool status after the aborted reset: have %d pending %d queued, want 1 and 0", pending, queued)
+	}
+	pool.mu.Lock()
+	pool.chain = chain
+	pool.mu.Unlock()
+
+	// The next reset that can open its state moves the pool and reprices it.
+	<-pool.requestReset(newTestHeader(198), newTestHeader(199))
+	if head := pool.currentHead.Load(); head.Number.Uint64() != 199 {
+		t.Fatalf("head after the recovered reset: have %d want 199", head.Number)
+	}
+	if have := baseFee(); have.Cmp(requestedFee) != 0 {
+		t.Fatalf("base fee after the recovered reset: have %v want %v", have, requestedFee)
+	}
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatalf("pool internal state corrupted: %v", err)
+	}
+}
+
+// TestResetAnnouncesQueuedReplacement verifies that a pending transaction
+// replacement queued for the same reorg run as a reset is announced whether the
+// reset moves the pool or aborts: an aborted reset leaves the pool's nonces as
+// they were, so they must not be used to discard the queued announcements.
+func TestResetAnnouncesQueuedReplacement(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		abort func(BlockChain) BlockChain // nil keeps the reset successful
+	}{
+		{"successful reset", nil},
+		{"state unavailable", func(bc BlockChain) BlockChain { return statelessBlockChain{bc} }},
+		{"new head missing", func(bc BlockChain) BlockChain {
+			return missingBlockChain{bc, newTestHeader(2).Hash()}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			testResetAnnouncesQueuedReplacement(t, tt.abort)
+		})
+	}
+}
+
+func testResetAnnouncesQueuedReplacement(t *testing.T, abort func(BlockChain) BlockChain) {
+	pool, key := setupPool()
+	defer pool.Close()
+
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	testAddBalance(pool, addr, big.NewInt(1000000000000000000))
+	<-pool.requestReset(nil, newTestHeader(1))
+
+	events := make(chan core.NewTxsEvent, 32)
+	sub := pool.txFeed.Subscribe(events)
+	defer sub.Unsubscribe()
+
+	original := pricedTransaction(0, 100000, big.NewInt(250000000), key)
+	if err := pool.addRemoteSync(original); err != nil {
+		t.Fatalf("failed to add transaction: %v", err)
+	}
+	if err := validateEvents(events, 1); err != nil {
+		t.Fatalf("original announcement: %v", err)
+	}
+	// Replace the pending transaction without requesting a reorg of its own, so
+	// its announcement waits for the reset below, as when a new head arrives
+	// together with the replacement.
+	replacement := pricedTransaction(0, 100000, big.NewInt(300000000), key)
+	pool.mu.Lock()
+	if _, err := pool.add(replacement); err != nil {
+		pool.mu.Unlock()
+		t.Fatalf("failed to replace transaction: %v", err)
+	}
+	chain := pool.chain
+	if abort != nil {
+		pool.chain = abort(chain)
+	}
+	pool.mu.Unlock()
+
+	<-pool.requestReset(newTestHeader(1), newTestHeader(2))
+
+	wantHead := uint64(2)
+	if abort != nil {
+		wantHead = 1
+	}
+	if head := pool.currentHead.Load(); head.Number.Uint64() != wantHead {
+		t.Fatalf("head after the reset: have %d want %d", head.Number, wantHead)
+	}
+	select {
+	case ev := <-events:
+		if len(ev.Txs) != 1 || ev.Txs[0].Hash() != replacement.Hash() {
+			t.Fatalf("announced %d transactions, want only the replacement %x", len(ev.Txs), replacement.Hash())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("replacement was not announced")
+	}
+	if err := validateEvents(events, 0); err != nil {
+		t.Fatalf("extra announcements: %v", err)
+	}
+	if pool.all.Get(replacement.Hash()) == nil || pool.all.Get(original.Hash()) != nil {
+		t.Fatal("pool does not hold the replacement in place of the original")
+	}
+	if pending, queued := pool.Stats(); pending != 1 || queued != 0 {
+		t.Fatalf("pool status after the reset: have %d pending %d queued, want 1 and 0", pending, queued)
+	}
+	pool.mu.Lock()
+	pool.chain = chain
+	pool.mu.Unlock()
 	if err := validatePoolInternals(pool); err != nil {
 		t.Fatalf("pool internal state corrupted: %v", err)
 	}
@@ -589,11 +887,12 @@ func TestSweepUnderpricedSuppressesStaleAnnouncements(t *testing.T) {
 	}
 }
 
-// TestSweepUnderpricedAnnouncesSweptAddEvents verifies that an announcement
-// already queued for a transaction the gas schedule fork sweeps away is still
-// sent, matching upstream behaviour: announcements are hints, and peers that
-// request the transaction simply get nothing back.
-func TestSweepUnderpricedAnnouncesSweptAddEvents(t *testing.T) {
+// TestSweepUnderpricedSuppressesSweptAddEvents verifies that an announcement
+// already queued for a transaction the gas schedule fork sweeps away is not
+// sent: only transactions still in the pool are announced, since a peer told
+// about a dropped hash marks it as known and would not relay an identical
+// re-submission later. This deliberately departs from upstream geth.
+func TestSweepUnderpricedSuppressesSweptAddEvents(t *testing.T) {
 	t.Parallel()
 
 	pool, key := setupPoolWithConfig(gasTierTestConfig())
@@ -626,8 +925,8 @@ func TestSweepUnderpricedAnnouncesSweptAddEvents(t *testing.T) {
 	if pool.all.Get(cheap.Hash()) != nil {
 		t.Fatal("underpriced transaction survived the gas schedule fork")
 	}
-	if err := validateEvents(feed, 1); err != nil {
-		t.Fatalf("queued announcement was dropped: %v", err)
+	if err := validateEvents(feed, 0); err != nil {
+		t.Fatalf("swept transaction was announced: %v", err)
 	}
 	if err := validatePoolInternals(pool); err != nil {
 		t.Fatalf("pool internal state corrupted: %v", err)
@@ -841,7 +1140,7 @@ type unsignedAuth struct {
 }
 
 func setCodeTx(nonce uint64, key *ecdsa.PrivateKey, unsigned []unsignedAuth) *types.Transaction {
-	return pricedSetCodeTx(nonce, 250000, uint256.NewInt(common.DefaultMinGasPrice), uint256.NewInt(1), key, unsigned)
+	return pricedSetCodeTx(nonce, 1_000_000, uint256.NewInt(common.DefaultMinGasPrice), uint256.NewInt(1), key, unsigned)
 }
 
 func pricedSetCodeTx(nonce uint64, gaslimit uint64, gasFee, tip *uint256.Int, key *ecdsa.PrivateKey, unsigned []unsignedAuth) *types.Transaction {
@@ -971,18 +1270,30 @@ type osakaTestEnv struct {
 	oversizedKey *ecdsa.PrivateKey
 }
 
+// osakaTestForkBlock returns the block at which the test environment activates
+// the Osaka fork.
+func osakaTestForkBlock() *big.Int { return big.NewInt(300) }
+
 // newOsakaTestEnv creates an Osaka test environment over an in-memory test
-// chain. Its GetBlock returns a synthetic block for any hash, so the reorg
+// chain, with Amsterdam activating at the given block when amsterdam is
+// non-nil. Its GetBlock returns a synthetic block for any hash, so the reorg
 // walk in reset short-circuits and the headers built by header move the pool
 // head directly instead of bailing out on the missing old head.
-func newOsakaTestEnv() *osakaTestEnv {
+func newOsakaTestEnv(amsterdam *big.Int) *osakaTestEnv {
+	return newOsakaTestEnvWithGasLimit(amsterdam, params.MaxTxGas+100000)
+}
+
+// newOsakaTestEnvWithGasLimit is newOsakaTestEnv with a custom block gas
+// limit, for cases that need headroom above the Amsterdam total cap.
+func newOsakaTestEnvWithGasLimit(amsterdam *big.Int, gasLimit uint64) *osakaTestEnv {
 	env := &osakaTestEnv{
 		config: &params.ChainConfig{
-			ChainID:    big.NewInt(1339),
-			Ethash:     new(params.EthashConfig),
-			OsakaBlock: big.NewInt(300),
+			ChainID:        big.NewInt(1339),
+			Ethash:         new(params.EthashConfig),
+			OsakaBlock:     osakaTestForkBlock(),
+			AmsterdamBlock: amsterdam,
 		},
-		gasLimit: params.MaxTxGas + 100000,
+		gasLimit: gasLimit,
 	}
 	diskdb := rawdb.NewMemoryDatabase()
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabase(diskdb))
@@ -1049,7 +1360,18 @@ func (env *osakaTestEnv) setupPool(t *testing.T) {
 func newStartedEnv(t *testing.T) *osakaTestEnv {
 	t.Helper()
 
-	env := newOsakaTestEnv()
+	env := newOsakaTestEnv(nil)
+	env.setupPool(t)
+	return env
+}
+
+// newStartedEnvWithAmsterdamAtOsaka creates the Osaka test environment with
+// Amsterdam activating at the same block, a block gas limit above the
+// Amsterdam total cap, and the pool set up on the parked head.
+func newStartedEnvWithAmsterdamAtOsaka(t *testing.T) *osakaTestEnv {
+	t.Helper()
+
+	env := newOsakaTestEnvWithGasLimit(osakaTestForkBlock(), params.MaxTxTotalGas+100000)
 	env.setupPool(t)
 	return env
 }
@@ -1060,7 +1382,7 @@ func newStartedEnv(t *testing.T) *osakaTestEnv {
 func newStartedEnvWithFailingState(t *testing.T) (*osakaTestEnv, *failingStateChain) {
 	t.Helper()
 
-	env := newOsakaTestEnv()
+	env := newOsakaTestEnv(nil)
 	gate := env.failState()
 	env.setupPool(t)
 	return env, gate
@@ -1150,8 +1472,19 @@ func TestOsakaGasCapDropsOversizedTransactions(t *testing.T) {
 
 	oversized, normal := env.addTransactions(t)
 	oversizedAddr := env.oversizedAddr()
-	if pending, _ := env.pool.Stats(); pending != 2 {
-		t.Fatalf("pool status before the fork: have %d pending, want 2", pending)
+
+	// A transaction exactly at the cap is the keep boundary of the sweep.
+	atCapKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate at-cap sender key: %v", err)
+	}
+	testAddBalance(env.pool, crypto.PubkeyToAddress(atCapKey.PublicKey), big.NewInt(1000000000000000000))
+	atCap := pricedTransaction(0, params.MaxTxGas, big.NewInt(300000000), atCapKey)
+	if err := env.pool.addRemotesSync([]*types.Transaction{atCap})[0]; err != nil {
+		t.Fatalf("failed to add at-cap transaction: %v", err)
+	}
+	if pending, _ := env.pool.Stats(); pending != 3 {
+		t.Fatalf("pool status before the fork: have %d pending, want 3", pending)
 	}
 
 	// Moving to the last pre-fork head makes the fork block pending, the first
@@ -1164,12 +1497,182 @@ func TestOsakaGasCapDropsOversizedTransactions(t *testing.T) {
 	// Crossing the fork must discard the transaction the cap excludes.
 	env.crossForkExpectDrop(t, oversized, env.lastPreForkHead(), "the Osaka fork")
 	env.assertPresent(t, normal, "transaction within the gas cap was dropped by the Osaka fork crossing")
-	if pending, _ := env.pool.Stats(); pending != 1 {
-		t.Fatalf("pool status after the fork: have %d pending, want 1", pending)
+	env.assertPresent(t, atCap, "transaction at the gas cap was dropped by the Osaka fork crossing")
+	if pending, _ := env.pool.Stats(); pending != 2 {
+		t.Fatalf("pool status after the fork: have %d pending, want 2", pending)
 	}
 	if nonce := env.pool.Nonce(oversizedAddr); nonce != 0 {
 		t.Fatalf("pending nonce after the fork: have %d, want 0", nonce)
 	}
+	env.validateInternals(t)
+}
+
+// TestOsakaGasCapKeepsOversizedWhenAmsterdamAtFork verifies that the boundary
+// discard leaves transactions within the Amsterdam total cap in the pool when
+// Amsterdam activates at the same block, while still dropping those above it.
+func TestOsakaGasCapKeepsOversizedWhenAmsterdamAtFork(t *testing.T) {
+	t.Parallel()
+
+	env := newStartedEnvWithAmsterdamAtOsaka(t)
+
+	oversized := env.oversizedTx()
+	aboveTotalKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate above-total sender key: %v", err)
+	}
+	testAddBalance(env.pool, crypto.PubkeyToAddress(aboveTotalKey.PublicKey), big.NewInt(2000000000000000000))
+	aboveTotal := pricedTransaction(0, 1<<32, big.NewInt(300000000), aboveTotalKey)
+
+	// A transaction exactly at the total cap is the keep boundary: it must stay.
+	atTotalKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate at-total sender key: %v", err)
+	}
+	testAddBalance(env.pool, crypto.PubkeyToAddress(atTotalKey.PublicKey), big.NewInt(2000000000000000000))
+	atTotal := pricedTransaction(0, 1<<32-1, big.NewInt(300000000), atTotalKey)
+
+	for i, tx := range []*types.Transaction{oversized, aboveTotal, atTotal} {
+		if err := env.pool.addRemotesSync([]*types.Transaction{tx})[0]; err != nil {
+			t.Fatalf("failed to add transaction %d: %v", i, err)
+		}
+	}
+	env.resetHead(env.header(env.lastPreForkHead()), env.forkBlock())
+	env.assertPresent(t, oversized, "over-cap transaction was dropped although Amsterdam activated with Osaka")
+	env.assertPresent(t, atTotal, "transaction at the Amsterdam total cap was dropped at the fork")
+	if env.pool.Has(aboveTotal.Hash()) {
+		t.Fatal("transaction above the Amsterdam total cap was kept at the fork")
+	}
+	env.validateInternals(t)
+}
+
+// TestOsakaGasCapDropsOnOsakaOnlyResetAfterAmsterdam verifies that a reset
+// falling back from an Amsterdam head to an Osaka-only head discards the
+// transactions admitted under the total cap, while a reset that stays on
+// Amsterdam keeps them.
+func TestOsakaGasCapDropsOnOsakaOnlyResetAfterAmsterdam(t *testing.T) {
+	t.Parallel()
+
+	env := newOsakaTestEnv(big.NewInt(340))
+	env.setupPool(t)
+
+	amsterdamHead := forkHeight(350)
+	env.resetHead(nil, amsterdamHead)
+
+	oversized, normal := env.addTransactions(t)
+
+	// Staying on Amsterdam keeps the total cap, so nothing is discarded.
+	env.resetHead(env.header(amsterdamHead), forkHeight(345))
+	env.assertPresent(t, oversized, "over-cap transaction was dropped by a reset that stayed on Amsterdam")
+	env.assertPresent(t, normal, "transaction within the gas cap was dropped by a reset that stayed on Amsterdam")
+
+	// Falling back to an Osaka-only head restores the EIP-7825 cap.
+	env.resetHead(env.header(345), forkHeight(310))
+	if env.pool.Has(oversized.Hash()) {
+		t.Fatal("over-cap transaction survived the fallback to an Osaka-only head")
+	}
+	env.assertPresent(t, normal, "transaction within the Osaka gas cap was dropped by the fallback")
+	env.validateInternals(t)
+}
+
+// TestOsakaGasCapRejectsAdmissionAfterForkReset verifies that a transaction
+// whose basic check ran under the pre-fork head cannot enter the pool through
+// the locked admission path once a reset has crossed the Osaka fork: the sweep
+// cannot discard a transaction that is not pooled yet.
+func TestOsakaGasCapRejectsAdmissionAfterForkReset(t *testing.T) {
+	t.Parallel()
+
+	env := newStartedEnv(t)
+
+	atCapKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate at-cap sender key: %v", err)
+	}
+	testAddBalance(env.pool, crypto.PubkeyToAddress(atCapKey.PublicKey), big.NewInt(1000000000000000000))
+
+	oversized := env.oversizedTx()
+	atCap := pricedTransaction(0, params.MaxTxGas, big.NewInt(300000000), atCapKey)
+
+	// Add's first phase runs the basic checks without the pool lock, under the
+	// pre-fork head where the cap is not active yet.
+	for i, tx := range []*types.Transaction{oversized, atCap} {
+		if err := env.pool.ValidateTxBasics(tx); err != nil {
+			t.Fatalf("basic check of transaction %d under the pre-fork head: %v", i, err)
+		}
+	}
+	// The reset onto the fork runs before Add takes the pool lock, so its sweep
+	// finds an empty pool.
+	env.resetHead(nil, env.forkBlock())
+
+	// Add's second phase admits under the pool lock.
+	env.pool.mu.Lock()
+	_, err = env.pool.add(oversized)
+	env.pool.mu.Unlock()
+	if !errors.Is(err, core.ErrGasLimitTooHigh) {
+		t.Fatalf("over-cap admission after the fork reset: have %v, want %v", err, core.ErrGasLimitTooHigh)
+	}
+	if env.pool.Has(oversized.Hash()) {
+		t.Fatal("over-cap transaction entered the pool after the fork reset")
+	}
+
+	env.pool.mu.Lock()
+	_, err = env.pool.add(atCap)
+	env.pool.mu.Unlock()
+	if err != nil {
+		t.Fatalf("at-cap admission after the fork reset: %v", err)
+	}
+	env.assertPresent(t, atCap, "transaction at the gas cap was rejected by the admission re-check")
+	env.validateInternals(t)
+}
+
+// TestOsakaGasCapRejectsAdmissionAfterAmsterdamFallback verifies the same for a
+// reset that falls back from an Amsterdam head to an Osaka-only one, where the
+// basic check ran under the wider Amsterdam total cap.
+func TestOsakaGasCapRejectsAdmissionAfterAmsterdamFallback(t *testing.T) {
+	t.Parallel()
+
+	env := newOsakaTestEnv(big.NewInt(340))
+	env.setupPool(t)
+
+	amsterdamHead := forkHeight(350)
+	env.resetHead(nil, amsterdamHead)
+
+	atCapKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate at-cap sender key: %v", err)
+	}
+	testAddBalance(env.pool, crypto.PubkeyToAddress(atCapKey.PublicKey), big.NewInt(1000000000000000000))
+
+	oversized := env.oversizedTx()
+	atCap := pricedTransaction(0, params.MaxTxGas, big.NewInt(300000000), atCapKey)
+
+	// Both pass the basic checks under Amsterdam, whose total cap admits the
+	// oversized one.
+	for i, tx := range []*types.Transaction{oversized, atCap} {
+		if err := env.pool.ValidateTxBasics(tx); err != nil {
+			t.Fatalf("basic check of transaction %d under the Amsterdam head: %v", i, err)
+		}
+	}
+	// Falling back to an Osaka-only head restores the EIP-7825 cap before the
+	// admission lock is taken.
+	env.resetHead(env.header(amsterdamHead), forkHeight(310))
+
+	env.pool.mu.Lock()
+	_, err = env.pool.add(oversized)
+	env.pool.mu.Unlock()
+	if !errors.Is(err, core.ErrGasLimitTooHigh) {
+		t.Fatalf("over-cap admission after the Amsterdam fallback: have %v, want %v", err, core.ErrGasLimitTooHigh)
+	}
+	if env.pool.Has(oversized.Hash()) {
+		t.Fatal("over-cap transaction entered the pool after the Amsterdam fallback")
+	}
+
+	env.pool.mu.Lock()
+	_, err = env.pool.add(atCap)
+	env.pool.mu.Unlock()
+	if err != nil {
+		t.Fatalf("at-cap admission after the Amsterdam fallback: %v", err)
+	}
+	env.assertPresent(t, atCap, "transaction at the gas cap was rejected by the admission re-check")
 	env.validateInternals(t)
 }
 
@@ -1241,12 +1744,13 @@ func TestOsakaGasCapCoalescedResetUsesActualHead(t *testing.T) {
 	env.validateInternals(t)
 }
 
-// TestOsakaGasCapAnnouncesDiscarded verifies that an announcement queued for a
-// transaction the Osaka gas cap discards is still sent, matching upstream
-// behaviour: announcements are hints, and peers that request the transaction
-// simply get nothing back. A transaction surviving the crossing is announced
-// as well.
-func TestOsakaGasCapAnnouncesDiscarded(t *testing.T) {
+// TestOsakaGasCapSuppressesDiscarded verifies that an announcement queued for a
+// transaction the Osaka gas cap discards is not sent, while a transaction
+// surviving the crossing is still announced. Only transactions still in the
+// pool are announced: a peer told about a dropped hash marks it as known and
+// would not relay an identical re-submission later. This deliberately departs
+// from upstream geth, which announces queued transactions unconditionally.
+func TestOsakaGasCapSuppressesDiscarded(t *testing.T) {
 	t.Parallel()
 
 	env := newStartedEnv(t)
@@ -1266,24 +1770,13 @@ func TestOsakaGasCapAnnouncesDiscarded(t *testing.T) {
 	env.pool.queueTxEvent(oversized)
 	env.pool.queueTxEvent(normal)
 	env.crossForkExpectDrop(t, oversized, env.parkedHead(), "the Osaka fork")
-	// Both the discarded transaction and the one surviving the crossing are
-	// announced: queued announcements are deliberately not pruned, mirroring
-	// upstream geth.
-	announced := make(map[common.Hash]struct{})
-	for len(announced) < 2 {
-		select {
-		case ev := <-feed:
-			for _, tx := range ev.Txs {
-				announced[tx.Hash()] = struct{}{}
-			}
-		case <-time.After(time.Second):
-			t.Fatalf("expected both transactions to be announced, have %d", len(announced))
+	// Only the transaction surviving the crossing is announced.
+	select {
+	case ev := <-feed:
+		if len(ev.Txs) != 1 || ev.Txs[0].Hash() != normal.Hash() {
+			t.Fatalf("announced %d transactions, want only the surviving one", len(ev.Txs))
 		}
-	}
-	if _, ok := announced[oversized.Hash()]; !ok {
-		t.Fatal("over-cap transaction announcement was suppressed")
-	}
-	if _, ok := announced[normal.Hash()]; !ok {
+	case <-time.After(time.Second):
 		t.Fatal("surviving transaction was not announced")
 	}
 	if err := validateEvents(feed, 0); err != nil {
@@ -2644,8 +3137,8 @@ func TestGapFilling(t *testing.T) {
 	}
 }
 
-// Tests that if the transaction count belonging to a single account goes above
-// some threshold, the higher transactions are dropped to prevent DOS attacks.
+// Tests that a transaction that would grow the future queue of a single
+// account past AccountQueue is rejected at admission instead of trimmed later.
 func TestQueueAccountLimiting(t *testing.T) {
 	t.Parallel()
 
@@ -2668,24 +3161,25 @@ func TestQueueAccountLimiting(t *testing.T) {
 	account := crypto.PubkeyToAddress(key.PublicKey)
 	testAddBalance(pool, account, big.NewInt(300000000000000))
 
-	// Keep queuing up transactions and make sure all above a limit are dropped
-	for i := uint64(1); i <= accountQueue+1; i++ {
+	// Fill the queue up to the limit, every transaction gapped behind nonce 0
+	for i := uint64(1); i <= accountQueue; i++ {
 		if err := pool.addRemoteSync(pricedTransaction(i, 100000, big.NewInt(300000000), key)); err != nil {
 			t.Fatalf("tx %d: failed to add transaction: %v", i, err)
 		}
 		if len(pool.pending) != 0 {
 			t.Errorf("tx %d: pending pool size mismatch: have %d, want %d", i, len(pool.pending), 0)
 		}
-		list, _ := pool.queue.get(account)
-		if i <= accountQueue {
-			if list.Len() != int(i) {
-				t.Errorf("tx %d: queue size mismatch: have %d, want %d", i, list.Len(), i)
-			}
-		} else {
-			if list.Len() != int(accountQueue) {
-				t.Errorf("tx %d: queue limit mismatch: have %d, want %d", i, list.Len(), accountQueue)
-			}
+		if list, _ := pool.queue.get(account); list.Len() != int(i) {
+			t.Errorf("tx %d: queue size mismatch: have %d, want %d", i, list.Len(), i)
 		}
+	}
+	// The next gapped transaction is refused and the queue is left untouched
+	err := pool.addRemoteSync(pricedTransaction(accountQueue+1, 100000, big.NewInt(300000000), key))
+	if !errors.Is(err, txpool.ErrAccountLimitExceeded) {
+		t.Fatalf("tx %d: error mismatch: have %v, want %v", accountQueue+1, err, txpool.ErrAccountLimitExceeded)
+	}
+	if list, _ := pool.queue.get(account); list.Len() != int(accountQueue) {
+		t.Errorf("queue size mismatch: have %d, want %d", list.Len(), accountQueue)
 	}
 	if pool.all.Count() != int(accountQueue) {
 		t.Errorf("total transaction mismatch: have %d, want %d", pool.all.Count(), accountQueue)
@@ -2710,11 +3204,11 @@ func TestFutureNonceQueued(t *testing.T) {
 	}
 }
 
-// TestOutOfOrderDeliveryPromotesAll pins the #3056 scenario: the tx fetcher
-// fetches announced hashes in random order and never offers a rejected one
-// again, so a burst from one sender must end up pending whatever order it
-// arrives in. With the old 10-nonce window, the highest nonces were rejected
-// for good and left a permanent gap.
+// TestOutOfOrderDeliveryPromotesAll pins the #3056 scenario: propagation is
+// announce-once and a rejected hash is never offered again, so a burst from
+// one sender must end up pending whatever order it arrives in. With the old
+// 10-nonce window, the highest nonces were rejected for good and left a
+// permanent gap.
 func TestOutOfOrderDeliveryPromotesAll(t *testing.T) {
 	t.Parallel()
 
@@ -3038,6 +3532,74 @@ func TestPendingGlobalLimiting(t *testing.T) {
 	}
 	if pending > int(config.GlobalSlots) {
 		t.Fatalf("total pending transactions overflow allowance: %d > %d", pending, config.GlobalSlots)
+	}
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatalf("pool internal state corrupted: %v", err)
+	}
+}
+
+// Tests that a transaction promoted and then evicted by the pending limit in the
+// same reorg is not announced. Announcing it would make peers mark the hash as
+// known, so an identical re-submission would not be relayed to them later.
+func TestPendingLimitEvictedTxsNotAnnounced(t *testing.T) {
+	t.Parallel()
+
+	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+	blockchain := newTestBlockChain(params.TestChainConfig, 1000000, statedb, new(event.Feed))
+
+	// Small limits keep every nonce within the pool's queued-nonce threshold.
+	config := testTxPoolConfig
+	config.AccountSlots = 2
+	config.GlobalSlots = 10
+
+	pool := New(config, blockchain)
+	pool.Init(config.PriceLimit, blockchain.CurrentBlock(), newReserver())
+	defer pool.Close()
+
+	events := make(chan core.NewTxsEvent, 1024)
+	sub := pool.txFeed.Subscribe(events)
+	defer sub.Unsubscribe()
+
+	keys := make([]*ecdsa.PrivateKey, 5)
+	for i := 0; i < len(keys); i++ {
+		keys[i], _ = crypto.GenerateKey()
+		testAddBalance(pool, crypto.PubkeyToAddress(keys[i].PublicKey), big.NewInt(params.Ether))
+	}
+	// Twice the global pending allowance: every transaction is promoted in the
+	// same reorg, and the pending limit then evicts half of them.
+	price := big.NewInt(common.DefaultMinGasPrice)
+	txs := types.Transactions{}
+	for _, key := range keys {
+		for j := 0; j < int(config.GlobalSlots)/len(keys)*2; j++ {
+			txs = append(txs, pricedTransaction(uint64(j), 100000, price, key))
+		}
+	}
+	for i, err := range pool.addRemotesSync(txs) {
+		if err != nil {
+			t.Fatalf("transaction %d rejected: %v", i, err)
+		}
+	}
+
+	var announced []*types.Transaction
+	for done := false; !done; {
+		select {
+		case ev := <-events:
+			announced = append(announced, ev.Txs...)
+		case <-time.After(200 * time.Millisecond):
+			done = true
+		}
+	}
+	pending, _ := pool.Stats()
+	if pending >= len(txs) {
+		t.Fatalf("pending limit not reached: %d pending of %d added", pending, len(txs))
+	}
+	for _, tx := range announced {
+		if pool.all.Get(tx.Hash()) == nil {
+			t.Errorf("announced transaction %x was evicted from the pool", tx.Hash())
+		}
+	}
+	if len(announced) != pending {
+		t.Fatalf("announced %d transactions, want the %d left pending", len(announced), pending)
 	}
 	if err := validatePoolInternals(pool); err != nil {
 		t.Fatalf("pool internal state corrupted: %v", err)
@@ -4220,7 +4782,7 @@ func TestSetCodeTransactions(t *testing.T) {
 				if err := pool.addRemoteSync(setCodeTx(0, keyB, []unsignedAuth{{1, keyC}})); err != nil {
 					t.Fatalf("%s: failed to add with remote setcode transaction: %v", name, err)
 				}
-				if err := pool.addRemoteSync(pricedSetCodeTx(0, 250000, tripleGasFee, tripleGasFee, keyB, []unsignedAuth{{0, keyC}})); err != nil {
+				if err := pool.addRemoteSync(pricedSetCodeTx(0, 1_000_000, tripleGasFee, tripleGasFee, keyB, []unsignedAuth{{0, keyC}})); err != nil {
 					t.Fatalf("%s: failed to add with remote setcode transaction: %v", name, err)
 				}
 			},
@@ -4230,11 +4792,11 @@ func TestSetCodeTransactions(t *testing.T) {
 			pending: 3,
 			run: func(name string) {
 				// Send transaction from A with B as an authority.
-				if err := pool.addRemoteSync(pricedSetCodeTx(0, 250000, minGasFee, minGasFee, keyA, []unsignedAuth{{0, keyB}})); err != nil {
+				if err := pool.addRemoteSync(pricedSetCodeTx(0, 1_000_000, minGasFee, minGasFee, keyA, []unsignedAuth{{0, keyB}})); err != nil {
 					t.Fatalf("%s: failed to add with remote setcode transaction: %v", name, err)
 				}
 				// Replace transaction with another having C as an authority.
-				if err := pool.addRemoteSync(pricedSetCodeTx(0, 250000, tripleGasFee, tripleGasFee, keyA, []unsignedAuth{{0, keyC}})); err != nil {
+				if err := pool.addRemoteSync(pricedSetCodeTx(0, 1_000_000, tripleGasFee, tripleGasFee, keyA, []unsignedAuth{{0, keyC}})); err != nil {
 					t.Fatalf("%s: failed to add with remote setcode transaction: %v", name, err)
 				}
 				// B should not be considred as having an in-flight delegation, so
@@ -4254,11 +4816,11 @@ func TestSetCodeTransactions(t *testing.T) {
 			pending: 3,
 			run: func(name string) {
 				// Send transaction from A with A as an authority.
-				if err := pool.addRemoteSync(pricedSetCodeTx(0, 250000, minGasFee, minGasFee, keyA, []unsignedAuth{{0, keyA}})); err != nil {
+				if err := pool.addRemoteSync(pricedSetCodeTx(0, 1_000_000, minGasFee, minGasFee, keyA, []unsignedAuth{{0, keyA}})); err != nil {
 					t.Fatalf("%s: failed to add with remote setcode transaction: %v", name, err)
 				}
 				// Replace transaction with a transaction with B as an authority.
-				if err := pool.addRemoteSync(pricedSetCodeTx(0, 250000, tripleGasFee, tripleGasFee, keyA, []unsignedAuth{{0, keyB}})); err != nil {
+				if err := pool.addRemoteSync(pricedSetCodeTx(0, 1_000_000, tripleGasFee, tripleGasFee, keyA, []unsignedAuth{{0, keyB}})); err != nil {
 					t.Fatalf("%s: failed to add with remote setcode transaction: %v", name, err)
 				}
 				// The one in-flight transaction limit from A no longer applies, so we
@@ -4281,7 +4843,7 @@ func TestSetCodeTransactions(t *testing.T) {
 			pending: 2,
 			run: func(name string) {
 				// Send transaction from A with B as an authority.
-				if err := pool.addRemoteSync(pricedSetCodeTx(0, 250000, minGasFee, minGasFee, keyA, []unsignedAuth{{0, keyB}})); err != nil {
+				if err := pool.addRemoteSync(pricedSetCodeTx(0, 1_000_000, minGasFee, minGasFee, keyA, []unsignedAuth{{0, keyB}})); err != nil {
 					t.Fatalf("%s: failed to add with remote setcode transaction: %v", name, err)
 				}
 				// Send two transactions from B. Only the first should be accepted due
@@ -4309,10 +4871,10 @@ func TestSetCodeTransactions(t *testing.T) {
 			pending: 3,
 			run: func(name string) {
 				// Send two setcode txs both with C as an authority.
-				if err := pool.addRemoteSync(pricedSetCodeTx(0, 250000, minGasFee, minGasFee, keyA, []unsignedAuth{{0, keyC}})); err != nil {
+				if err := pool.addRemoteSync(pricedSetCodeTx(0, 1_000_000, minGasFee, minGasFee, keyA, []unsignedAuth{{0, keyC}})); err != nil {
 					t.Fatalf("%s: failed to add with remote setcode transaction: %v", name, err)
 				}
-				if err := pool.addRemoteSync(pricedSetCodeTx(0, 250000, tripleGasFee, tripleGasFee, keyB, []unsignedAuth{{0, keyC}})); err != nil {
+				if err := pool.addRemoteSync(pricedSetCodeTx(0, 1_000_000, tripleGasFee, tripleGasFee, keyB, []unsignedAuth{{0, keyC}})); err != nil {
 					t.Fatalf("%s: failed to add with remote setcode transaction: %v", name, err)
 				}
 				// Replace the tx from A with a non-setcode tx.
@@ -4343,7 +4905,7 @@ func TestSetCodeTransactions(t *testing.T) {
 				// Create a transactions with 3 unique auths so the lookup's auth map is
 				// filled with addresses.
 				for i := 0; i < 30; i += 3 {
-					if err := pool.addRemoteSync(pricedSetCodeTx(0, 250000, minGasFee, minGasFee, keys[i], []unsignedAuth{{0, keys[i]}, {0, keys[i+1]}, {0, keys[i+2]}})); err != nil {
+					if err := pool.addRemoteSync(pricedSetCodeTx(0, 1_000_000, minGasFee, minGasFee, keys[i], []unsignedAuth{{0, keys[i]}, {0, keys[i+1]}, {0, keys[i+2]}})); err != nil {
 						t.Fatalf("%s: failed to add with remote setcode transaction: %v", name, err)
 					}
 				}
@@ -4402,7 +4964,7 @@ func TestSetCodeTransactionsReorg(t *testing.T) {
 		Nonce:   0,
 	})
 	authList = append(authList, auth)
-	if err := pool.addRemoteSync(pricedSetCodeTxWithAuth(0, 250000, minGasFee, uint256.NewInt(3), keyA, authList)); err != nil {
+	if err := pool.addRemoteSync(pricedSetCodeTxWithAuth(0, 1_000_000, minGasFee, uint256.NewInt(3), keyA, authList)); err != nil {
 		t.Fatalf("failed to add with remote setcode transaction: %v", err)
 	}
 	// Simulate the chain moving
@@ -4416,7 +4978,7 @@ func TestSetCodeTransactionsReorg(t *testing.T) {
 		Nonce:   0,
 	})
 	authList = append(authList, auth)
-	if err := pool.addRemoteSync(pricedSetCodeTxWithAuth(1, 250000, doubleGasFee, uint256.NewInt(3), keyA, authList)); err != nil {
+	if err := pool.addRemoteSync(pricedSetCodeTxWithAuth(1, 1_000_000, doubleGasFee, uint256.NewInt(3), keyA, authList)); err != nil {
 		t.Fatalf("failed to add with remote setcode transaction: %v", err)
 	}
 	// Try to add a transactions in

@@ -22,8 +22,9 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 )
 
-// peerDropFn is a callback type for dropping a peer detected as malicious.
-type peerDropFn func(id string)
+// peerDropFn drops the exact connection a verdict was made against; peer ids
+// can be reused by a reconnect.
+type peerDropFn func(id string, peer Peer)
 
 // dataPack is a data message returned by a peer for some query.
 type dataPack interface {

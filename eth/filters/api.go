@@ -29,6 +29,8 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/metrics"
 	"github.com/XinFinOrg/XDPoSChain/rpc"
 )
 
@@ -40,6 +42,10 @@ var (
 	errFilterNotFound      = errors.New("filter not found")
 	errExceedMaxTopics     = errors.New("exceed max topics")
 	errExceedLogQueryLimit = errors.New("exceed max addresses or topics per search position")
+
+	// pendingTxsDroppedCounter counts the pending transactions dropped for
+	// newPendingTransactions subscribers whose queue was full.
+	pendingTxsDroppedCounter = metrics.NewRegisteredCounter("eth/filters/pendingtxs/dropped", nil)
 )
 
 type invalidParamsError struct {
@@ -56,6 +62,27 @@ func invalidParamsErr(format string, args ...any) error {
 const (
 	// The maximum number of topic criteria allowed, vm.LOG4 - vm.LOG0
 	maxTopics = 4
+
+	// pendingTxsChanSize is the number of pending transaction batches buffered
+	// for the receiver goroutine of a newPendingTransactions subscription. The
+	// event system waits when the buffer is full, so that goroutine must never
+	// wait for the client.
+	pendingTxsChanSize = 128
+
+	// pendingTxsQueueLimit is the number of pending transactions queued for one
+	// newPendingTransactions subscriber that its client has not read yet.
+	// Further batches are dropped until the client catches up. 4096 is the
+	// pending capacity of the default pool without its floating slots
+	// (legacypool GlobalSlots is 4096 + 1024), so a client can fall behind by
+	// about a full pool before it loses anything. The queue holds pointers to
+	// transactions that are mostly still in the pool, so a full queue costs
+	// about 32 KiB of pointers; in the worst case it keeps 4096 transactions
+	// alive after they left the pool.
+	pendingTxsQueueLimit = 4096
+
+	// pendingTxsDropLogInterval is the minimum time between two warnings about
+	// dropped pending transactions.
+	pendingTxsDropLogInterval = time.Minute
 )
 
 // filter is a helper struct that holds meta information over the filter type
@@ -80,6 +107,10 @@ type FilterAPI struct {
 	timeout       time.Duration
 	logQueryLimit int
 	rangeLimit    uint64
+
+	droppedMu     sync.Mutex
+	dropped       int       // pending transactions dropped since the last warning
+	droppedLogged time.Time // time of the last warning about dropped transactions
 }
 
 // NewFilterAPI returns a new FilterAPI instance.
@@ -143,6 +174,9 @@ func (api *FilterAPI) NewPendingTransactionFilter() rpc.ID {
 	api.filters[pendingTxSub.ID] = &filter{typ: PendingTransactionsSubscription, deadline: time.NewTimer(api.timeout), txs: make([]*types.Transaction, 0), s: pendingTxSub}
 	api.filtersMu.Unlock()
 
+	// The event system waits for this goroutine, so eth_getFilterChanges returns
+	// every transaction since the last poll. It only waits for filtersMu, whose
+	// holders never wait for the event system or a client.
 	go func() {
 		for {
 			select {
@@ -176,31 +210,144 @@ func (api *FilterAPI) NewPendingTransactions(ctx context.Context, fullTx *bool) 
 
 	var (
 		rpcSub       = notifier.CreateSubscription()
-		txs          = make(chan []*types.Transaction, 128)
+		txs          = make(chan []*types.Transaction, pendingTxsChanSize)
 		pendingTxSub = api.events.SubscribePendingTxs(txs)
+		queue        = newPendingTxQueue(pendingTxsQueueLimit)
 	)
 
+	// The event system waits for this goroutine, so it only moves batches to
+	// the queue and never waits for the client. A batch that does not fit is
+	// dropped.
 	go func() {
 		for {
 			select {
-			case txs := <-txs:
-				// To keep the original behaviour, send a single tx hash in one notification.
-				// TODO(rjl493456442) Send a batch of tx hashes in one notification
-				for _, tx := range txs {
-					if fullTx != nil && *fullTx {
-						notifier.Notify(rpcSub.ID, tx)
-					} else {
-						notifier.Notify(rpcSub.ID, tx.Hash())
+			case batch := <-txs:
+				if !queue.push(batch) {
+					api.dropPendingTxs(rpcSub.ID, len(batch))
+				}
+			case <-pendingTxSub.Err():
+				return
+			}
+		}
+	}()
+
+	// This goroutine sends the queued transactions to the client, as fast as
+	// the client reads them.
+	go func() {
+		defer pendingTxSub.Unsubscribe()
+
+		for {
+			select {
+			case <-queue.ready:
+				for {
+					select {
+					case <-rpcSub.Err():
+						return
+					default:
+					}
+					batch, ok := queue.pop()
+					if !ok {
+						break
+					}
+					// To keep the original behaviour, send a single tx hash in one notification.
+					// TODO(rjl493456442) Send a batch of tx hashes in one notification
+					for _, tx := range batch {
+						select {
+						case <-rpcSub.Err():
+							return
+						default:
+						}
+						if fullTx != nil && *fullTx {
+							notifier.Notify(rpcSub.ID, tx)
+						} else {
+							notifier.Notify(rpcSub.ID, tx.Hash())
+						}
 					}
 				}
 			case <-rpcSub.Err():
-				pendingTxSub.Unsubscribe()
 				return
 			}
 		}
 	}()
 
 	return rpcSub, nil
+}
+
+// dropPendingTxs records n pending transactions dropped for the
+// newPendingTransactions subscription id, and warns at most once per
+// pendingTxsDropLogInterval.
+func (api *FilterAPI) dropPendingTxs(id rpc.ID, n int) {
+	pendingTxsDroppedCounter.Inc(int64(n))
+
+	api.droppedMu.Lock()
+	api.dropped += n
+	if time.Since(api.droppedLogged) < pendingTxsDropLogInterval {
+		api.droppedMu.Unlock()
+		return
+	}
+	dropped := api.dropped
+	api.dropped, api.droppedLogged = 0, time.Now()
+	api.droppedMu.Unlock()
+
+	log.Warn("Dropped pending transactions for slow subscribers", "dropped", dropped, "lastsub", id, "queuelimit", pendingTxsQueueLimit)
+}
+
+// pendingTxQueue holds the pending transactions of one newPendingTransactions
+// subscription until they are sent to the client, so the event system never
+// waits for the client. It holds at most limit transactions and drops whole
+// batches beyond that.
+type pendingTxQueue struct {
+	mu      sync.Mutex
+	batches [][]*types.Transaction
+	queued  int // number of transactions in batches
+	limit   int
+	ready   chan struct{} // signalled after a batch is queued
+}
+
+func newPendingTxQueue(limit int) *pendingTxQueue {
+	return &pendingTxQueue{limit: limit, ready: make(chan struct{}, 1)}
+}
+
+// push queues a batch and reports whether it was queued. It drops a batch that
+// does not fit, unless the queue is empty: a batch larger than the limit still
+// reaches a client that keeps up.
+func (q *pendingTxQueue) push(txs []*types.Transaction) bool {
+	if len(txs) == 0 {
+		return true
+	}
+	q.mu.Lock()
+	if q.queued > 0 && q.queued+len(txs) > q.limit {
+		q.mu.Unlock()
+		return false
+	}
+	q.batches = append(q.batches, txs)
+	q.queued += len(txs)
+	q.mu.Unlock()
+
+	select {
+	case q.ready <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// pop removes and returns the oldest batch. It reports false if the queue is
+// empty.
+func (q *pendingTxQueue) pop() ([]*types.Transaction, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if len(q.batches) == 0 {
+		return nil, false
+	}
+	txs := q.batches[0]
+	q.batches[0] = nil
+	q.batches = q.batches[1:]
+	if len(q.batches) == 0 {
+		q.batches = nil // release the backing array
+	}
+	q.queued -= len(txs)
+	return txs, true
 }
 
 // NewBlockFilter creates a filter that fetches blocks that are imported into the chain.

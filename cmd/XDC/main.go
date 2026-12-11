@@ -100,6 +100,7 @@ var (
 		utils.FDLimitFlag,
 		utils.CryptoKZGFlag,
 		utils.ListenPortFlag,
+		utils.DiscoveryPortFlag,
 		utils.MaxPeersFlag,
 		utils.MaxPendingPeersFlag,
 		utils.MinerEtherbaseFlag,
@@ -267,9 +268,6 @@ func XDC(ctx *cli.Context) error {
 	defer stack.Close()
 	startNode(ctx, stack, backend, cfg, false)
 	stack.Wait()
-	if engine, ok := backend.Engine().(*XDPoS.XDPoS); ok {
-		engine.Stop()
-	}
 	return nil
 }
 

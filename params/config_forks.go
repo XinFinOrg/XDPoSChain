@@ -18,6 +18,8 @@ package params
 
 import (
 	"math/big"
+
+	"github.com/XinFinOrg/XDPoSChain/common"
 )
 
 func (c *ChainConfig) IsHomestead(num *big.Int) bool {
@@ -121,6 +123,10 @@ func (c *ChainConfig) IsTIPTRC21Fee(num *big.Int) bool {
 	return isForked(c.TIPTRC21FeeBlock, num)
 }
 
+func (c *ChainConfig) IsTIPBaseFeeBurn(num *big.Int) bool {
+	return isForked(c.TIPBaseFeeBurnBlock, num)
+}
+
 // IsBerlin returns whether num is either equal to the Berlin fork block or greater.
 func (c *ChainConfig) IsBerlin(num *big.Int) bool {
 	return isForked(c.BerlinBlock, num)
@@ -210,12 +216,39 @@ func (c *ChainConfig) IsTIPProportionalReward(num *big.Int) bool {
 	return isForked(c.TIPProportionalRewardBlock, num)
 }
 
+// IsTIPValidatorOrder returns whether num is either equal to the
+// TIPValidatorOrder fork block or greater.
+func (c *ChainConfig) IsTIPValidatorOrder(num *big.Int) bool {
+	return isForked(c.TIPValidatorOrderBlock, num)
+}
+
 // IsTIPTieredReward reports whether the per-role reward model, with its
 // masternode, protector and observer tiers, is active at num. Both the fixed
 // and the proportional reward forks pay through it, and each one can be
 // scheduled without the other.
 func (c *ChainConfig) IsTIPTieredReward(num *big.Int) bool {
 	return c.IsTIPFixedReward(num) || c.IsTIPProportionalReward(num)
+}
+
+// IsTIPFoundationWallet returns whether num is either equal to the
+// TIPFoundationWallet fork block or greater.
+func (c *ChainConfig) IsTIPFoundationWallet(num *big.Int) bool {
+	return isForked(c.TIPFoundationWalletBlock, num)
+}
+
+// FoundationWalletAddrAt returns the address that receives the foundation
+// share of the epoch reward paid at block num. Before TIPFoundationWalletBlock
+// it is XDPoS.FoundationWalletAddr; from that block on it is
+// XDPoS.NewFoundationWalletAddr. num is the block whose header carries the
+// reward, the same block number the reward split is computed for.
+func (c *ChainConfig) FoundationWalletAddrAt(num *big.Int) common.Address {
+	if c == nil || c.XDPoS == nil {
+		return common.Address{}
+	}
+	if num != nil && c.IsTIPFoundationWallet(num) {
+		return c.XDPoS.NewFoundationWalletAddr
+	}
+	return c.XDPoS.FoundationWalletAddr
 }
 
 // IsPrague returns whether num is either equal to the Prague fork block or greater.
@@ -273,6 +306,7 @@ type Rules struct {
 	IsShanghai       bool
 	IsXDCxDisable    bool
 	IsEIP1559        bool
+	IsTIPBaseFeeBurn bool
 	IsCancun         bool
 	IsPrague         bool
 	IsOsaka          bool
@@ -310,6 +344,7 @@ func (c *ChainConfig) Rules(num *big.Int) Rules {
 		IsShanghai:       c.IsShanghai(num),
 		IsXDCxDisable:    c.IsXDCxDisable(num),
 		IsEIP1559:        c.IsEIP1559(num),
+		IsTIPBaseFeeBurn: c.IsTIPBaseFeeBurn(num),
 		IsCancun:         c.IsCancun(num),
 		IsPrague:         c.IsPrague(num),
 		IsOsaka:          c.IsOsaka(num),

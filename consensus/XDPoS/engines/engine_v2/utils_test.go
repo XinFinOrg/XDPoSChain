@@ -3,6 +3,7 @@ package engine_v2
 import (
 	"crypto/ecdsa"
 	"math/big"
+	"sort"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -38,143 +39,137 @@ func flipSignature(sig types.Signature) types.Signature {
 	return flipped
 }
 
-func TestVerifyAllSignatures_AllValidUnique(t *testing.T) {
-	x := &XDPoS_v2{}
-	msg := common.HexToHash("0xdeadbeef")
+// pooledVote returns a vote as the pool holds it after admission: signed over
+// msg by k, with its signer recovered.
+func pooledVote(t *testing.T, k *ecdsa.PrivateKey, msg common.Hash) *types.Vote {
+	t.Helper()
+	v := &types.Vote{Signature: signMsg(t, k, msg)}
+	v.SetSigner(addrOf(k))
+	return v
+}
 
+func sortedAddrs(keys ...*ecdsa.PrivateKey) []common.Address {
+	addrs := make([]common.Address, len(keys))
+	for i, k := range keys {
+		addrs[i] = addrOf(k)
+	}
+	sort.Slice(addrs, func(i, j int) bool { return addrs[i].Cmp(addrs[j]) < 0 })
+	return addrs
+}
+
+func TestPooledSignatures_OnePerMasternode(t *testing.T) {
+	msg := common.HexToHash("0xdeadbeef")
 	k1, _ := crypto.GenerateKey()
 	k2, _ := crypto.GenerateKey()
 	k3, _ := crypto.GenerateKey()
-	candidates := []common.Address{addrOf(k1), addrOf(k2), addrOf(k3)}
-	sigs := []types.Signature{
-		signMsg(t, k1, msg),
-		signMsg(t, k2, msg),
-		signMsg(t, k3, msg),
+	pooled := map[common.Hash]utils.PoolObj{
+		common.HexToHash("0x1"): pooledVote(t, k1, msg),
+		common.HexToHash("0x2"): pooledVote(t, k2, msg),
+		common.HexToHash("0x3"): pooledVote(t, k3, msg),
 	}
 
-	valid, signers, dups, err := x.verifyAllSignatures(msg, sigs, candidates)
-	assert.NoError(t, err)
+	sigs, signers, dups := pooledSignatures(pooled, []common.Address{addrOf(k1), addrOf(k2), addrOf(k3)})
 	assert.Empty(t, dups)
-	assert.Len(t, valid, 3)
-	assert.Equal(t, candidates, signers, "signers preserve input order")
-	for i, sig := range sigs {
-		assert.Equal(t, sig, valid[i], "validSignatures parallel to signers")
+	assert.Equal(t, sortedAddrs(k1, k2, k3), signers, "signers ordered by address")
+	assert.Len(t, sigs, 3)
+	for i, signer := range signers {
+		for _, obj := range pooled {
+			if obj.GetSigner() == signer {
+				assert.Equal(t, obj.(*types.Vote).Signature, sigs[i], "signatures parallel to signers")
+			}
+		}
 	}
 }
 
-func TestVerifyAllSignatures_EmptyInput(t *testing.T) {
-	x := &XDPoS_v2{}
-	candidates := []common.Address{common.HexToAddress("0x1")}
-
-	valid, signers, dups, err := x.verifyAllSignatures(common.HexToHash("0x1"), nil, candidates)
-	assert.NoError(t, err)
-	assert.Empty(t, valid)
+func TestPooledSignatures_EmptyInput(t *testing.T) {
+	sigs, signers, dups := pooledSignatures(nil, []common.Address{common.HexToAddress("0x1")})
+	assert.Empty(t, sigs)
 	assert.Empty(t, signers)
 	assert.Empty(t, dups)
 }
 
-func TestVerifyAllSignatures_NonMasternodeFiltered(t *testing.T) {
-	x := &XDPoS_v2{}
+func TestPooledSignatures_NonMasternodeAndUnsignedSkipped(t *testing.T) {
 	msg := common.HexToHash("0xfeed")
 	k1, _ := crypto.GenerateKey()
-	kStranger, _ := crypto.GenerateKey() // not in candidates
-	k3, _ := crypto.GenerateKey()
-	candidates := []common.Address{addrOf(k1), addrOf(k3)}
-	sigs := []types.Signature{
-		signMsg(t, k1, msg),
-		signMsg(t, kStranger, msg),
-		signMsg(t, k3, msg),
+	kStranger, _ := crypto.GenerateKey() // a candidate, not a masternode
+	kUnsigned, _ := crypto.GenerateKey()
+	unsigned := &types.Vote{Signature: signMsg(t, kUnsigned, msg)} // signer never recovered
+	pooled := map[common.Hash]utils.PoolObj{
+		common.HexToHash("0x1"): pooledVote(t, k1, msg),
+		common.HexToHash("0x2"): pooledVote(t, kStranger, msg),
+		common.HexToHash("0x3"): unsigned,
 	}
 
-	valid, signers, dups, err := x.verifyAllSignatures(msg, sigs, candidates)
-	assert.Error(t, err, "stranger signer should produce a joined error")
+	sigs, signers, dups := pooledSignatures(pooled, []common.Address{addrOf(k1), addrOf(kUnsigned)})
 	assert.Empty(t, dups)
-	assert.Len(t, valid, 2, "only valid signers kept")
-	assert.Equal(t, []common.Address{addrOf(k1), addrOf(k3)}, signers)
+	assert.Equal(t, []common.Address{addrOf(k1)}, signers)
+	assert.Len(t, sigs, 1)
 }
 
-func TestVerifyAllSignatures_DuplicateSignerDeduped(t *testing.T) {
-	x := &XDPoS_v2{}
-	msg := common.HexToHash("0xcafe")
-	k1, _ := crypto.GenerateKey()
-	k2, _ := crypto.GenerateKey()
-	candidates := []common.Address{addrOf(k1), addrOf(k2)}
-	sig1 := signMsg(t, k1, msg)
-	sig2 := signMsg(t, k2, msg)
-
-	// k1 represented twice — even byte-identical, dedup must catch it
-	sigs := []types.Signature{sig1, sig1, sig2}
-
-	valid, signers, dups, err := x.verifyAllSignatures(msg, sigs, candidates)
-	assert.NoError(t, err, "duplicates are not verification errors")
-	assert.Equal(t, []common.Address{addrOf(k1)}, dups, "k1 reported as duplicate exactly once")
-	assert.Len(t, valid, 2, "first occurrence kept, second dropped")
-	assert.Equal(t, []common.Address{addrOf(k1), addrOf(k2)}, signers)
-}
-
-func TestVerifyAllSignatures_DuplicateReportedOncePerAddress(t *testing.T) {
-	x := &XDPoS_v2{}
+func TestPooledSignatures_DuplicateSignerKeptOnceReportedOnce(t *testing.T) {
 	msg := common.HexToHash("0xbeef")
 	k1, _ := crypto.GenerateKey()
 	k2, _ := crypto.GenerateKey()
-	candidates := []common.Address{addrOf(k1), addrOf(k2)}
-	sig1 := signMsg(t, k1, msg)
-	sig2 := signMsg(t, k2, msg)
+	// k1 four times and k2 three times under different pool hashes.
+	pooled := map[common.Hash]utils.PoolObj{}
+	for i := 0; i < 4; i++ {
+		pooled[common.BigToHash(big.NewInt(int64(10+i)))] = pooledVote(t, k1, msg)
+	}
+	for i := 0; i < 3; i++ {
+		pooled[common.BigToHash(big.NewInt(int64(20+i)))] = pooledVote(t, k2, msg)
+	}
 
-	// k1 appears 4 times, k2 appears 3 times
-	sigs := []types.Signature{sig1, sig1, sig1, sig1, sig2, sig2, sig2}
-
-	_, _, dups, err := x.verifyAllSignatures(msg, sigs, candidates)
-	assert.NoError(t, err)
-	assert.Len(t, dups, 2, "each duplicated signer listed once, regardless of count")
-	assert.ElementsMatch(t, []common.Address{addrOf(k1), addrOf(k2)}, dups)
+	sigs, signers, dups := pooledSignatures(pooled, []common.Address{addrOf(k1), addrOf(k2)})
+	assert.Equal(t, sortedAddrs(k1, k2), signers)
+	assert.Len(t, sigs, 2)
+	assert.Equal(t, sortedAddrs(k1, k2), dups, "each duplicated signer listed once")
 }
 
-func TestVerifyAllSignatures_EmptyCandidatesAllError(t *testing.T) {
-	x := &XDPoS_v2{}
+func TestPooledSignatures_EmptyMasternodesKeepsNothing(t *testing.T) {
 	msg := common.HexToHash("0xfade")
 	k1, _ := crypto.GenerateKey()
-	sigs := []types.Signature{signMsg(t, k1, msg)}
+	pooled := map[common.Hash]utils.PoolObj{common.HexToHash("0x1"): pooledVote(t, k1, msg)}
 
-	valid, signers, dups, err := x.verifyAllSignatures(msg, sigs, nil)
-	assert.Error(t, err, "empty masternodes makes every signature invalid")
-	assert.Empty(t, valid)
+	sigs, signers, dups := pooledSignatures(pooled, nil)
+	assert.Empty(t, sigs)
 	assert.Empty(t, signers)
 	assert.Empty(t, dups)
 }
 
-func TestVerifyAllSignatures_GarbageSignatureKeepsValid(t *testing.T) {
-	x := &XDPoS_v2{}
-	msg := common.HexToHash("0xbabe")
+// TestPooledSignatures_DoesNotRecoverSignatures pins down that the pool is not
+// verified again when a certificate is built: the signer recovered at
+// admission is used as is. A signature that would not recover is still taken,
+// which is why only admitted messages may carry a signer.
+func TestPooledSignatures_DoesNotRecoverSignatures(t *testing.T) {
 	k1, _ := crypto.GenerateKey()
-	candidates := []common.Address{addrOf(k1)}
-	garbage := make(types.Signature, 65) // all zeros, ecrecover fails
+	garbage := make(types.Signature, 65) // ecrecover fails on it
+	v := &types.Vote{Signature: garbage}
+	v.SetSigner(addrOf(k1))
 
-	valid, signers, _, err := x.verifyAllSignatures(msg, []types.Signature{signMsg(t, k1, msg), garbage}, candidates)
-	assert.Error(t, err, "garbage signature contributes an error")
-	assert.Len(t, valid, 1, "valid signature still recovered")
-	assert.Equal(t, addrOf(k1), signers[0])
+	sigs, signers, _ := pooledSignatures(map[common.Hash]utils.PoolObj{common.HexToHash("0x1"): v}, []common.Address{addrOf(k1)})
+	assert.Equal(t, []common.Address{addrOf(k1)}, signers)
+	assert.Equal(t, []types.Signature{garbage}, sigs)
 }
 
-func TestVerifyAllSignatures_OrderPreservedFirstOccurrence(t *testing.T) {
-	x := &XDPoS_v2{}
+func TestPooledSignatures_Timeouts(t *testing.T) {
 	msg := common.HexToHash("0xface")
 	k1, _ := crypto.GenerateKey()
 	k2, _ := crypto.GenerateKey()
-	k3, _ := crypto.GenerateKey()
-	candidates := []common.Address{addrOf(k1), addrOf(k2), addrOf(k3)}
-
-	// Ordering: k2, k1, k2 (dup), k3 — first-occurrence order is k2, k1, k3
-	sigs := []types.Signature{
-		signMsg(t, k2, msg),
-		signMsg(t, k1, msg),
-		signMsg(t, k2, msg), // duplicate of position 0
-		signMsg(t, k3, msg),
+	timeout := func(k *ecdsa.PrivateKey) *types.Timeout {
+		to := &types.Timeout{Signature: signMsg(t, k, msg)}
+		to.SetSigner(addrOf(k))
+		return to
 	}
-	_, signers, dups, err := x.verifyAllSignatures(msg, sigs, candidates)
-	assert.NoError(t, err)
-	assert.Equal(t, []common.Address{addrOf(k2)}, dups)
-	assert.Equal(t, []common.Address{addrOf(k2), addrOf(k1), addrOf(k3)}, signers)
+	pooled := map[common.Hash]utils.PoolObj{
+		common.HexToHash("0x1"): timeout(k1),
+		common.HexToHash("0x2"): timeout(k2),
+		common.HexToHash("0x3"): timeout(k1),
+	}
+
+	sigs, signers, dups := pooledSignatures(pooled, []common.Address{addrOf(k1), addrOf(k2)})
+	assert.Equal(t, sortedAddrs(k1, k2), signers)
+	assert.Len(t, sigs, 2)
+	assert.Equal(t, []common.Address{addrOf(k1)}, dups)
 }
 
 func TestHasLowS_AcceptsCanonicalSignature(t *testing.T) {
@@ -240,22 +235,4 @@ func TestRecoverUniqueSigners_RejectsBatchOnMalleableSignature(t *testing.T) {
 	assert.ErrorIs(t, err, utils.ErrInvalidSignature)
 	assert.Nil(t, unique)
 	assert.Nil(t, dups)
-}
-
-func TestVerifyAllSignatures_DropsMalleableKeepsValid(t *testing.T) {
-	x := &XDPoS_v2{}
-	msg := common.HexToHash("0xabc3")
-	k1, _ := crypto.GenerateKey()
-	k2, _ := crypto.GenerateKey()
-	candidates := []common.Address{addrOf(k1), addrOf(k2)}
-	good := signMsg(t, k1, msg)
-	bad := flipSignature(signMsg(t, k2, msg))
-
-	// Tolerant-by-design: per-sig errors are aggregated, valid sigs survive so
-	// a single bad pool entry cannot stall TC/QC generation.
-	valid, signers, dups, err := x.verifyAllSignatures(msg, []types.Signature{good, bad}, candidates)
-	assert.Error(t, err, "malleable sig contributes a per-sig error")
-	assert.Empty(t, dups)
-	assert.Len(t, valid, 1, "valid signature still recovered")
-	assert.Equal(t, []common.Address{addrOf(k1)}, signers)
 }
