@@ -1450,8 +1450,8 @@ func testForkedSync(t *testing.T, protocol uint, mode SyncMode) {
 	assertOwnForkedChain(t, tester, testChainBase.len(), []int{chainA.len(), chainB.len()})
 }
 
-// Tests that synchronising against a much shorter but much heavyer fork works
-// corrently and is not dropped.
+// Tests that synchronising against a much shorter but much heavier fork works
+// correctly and is not dropped.
 func TestHeavyForkedSync100Full(t *testing.T)  { testHeavyForkedSync(t, xdc100, FullSync) }
 func TestHeavyForkedSync100Fast(t *testing.T)  { testHeavyForkedSync(t, xdc100, FastSync) }
 func TestHeavyForkedSync164Full(t *testing.T)  { testHeavyForkedSync(t, xdc164, FullSync) }
