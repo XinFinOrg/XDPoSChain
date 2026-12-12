@@ -483,3 +483,47 @@ func TestListRemoveBatch(t *testing.T) {
 		t.Fatalf("unexpected removal of an empty batch: %v", removed)
 	}
 }
+
+// Tests that FirstNonce reports the smallest stored nonce and skips heap entries
+// left behind by a filter, and that Range visits every transaction and honours
+// an early stop.
+func TestSortedMapFirstNonceAndRange(t *testing.T) {
+	t.Parallel()
+
+	m := NewSortedMap()
+	tx := func(nonce uint64) *types.Transaction {
+		return types.NewTransaction(nonce, common.Address{}, big.NewInt(1), 21000, big.NewInt(1), nil)
+	}
+	if _, ok := m.FirstNonce(); ok {
+		t.Fatal("FirstNonce reported a nonce for an empty map")
+	}
+	for _, nonce := range []uint64{5, 1, 9} {
+		m.Put(tx(nonce))
+	}
+	if first, ok := m.FirstNonce(); !ok || first != 1 {
+		t.Fatalf("first nonce mismatch: have %d (present %v), want 1", first, ok)
+	}
+	// The internal filter removes nonce 1 without rebuilding the heap, leaving
+	// its entry behind. FirstNonce has to discard that stale entry and report
+	// the next nonce.
+	m.filter(func(t *types.Transaction) bool { return t.Nonce() == 1 })
+	if first, ok := m.FirstNonce(); !ok || first != 5 {
+		t.Fatalf("first nonce after filter: have %d (present %v), want 5", first, ok)
+	}
+	seen := make(map[uint64]bool)
+	m.Range(func(t *types.Transaction) bool {
+		seen[t.Nonce()] = true
+		return true
+	})
+	if len(seen) != 2 || !seen[5] || !seen[9] {
+		t.Fatalf("Range visited %v, want nonces 5 and 9", seen)
+	}
+	var count int
+	m.Range(func(*types.Transaction) bool {
+		count++
+		return false
+	})
+	if count != 1 {
+		t.Fatalf("Range did not stop on false: visited %d transactions", count)
+	}
+}

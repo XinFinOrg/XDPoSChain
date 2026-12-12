@@ -791,7 +791,7 @@ func testResetAnnouncesQueuedReplacement(t *testing.T, abort func(BlockChain) Bl
 	// together with the replacement.
 	replacement := pricedTransaction(0, 100000, big.NewInt(300000000), key)
 	pool.mu.Lock()
-	if _, err := pool.add(replacement); err != nil {
+	if _, _, err := pool.add(replacement); err != nil {
 		pool.mu.Unlock()
 		t.Fatalf("failed to replace transaction: %v", err)
 	}
@@ -1605,7 +1605,7 @@ func TestOsakaGasCapRejectsAdmissionAfterForkReset(t *testing.T) {
 
 	// Add's second phase admits under the pool lock.
 	env.pool.mu.Lock()
-	_, err = env.pool.add(oversized)
+	_, _, err = env.pool.add(oversized)
 	env.pool.mu.Unlock()
 	if !errors.Is(err, core.ErrGasLimitTooHigh) {
 		t.Fatalf("over-cap admission after the fork reset: have %v, want %v", err, core.ErrGasLimitTooHigh)
@@ -1615,7 +1615,7 @@ func TestOsakaGasCapRejectsAdmissionAfterForkReset(t *testing.T) {
 	}
 
 	env.pool.mu.Lock()
-	_, err = env.pool.add(atCap)
+	_, _, err = env.pool.add(atCap)
 	env.pool.mu.Unlock()
 	if err != nil {
 		t.Fatalf("at-cap admission after the fork reset: %v", err)
@@ -1657,7 +1657,7 @@ func TestOsakaGasCapRejectsAdmissionAfterAmsterdamFallback(t *testing.T) {
 	env.resetHead(env.header(amsterdamHead), forkHeight(310))
 
 	env.pool.mu.Lock()
-	_, err = env.pool.add(oversized)
+	_, _, err = env.pool.add(oversized)
 	env.pool.mu.Unlock()
 	if !errors.Is(err, core.ErrGasLimitTooHigh) {
 		t.Fatalf("over-cap admission after the Amsterdam fallback: have %v, want %v", err, core.ErrGasLimitTooHigh)
@@ -1667,7 +1667,7 @@ func TestOsakaGasCapRejectsAdmissionAfterAmsterdamFallback(t *testing.T) {
 	}
 
 	env.pool.mu.Lock()
-	_, err = env.pool.add(atCap)
+	_, _, err = env.pool.add(atCap)
 	env.pool.mu.Unlock()
 	if err != nil {
 		t.Fatalf("at-cap admission after the Amsterdam fallback: %v", err)
@@ -2747,14 +2747,14 @@ func TestChainFork(t *testing.T) {
 	resetState()
 
 	tx := pricedTransaction(0, 100000, big.NewInt(300000000), key)
-	if _, err := pool.add(tx); err != nil {
+	if _, _, err := pool.add(tx); err != nil {
 		t.Error("didn't expect error", err)
 	}
 	pool.removeTx(tx.Hash(), true, true)
 
 	// reset the pool's internal state
 	resetState()
-	if _, err := pool.add(tx); err != nil {
+	if _, _, err := pool.add(tx); err != nil {
 		t.Error("didn't expect error", err)
 	}
 }
@@ -2784,10 +2784,10 @@ func TestDoubleNonce(t *testing.T) {
 	tx3, _ := types.SignTx(types.NewTransaction(0, common.Address{}, big.NewInt(100), 1000000, big.NewInt(250000000), nil), signer, key)
 
 	// Add the first two transaction, ensure higher priced stays only
-	if replace, err := pool.add(tx1); err != nil || replace {
+	if replace, _, err := pool.add(tx1); err != nil || replace {
 		t.Errorf("first transaction insert failed (%v) or reported replacement (%v)", err, replace)
 	}
-	if replace, err := pool.add(tx2); err != nil || !replace {
+	if replace, _, err := pool.add(tx2); err != nil || !replace {
 		t.Errorf("second transaction insert failed (%v) or not reported replacement (%v)", err, replace)
 	}
 	<-pool.requestPromoteExecutables(newAccountSet(signer, addr))
@@ -2823,7 +2823,7 @@ func TestMissingNonce(t *testing.T) {
 	addr := crypto.PubkeyToAddress(key.PublicKey)
 	testAddBalance(pool, addr, big.NewInt(100000000000000))
 	tx := pricedTransaction(1, 100000, big.NewInt(300000000), key)
-	if _, err := pool.add(tx); err != nil {
+	if _, _, err := pool.add(tx); err != nil {
 		t.Error("didn't expect error", err)
 	}
 	if len(pool.pending) != 0 {

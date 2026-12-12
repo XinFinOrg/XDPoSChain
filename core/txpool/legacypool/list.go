@@ -91,6 +91,29 @@ func (m *SortedMap) RunLength(base uint64) uint64 {
 	return run
 }
 
+// FirstNonce returns the smallest nonce stored in the map. Index entries whose
+// transaction has already been filtered out are discarded on the way.
+func (m *SortedMap) FirstNonce() (uint64, bool) {
+	for m.index.Len() > 0 {
+		nonce := (*m.index)[0]
+		if m.items[nonce] != nil {
+			return nonce, true
+		}
+		heap.Pop(m.index)
+	}
+	return 0, false
+}
+
+// Range calls fn for every transaction in the map, in no particular nonce order.
+// Iteration stops when fn returns false. The map must not be modified by fn.
+func (m *SortedMap) Range(fn func(tx *types.Transaction) bool) {
+	for _, tx := range m.items {
+		if !fn(tx) {
+			return
+		}
+	}
+}
+
 // Get retrieves the current transactions associated with the given nonce.
 func (m *SortedMap) Get(nonce uint64) *types.Transaction {
 	return m.items[nonce]
