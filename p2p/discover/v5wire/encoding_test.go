@@ -96,6 +96,26 @@ func TestHandshake(t *testing.T) {
 	net.nodeA.expectDecode(t, NodesMsg, nodes)
 }
 
+// This test checks that a custom protocol ID is used and that packets with a
+// different protocol ID are rejected.
+func TestHandshake_customProtocolID(t *testing.T) {
+	t.Parallel()
+	customID := [6]byte{'x', 'd', 'c', '5', 't', 's'}
+	net := newHandshakeTestWithID(customID)
+	defer net.close()
+
+	packet, _ := net.nodeA.encode(t, net.nodeB, &Findnode{})
+	// Decode unmasks the header in place, so pass a copy to keep the wire
+	// bytes intact for the protocol ID check below.
+	net.nodeB.expectDecode(t, UnknownPacket, bytes.Clone(packet))
+
+	// A codec using the default protocol ID must reject the packet.
+	codec := NewCodec(net.nodeB.ln, testKeyB, &net.clock, nil)
+	if _, _, _, err := codec.Decode(packet, net.nodeA.addr()); !errors.Is(err, errInvalidHeader) {
+		t.Fatalf("default protocol ID accepted custom packet: %v", err)
+	}
+}
+
 // This test checks that handshake attempts are removed within the timeout.
 func TestHandshake_timeout(t *testing.T) {
 	t.Parallel()
@@ -494,9 +514,13 @@ type handshakeTestNode struct {
 }
 
 func newHandshakeTest() *handshakeTest {
+	return newHandshakeTestWithID(DefaultProtocolID)
+}
+
+func newHandshakeTestWithID(protocolID [6]byte) *handshakeTest {
 	t := new(handshakeTest)
-	t.nodeA.init(testKeyA, net.IP{127, 0, 0, 1}, &t.clock)
-	t.nodeB.init(testKeyB, net.IP{127, 0, 0, 1}, &t.clock)
+	t.nodeA.init(testKeyA, net.IP{127, 0, 0, 1}, &t.clock, protocolID)
+	t.nodeB.init(testKeyB, net.IP{127, 0, 0, 1}, &t.clock, protocolID)
 	return t
 }
 
@@ -505,14 +529,14 @@ func (t *handshakeTest) close() {
 	t.nodeB.ln.Database().Close()
 }
 
-func (n *handshakeTestNode) init(key *ecdsa.PrivateKey, ip net.IP, clock mclock.Clock) {
+func (n *handshakeTestNode) init(key *ecdsa.PrivateKey, ip net.IP, clock mclock.Clock, protocolID [6]byte) {
 	db, _ := enode.OpenDB("")
 	n.ln = enode.NewLocalNode(db, key)
 	n.ln.SetStaticIP(ip)
 	if n.ln.Node().Seq() == 0 {
 		panic(fmt.Errorf("unexpected seq %d", n.ln.Node().Seq()))
 	}
-	n.c = NewCodec(n.ln, key, clock)
+	n.c = NewCodec(n.ln, key, clock, &protocolID)
 }
 
 func (n *handshakeTestNode) encode(t testing.TB, to handshakeTestNode, p Packet) ([]byte, Nonce) {
