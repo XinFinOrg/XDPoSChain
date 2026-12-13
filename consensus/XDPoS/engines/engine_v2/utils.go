@@ -134,6 +134,8 @@ func RecoverUniqueSigners(signedHash common.Hash, signatureList []types.Signatur
 			if !hasLowS(signature) {
 				if ok, suppressed := highSWarn.allow(time.Now()); ok {
 					log.Warn("[RecoverUniqueSigners] found evidence of attack", "signer", signers[i], "message", signedHash.Hex(), "suppressed", suppressed)
+				} else {
+					log.Debug("[RecoverUniqueSigners] found evidence of attack", "signer", signers[i], "message", signedHash.Hex())
 				}
 				return utils.ErrInvalidSignature
 			}
@@ -290,9 +292,9 @@ func sigFaultLog(err error, fallback func(msg string, ctx ...interface{})) func(
 	return fallback
 }
 
-// Peer-driven warnings in verifyMsgSignature. A peer can make either for
-// free, so each logs at Warn at most once per warnInterval and at Debug
-// otherwise.
+// Peer-driven warnings in RecoverUniqueSigners and verifyMsgSignature. A peer
+// can make either for free, so each logs at Warn at most once per
+// warnInterval and at Debug otherwise.
 var (
 	highSWarn         = &warnThrottle{interval: warnInterval}
 	notMasternodeWarn = &warnThrottle{interval: warnInterval}
@@ -556,7 +558,8 @@ func (x *XDPoS_v2) GetBlockByEpochNumber(chain consensus.ChainReader, targetEpoc
 // (r, s) -> (r, N-s) malleability.
 func hasLowS(signature types.Signature) bool {
 	if len(signature) != 65 {
-		// Debug: callers log a throttled warning, and a peer chooses the input.
+		// Debug: a peer chooses the input. Both callers recover a key from the
+		// signature first, which needs 65 bytes, so they never reach this.
 		log.Debug("[hasLowS] invalid signature length", "length", len(signature), "signature", common.Bytes2Hex(signature))
 		return false
 	}

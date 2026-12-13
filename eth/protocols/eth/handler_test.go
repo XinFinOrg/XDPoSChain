@@ -1902,8 +1902,9 @@ func TestXDCPacketsReachBackend(t *testing.T) {
 	vote := &types.Vote{ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0x01}, Round: 1, Number: big.NewInt(2)}, Signature: types.Signature{0x01}}
 	timeout := &types.Timeout{Round: 2, Signature: types.Signature{0x02}}
 	syncInfo := &types.SyncInfo{
-		HighestQuorumCert:  &types.QuorumCert{ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0x02}, Round: 1, Number: big.NewInt(2)}, Signatures: []types.Signature{{0x03}}},
-		HighestTimeoutCert: &types.TimeoutCert{Round: 3, Signatures: []types.Signature{{0x04}}},
+		// Certificate signatures must be 65 bytes, or ingress drops the syncInfo.
+		HighestQuorumCert:  &types.QuorumCert{ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0x02}, Round: 1, Number: big.NewInt(2)}, Signatures: []types.Signature{append(types.Signature{0x03}, make(types.Signature, 64)...)}},
+		HighestTimeoutCert: &types.TimeoutCert{Round: 3, Signatures: []types.Signature{append(types.Signature{0x04}, make(types.Signature, 64)...)}},
 	}
 	orderTx := types.NewOrderTransaction(1, big.NewInt(1), big.NewInt(1), common.Address{}, common.Address{}, common.Address{}, common.Address{}, "status", "side", "type", common.Hash{}, 1)
 	lendingTx := types.NewLendingTransaction(1, big.NewInt(1), 1, 1, common.Address{}, common.Address{}, common.Address{}, common.Address{}, false, "status", "side", "type", common.Hash{}, 1, 1, "")

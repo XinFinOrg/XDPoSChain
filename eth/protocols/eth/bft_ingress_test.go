@@ -47,10 +47,14 @@ func testVote(n int64) *types.Vote {
 }
 
 func testSyncInfo(sigs int) *types.SyncInfo {
+	signatures := make([]types.Signature, sigs)
+	for i := range signatures {
+		signatures[i] = make(types.Signature, 65)
+	}
 	return &types.SyncInfo{
 		HighestQuorumCert: &types.QuorumCert{
 			ProposedBlockInfo: &types.BlockInfo{Number: big.NewInt(1), Round: 1},
-			Signatures:        make([]types.Signature, sigs),
+			Signatures:        signatures,
 		},
 		HighestTimeoutCert: &types.TimeoutCert{},
 	}
@@ -186,5 +190,30 @@ func TestBFTMsgFrameLimit(t *testing.T) {
 	}
 	if got := bftInOversizedMeter.Snapshot().Count() - base; got != 2 {
 		t.Errorf("oversized meter = %d, want 2", got)
+	}
+}
+
+// TestSyncInfoMalformedSignature checks that a syncInfo carrying a
+// certificate signature that is not 65 bytes, such as a frame of empty
+// signatures that decodes to far more memory than its wire size, is dropped
+// before the backend, without a disconnect, and the next syncInfo handled.
+func TestSyncInfoMalformedSignature(t *testing.T) {
+	peer, _, syncInfos := bftIngressPeer(t)
+	base := bftInMalformedMeter.Snapshot().Count()
+
+	empties := testSyncInfo(0)
+	empties.HighestQuorumCert.Signatures = make([]types.Signature, 1000) // one byte each on the wire
+	shortTC := testSyncInfo(1)
+	shortTC.HighestTimeoutCert.Signatures = []types.Signature{make(types.Signature, 64)}
+	go func() {
+		p2p.Send(peer.app, SyncInfoMsg, empties)
+		p2p.Send(peer.app, SyncInfoMsg, shortTC)
+		p2p.Send(peer.app, SyncInfoMsg, testSyncInfo(2))
+	}()
+	if s := expectHandled(t, peer, syncInfos, "syncInfo after the malformed ones"); len(s.HighestQuorumCert.Signatures) != 2 {
+		t.Fatalf("handled a syncInfo with %d QC signatures, want the well-formed one", len(s.HighestQuorumCert.Signatures))
+	}
+	if got := bftInMalformedMeter.Snapshot().Count() - base; got != 2 {
+		t.Errorf("malformed meter = %d, want 2", got)
 	}
 }

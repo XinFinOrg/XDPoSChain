@@ -57,6 +57,7 @@ var (
 	propHashInRejectedMeter   = metrics.NewRegisteredMeter("eth/prop/hashes/in/rejected", nil)
 	bftInOversizedMeter       = metrics.NewRegisteredMeter("eth/bft/in/oversized", nil)
 	bftInRateLimitedMeter     = metrics.NewRegisteredMeter("eth/bft/in/ratelimited", nil)
+	bftInMalformedMeter       = metrics.NewRegisteredMeter("eth/bft/in/malformed", nil)
 )
 
 // meteredMsgReadWriter is a wrapper around a p2p.MsgReadWriter, capable of

@@ -490,6 +490,12 @@ func (pm *handler) Stop() {
 	// Wait for all peer handler goroutines and the loops to come down.
 	pm.wg.Wait()
 
+	// Wait for the BFT workers too: a job still verifying a message uses the
+	// engine and the chain database, which the caller closes once Stop
+	// returns. The caller stops the blockchain before calling Stop, so a job
+	// may still be running while that stop is in progress.
+	pm.bftDispatch.wait()
+
 	log.Info("Ethereum protocol stopped")
 }
 

@@ -952,8 +952,9 @@ func (x *XDPoS_v2) VerifyVoteMessage(chain consensus.ChainReader, vote *types.Vo
 
 	// GapNumber is peer-controlled and getSnapshot reads a canonical header at any
 	// height. With a gap trigger only gap blocks and GapBlockNumber's chain-start
-	// fallback 0 pass, at or below the head: a gap above it has no header yet,
-	// and getSnapshot would log an Error for each such vote. Without a trigger,
+	// fallback 0 pass, at or below the head and within epoch*3 of it: a gap
+	// above it has no header yet, and getSnapshot would log an Error for each
+	// such vote. Without a trigger,
 	// any GapNumber passes (faker chains only, since New rejects such a
 	// schedule).
 	if !x.gapNumberInWindow(chain, vote.GapNumber) {

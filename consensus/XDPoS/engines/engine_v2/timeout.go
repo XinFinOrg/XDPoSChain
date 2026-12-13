@@ -256,8 +256,8 @@ func isLocalTCFailure(err error) bool {
 
 // gapNumberInWindow bounds a peer-supplied gap before verifyTC,
 // VerifyVoteMessage or VerifyTimeoutMessage resolves a snapshot for it: zero
-// or a gap block of this schedule, at or below the head,
-// within the epoch*3 window Bfter.Timeout applies. A gap above the head has no
+// or a gap block of this schedule, at or below the head, within the epoch*3
+// window Bfter.Vote and Bfter.Timeout apply. A gap above the head has no
 // canonical header, and that snapshot miss is not the drop sentinel. Without a
 // head only the schedule judgement runs.
 func (x *XDPoS_v2) gapNumberInWindow(chain consensus.ChainReader, gap uint64) bool {

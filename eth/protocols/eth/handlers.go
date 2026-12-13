@@ -22,6 +22,7 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/p2p"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
@@ -79,8 +80,8 @@ const (
 	maxAnnounceRate  = 256
 	maxAnnounceBurst = maxBlockHashesAnnounce
 
-	// maxBFTMsgFrameSize bounds a vote or timeout frame, which fails before the
-	// RLP decode. Either is a block info or round, a gap number and a 65-byte
+	// maxBFTMsgFrameSize bounds a vote or timeout frame; a larger one is
+	// dropped before the RLP decode. Either is a block info or round, a gap number and a 65-byte
 	// signature, about 150 bytes; the signature is an unbounded byte string on
 	// the wire, so without the bound one message could be megabytes to decode
 	// and hash.
@@ -89,7 +90,7 @@ const (
 	// maxSyncInfoFrameSize bounds a syncInfo frame. It carries a QC and a TC,
 	// each with about one 65-byte signature per masternode (about 7 KiB each at
 	// 108), so this allows several thousand signatures, and stops a frame
-	// carrying 10^5 of them, each one a goroutine and a public key recovery.
+	// carrying 10^5 of them, each one a public key recovery.
 	maxSyncInfoFrameSize = 256 * 1024
 
 	// maxBFTMsgRate is the per-peer budget in votes and timeouts per second,
@@ -746,7 +747,38 @@ func handleSyncInfo(backend Backend, msg p2p.Msg, peer *Peer) error {
 	if err := msg.Decode(&syncInfo); err != nil {
 		return errResp(ErrDecode, "msg %v: %v", msg, err)
 	}
+	if !wellFormedCertSignatures((*types.SyncInfo)(&syncInfo)) {
+		bftInMalformedMeter.Mark(1)
+		peer.Log().Debug("Dropped syncInfo with a malformed certificate signature")
+		return nil
+	}
 	return backend.Handle(peer, &syncInfo, msg.Size)
+}
+
+// wellFormedCertSignatures reports whether every signature in the syncInfo's
+// QC and TC is crypto.SignatureLength bytes. Any other length cannot be
+// recovered, so no node relays it, and it costs memory out of proportion to
+// the frame: an empty signature is one byte on the wire but a 24-byte slice
+// header once decoded, so a 256 KiB frame could decode to some 6 MiB. With
+// every signature 65 bytes, the frame limit bounds the count to about 4,000.
+// The message is dropped without a disconnect, like an oversized frame, and
+// is not marked known, so another peer's copy is still handled.
+func wellFormedCertSignatures(syncInfo *types.SyncInfo) bool {
+	if qc := syncInfo.HighestQuorumCert; qc != nil {
+		for _, sig := range qc.Signatures {
+			if len(sig) != crypto.SignatureLength {
+				return false
+			}
+		}
+	}
+	if tc := syncInfo.HighestTimeoutCert; tc != nil {
+		for _, sig := range tc.Signatures {
+			if len(sig) != crypto.SignatureLength {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // admitBFTMsg reports whether a vote, timeout or syncInfo frame is decoded.
