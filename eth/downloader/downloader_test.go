@@ -3079,7 +3079,7 @@ func TestSetPivotBlockGapCalculation(t *testing.T) {
 		{pivot: 450, wantGaps: nil},
 		// first gap (450) is below pivot for the first time
 		{pivot: 451, wantGaps: []uint64{450}},
-		// within the first two epochs the list always starts at the trigger (450)
+		// the list starts at the trigger (450) until the pivot passes 3599
 		{pivot: 900, wantGaps: []uint64{450}},
 		{pivot: 1350, wantGaps: []uint64{450}},
 		{pivot: 1351, wantGaps: []uint64{450, 1350}},
