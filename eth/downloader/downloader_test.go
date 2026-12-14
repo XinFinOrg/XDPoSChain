@@ -2924,6 +2924,8 @@ func testReorgProtectionDoesNotStallSync(t *testing.T, protocol uint, mode SyncM
 	// last batch, but < MaxHeaderFetch (192) so the skeleton fails and
 	// full-fetch is used. The critical cases are gap=49 and gap=50 where the
 	// final batch has exactly 2 headers and delay=min(2,2)=2 cuts all of them.
+	// Keep every gap below MaxHeaderFetch: skeleton fill requests are
+	// indistinguishable from full fetches in withheldTrailingHeaders.
 	gaps := []int{
 		reorgProtThreshold + 1,                        // 49: final batch = 2 headers, delay cuts all
 		reorgProtThreshold + 2,                        // 50: final batch = 2 headers, delay cuts all
@@ -2984,14 +2986,28 @@ func testReorgProtectionDoesNotStallSync(t *testing.T, protocol uint, mode SyncM
 
 			tester.newPeer("peer", protocol, peerChain)
 
+			// Record each request with its amount: only a whole batch can be
+			// cut, while ancestor probes ask for one header and skeleton
+			// requests are strided.
 			pastHead := peerChain.headBlock().Number().Uint64() + 1
 			progressed := make(chan struct{})
 			var progressOnce sync.Once
-			tester.peers["peer"].requestHook = func(origin uint64, _ int, skip int, _ bool) {
-				// skip == 0 selects the full-fetch request. The skeleton phase
-				// probes origin+MaxHeaderFetch-1, which for gap=MaxHeaderFetch-1
-				// is pastHead long before any header is fetched or accepted.
-				if origin == pastHead && skip == 0 {
+			var (
+				reqMu   sync.Mutex
+				origins []headerRequest
+			)
+			tester.peers["peer"].requestHook = func(origin uint64, amount int, skip int, reverse bool) {
+				if skip != 0 {
+					return // skeleton and ancestor-span requests
+				}
+				reqMu.Lock()
+				origins = append(origins, headerRequest{origin: origin, amount: amount})
+				reqMu.Unlock()
+
+				// The skeleton phase probes origin+MaxHeaderFetch-1, which for
+				// gap=MaxHeaderFetch-1 is pastHead long before any header is
+				// fetched or accepted.
+				if origin == pastHead {
 					progressOnce.Do(func() { close(progressed) })
 				}
 			}
@@ -3029,6 +3045,93 @@ func testReorgProtectionDoesNotStallSync(t *testing.T, protocol uint, mode SyncM
 			}
 
 			assertOwnChain(t, tester, peerChain.len())
+
+			reqMu.Lock()
+			recorded := slices.Clone(origins)
+			reqMu.Unlock()
+			if !withheldTrailingHeaders(recorded, uint64(peerChain.len()-1)) {
+				t.Fatalf("reorg protection never withheld a trailing header (gap=%d, mode=%v): requests %v",
+					gap, mode, recorded)
+			}
+		})
+	}
+}
+
+type headerRequest struct {
+	origin uint64
+	amount int
+}
+
+// withheldTrailingHeaders reports whether a full-fetch reply was followed by a
+// request starting inside it, i.e. the delay withheld its trailing headers.
+func withheldTrailingHeaders(requests []headerRequest, remoteHead uint64) bool {
+	var (
+		previous uint64
+		seen     bool
+	)
+	for _, req := range requests {
+		if req.amount != MaxHeaderFetch {
+			continue
+		}
+		if seen && previous <= remoteHead {
+			reply := uint64(MaxHeaderFetch)
+			if remaining := remoteHead + 1 - previous; remaining < reply {
+				reply = remaining
+			}
+			if reply > uint64(reorgProtHeaderDelay) && req.origin < previous+reply {
+				return true
+			}
+		}
+		previous, seen = req.origin, true
+	}
+	return false
+}
+
+func TestWithheldTrailingHeaders(t *testing.T) {
+	const remoteHead = 1057
+	full := MaxHeaderFetch
+	tests := []struct {
+		name     string
+		requests []headerRequest
+		want     bool
+	}{
+		{
+			name:     "delayed batch",
+			requests: []headerRequest{{origin: 1009, amount: full}, {origin: 1056, amount: full}},
+			want:     true,
+		},
+		{
+			name:     "undelayed batch",
+			requests: []headerRequest{{origin: 1009, amount: full}, {origin: 1058, amount: full}},
+			want:     false,
+		},
+		{
+			name:     "ancestor probe before the first batch",
+			requests: []headerRequest{{origin: 1008, amount: 1}, {origin: 1009, amount: full}, {origin: 1058, amount: full}},
+			want:     false,
+		},
+		{
+			name:     "probe between two batches",
+			requests: []headerRequest{{origin: 1009, amount: full}, {origin: 1030, amount: 1}, {origin: 1056, amount: full}},
+			want:     true,
+		},
+		{
+			// A fully withheld batch retries at the same origin, not a truncation
+			name:     "retry of a batch that was fully withheld",
+			requests: []headerRequest{{origin: 1056, amount: full}, {origin: 1056, amount: full}},
+			want:     false,
+		},
+		{
+			name:     "skeleton-sized request",
+			requests: []headerRequest{{origin: 1009, amount: MaxSkeletonSize}, {origin: 1056, amount: full}},
+			want:     false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := withheldTrailingHeaders(tt.requests, remoteHead); got != tt.want {
+				t.Fatalf("withheldTrailingHeaders(%v, %d): got %v, want %v", tt.requests, remoteHead, got, tt.want)
+			}
 		})
 	}
 }

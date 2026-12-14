@@ -1123,6 +1123,22 @@ func (d *Downloader) findAncestor(p *peerConnection, remoteHeader *types.Header)
 	return start, nil
 }
 
+// delayReorgProtectedHeaders withholds the trailing reorg-protection delay
+// from a batch, or returns it whole when withholding every header would stall
+// the fetch loop.
+func delayReorgProtectedHeaders(logger log.Logger, tag string, head uint64, headers []*types.Header) []*types.Header {
+	if len(headers) == 0 || head+uint64(reorgProtThreshold) >= headers[len(headers)-1].Number.Uint64() {
+		return headers
+	}
+	n := len(headers)
+	if n <= reorgProtHeaderDelay {
+		logger.Debug(tag+" reorg protection skipped: would remove all headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n)
+		return headers
+	}
+	logger.Debug(tag+" reorg protection delaying headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n, "delaying", reorgProtHeaderDelay, "remaining", n-reorgProtHeaderDelay)
+	return headers[:n-reorgProtHeaderDelay]
+}
+
 // fetchHeaders keeps retrieving headers concurrently from the number
 // requested, until no more are returned, potentially throttling on the way. To
 // facilitate concurrency but still protect against malicious nodes sending bad
@@ -1218,7 +1234,7 @@ func (d *Downloader) fetchHeaders(p *peerConnection, from uint64, pivot uint64) 
 				// If we're closing in on the chain head, but haven't yet reached it, delay
 				// the last few headers so mini reorgs on the head don't cause invalid hash
 				// chain errors.
-				if n := len(headers); n > 0 {
+				if len(headers) > 0 {
 					// Retrieve the current head we're at
 					head := uint64(0)
 					if mode == LightSync {
@@ -1229,18 +1245,7 @@ func (d *Downloader) fetchHeaders(p *peerConnection, from uint64, pivot uint64) 
 							head = full
 						}
 					}
-					// If the head is way older than this batch, delay the last few headers
-					if head+uint64(reorgProtThreshold) < headers[n-1].Number.Uint64() {
-						delay := reorgProtHeaderDelay
-						// Only apply the delay if there are headers remaining after cutting,
-						// to avoid looping forever without making progress.
-						if n > delay {
-							p.log.Debug("[fetchHeaders] reorg protection delaying headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n, "delaying", delay, "remaining", n-delay)
-							headers = headers[:n-delay]
-						} else {
-							p.log.Debug("[fetchHeaders] reorg protection skipped: would remove all headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n)
-						}
-					}
+					headers = delayReorgProtectedHeaders(p.log, "[fetchHeaders]", head, headers)
 				}
 			}
 			// Insert all the new headers and fetch the next batch
@@ -1403,7 +1408,7 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 			}
 			// Delay the last headers near the head so mini reorgs do not break
 			// hash continuity.
-			if n := len(headers); n > 0 {
+			if len(headers) > 0 {
 				head := uint64(0)
 				if mode == LightSync {
 					head = d.lightchain.CurrentHeader().Number.Uint64()
@@ -1413,15 +1418,7 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 						head = full
 					}
 				}
-				if head+uint64(reorgProtThreshold) < headers[n-1].Number.Uint64() {
-					delay := reorgProtHeaderDelay
-					if n > delay {
-						p.log.Debug("[fetchHeaders166] reorg protection delaying headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n, "delaying", delay, "remaining", n-delay)
-						headers = headers[:n-delay]
-					} else {
-						p.log.Debug("[fetchHeaders166] reorg protection skipped: would remove all headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n)
-					}
-				}
+				headers = delayReorgProtectedHeaders(p.log, "[fetchHeaders166]", head, headers)
 			}
 		}
 		if len(headers) > 0 {
