@@ -17,9 +17,11 @@
 package filtermaps
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -121,6 +123,7 @@ type FilterMaps struct {
 	matcherSyncRequests   []*FilterMapsMatcherBackend
 	historyCutoff         uint64
 	finalBlock, lastFinal uint64
+	lastExportFinal       uint64
 	lastFinalEpoch        uint32
 	stop                  bool
 	targetCh              chan targetUpdate
@@ -869,46 +872,112 @@ func (f *FilterMaps) deleteTailEpoch(epoch uint32) (bool, error) {
 	}
 }
 
+// tryExportCheckpoints attempts a checkpoint export for the current finalized block.
+func (f *FilterMaps) tryExportCheckpoints() {
+	if f.finalBlock == f.lastFinal || f.finalBlock == f.lastExportFinal {
+		return
+	}
+	f.lastExportFinal = f.finalBlock
+	if f.exportFileName == "" || f.exportCheckpoints() {
+		f.lastFinal = f.finalBlock
+	}
+}
+
 // exportCheckpoints exports epoch checkpoints in the format used by checkpoints.go.
+// It reports whether the export completed or there was nothing to do.
 //
 // Note: acquiring the indexLock read lock is unnecessary here, as this function
 // is always called within the indexLoop.
-func (f *FilterMaps) exportCheckpoints() {
+func (f *FilterMaps) exportCheckpoints() bool {
 	finalLvPtr, err := f.getBlockLvPointer(f.finalBlock + 1)
 	if err != nil {
 		log.Error("Error fetching log value pointer of finalized block", "block", f.finalBlock, "error", err)
-		return
+		return false
 	}
 	epochCount := uint32(finalLvPtr >> (f.logValuesPerMap + f.logMapsPerEpoch))
 	if epochCount == f.lastFinalEpoch {
-		return
+		return true
 	}
-	w, err := os.Create(f.exportFileName)
-	if err != nil {
-		log.Error("Error creating checkpoint export file", "name", f.exportFileName, "error", err)
-		return
-	}
-	defer w.Close()
-
-	log.Info("Exporting log index checkpoints", "epochs", epochCount, "file", f.exportFileName)
-	w.WriteString("[\n")
+	var buf bytes.Buffer
+	buf.WriteString("[\n")
 	comma := ","
 	for epoch := uint32(0); epoch < epochCount; epoch++ {
 		lastBlock, lastBlockId, err := f.getLastBlockOfMap(f.lastEpochMap(epoch))
 		if err != nil {
 			log.Error("Error fetching last block of epoch", "epoch", epoch, "error", err)
-			return
+			return false
 		}
 		lvPtr, err := f.getBlockLvPointer(lastBlock)
 		if err != nil {
 			log.Error("Error fetching log value pointer of last block", "block", lastBlock, "error", err)
-			return
+			return false
 		}
 		if epoch == epochCount-1 {
 			comma = ""
 		}
-		w.WriteString(fmt.Sprintf("{\"blockNumber\": %d, \"blockId\": \"0x%064x\", \"firstIndex\": %d}%s\n", lastBlock, lastBlockId, lvPtr, comma))
+		fmt.Fprintf(&buf, "{\"blockNumber\": %d, \"blockId\": \"0x%064x\", \"firstIndex\": %d}%s\n", lastBlock, lastBlockId, lvPtr, comma)
 	}
-	w.WriteString("]\n")
+	buf.WriteString("]\n")
+
+	log.Info("Exporting log index checkpoints", "epochs", epochCount, "file", f.exportFileName)
+	if err := writeFileAtomically(f.exportFileName, buf.Bytes()); err != nil {
+		log.Error("Error writing checkpoint export file", "name", f.exportFileName, "error", err)
+		return false
+	}
 	f.lastFinalEpoch = epochCount
+	return true
+}
+
+// writeFileAtomically writes data to a temporary file and renames it over path.
+// An existing destination's mode is preserved; a new file is created with mode 0o600.
+func writeFileAtomically(path string, data []byte) error {
+	dir, _ := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+
+	preserveMode := false
+	var perm os.FileMode
+	if info, err := os.Stat(path); err == nil {
+		perm = info.Mode().Perm()
+		preserveMode = true
+	} else if !os.IsNotExist(err) {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if preserveMode {
+		if err := tmp.Chmod(perm); err != nil {
+			tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
 }
