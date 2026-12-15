@@ -41,10 +41,10 @@ var (
 	// gap block canonical and refuses an empty one, so a record this node cannot serve is a
 	// condition of its own database rather than of the batch under verification: core's
 	// classification reads it as a local failure. A restart runs the repair that rebuilds at
-	// most the two most recent gap snapshots from their gap block state when that state is
-	// still readable (RepairGapSnapshots). The V2 switch gap block is the exception: its
-	// snapshot comes from the v2 switch header and is rebuilt on any read
-	// (bootstrapSnapshot), which also returns this error for a missing switch header or a
+	// most the four most recent gap snapshots (covering the two-epoch reward window) from their
+	// gap block state when that state is still readable (RepairGapSnapshots). The V2 switch gap
+	// block is the exception: its snapshot comes from the v2 switch header and is rebuilt on any
+	// read (bootstrapSnapshot), which also returns this error for a missing switch header or a
 	// canonical one that cannot supply the masternodes.
 	ErrGapSnapshotUnavailable = errors.New("gap snapshot is unavailable")
 
