@@ -160,7 +160,7 @@ func (x *XDPoS_v2) getSnapshot(chain consensus.ChainReader, number uint64, isGap
 		// the cause.
 		hint := ""
 		if errors.Is(err, errUnusableSnapshot) {
-			hint = " (a restart repairs at most the two most recent gap snapshots, from their gap block state, when that state is still readable)"
+			hint = " (a restart repairs at most the four most recent gap snapshots, covering the two-epoch reward window, from their gap block state when that state is still readable)"
 		}
 		return nil, fmt.Errorf("%w: gap block %v (%s): %w%s",
 			consensus.ErrGapSnapshotUnavailable, gapBlockNum, gapBlockHash.Hex(), err, hint)
@@ -262,22 +262,39 @@ func BuildSnapshotFromState(statedb *state.StateDB, number uint64, hash common.H
 }
 
 // repairGapCandidates returns the gap block numbers at or below head whose
-// snapshot can still matter to the running chain. getSnapshot maps head to the
-// gap block between Gap and Gap+Epoch blocks back, which is always one of these.
+// snapshot can still matter to the running chain: (head - head%Epoch - 2*Epoch) - Gap
+// and every later gap block up to and including head (at most four gap blocks).
+//
+// An epoch switch only reads the snapshot of the gap block just before it, but
+// under TIPTieredReward a reward checkpoint pays the epoch two switches back and
+// reads that epoch's standby pool from its own gap snapshot. Because a v2 epoch
+// spans at most Epoch blocks, that rewarded epoch switch lies less than 2*Epoch
+// blocks below head, matching Downloader.gapPivotNumbers (while also including
+// head itself when head is a gap block).
 func (x *XDPoS_v2) repairGapCandidates(head uint64) []uint64 {
+	trigger, ok := x.config.GapTrigger()
+	if !ok || head < trigger {
+		return nil
+	}
 	epoch, gap := x.config.Epoch, x.config.Gap
-	if epoch == 0 || gap == 0 || gap >= epoch {
-		return nil
+	epochBase := head - head%epoch
+	if epochBase/epoch >= 2 {
+		epochBase -= 2 * epoch
+	} else {
+		epochBase = 0
 	}
-	offset := epoch - gap
-	if head < offset {
-		return nil
+	baseGap := trigger
+	if epochBase >= gap {
+		baseGap = epochBase - gap
 	}
-	latest := head - (head-offset)%epoch
-	if latest < epoch {
-		return []uint64{latest}
+	var gaps []uint64
+	for gapNum := baseGap; gapNum <= head; gapNum += epoch {
+		gaps = append(gaps, gapNum)
+		if head-gapNum < epoch {
+			break
+		}
 	}
-	return []uint64{latest - epoch, latest}
+	return gaps
 }
 
 // RepairGapSnapshots restores gap block snapshots missing from the database.

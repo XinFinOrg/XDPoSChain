@@ -41,8 +41,9 @@ var (
 	// gap block canonical and refuses an empty one, so a record this node cannot serve is a
 	// condition of its own database rather than of the batch under verification: core's
 	// classification reads it as a local failure. A restart runs the repair that rebuilds at
-	// most the two most recent gap snapshots from their gap block state when that state is
-	// still readable (RepairGapSnapshots; initial() owns the V2 switch gap block).
+	// most the four most recent gap snapshots (covering the two-epoch reward window) from
+	// their gap block state when that state is still readable (RepairGapSnapshots; initial()
+	// owns the V2 switch gap block).
 	ErrGapSnapshotUnavailable = errors.New("gap snapshot is unavailable")
 
 	// ErrMissingPenaltyBlock is returned when the v1 engine reads the penalty set of a recent
