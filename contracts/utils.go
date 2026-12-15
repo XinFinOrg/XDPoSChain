@@ -109,17 +109,29 @@ func CreateTransactionSign(chainConfig *params.ChainConfig, pool SignTxPool, man
 			return err
 		}
 
-		// The randomize txs below only feed XDPoS v1. They stop one epoch before
-		// TIPRandomizeDisable, after which a tx to the randomize contract is no
-		// longer special: one created later could be mined after the fork as a
-		// zero-price regular tx, which is invalid and would hold the nonce.
-		if chainConfig.IsTIPRandomizeDisable(new(big.Int).Add(block.Number(), new(big.Int).SetUint64(chainConfig.XDPoS.Epoch))) {
+		// Create secret tx.
+		epoch := chainConfig.XDPoS.Epoch
+		if epoch == 0 {
+			return nil
+		}
+		blockNumber := block.Number().Uint64()
+		checkNumber := blockNumber % epoch
+		if checkNumber == 0 {
 			return nil
 		}
 
-		// Create secret tx.
-		blockNumber := block.Number().Uint64()
-		checkNumber := blockNumber % chainConfig.XDPoS.Epoch
+		// The randomize txs below only feed XDPoS v1 checkpoints. Stop emitting
+		// both setSecret and setOpening for any checkpoint at or after
+		// TIPRandomizeDisable so a secret/opening pair is never split across a
+		// mid-epoch fork and no zero-price randomize tx can land after the fork.
+		nextCheckpoint := new(big.Int).Add(block.Number(), new(big.Int).SetUint64(epoch-checkNumber))
+		if chainConfig.IsTIPRandomizeDisable(nextCheckpoint) {
+			if rawdb.HasRandomize(chainDb) {
+				rawdb.DeleteRandomize(chainDb)
+			}
+			return nil
+		}
+
 		// Generate random private key and save into chaindb.
 		exist := rawdb.HasRandomize(chainDb)
 

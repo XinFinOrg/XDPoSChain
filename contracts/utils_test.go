@@ -587,13 +587,14 @@ func TestCreateTransactionSignRandomizeFollowsOnchainNonce(t *testing.T) {
 }
 
 // TestCreateTransactionSignStopsRandomizeBeforeTIPRandomizeDisable checks that a
-// node stops creating randomize txs one epoch before TIPRandomizeDisable, so none
-// can be left to land after the fork as an invalid zero-price regular tx. The
-// sign tx is still created.
+// node stops creating randomize txs when the consuming checkpoint reaches
+// TIPRandomizeDisable, so none can be left to land after the fork as an invalid
+// zero-price regular tx. The sign tx is still created.
 func TestCreateTransactionSignStopsRandomizeBeforeTIPRandomizeDisable(t *testing.T) {
-	// Block 810 of a 900-block epoch is in the secret window, so a pass there
-	// normally creates a sign tx and a setSecret tx.
+	// Block 810 of a 900-block epoch is in the secret window for checkpoint 900,
+	// so a pass there normally creates a sign tx and a setSecret tx.
 	number := int64(common.EpocBlockSecret + 10)
+	const checkpoint = 900
 
 	for _, tt := range []struct {
 		name string
@@ -601,8 +602,8 @@ func TestCreateTransactionSignStopsRandomizeBeforeTIPRandomizeDisable(t *testing
 		want int
 	}{
 		{"fork unscheduled", nil, 2},
-		{"fork more than an epoch away", big.NewInt(number + 900 + 1), 2},
-		{"fork within an epoch", big.NewInt(number + 900), 1},
+		{"fork after consuming checkpoint", big.NewInt(checkpoint + 1), 2},
+		{"fork at consuming checkpoint", big.NewInt(checkpoint), 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ks := keystore.NewKeyStore(t.TempDir(), keystore.LightScryptN, keystore.LightScryptP)
