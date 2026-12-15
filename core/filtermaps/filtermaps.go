@@ -872,9 +872,18 @@ func (f *FilterMaps) deleteTailEpoch(epoch uint32) (bool, error) {
 	}
 }
 
+// exportPending reports whether a checkpoint export is eligible for the
+// current finalized block and can be attempted with the target chain view.
+func (f *FilterMaps) exportPending() bool {
+	if f.targetView == nil || f.targetView.HeadNumber() < f.finalBlock {
+		return false
+	}
+	return f.finalBlock != f.lastFinal && f.finalBlock != f.lastExportFinal
+}
+
 // tryExportCheckpoints attempts a checkpoint export for the current finalized block.
 func (f *FilterMaps) tryExportCheckpoints() {
-	if f.finalBlock == f.lastFinal || f.finalBlock == f.lastExportFinal {
+	if !f.exportPending() {
 		return
 	}
 	f.lastExportFinal = f.finalBlock

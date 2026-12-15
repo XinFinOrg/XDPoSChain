@@ -155,7 +155,8 @@ func (f *FilterMaps) WaitIdle() {
 // waitForNewHead blocks until there is a new target head to index and block
 // processing has been finished.
 func (f *FilterMaps) waitForNewHead() {
-	for !f.stop && (f.blockProcessing || f.targetHeadIndexed()) {
+	for !f.stop && (f.blockProcessing || f.targetHeadIndexed()) &&
+		!f.exportPending() {
 		f.processSingleEvent(true)
 	}
 }
@@ -199,7 +200,8 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 				f.setTarget(target)
 			default:
 			}
-			ch <- !f.blockProcessing && f.targetHeadIndexed()
+			ch <- !f.blockProcessing && f.targetHeadIndexed() &&
+				!f.exportPending()
 		}
 	} else {
 		select {

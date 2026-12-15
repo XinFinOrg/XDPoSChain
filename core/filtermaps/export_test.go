@@ -248,6 +248,47 @@ func TestExportCheckpointsRetryAfterReorg(t *testing.T) {
 	}
 }
 
+func TestExportCheckpointsFinalizedOnlyUpdate(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(100, 4, 2, 3, false)
+	path := filepath.Join(t.TempDir(), "missing", "checkpoints.json")
+	head := ts.chain.CurrentBlock()
+	view := NewChainView(ts.chain, head.Number.Uint64(), head.Hash())
+	fm, err := NewFilterMaps(ts.db, view, 0, 40, ts.params, Config{ExportFileName: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.fm = fm
+	fm.Start()
+	fm.WaitIdle()
+
+	if fm.lastFinal != 0 || fm.lastFinalEpoch != 0 {
+		t.Fatalf("failed export advanced completion state: final=%d epoch=%d", fm.lastFinal, fm.lastFinalEpoch)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Advance only the finalized block target while the indexed head stays the same.
+	fm.SetTarget(view, 0, 60)
+	fm.WaitIdle()
+	if fm.lastFinal != 60 || fm.lastFinalEpoch == 0 {
+		t.Fatalf("finalized-only update did not export: final=%d epoch=%d", fm.lastFinal, fm.lastFinalEpoch)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var checkpoints []json.RawMessage
+	if err := json.Unmarshal(content, &checkpoints); err != nil {
+		t.Fatal(err)
+	}
+	if len(checkpoints) == 0 {
+		t.Fatal("exported checkpoint list is empty")
+	}
+}
+
 func TestExportCheckpointsRetry(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	defer db.Close()
@@ -272,6 +313,7 @@ func TestExportCheckpointsRetry(t *testing.T) {
 		lvPointerCache: lru.NewCache[uint64, uint64](16),
 		exportFileName: path,
 		finalBlock:     8,
+		targetView:     &ChainView{headNumber: 12},
 	}
 	id0 := common.HexToHash("0x04")
 	id1 := common.HexToHash("0x08")
@@ -287,6 +329,14 @@ func TestExportCheckpointsRetry(t *testing.T) {
 	rawdb.WriteFilterMapLastBlock(db, 1, 8, id1)
 	rawdb.WriteFilterMapLastBlock(db, 2, 10, id2)
 	rawdb.WriteFilterMapLastBlock(db, 3, 12, id3)
+
+	// A target head below the finalized block must not consume the attempt.
+	f.targetView = &ChainView{headNumber: 7}
+	f.tryExportCheckpoints()
+	if f.lastExportFinal != 0 || f.lastFinal != 0 || f.lastFinalEpoch != 0 {
+		t.Fatalf("attempt was consumed before target covered finality: export=%d final=%d epoch=%d", f.lastExportFinal, f.lastFinal, f.lastFinalEpoch)
+	}
+	f.targetView = &ChainView{headNumber: 12}
 
 	// The first export fails because the destination directory is missing.
 	f.tryExportCheckpoints()

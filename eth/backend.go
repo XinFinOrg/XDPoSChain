@@ -329,7 +329,7 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 		// cleanup has to skip trie nodes.
 		HashScheme: true,
 	}
-	eth.filterMaps, err = filtermaps.NewFilterMaps(chainDb, eth.newChainView(eth.blockchain.CurrentBlock()), 0, 0, filtermaps.DefaultParams, fmConfig)
+	eth.filterMaps, err = filtermaps.NewFilterMaps(chainDb, eth.newChainView(eth.blockchain.CurrentBlock()), 0, eth.filterMapsFinalizedBlock(), filtermaps.DefaultParams, fmConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -796,7 +796,66 @@ func (e *Ethereum) newChainView(head *types.Header) *filtermaps.ChainView {
 	return filtermaps.NewChainView(e.blockchain, head.Number.Uint64(), head.Hash())
 }
 
-// updateFilterMapsHeads keeps the log indexer in sync with the chain head.
+// filterMapsFinalizedBlock returns the highest finalized block number known to
+// the consensus engine. Only XDPoS v2 exposes a committed block; older engines
+// and PoW setups have no finality, so zero is reported and checkpoint export
+// stays disabled.
+func (e *Ethereum) filterMapsFinalizedBlock() uint64 {
+	config := e.blockchain.Config()
+	if config == nil || config.XDPoS == nil {
+		return 0
+	}
+	head := e.blockchain.CurrentBlock()
+	if head == nil || config.XDPoS.BlockConsensusVersion(head.Number) != params.ConsensusEngineVersion2 {
+		return 0
+	}
+	xdcs, ok := e.engine.(*XDPoS.XDPoS)
+	if !ok || xdcs.EngineV2 == nil {
+		return 0
+	}
+	info := xdcs.EngineV2.GetLatestCommittedBlockInfo()
+	if info == nil || info.Number == nil {
+		return 0
+	}
+	return info.Number.Uint64()
+}
+
+// filterMapsHeadTracker tracks the target head and finalized block last passed
+// to the filter maps so either change refreshes the target.
+type filterMapsHeadTracker struct {
+	head      *types.Header
+	view      *filtermaps.ChainView
+	finalized uint64
+}
+
+// update refreshes the target when the head or finalized block changes.
+func (t *filterMapsHeadTracker) update(newHead *types.Header, makeView func(*types.Header) *filtermaps.ChainView, finalized uint64, setTarget func(*filtermaps.ChainView, uint64)) {
+	if newHead == nil {
+		return
+	}
+	if t.head != nil && newHead.Hash() == t.head.Hash() {
+		if finalized == t.finalized {
+			return
+		}
+		setTarget(t.view, finalized)
+		t.finalized = finalized
+		return
+	}
+	view := makeView(newHead)
+	if view == nil {
+		// The head was removed before its view was created, which can happen
+		// when a rewind races with head event delivery. Skip the stale view and
+		// retry on the next event or tick.
+		return
+	}
+	t.head = newHead
+	t.view = view
+	t.finalized = finalized
+	setTarget(view, finalized)
+}
+
+// updateFilterMapsHeads keeps the log indexer in sync with the chain head and
+// finalized block.
 func (e *Ethereum) updateFilterMapsHeads() {
 	headEventCh := make(chan core.ChainEvent, 10)
 	sub := e.blockchain.SubscribeChainEvent(headEventCh)
@@ -811,29 +870,18 @@ func (e *Ethereum) updateFilterMapsHeads() {
 		}
 	}()
 
-	var head *types.Header
+	var tracker filterMapsHeadTracker
 	setHead := func(newHead *types.Header) {
-		if newHead == nil {
-			return
-		}
-		if head == nil || newHead.Hash() != head.Hash() {
-			view := e.newChainView(newHead)
-			if view == nil {
-				// The head was removed before its view was created, which can
-				// happen when a rewind races with head event delivery. Skip the
-				// stale view and retry on the next event or tick.
-				return
-			}
-			head = newHead
-			e.filterMaps.SetTarget(view, 0, 0)
-		}
+		tracker.update(newHead, e.newChainView, e.filterMapsFinalizedBlock(), func(view *filtermaps.ChainView, finalized uint64) {
+			e.filterMaps.SetTarget(view, 0, finalized)
+		})
 	}
 	setHead(e.blockchain.CurrentBlock())
 
 	for {
 		select {
-		case ev := <-headEventCh:
-			setHead(ev.Block.Header())
+		case <-headEventCh:
+			setHead(e.blockchain.CurrentBlock())
 		case <-time.After(time.Second * 10):
 			setHead(e.blockchain.CurrentBlock())
 		case ch := <-e.closeFilterMaps:
