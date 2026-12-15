@@ -105,9 +105,7 @@ func TestHandshake_customProtocolID(t *testing.T) {
 	defer net.close()
 
 	packet, _ := net.nodeA.encode(t, net.nodeB, &Findnode{})
-	// Decode unmasks the header in place, so pass a copy to keep the wire
-	// bytes intact for the protocol ID check below.
-	net.nodeB.expectDecode(t, UnknownPacket, bytes.Clone(packet))
+	net.nodeB.expectDecode(t, UnknownPacket, packet)
 
 	// A codec using the default protocol ID must reject the packet.
 	codec := NewCodec(net.nodeB.ln, testKeyB, &net.clock, nil)

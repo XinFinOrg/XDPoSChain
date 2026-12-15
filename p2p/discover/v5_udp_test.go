@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/XinFinOrg/XDPoSChain/common/mclock"
 	"github.com/XinFinOrg/XDPoSChain/internal/testlog"
 	"github.com/XinFinOrg/XDPoSChain/internal/testshort"
 	"github.com/XinFinOrg/XDPoSChain/log"
@@ -166,6 +167,79 @@ func TestUDPv5_unknownPacket(t *testing.T) {
 	test.waitPacketOut(func(p *v5wire.Whoareyou, addr *net.UDPAddr, _ v5wire.Nonce) {
 		check(p, n.Seq())
 	})
+}
+
+// This test checks that invalid discv5 packets are forwarded to the Unhandled
+// channel without blocking and that the forwarded packet keeps its bytes.
+func TestUDPv5_unhandledPacket(t *testing.T) {
+	key := newkey()
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ln := enode.NewLocalNode(db, key)
+	udp := &UDPv5{
+		localNode: ln,
+		codec:     v5wire.NewCodec(ln, key, mclock.System{}, nil),
+	}
+	addr := &net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: 30303}
+
+	// A full Unhandled channel without a receiver must not block dispatch.
+	full := make(chan ReadPacket, 1)
+	full <- ReadPacket{}
+	udp.unhandled = full
+	if err := udp.handlePacket([]byte{0x00}, addr); err != nil {
+		t.Fatalf("handlePacket error with full unhandled channel: %v", err)
+	}
+
+	// The forwarded packet must retain its original bytes after the input buffer changes.
+	unhandled := make(chan ReadPacket, 1)
+	udp.unhandled = unhandled
+	raw := []byte{0x01, 0x02, 0x03}
+	if err := udp.handlePacket(raw, addr); err != nil {
+		t.Fatalf("handlePacket error for invalid packet: %v", err)
+	}
+	clear(raw)
+	select {
+	case packet := <-unhandled:
+		if !bytes.Equal(packet.Data, []byte{0x01, 0x02, 0x03}) {
+			t.Fatalf("forwarded packet data = %x, want 010203", packet.Data)
+		}
+		if packet.Addr != addr {
+			t.Fatalf("forwarded packet addr = %v, want %v", packet.Addr, addr)
+		}
+	default:
+		t.Fatal("invalid packet was not forwarded to the Unhandled channel")
+	}
+
+	// A full-length packet with a protocol ID mismatch reaches header unmasking.
+	customID := [6]byte{'x', 'd', 'c', '5', 't', 's'}
+	other := v5wire.NewCodec(ln, key, mclock.System{}, &customID)
+	long, _, err := other.Encode(ln.ID(), addr.String(), &v5wire.Findnode{}, nil)
+	if err != nil {
+		t.Fatalf("encode packet error: %v", err)
+	}
+	if len(long) < 63 {
+		t.Fatalf("test packet too short for header unmasking: %d bytes", len(long))
+	}
+	original := bytes.Clone(long)
+	unhandled = make(chan ReadPacket, 1)
+	udp.unhandled = unhandled
+	if err := udp.handlePacket(long, addr); err != nil {
+		t.Fatalf("handlePacket error for mismatched protocol ID: %v", err)
+	}
+	if !bytes.Equal(long, original) {
+		t.Fatalf("Decode modified its input: got %x, want %x", long, original)
+	}
+	select {
+	case packet := <-unhandled:
+		if !bytes.Equal(packet.Data, original) {
+			t.Fatalf("forwarded packet data = %x, want %x", packet.Data, original)
+		}
+	default:
+		t.Fatal("mismatched protocol ID packet was not forwarded to the Unhandled channel")
+	}
 }
 
 // This test checks that incoming FINDNODE calls are handled correctly.
