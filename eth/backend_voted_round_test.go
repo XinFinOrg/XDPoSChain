@@ -171,6 +171,39 @@ func TestSetHeadClearsTheHighestVotedRound(t *testing.T) {
 		})
 	}
 
+	// docs/upgrade.md tells an operator whose node stopped between the rollback
+	// and the clearing to start it again with the absolute target block: the
+	// head already sits there, so the retry rewinds nothing and only clears.
+	t.Run("set-head to the current head clears the record", func(t *testing.T) {
+		dataDir := prepareVotedRoundDatadir(t, gspec, round42)
+		common.RollbackNumber = 0
+		n, ethservice, err := bootSetHeadNode(t, dataDir, gspec)
+		if err != nil {
+			t.Fatalf("can't boot the node: %v", err)
+		}
+		ethservice.APIBackend.SetHead(4)
+		if err := n.Close(); err != nil {
+			t.Fatalf("can't close the node: %v", err)
+		}
+
+		common.RollbackNumber = 4
+		n, ethservice, err = bootSetHeadNode(t, dataDir, gspec)
+		if err != nil {
+			t.Fatalf("can't boot the node again with the absolute target: %v", err)
+		}
+		defer n.Close()
+
+		if got := ethservice.BlockChain().CurrentBlock().Number.Uint64(); got != 4 {
+			t.Fatalf("head after the retry = %d, want 4", got)
+		}
+		if has, err := ethservice.ChainDb().Has(votedRoundKey(t)); err != nil || has {
+			t.Fatalf("voted round record after the retry: present %v (err %v), want it removed", has, err)
+		}
+		if got := engineVotedRound(t, ethservice); got != 0 {
+			t.Fatalf("engine voted round after the retry = %d, want 0", got)
+		}
+	})
+
 	t.Run("startup without set-head and debug_setHead keep the record", func(t *testing.T) {
 		dataDir := prepareVotedRoundDatadir(t, gspec, round42)
 		common.RollbackNumber = 0

@@ -736,10 +736,18 @@ A masternode records the highest XDPoS v2 round it has voted in, under the chain
 
 ### `--set-head` clears the record
 
-Starting the node with `--set-head` clears the record, on disk and in the engine, once the rollback has completed. A coordinated rollback of all masternodes, as used in incident recovery, replays rounds the nodes have already voted in; with the record kept, every node would refuse those proposals and rounds would advance only through timeouts until they passed the recorded round. Automatic rewinds keep the record: startup repair, the rewind for a changed chain config and `debug_setHead`. If clearing fails, the node does not start and reports `fail to clear the highest voted round after rollback`; if it stops between the rollback and the clearing, start it again with the same `--set-head` value.
+Starting the node with `--set-head` clears the record, on disk and in the engine, once the rollback has completed. A coordinated rollback of all masternodes, as used in incident recovery, replays rounds the nodes have already voted in; with the record kept, every node would refuse those proposals and rounds would advance only through timeouts until they passed the recorded round. Automatic rewinds keep the record: startup repair, the rewind for a changed chain config and `debug_setHead`. If clearing fails, the node does not start and reports `fail to clear the highest voted round after rollback`; if it stops between the rollback and the clearing, start it again with `--set-head` set to the block number the rollback reached, the `target` in the `Start rollback` and `Rollback completed` log lines. The head already sits at that block, so the retry rolls back nothing and only clears the record.
+
+Do not retry with a negative value. A negative value counts back from the current head, and after a completed rollback that is the rolled back head: retrying `--set-head -10` on a node rolled back from 100 to 90 rolls it back again, to 80.
+
+A node whose head is the genesis block cannot clear the record with `--set-head`: `0` is rejected, and every negative value reaches below genesis. Stop the node and delete the key from its chain database instead:
+
+```sh
+XDC db delete --datadir <datadir> XDPoSV2HighestVotedRound
+```
 
 Clearing the record also removes the protection for the rounds this node voted in before it stopped, so do not use `--set-head` on a single node as a routine restart.
 
 ### Recovery from an unreadable record
 
-Make sure the network has moved past the rounds this node may have voted in, for example that the chain head has advanced while the node was stopped, then start the node once with `--set-head -1`. That rolls back one block, which the node imports again, and clears the record; the node votes again from the next round it is offered.
+Make sure the network has moved past the rounds this node may have voted in, for example that the chain head has advanced while the node was stopped, then start the node once with `--set-head -1`. That rolls back one block, which the node imports again, and clears the record; the node votes again from the next round it is offered. If the node stops before the record is cleared, retry with the absolute block number as described above, not with `-1` again; at genesis, delete the key with `XDC db delete` instead.
