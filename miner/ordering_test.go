@@ -189,6 +189,10 @@ func TestTransactionTimeSort(t *testing.T) {
 	}
 }
 
+// preForkSpecial classifies txs as before TIPRandomizeDisable: txs to
+// BlockSigners and to the randomize contract are both special.
+func preForkSpecial(tx *types.Transaction) bool { return tx.IsSpecialTransaction(nil, nil) }
+
 // TestNewTransactionsByPriceAndNonce_SpecialSeparation uses table-driven tests to verify separation of special and normal transactions.
 func TestNewTransactionsByPriceAndNonce_SpecialSeparation(t *testing.T) {
 	signer := types.HomesteadSigner{}
@@ -252,7 +256,7 @@ func TestNewTransactionsByPriceAndNonce_SpecialSeparation(t *testing.T) {
 				t.Errorf("expected %d special txs, got %d", tc.expectSpecial, len(specialTxs))
 			}
 			for _, tx := range specialTxs {
-				if !tx.IsSpecialTransaction(nil, nil) {
+				if !preForkSpecial(tx) {
 					t.Errorf("specialTxs contains non-special tx: %v", tx)
 				}
 			}
@@ -261,7 +265,7 @@ func TestNewTransactionsByPriceAndNonce_SpecialSeparation(t *testing.T) {
 			normalCount := 0
 			for tx := txset.Peek(); tx != nil; tx = txset.Peek() {
 				resolved := tx.Resolve()
-				if resolved == nil || resolved.IsSpecialTransaction(nil, nil) {
+				if resolved == nil || preForkSpecial(resolved) {
 					t.Errorf("txset contains special tx: %v", resolved)
 				}
 				normalCount++

@@ -460,23 +460,26 @@ func (p *TxPool) Nonce(addr common.Address) uint64 {
 // The two drift for as long as a head event is in flight, so a floor read in
 // that window can differ from the one admission applies. It self-corrects on
 // the next recheck, whose period is orders of magnitude longer than the window.
-func (p *TxPool) MinGasPrice() *big.Int {
+// PendingBlockNumber returns the height of the block pending on top of the
+// chain head: the earliest block a pooled transaction can be included in.
+// Returns nil if no chain head is known.
+func (p *TxPool) PendingBlockNumber() *big.Int {
 	var number *big.Int
 	if head := p.chain.CurrentBlock(); head != nil {
 		number = head.Number
 	}
-	return params.GetMinGasPrice(pendingBlockNumber(number), p.chain.Config())
+	return PendingBlockNumber(number)
+}
+
+func (p *TxPool) MinGasPrice() *big.Int {
+	return params.GetMinGasPrice(p.PendingBlockNumber(), p.chain.Config())
 }
 
 // IsSpecialTransaction reports whether tx gets special-transaction treatment,
 // judged at the block after the chain head: the earliest block it can be mined
 // in, as the subpools judge it. See types.IsSpecialTx.
 func (p *TxPool) IsSpecialTransaction(tx *types.Transaction) bool {
-	var number *big.Int
-	if head := p.chain.CurrentBlock(); head != nil {
-		number = head.Number
-	}
-	return tx.IsSpecialTransaction(p.chain.Config(), pendingBlockNumber(number))
+	return tx.IsSpecialTransaction(p.chain.Config(), p.PendingBlockNumber())
 }
 
 // Stats retrieves the current pool stats, namely the number of pending and the

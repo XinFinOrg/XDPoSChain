@@ -365,12 +365,13 @@ func (l *list) Add(tx *types.Transaction, priceBump uint64, isSpecial func(*type
 		// A transaction already occupies this nonce; decide whether the incoming
 		// one may replace it. Cases by (old, new) kind:
 		//
-		//   new special               -> replace: a special (block-signing/randomize)
-		//                                 tx always claims its nonce, evicting whatever
-		//                                 is there, bypassing the price-bump rules.
-		//                                 These txs are typically generated with a 0
-		//                                 gas price and are consensus-critical, so they
-		//                                 must never be blocked by a same-nonce tx.
+		//   new special               -> replace: a special tx, as classified by
+		//                                 isSpecial, always claims its nonce,
+		//                                 evicting whatever is there, bypassing the
+		//                                 price-bump rules. These txs are typically
+		//                                 generated with a 0 gas price and are
+		//                                 consensus-critical, so they must never be
+		//                                 blocked by a same-nonce tx.
 		//   old special, new regular  -> reject: a regular tx must not evict a pending
 		//                                 special tx.
 		//   old regular, new regular  -> replace only if the new tx beats the old on
