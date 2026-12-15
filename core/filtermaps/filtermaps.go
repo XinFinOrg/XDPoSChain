@@ -128,7 +128,12 @@ type FilterMaps struct {
 	targetView            *ChainView
 	historyCutoff         uint64
 	finalBlock, lastFinal uint64
+	finalHash             common.Hash
+	lastFinalHash         common.Hash
 	lastFinalEpoch        uint32
+	lastExportedBlock     uint64
+	lastExportedHash      common.Hash
+	lastExported          bool
 	targetMetadataChanged bool
 	tailMaintenance       bool
 	stop                  bool
@@ -277,6 +282,7 @@ func NewFilterMaps(db ethdb.KeyValueStore, initView *ChainView, historyCutoff, f
 		cleanedEpochsBefore: max(rs.MapsFirst>>params.logMapsPerEpoch, 1) - 1,
 		historyCutoff:       historyCutoff,
 		finalBlock:          finalBlock,
+		finalHash:           finalizedHash(initView, finalBlock),
 		matcherSyncCh:       make(chan *matcherSyncRequest),
 		matchers:            make(map[*FilterMapsMatcherBackend]struct{}),
 		filterMapCache:      lru.NewCache[uint32, filterMap](cachedFilterMaps),
@@ -892,12 +898,45 @@ func (f *FilterMaps) deleteTailEpoch(epoch uint32) (bool, error) {
 	}
 }
 
+// exportPending reports whether a checkpoint export can be attempted now.
+// It stays false while tryExportCheckpoints would defer for pending tail
+// backfill, so waitForNewHead does not wake for an export that cannot run yet.
+func (f *FilterMaps) exportPending() bool {
+	if !f.exportDue() {
+		return false
+	}
+	return f.exportFileName == "" || !f.tailBackfillPending()
+}
+
+// exportDue reports whether the finalized block target has not been exported
+// yet and is covered by the target chain view.
+func (f *FilterMaps) exportDue() bool {
+	if f.finalBlock == 0 {
+		return false
+	}
+	if f.targetView == nil || f.targetView.HeadNumber() < f.finalBlock {
+		return false
+	}
+	return f.finalBlock != f.lastFinal || f.finalHash != f.lastFinalHash
+}
+
+// tailBackfillPending reports whether tryIndexTail still has a tail epoch to
+// render.
+func (f *FilterMaps) tailBackfillPending() bool {
+	firstEpoch := f.mapEpoch(f.indexedRange.maps.First())
+	return firstEpoch > 0 && f.needTailEpoch(firstEpoch-1)
+}
+
 // tryExportCheckpoints attempts a checkpoint export for the current finalized block.
 func (f *FilterMaps) tryExportCheckpoints() {
-	if f.finalBlock == f.lastFinal {
+	if !f.exportPending() {
+		if f.exportDue() && f.exportFileName != "" && f.tailBackfillPending() {
+			log.Debug("Checkpoint export deferred until tail indexing completes", "finalBlock", f.finalBlock, "firstIndexedBlock", f.indexedRange.blocks.First())
+		}
 		return
 	}
 	f.lastFinal = f.finalBlock
+	f.lastFinalHash = f.finalHash
 	if f.exportFileName != "" {
 		f.exportCheckpoints()
 	}
@@ -908,33 +947,90 @@ func (f *FilterMaps) tryExportCheckpoints() {
 // Note: acquiring the indexLock read lock is unnecessary here, as this function
 // is always called within the indexLoop.
 func (f *FilterMaps) exportCheckpoints() {
-	finalLvPtr, err := f.getBlockLvPointer(f.finalBlock + 1)
-	if err != nil {
-		log.Error("Error fetching log value pointer of finalized block", "block", f.finalBlock, "error", err)
-		return
+	type checkpoint struct {
+		blockNumber uint64
+		blockID     common.Hash
+		lvPtr       uint64
 	}
-	epochCount := uint32(finalLvPtr >> (f.logValuesPerMap + f.logMapsPerEpoch))
-	if epochCount == f.lastFinalEpoch {
+	var (
+		checkpoints  []checkpoint
+		completeMaps = !f.indexedRange.maps.IsEmpty()
+		lastMap      uint32
+	)
+	if completeMaps {
+		lastMap = f.indexedRange.maps.Last()
+		// The last map may be partial while the head is indexed, so it cannot
+		// close an epoch yet. A head delimiter at the map end means the map is full.
+		if f.indexedRange.headIndexed && f.indexedRange.headDelimiter < uint64(lastMap+1)<<f.logValuesPerMap {
+			if lastMap == 0 {
+				completeMaps = false
+			} else {
+				lastMap--
+			}
+		}
+	}
+	if completeMaps {
+		maxEpoch := f.mapEpoch(lastMap)
+		// Check the boundaries around the last exported epoch before loading the
+		// whole checkpoint list, so finalized updates inside the next epoch stay
+		// cheap. Boundary block numbers never decrease with the epoch (the map
+		// renderer rejects non-continuous block numbers), so unchanged exported
+		// boundary hash and block number plus these two boundaries decide whether
+		// the checkpoint list can have changed. Anything unproven or unreadable
+		// falls through to the full walk.
+		if f.lastFinalEpoch > 0 {
+			prevBoundary := f.lastEpochMap(f.lastFinalEpoch - 1)
+			if prevBoundary <= lastMap {
+				if lastBlock, lastBlockID, err := f.getLastBlockOfMap(prevBoundary); err == nil &&
+					lastBlock == f.lastExportedBlock && lastBlockID == f.lastExportedHash && lastBlock <= f.finalBlock {
+					nextBoundary := f.lastEpochMap(f.lastFinalEpoch)
+					if nextBoundary > lastMap {
+						return
+					}
+					if nextBlock, _, err := f.getLastBlockOfMap(nextBoundary); err == nil && nextBlock > f.finalBlock {
+						return
+					}
+				}
+			}
+		}
+		// Epoch boundary markers and their log value pointers are retained even
+		// after tail pruning, unlike arbitrary block pointers below the retained
+		// history. Walk those boundaries to find the epochs fully covered by the
+		// finalized block.
+		for epoch := uint32(0); epoch <= maxEpoch; epoch++ {
+			mapIndex := f.lastEpochMap(epoch)
+			if mapIndex > lastMap {
+				break
+			}
+			lastBlock, lastBlockID, err := f.getLastBlockOfMap(mapIndex)
+			if err != nil {
+				log.Error("Error fetching last block of epoch", "epoch", epoch, "error", err)
+				return
+			}
+			if lastBlock > f.finalBlock {
+				break
+			}
+			lvPtr, err := f.getBlockLvPointer(lastBlock)
+			if err != nil {
+				log.Error("Error fetching log value pointer of last block", "block", lastBlock, "error", err)
+				return
+			}
+			checkpoints = append(checkpoints, checkpoint{blockNumber: lastBlock, blockID: lastBlockID, lvPtr: lvPtr})
+		}
+	}
+	epochCount := uint32(len(checkpoints))
+	if f.lastExported && epochCount == f.lastFinalEpoch && (epochCount == 0 ||
+		(checkpoints[epochCount-1].blockNumber == f.lastExportedBlock && checkpoints[epochCount-1].blockID == f.lastExportedHash)) {
 		return
 	}
 	var buf bytes.Buffer
 	buf.WriteString("[\n")
 	comma := ","
-	for epoch := uint32(0); epoch < epochCount; epoch++ {
-		lastBlock, lastBlockId, err := f.getLastBlockOfMap(f.lastEpochMap(epoch))
-		if err != nil {
-			log.Error("Error fetching last block of epoch", "epoch", epoch, "error", err)
-			return
-		}
-		lvPtr, err := f.getBlockLvPointer(lastBlock)
-		if err != nil {
-			log.Error("Error fetching log value pointer of last block", "block", lastBlock, "error", err)
-			return
-		}
-		if epoch == epochCount-1 {
+	for i, cp := range checkpoints {
+		if i == len(checkpoints)-1 {
 			comma = ""
 		}
-		fmt.Fprintf(&buf, "{\"blockNumber\": %d, \"blockId\": \"0x%064x\", \"firstIndex\": %d}%s\n", lastBlock, lastBlockId, lvPtr, comma)
+		fmt.Fprintf(&buf, "{\"blockNumber\": %d, \"blockId\": \"0x%064x\", \"firstIndex\": %d}%s\n", cp.blockNumber, cp.blockID, cp.lvPtr, comma)
 	}
 	buf.WriteString("]\n")
 
@@ -944,6 +1040,12 @@ func (f *FilterMaps) exportCheckpoints() {
 		return
 	}
 	f.lastFinalEpoch = epochCount
+	f.lastExported = true
+	if epochCount > 0 {
+		last := checkpoints[epochCount-1]
+		f.lastExportedBlock = last.blockNumber
+		f.lastExportedHash = last.blockID
+	}
 }
 
 // resolvePath returns the file path refers to after following symlinks,

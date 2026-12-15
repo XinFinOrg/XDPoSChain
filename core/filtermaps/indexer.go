@@ -120,6 +120,14 @@ func (f *FilterMaps) disableForError(op string, err error) {
 type targetUpdate struct {
 	targetView                *ChainView
 	historyCutoff, finalBlock uint64
+	finalHash                 common.Hash
+}
+
+func finalizedHash(view *ChainView, finalBlock uint64) common.Hash {
+	if finalBlock == 0 || view == nil || view.HeadNumber() < finalBlock {
+		return common.Hash{}
+	}
+	return view.BlockId(finalBlock)
 }
 
 // SetTarget sets a new target chain view for the indexer to render.
@@ -128,14 +136,16 @@ func (f *FilterMaps) SetTarget(targetView *ChainView, historyCutoff, finalBlock 
 	if targetView == nil {
 		panic("nil targetView")
 	}
+	update := targetUpdate{
+		targetView:    targetView,
+		historyCutoff: historyCutoff,
+		finalBlock:    finalBlock,
+		finalHash:     finalizedHash(targetView, finalBlock),
+	}
 	for {
 		select {
 		case <-f.targetCh:
-		case f.targetCh <- targetUpdate{
-			targetView:    targetView,
-			historyCutoff: historyCutoff,
-			finalBlock:    finalBlock,
-		}:
+		case f.targetCh <- update:
 			return
 		}
 	}
@@ -177,7 +187,7 @@ func (f *FilterMaps) WaitIdle() {
 // waitForNewHead blocks until there is a new target head to index and block
 // processing has been finished.
 func (f *FilterMaps) waitForNewHead() {
-	for !f.stop && (f.blockProcessing || (f.targetHeadIndexed() && !f.targetMetadataChanged)) {
+	for !f.stop && (f.blockProcessing || (f.targetHeadIndexed() && !f.targetMetadataChanged && !f.exportPending())) {
 		f.processSingleEvent(true)
 	}
 }
@@ -246,7 +256,7 @@ func (f *FilterMaps) waitIdleReply() bool {
 	case f.blockProcessing = <-f.blockProcessingCh:
 	default:
 	}
-	return !f.blockProcessing && !f.targetMetadataChanged && !f.tailMaintenance && f.targetHeadIndexed()
+	return !f.blockProcessing && !f.targetMetadataChanged && !f.tailMaintenance && !f.exportPending() && f.targetHeadIndexed()
 }
 
 // addMatcherSyncRequest queues a sync request for the indexer.
@@ -317,12 +327,13 @@ func (f *FilterMaps) clearMatcherSyncRequests() {
 
 // setTarget updates the target chain view of the iterator.
 func (f *FilterMaps) setTarget(target targetUpdate) {
-	if f.historyCutoff != target.historyCutoff || f.finalBlock != target.finalBlock {
+	if f.historyCutoff != target.historyCutoff || f.finalBlock != target.finalBlock || f.finalHash != target.finalHash {
 		f.targetMetadataChanged = true
 	}
 	f.targetView = target.targetView
 	f.historyCutoff = target.historyCutoff
 	f.finalBlock = target.finalBlock
+	f.finalHash = target.finalHash
 }
 
 // tryIndexHead tries to render head maps according to the current targetView.
