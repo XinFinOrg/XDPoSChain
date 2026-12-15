@@ -19,6 +19,7 @@ package txpool
 import (
 	"errors"
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -29,9 +30,13 @@ import (
 
 // TestValidateSpecialTxGasCap checks that a special tx the EVM runs is capped at
 // common.SpecialTxGasLimit, since its gas is free, while the sign route, which
-// runs no EVM and uses no block gas, is not.
+// runs no EVM and uses no block gas, and regular non-special transactions are not.
 func TestValidateSpecialTxGasCap(t *testing.T) {
 	t.Parallel()
+
+	if common.SpecialTxGasLimit != 1_000_000 {
+		t.Fatalf("common.SpecialTxGasLimit = %d, want 1000000", common.SpecialTxGasLimit)
+	}
 
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -39,24 +44,131 @@ func TestValidateSpecialTxGasCap(t *testing.T) {
 	}
 	signing := params.TestChainConfig.Clone()
 	signing.TIPSigningBlock = big.NewInt(0) // BlockSigners takes the sign route
+	atSigning := signing.Clone()
+	atSigning.TIPSigningBlock = big.NewInt(1) // BlockSigners takes the sign route at TIPSigning block
 	preSigning := signing.Clone()
 	preSigning.TIPSigningBlock = nil // BlockSigners still runs through the EVM
+	futureSigning := signing.Clone()
+	futureSigning.TIPSigningBlock = big.NewInt(10) // head is before TIPSigning
+
+	randomizeAddr := common.RandomizeSMCBinary
+	blockSignersAddr := common.BlockSignersBinary
+	regularAddr := common.HexToAddress("0x0000000000000000000000000000000000001234")
 
 	for _, tt := range []struct {
-		name    string
-		config  *params.ChainConfig
-		to      common.Address
-		gas     uint64
-		wantErr error
+		name       string
+		config     *params.ChainConfig
+		to         *common.Address
+		gas        uint64
+		gasPrice   int64
+		minTip     int64
+		wantErr    error
+		wantSubstr string
 	}{
-		{"randomize tx at the cap", signing, common.RandomizeSMCBinary, common.SpecialTxGasLimit, nil},
-		{"randomize tx above the cap", signing, common.RandomizeSMCBinary, common.SpecialTxGasLimit + 1, ErrSpecialTxGasLimit},
-		{"sign tx above the cap, sign route", signing, common.BlockSignersBinary, 2 * common.SpecialTxGasLimit, nil},
-		{"sign tx above the cap, before TIPSigning", preSigning, common.BlockSignersBinary, common.SpecialTxGasLimit + 1, ErrSpecialTxGasLimit},
+		{
+			name:    "randomize tx at the cap",
+			config:  signing,
+			to:      &randomizeAddr,
+			gas:     common.SpecialTxGasLimit,
+			wantErr: nil,
+		},
+		{
+			name:       "randomize tx above the cap",
+			config:     signing,
+			to:         &randomizeAddr,
+			gas:        common.SpecialTxGasLimit + 1,
+			wantErr:    ErrSpecialTxGasLimit,
+			wantSubstr: "gas 1000001, cap 1000000",
+		},
+		{
+			name:    "randomize tx at the cap, before TIPSigning",
+			config:  preSigning,
+			to:      &randomizeAddr,
+			gas:     common.SpecialTxGasLimit,
+			wantErr: nil,
+		},
+		{
+			name:       "randomize tx above the cap, before TIPSigning",
+			config:     preSigning,
+			to:         &randomizeAddr,
+			gas:        common.SpecialTxGasLimit + 1,
+			wantErr:    ErrSpecialTxGasLimit,
+			wantSubstr: "gas 1000001, cap 1000000",
+		},
+		{
+			name:    "sign tx at the cap, before TIPSigning",
+			config:  preSigning,
+			to:      &blockSignersAddr,
+			gas:     common.SpecialTxGasLimit,
+			wantErr: nil,
+		},
+		{
+			name:       "sign tx above the cap, before TIPSigning",
+			config:     preSigning,
+			to:         &blockSignersAddr,
+			gas:        common.SpecialTxGasLimit + 1,
+			wantErr:    ErrSpecialTxGasLimit,
+			wantSubstr: "gas 1000001, cap 1000000",
+		},
+		{
+			name:       "sign tx above the cap, before future TIPSigning",
+			config:     futureSigning,
+			to:         &blockSignersAddr,
+			gas:        common.SpecialTxGasLimit + 1,
+			wantErr:    ErrSpecialTxGasLimit,
+			wantSubstr: "gas 1000001, cap 1000000",
+		},
+		{
+			name:    "sign tx above the cap, sign route",
+			config:  signing,
+			to:      &blockSignersAddr,
+			gas:     2 * common.SpecialTxGasLimit,
+			wantErr: nil,
+		},
+		{
+			name:    "sign tx above the cap, at TIPSigning",
+			config:  atSigning,
+			to:      &blockSignersAddr,
+			gas:     2 * common.SpecialTxGasLimit,
+			wantErr: nil,
+		},
+		{
+			name:     "regular tx above the cap",
+			config:   signing,
+			to:       &regularAddr,
+			gas:      2 * common.SpecialTxGasLimit,
+			gasPrice: 1,
+			minTip:   1,
+			wantErr:  nil,
+		},
+		{
+			name:     "regular tx above the cap, before TIPSigning",
+			config:   preSigning,
+			to:       &regularAddr,
+			gas:      2 * common.SpecialTxGasLimit,
+			gasPrice: 1,
+			minTip:   1,
+			wantErr:  nil,
+		},
+		{
+			name:     "contract creation tx above the cap",
+			config:   signing,
+			to:       nil,
+			gas:      2 * common.SpecialTxGasLimit,
+			gasPrice: 1,
+			minTip:   1,
+			wantErr:  nil,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			signer := types.LatestSigner(tt.config)
-			tx, err := types.SignTx(types.NewTransaction(0, tt.to, big.NewInt(0), tt.gas, big.NewInt(0), nil), signer, key)
+			var unsigned *types.Transaction
+			if tt.to == nil {
+				unsigned = types.NewContractCreation(0, big.NewInt(0), tt.gas, big.NewInt(tt.gasPrice), nil)
+			} else {
+				unsigned = types.NewTransaction(0, *tt.to, big.NewInt(0), tt.gas, big.NewInt(tt.gasPrice), nil)
+			}
+			tx, err := types.SignTx(unsigned, signer, key)
 			if err != nil {
 				t.Fatalf("failed to sign tx: %v", err)
 			}
@@ -65,11 +177,14 @@ func TestValidateSpecialTxGasCap(t *testing.T) {
 				Config:    tt.config,
 				Accept:    1 << types.LegacyTxType,
 				MaxSize:   tx.Size(),
-				MinTip:    big.NewInt(0),
+				MinTip:    big.NewInt(tt.minTip),
 				NotSigner: func(common.Address) bool { return false },
 			})
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("error = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantSubstr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantSubstr)) {
+				t.Fatalf("error string = %q, want substring %q", err, tt.wantSubstr)
 			}
 		})
 	}
