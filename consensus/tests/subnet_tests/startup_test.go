@@ -107,6 +107,10 @@ func newDiskSubnetFixture(t *testing.T) (string, *subnetHarness, common.Hash, *e
 	t.Helper()
 	dir := t.TempDir()
 
+	// Every resource is released by a defer registered as it is acquired, so a
+	// failure anywhere below releases the database and the datadir lock too.
+	// The defers run in reverse: the chain stops before the engine drainers,
+	// the database and the stack.
 	stack, err := node.New(&node.Config{
 		Name:    "XDC",
 		DataDir: dir,
@@ -115,11 +119,12 @@ func newDiskSubnetFixture(t *testing.T) (string, *subnetHarness, common.Hash, *e
 	if err != nil {
 		t.Fatalf("node.New: %v", err)
 	}
+	defer stack.Close()
 	db, err := stack.OpenDatabase("chaindata", 16, 16, "", false)
 	if err != nil {
-		stack.Close()
 		t.Fatalf("open chaindata: %v", err)
 	}
+	defer db.Close()
 
 	h := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
 	offline := h.nodes[1].addr
@@ -129,29 +134,22 @@ func newDiskSubnetFixture(t *testing.T) (string, *subnetHarness, common.Hash, *e
 
 	engine, err := XDPoS.New(h.config, db)
 	if err != nil {
-		db.Close()
-		stack.Close()
 		t.Fatalf("XDPoS.New: %v", err)
 	}
+	// Receives the miner wait period engine.Initial sends below.
+	defer drainEngine(engine)()
 	cacheCfg := &core.CacheConfig{TrieDirtyDisabled: true}
 	bc, err := core.NewBlockChain(db, cacheCfg, h.genesis, engine, vm.Config{})
 	if err != nil {
-		db.Close()
-		stack.Close()
 		t.Fatalf("NewBlockChain: %v", err)
 	}
+	defer bc.Stop()
 	hooks.AttachConsensusV2Hooks(engine, bc, h.config)
 	if err := engine.Initial(bc, bc.CurrentBlock()); err != nil {
-		bc.Stop()
-		db.Close()
-		stack.Close()
 		t.Fatalf("engine.Initial: %v", err)
 	}
 	for n := uint64(1); n <= h.head().NumberU64(); n++ {
 		if _, err := bc.InsertChain(h.bc.GetBlocksFromHash(h.bc.GetHeaderByNumber(n).Hash(), 1)); err != nil {
-			bc.Stop()
-			db.Close()
-			stack.Close()
 			t.Fatalf("insert block %d: %v", n, err)
 		}
 	}
@@ -159,28 +157,15 @@ func newDiskSubnetFixture(t *testing.T) (string, *subnetHarness, common.Hash, *e
 	gapHeader := bc.GetHeaderByNumber(2*testEpoch - testGap)
 	blob, err := rawdb.ReadXdposV2Snapshot(db, gapHeader.Hash())
 	if err != nil {
-		bc.Stop()
-		db.Close()
-		stack.Close()
 		t.Fatalf("read stored gap snapshot: %v", err)
 	}
 	want := new(engine_v2.SnapshotV2)
 	if err := json.Unmarshal(blob, want); err != nil {
-		bc.Stop()
-		db.Close()
-		stack.Close()
 		t.Fatalf("unmarshal gap snapshot: %v", err)
 	}
 	if !slices.Equal(want.NextEpochPenalties, []common.Address{offline}) {
-		bc.Stop()
-		db.Close()
-		stack.Close()
 		t.Fatalf("expected penalty [%v] at gap block %d, got %v", offline, gapHeader.Number.Uint64(), want.NextEpochPenalties)
 	}
-
-	bc.Stop()
-	db.Close()
-	stack.Close()
 	return dir, h, gapHeader.Hash(), want
 }
 

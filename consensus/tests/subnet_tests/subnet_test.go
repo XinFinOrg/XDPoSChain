@@ -25,6 +25,7 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/accounts"
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core"
@@ -515,6 +516,9 @@ func TestSubnetBatchSync(t *testing.T) {
 		}
 		// Unsplit batch holding gap + epoch switch stops locally when the gap
 		// snapshot is not yet stored, keeping the blocks before it.
+		if !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+			t.Fatalf("batch sync stopped at block %d with an unexpected error: %v", all[n].NumberU64(), err)
+		}
 		if n == 0 {
 			t.Fatalf("batch sync made no progress: %v", err)
 		}

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"math/big"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -207,6 +208,8 @@ func (h *subnetHarness) start() {
 	if err != nil {
 		t.Fatalf("engine: %v", err)
 	}
+	// Cleanups run last-in first-out: the chain stops before the drainers.
+	t.Cleanup(drainEngine(engine))
 	bc, err := core.NewBlockChain(h.db, nil, h.genesis, engine, vm.Config{})
 	if err != nil {
 		t.Fatalf("blockchain: %v", err)
@@ -217,16 +220,40 @@ func (h *subnetHarness) start() {
 	if err := engine.Initial(bc, bc.CurrentBlock()); err != nil {
 		t.Fatalf("initial: %v", err)
 	}
+}
+
+// drainEngine receives from the channels the engine sends to, so its senders
+// never block, until the returned stop function is called; stop waits for the
+// receivers to return. Call stop after the chain that drives the engine has
+// stopped. A countdown timeout that fires later, in a test that authorized a
+// signer, is sent from its own goroutine and only leaves that goroutine blocked.
+func drainEngine(engine *XDPoS.XDPoS) (stop func()) {
+	var (
+		done = make(chan struct{})
+		wg   sync.WaitGroup
+	)
+	drainChannel(&wg, done, engine.EngineV2.BroadcastCh)
+	drainChannel(&wg, done, engine.MinePeriodCh)
+	drainChannel(&wg, done, engine.NewRoundCh)
+	return func() {
+		close(done)
+		wg.Wait()
+	}
+}
+
+func drainChannel[T any](wg *sync.WaitGroup, done <-chan struct{}, ch <-chan T) {
+	wg.Add(1)
 	go func() {
-		for range engine.EngineV2.BroadcastCh {
-		}
-	}()
-	go func() {
-		for range engine.MinePeriodCh {
-		}
-	}()
-	go func() {
-		for range engine.NewRoundCh {
+		defer wg.Done()
+		for {
+			select {
+			case _, ok := <-ch:
+				if !ok {
+					return
+				}
+			case <-done:
+				return
+			}
 		}
 	}()
 }
