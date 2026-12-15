@@ -86,14 +86,114 @@ func TestHandshake(t *testing.T) {
 
 	// A -> B   FINDNODE (handshake packet)
 	findnode, _ := net.nodeA.encodeWithChallenge(t, net.nodeB, challenge, &Findnode{})
+	if net.nodeA.c.Session(net.nodeB.id(), net.nodeB.addr()) != nil {
+		t.Fatalf("node A session confirmed before receiving handshake response")
+	}
 	net.nodeB.expectDecode(t, FindnodeMsg, findnode)
+	if net.nodeB.c.Session(net.nodeA.id(), net.nodeA.addr()) == nil {
+		t.Fatalf("node B session not available after decoding handshake")
+	}
 	if len(net.nodeB.c.sc.handshakes) > 0 {
 		t.Fatalf("node B didn't remove handshake from challenge map")
+	}
+	if net.nodeA.c.Session(net.nodeB.id(), net.nodeB.addr()) != nil {
+		t.Fatalf("node A session confirmed before receiving handshake response")
 	}
 
 	// A <- B   NODES
 	nodes, _ := net.nodeB.encode(t, net.nodeA, &Nodes{RespCount: 1})
 	net.nodeA.expectDecode(t, NodesMsg, nodes)
+	if net.nodeA.c.Session(net.nodeB.id(), net.nodeB.addr()) == nil {
+		t.Fatalf("node A session not confirmed after decoding handshake response")
+	}
+}
+
+// This test checks that handshake encoding leaves the session cache untouched
+// until the new session is explicitly stored.
+func TestEncodeHandshakeDefersSessionCache(t *testing.T) {
+	t.Parallel()
+	net := newHandshakeTest()
+	defer net.close()
+
+	net.nodeA.c.sc = NewSessionCache(1, &net.clock)
+	otherID := enode.ID{1}
+	otherAddr := "127.0.0.1:30303"
+	otherSession := &session{
+		writeKey: []byte("0123456789abcdef"),
+		readKey:  []byte("fedcba9876543210"),
+	}
+	net.nodeA.c.StoreSession(otherID, otherAddr, otherSession)
+
+	challenge := &Whoareyou{Node: net.nodeB.n(), IDNonce: testIDnonce}
+	_, _, session, err := net.nodeA.c.EncodeHandshake(net.nodeB.id(), net.nodeB.addr(), &Findnode{}, challenge)
+	if err != nil {
+		t.Fatalf("can't encode handshake: %v", err)
+	}
+	if session == nil {
+		t.Fatal("handshake did not return a session")
+	}
+	if got := net.nodeA.c.CachedSession(otherID, otherAddr); got != otherSession {
+		t.Fatalf("encoding handshake evicted cached session: got %p, want %p", got, otherSession)
+	}
+	if got := net.nodeA.c.CachedSession(net.nodeB.id(), net.nodeB.addr()); got != nil {
+		t.Fatalf("encoding handshake cached session before write: %p", got)
+	}
+
+	net.nodeA.c.StoreSession(net.nodeB.id(), net.nodeB.addr(), session)
+	if got := net.nodeA.c.CachedSession(net.nodeB.id(), net.nodeB.addr()); got != session {
+		t.Fatalf("stored session = %p, want %p", got, session)
+	}
+	if got := net.nodeA.c.CachedSession(otherID, otherAddr); got != nil {
+		t.Fatalf("full cache still contains other session after store: %p", got)
+	}
+}
+
+// This test checks that EncodeWithSession uses the supplied session after the
+// sender's cache entry has been removed.
+func TestEncodeWithSessionUsesRetainedSession(t *testing.T) {
+	t.Parallel()
+	net := newHandshakeTest()
+	defer net.close()
+
+	// Complete the handshake between A and B.
+	packet, _ := net.nodeA.encode(t, net.nodeB, &Findnode{})
+	resp := net.nodeB.expectDecode(t, UnknownPacket, packet)
+	challenge := &Whoareyou{
+		Nonce:     resp.(*Unknown).Nonce,
+		IDNonce:   testIDnonce,
+		RecordSeq: 0,
+	}
+	whoareyou, _ := net.nodeB.encode(t, net.nodeA, challenge)
+	net.nodeA.expectDecode(t, WhoareyouPacket, whoareyou)
+	findnode, _ := net.nodeA.encodeWithChallenge(t, net.nodeB, challenge, &Findnode{})
+	net.nodeB.expectDecode(t, FindnodeMsg, findnode)
+	nodes, _ := net.nodeB.encode(t, net.nodeA, &Nodes{RespCount: 1})
+	net.nodeA.expectDecode(t, NodesMsg, nodes)
+
+	session := net.nodeA.c.CachedSession(net.nodeB.id(), net.nodeB.addr())
+	if session == nil {
+		t.Fatal("node A has no cached session after handshake")
+	}
+	key := sessionID{id: net.nodeB.id(), addr: net.nodeB.addr()}
+	net.nodeA.c.sc.sessions.Remove(key)
+	if got := net.nodeA.c.CachedSession(net.nodeB.id(), net.nodeB.addr()); got != nil {
+		t.Fatalf("session still cached after removal: %p", got)
+	}
+
+	// A TALK reply encoded with the retained session must still be decodable by B.
+	talk := &TalkResponse{ReqID: []byte("talk"), Message: []byte("reply")}
+	enc, _, err := net.nodeA.c.EncodeWithSession(net.nodeB.id(), net.nodeB.addr(), talk, session)
+	if err != nil {
+		t.Fatalf("can't encode TALKRESP with retained session: %v", err)
+	}
+	decoded := net.nodeB.expectDecode(t, TalkResponseMsg, enc)
+	respTalk, ok := decoded.(*TalkResponse)
+	if !ok {
+		t.Fatalf("decoded packet type %T, want *TalkResponse", decoded)
+	}
+	if !bytes.Equal(respTalk.ReqID, talk.ReqID) || !bytes.Equal(respTalk.Message, talk.Message) {
+		t.Fatalf("wrong TALKRESP: reqid %q message %q", respTalk.ReqID, respTalk.Message)
+	}
 }
 
 // This test checks that a custom protocol ID is used and that packets with a
