@@ -43,6 +43,25 @@ func pendingBlockNumber(number *big.Int) *big.Int {
 	return new(big.Int).Add(number, common.Big1)
 }
 
+// CheckSpecialTxGasLimit rejects EVM-routed special transactions whose gas
+// limit exceeds common.SpecialTxGasLimit. Because special transactions pay no
+// gas price, burning EVM gas is free, so without the cap a signer could fill
+// whole blocks at no cost, e.g. with an out-of-gas setSecret call during the
+// secret window. Regular transactions and sign-route transactions (which run
+// no EVM and use no block gas) are unaffected.
+func CheckSpecialTxGasLimit(cfg *params.ChainConfig, pendingNum *big.Int, tx *types.Transaction) error {
+	if !tx.IsSpecialTransaction() {
+		return nil
+	}
+	if cfg != nil && core.IsSignTransactionRoute(cfg, pendingNum, tx) {
+		return nil
+	}
+	if tx.Gas() > common.SpecialTxGasLimit {
+		return fmt.Errorf("%w: gas %d, cap %d", ErrSpecialTxGasLimit, tx.Gas(), common.SpecialTxGasLimit)
+	}
+	return nil
+}
+
 // ValidationOptions define certain differences between transaction validation
 // across the different pools without having to duplicate those checks.
 type ValidationOptions struct {
@@ -138,12 +157,8 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 		if core.IsSignTransactionRoute(opts.Config, pendingBlockNumber(head.Number), tx) {
 			return nil
 		}
-		// The EVM charges this gas at a zero gas price, so burning it is free. Cap it
-		// at what the protocol's own randomize txs use; without the cap a signer
-		// could fill whole blocks at no cost, e.g. with an out-of-gas setSecret
-		// call during the secret window.
-		if tx.Gas() > common.SpecialTxGasLimit {
-			return fmt.Errorf("%w: gas %d, cap %d", ErrSpecialTxGasLimit, tx.Gas(), common.SpecialTxGasLimit)
+		if err := CheckSpecialTxGasLimit(opts.Config, pendingBlockNumber(head.Number), tx); err != nil {
+			return err
 		}
 		if err := validateIntrinsicAndFloor(tx, from, value, rules); err != nil {
 			return err
