@@ -263,6 +263,54 @@ func TestSubnetHeaderVerification(t *testing.T) {
 	}
 }
 
+// TestSubnetEpochSwitchValidatorOrderIsEnforced checks that an epoch switch
+// header cannot reorder its validators to make a non-leader the leader of its
+// round: the set matches the computed one, but the order does not.
+func TestSubnetEpochSwitchValidatorOrderIsEnforced(t *testing.T) {
+	h := newSubnetHarness(t, 4, []int64{40, 30, 20, 10}, 4)
+	h.extend(testEpoch-1, nil)
+
+	parent := h.head()
+	honest := h.buildBlock(parent, blockOpts{})
+	mns := common.ExtractAddressFromBytes(honest.Header().Validators)
+	if len(mns) < 2 {
+		t.Fatalf("epoch switch has %d validators, need at least 2", len(mns))
+	}
+	round := h.round[honest.Hash()]
+	leaderIndex := int(uint64(round) % testEpoch % uint64(len(mns)))
+	otherIndex := (leaderIndex + 1) % len(mns)
+	impostor := h.byAddr[mns[otherIndex]]
+
+	reordered := slices.Clone(mns)
+	reordered[leaderIndex], reordered[otherIndex] = reordered[otherIndex], reordered[leaderIndex]
+	header := honest.Header()
+	header.Validators = packAddresses(reordered)
+	header.Coinbase = impostor.addr
+	h.seal(header, impostor.key)
+	forged := honest.WithSeal(header)
+
+	if _, err := h.bc.InsertChain(types.Blocks{forged}); !errors.Is(err, utils.ErrValidatorsNotLegit) {
+		t.Fatalf("reordered epoch switch: got err %v, want %v", err, utils.ErrValidatorsNotLegit)
+	}
+
+	// The rightful leader keeps its slot but reorders the others, which would
+	// set the leader order of the rest of the epoch.
+	if len(mns) < 3 {
+		t.Fatalf("epoch switch has %d validators, need at least 3", len(mns))
+	}
+	a, b := (leaderIndex+1)%len(mns), (leaderIndex+2)%len(mns)
+	reordered = slices.Clone(mns)
+	reordered[a], reordered[b] = reordered[b], reordered[a]
+	leader := h.byAddr[mns[leaderIndex]]
+	header = honest.Header()
+	header.Validators = packAddresses(reordered)
+	h.seal(header, leader.key)
+	if _, err := h.bc.InsertChain(types.Blocks{honest.WithSeal(header)}); !errors.Is(err, utils.ErrValidatorsNotLegit) {
+		t.Fatalf("leader-kept reordered epoch switch: got err %v, want %v", err, utils.ErrValidatorsNotLegit)
+	}
+	h.insert(honest)
+}
+
 func TestSubnetPrepareMatchesSpecification(t *testing.T) {
 	h := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
 	h.offline[h.nodes[3].addr] = true

@@ -213,6 +213,11 @@ func (x *XDPoS_v2) getSnapshotByHash(chain consensus.ChainReader, hash common.Ha
 	}
 	snap, err := x.BuildGapSnapshot(chain, statedb, header)
 	if err != nil {
+		// A trie node missing below the root fails a read only after the open,
+		// and is as local as a failed open.
+		if statedb.Error() != nil {
+			return nil, fmt.Errorf("%w: gap block %d (%s): %w", consensus.ErrGapSnapshotUnavailable, number, hash.Hex(), err)
+		}
 		return nil, err
 	}
 	// Only cached: storing stays with the chain, which writes the snapshot of a

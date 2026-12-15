@@ -70,7 +70,8 @@ publishing results in standard epoch-switch headers:
 - **Epoch-switch publication:** at each epoch switch (`n % Epoch == 0`,
   `n > 0`), `Prepare` and `verifyHeader` use the standard mainnet paths to
   populate and verify both `header.Validators` (candidates minus penalties in
-  candidate order, capped at `MaxMasternodes`, compared as a set) and
+  candidate order, capped at `MaxMasternodes`, which must match the computed
+  list in exact order so the header cannot choose the leader order) and
   `header.Penalties` (the complete active penalty set from the gap snapshot).
   Non-epoch-switch blocks must have empty `Validators` and `Penalties`.
 - **Snapshots keyed by gap block hash:** `subnetGapSnapshotForEpochSwitch`

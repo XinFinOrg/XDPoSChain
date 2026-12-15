@@ -152,3 +152,53 @@ func TestSubnetPreTIPSigningCacheParity(t *testing.T) {
 		t.Fatalf("replica head = %s, want %s", replica.head().Hash(), h.head().Hash())
 	}
 }
+
+// TestSubnetPreTIPSigningIgnoresUnfilteredCache checks that a reverted
+// pre-TIPSigning signing tx keeps its sender penalized even when the signing-tx
+// cache holds the unfiltered entry that RPC and reward readers store for the
+// block, as it would after a restart or an eviction.
+func TestSubnetPreTIPSigningIgnoresUnfilteredCache(t *testing.T) {
+	cfg := subnetTestConfig(4)
+	cfg.TIPSigningBlock = nil // pre-TIPSigning
+
+	h := newSubnetHarnessWithConfig(t, cfg, []int64{50, 40, 30, 20, 10}, 4, func(g *core.Genesis) {
+		g.Alloc[common.BlockSignersBinary] = types.Account{
+			Balance: big.NewInt(0),
+			// PUSH1 0x00; PUSH1 0x00; REVERT
+			Code: []byte{0x60, 0x00, 0x60, 0x00, 0xfd},
+		}
+	})
+	penalized := h.nodes[3]
+	h.offline[penalized.addr] = true
+	h.extend(testEpoch, nil)
+
+	h.offline[penalized.addr] = false
+	targetNum := uint64(common.MergeSignRange)
+	targetHash := h.bc.GetHeaderByNumber(targetNum).Hash()
+	txNum := uint64(testEpoch + 5)
+	h.extend(txNum, func(n uint64) blockOpts {
+		if n != txNum {
+			return blockOpts{}
+		}
+		return blockOpts{
+			txs: func(*types.Header) []*types.Transaction {
+				nonce := h.stateAtHead().GetNonce(penalized.addr)
+				return []*types.Transaction{h.signingTx(penalized, nonce, targetNum, targetHash)}
+			},
+		}
+	})
+	txBlk := h.bc.GetBlockByNumber(txNum)
+	if rcpts := h.bc.GetReceiptsByHash(txBlk.Hash()); len(rcpts) != 1 || rcpts[0].Status != types.ReceiptStatusFailed {
+		t.Fatalf("expected one failed receipt, got %+v", rcpts)
+	}
+	// Replace the receipt-filtered entry with the unfiltered one.
+	if got := h.engine.CacheSigningTxs(txBlk.Hash(), txBlk.Transactions()); len(got) != 1 {
+		t.Fatalf("unfiltered cache entry has %d signing txs, want 1", len(got))
+	}
+
+	h.extend(2*testEpoch, nil)
+	sw2 := h.bc.GetHeaderByNumber(2 * testEpoch)
+	if !slices.Equal(common.ExtractAddressFromBytes(sw2.Penalties), []common.Address{penalized.addr}) {
+		t.Fatalf("reverted pre-TIPSigning tx cleared the penalty through the cache: %v", common.ExtractAddressFromBytes(sw2.Penalties))
+	}
+}

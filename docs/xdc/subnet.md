@@ -95,9 +95,10 @@ unified mainnet headers must apply the following contract:
   to read `header.Penalties` from the current epoch's switch header instead of
   `gap+1`, and publishing `header.Penalties` in epoch-switch headers instead of
   `gap+1`.
-- Update `XdcSubnetSealValidator` epoch-switch `Validators` comparison from
-  order-sensitive `SequenceEqual` to set comparison (`ListsAreEqual`) to match
-  `XDPoSChain` and mainnet Nethermind.
+- Keep the order-sensitive `SequenceEqual` comparison of epoch-switch
+  `Validators` in `XdcSubnetSealValidator`: `XDPoSChain` rejects a subnet epoch
+  switch whose `Validators` are the computed set in a different order, because
+  that order sets the leader of every round in the epoch.
 
 ### 4. `Subnet-Deployment` Generator & `subnet-stats-service`
 

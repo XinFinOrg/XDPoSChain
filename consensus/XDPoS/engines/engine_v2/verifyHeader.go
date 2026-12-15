@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -155,15 +156,15 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 				}
 				return utils.ErrValidatorsNotLegit
 			}
-			// On a subnet, use the validated header.Validators order for the
-			// leader check so fullVerify=true matches fullVerify=false and
-			// subsequent blocks in the epoch. Non-subnet chains keep the
-			// computed localMasterNodes order.
-			if x.config.IsSubnet {
-				masterNodes = validatorsAddress
-			} else {
-				masterNodes = localMasterNodes
+			// The leader check below uses the computed order, so the header
+			// cannot pick the leader. A subnet also requires header.Validators
+			// to be in that exact order: the rest of the epoch and the reduced
+			// check read the leader order from the header.
+			if x.config.IsSubnet && !slices.Equal(localMasterNodes, validatorsAddress) {
+				log.Warn("[verifyHeader] subnet epoch switch validators are not in the computed order", "Number", header.Number, "Hash", header.Hash())
+				return utils.ErrValidatorsNotLegit
 			}
+			masterNodes = localMasterNodes
 
 			penaltiesAddress := common.ExtractAddressFromBytes(header.Penalties)
 			if !utils.CompareSignersLists(localPenalties, penaltiesAddress) {
