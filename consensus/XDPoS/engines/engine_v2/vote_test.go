@@ -78,6 +78,7 @@ func TestVerifyVoteMessage_VoteRoundTooOld(t *testing.T) {
 		currentRound: 10,
 		lock:         sync.RWMutex{},
 	}
+	engine.relayRound.Store(10)
 
 	// Create a vote with a round number less than current round
 	vote := &types.Vote{
@@ -153,6 +154,7 @@ func TestVerifyVoteMessage_RejectsNonGapNumber(t *testing.T) {
 		config:       &params.XDPoSConfig{Epoch: 900, Gap: 450},
 		currentRound: 1,
 	}
+	engine.relayRound.Store(1)
 	vote := &types.Vote{
 		ProposedBlockInfo: &types.BlockInfo{
 			Hash:   common.StringToHash("some-block"),
@@ -175,6 +177,7 @@ func TestVerifyVoteMessage_AcceptsChainStartGapNumber(t *testing.T) {
 		config:       &params.XDPoSConfig{Epoch: 900, Gap: 450},
 		currentRound: 1,
 	}
+	engine.relayRound.Store(1)
 	vote := &types.Vote{
 		ProposedBlockInfo: &types.BlockInfo{
 			Hash:   common.StringToHash("some-block"),
