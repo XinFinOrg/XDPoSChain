@@ -581,7 +581,7 @@ func TestQueueAdmissionDropsQueuedTxSupersededBySpecialTx(t *testing.T) {
 		pricedTransaction(3, 100000, big.NewInt(300000000), key),
 		pricedTransaction(4, 100000, big.NewInt(300000000), key),
 	} {
-		queued.Add(tx, 0)
+		queued.Add(tx, 0, preForkSpecial)
 		pool.all.Add(tx)
 		pool.priced.Put(tx)
 	}
@@ -597,7 +597,7 @@ func TestQueueAdmissionDropsQueuedTxSupersededBySpecialTx(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to sign special transaction: %v", err)
 	}
-	if !special.IsSpecialTransaction() {
+	if !special.IsSpecialTransaction(nil, nil) {
 		t.Fatal("test setup: transaction is not special")
 	}
 	batch := types.Transactions{special, pricedTransaction(5, 100000, big.NewInt(300000000), key)}
@@ -634,7 +634,7 @@ func TestQueueAdmissionStaleGapFillerKeepsRun(t *testing.T) {
 	queued := newList(false)
 	for _, nonce := range []uint64{0, 1, 2, 3, 10, 11} {
 		tx := pricedTransaction(nonce, 100000, big.NewInt(300000000), key)
-		queued.Add(tx, 0)
+		queued.Add(tx, 0, preForkSpecial)
 		pool.all.Add(tx)
 		pool.priced.Put(tx)
 	}
@@ -683,7 +683,7 @@ func TestQueueAdmissionKeepsReplacementWhenTrimming(t *testing.T) {
 		if nonce == 9 {
 			original = tx
 		}
-		queued.Add(tx, 0)
+		queued.Add(tx, 0, preForkSpecial)
 		pool.all.Add(tx)
 		pool.priced.Put(tx)
 	}
@@ -741,7 +741,7 @@ func TestQueueAdmissionKeepsReplacementAfterOriginalEvicted(t *testing.T) {
 		if nonce == 6 {
 			original = tx
 		}
-		queued.Add(tx, 0)
+		queued.Add(tx, 0, preForkSpecial)
 		pool.all.Add(tx)
 		pool.priced.Put(tx)
 	}
@@ -790,7 +790,7 @@ func TestQueueAdmissionTrimsOversizedQueueInOnePass(t *testing.T) {
 		if nonce == 119 {
 			original = tx
 		}
-		queued.Add(tx, 0)
+		queued.Add(tx, 0, preForkSpecial)
 		pool.all.Add(tx)
 		pool.priced.Put(tx)
 	}
@@ -841,7 +841,7 @@ func TestQueueAdmissionRunAboveStaleQueue(t *testing.T) {
 	queued := newList(false)
 	for _, nonce := range []uint64{0, 1, 2, 3, 10, 11} {
 		tx := pricedTransaction(nonce, 100000, big.NewInt(300000000), key)
-		queued.Add(tx, 0)
+		queued.Add(tx, 0, preForkSpecial)
 		pool.all.Add(tx)
 		pool.priced.Put(tx)
 	}
