@@ -143,7 +143,7 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 		// could fill whole blocks at no cost, e.g. with an out-of-gas setSecret
 		// call during the secret window.
 		if tx.Gas() > common.SpecialTxGasLimit {
-			return fmt.Errorf("%w: gas %v, cap %v", ErrSpecialTxGasLimit, tx.Gas(), common.SpecialTxGasLimit)
+			return fmt.Errorf("%w: gas %d, cap %d", ErrSpecialTxGasLimit, tx.Gas(), common.SpecialTxGasLimit)
 		}
 		if err := validateIntrinsicAndFloor(tx, from, value, rules); err != nil {
 			return err
