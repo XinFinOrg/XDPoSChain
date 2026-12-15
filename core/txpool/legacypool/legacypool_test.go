@@ -5542,3 +5542,582 @@ func TestSpecialTxEventDeliveredInSingleReorg(t *testing.T) {
 		t.Fatalf("special tx announced by more than one reorg run: %v", err)
 	}
 }
+
+type reorgBlockChain struct {
+	BlockChain
+	blocks map[common.Hash]*types.Block
+}
+
+func (bc *reorgBlockChain) GetBlock(hash common.Hash, number uint64) *types.Block {
+	if blk, ok := bc.blocks[hash]; ok && blk.NumberU64() == number {
+		return blk
+	}
+	return bc.BlockChain.GetBlock(hash, number)
+}
+
+func signToTx(t *testing.T, signer types.Signer, key *ecdsa.PrivateKey, nonce uint64, to common.Address, gasPrice *big.Int) *types.Transaction {
+	t.Helper()
+	tx, err := types.SignTx(types.NewTransaction(nonce, to, common.Big0, 100_000, gasPrice, nil), signer, key)
+	if err != nil {
+		t.Fatalf("failed to sign legacy tx: %v", err)
+	}
+	return tx
+}
+
+func signDynamicToTx(t *testing.T, signer types.Signer, key *ecdsa.PrivateKey, nonce uint64, to common.Address, feeCap, tipCap *big.Int) *types.Transaction {
+	t.Helper()
+	tx, err := types.SignNewTx(key, signer, &types.DynamicFeeTx{
+		ChainID:   signer.ChainID(),
+		Nonce:     nonce,
+		GasTipCap: tipCap,
+		GasFeeCap: feeCap,
+		Gas:       100_000,
+		To:        &to,
+		Value:     common.Big0,
+	})
+	if err != nil {
+		t.Fatalf("failed to sign dynamic fee tx: %v", err)
+	}
+	return tx
+}
+
+// TestSweepRandomizeOnTIPRandomizeDisableFork verifies that LegacyPool.runReorg
+// sweeps newly-invalid RandomizeSMC (0x90) transactions when crossing
+// TIPRandomizeDisable in either direction, leaves valid and unrelated
+// transactions untouched, unblocks the sender's nonce sequence, and drops
+// nothing if the reset aborts.
+func TestSweepRandomizeOnTIPRandomizeDisableFork(t *testing.T) {
+	t.Parallel()
+
+	const fork = int64(20)
+	balance := new(big.Int).Mul(big.NewInt(10), big.NewInt(params.Ether))
+
+	t.Run("forward crossing evicts invalid pending and queued randomize txs and unblocks nonce", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := cloneLegacyPoolTestChainConfig(params.TestChainConfig)
+		cfg.TIPRandomizeDisableBlock = big.NewInt(fork)
+		cfg.EIP1559Block = nil
+
+		pool, _ := setupPoolWithConfig(cfg)
+		defer pool.Close()
+
+		minGas := params.GetMinGasPrice(big.NewInt(fork), pool.chainconfig)
+		gasTip := new(big.Int).Mul(minGas, big.NewInt(2))
+		if err := pool.SetGasTip(gasTip); err != nil {
+			t.Fatalf("failed to set gas tip: %v", err)
+		}
+
+		// Generate 7 distinct keys: 6 signers + 1 regular sender.
+		keys := make([]*ecdsa.PrivateKey, 7)
+		addrs := make([]common.Address, 7)
+		signers := make(map[common.Address]bool)
+		for i := range keys {
+			k, err := crypto.GenerateKey()
+			if err != nil {
+				t.Fatalf("failed to generate key %d: %v", i, err)
+			}
+			keys[i] = k
+			addrs[i] = crypto.PubkeyToAddress(k.PublicKey)
+			testAddBalance(pool, addrs[i], balance)
+			if i < 6 {
+				signers[addrs[i]] = true
+			}
+		}
+		pool.SetSigner(func(addr common.Address) bool { return signers[addr] })
+
+		// Park at head = fork-2 so pending block = fork-1 (pre-fork).
+		<-pool.requestReset(nil, newTestHeader(fork-2))
+
+		belowMin := new(big.Int).Sub(minGas, common.Big1)
+		txSigner := pool.signer
+
+		zeroPending := signToTx(t, txSigner, keys[0], 0, common.RandomizeSMCBinary, common.Big0)
+		zeroQueued := signToTx(t, txSigner, keys[0], 2, common.RandomizeSMCBinary, common.Big0)
+		belowMinPending := signToTx(t, txSigner, keys[1], 0, common.RandomizeSMCBinary, belowMin)
+		belowMinQueued := signToTx(t, txSigner, keys[1], 2, common.RandomizeSMCBinary, belowMin)
+		belowTipPending := signToTx(t, txSigner, keys[2], 0, common.RandomizeSMCBinary, minGas)
+		belowTipQueued := signToTx(t, txSigner, keys[2], 2, common.RandomizeSMCBinary, minGas)
+		validRand := signToTx(t, txSigner, keys[3], 0, common.RandomizeSMCBinary, gasTip)
+		blockSignersTx := signToTx(t, txSigner, keys[4], 0, common.BlockSignersBinary, common.Big0)
+		stallingRand := signToTx(t, txSigner, keys[5], 0, common.RandomizeSMCBinary, common.Big0)
+		regularTx := signToTx(t, txSigner, keys[6], 0, common.Address{0x01}, gasTip)
+
+		initial := []*types.Transaction{
+			zeroPending, zeroQueued,
+			belowMinPending, belowMinQueued,
+			belowTipPending, belowTipQueued,
+			validRand, blockSignersTx, stallingRand, regularTx,
+		}
+		for i, err := range pool.addRemotesSync(initial) {
+			if err != nil {
+				t.Fatalf("pre-fork add tx %d failed: %v", i, err)
+			}
+		}
+		if pool.Nonce(addrs[5]) != 1 {
+			t.Fatalf("test setup: stalling sender nonce = %d, want 1", pool.Nonce(addrs[5]))
+		}
+
+		// Advance head to fork-1 so pending block = fork (crosses TIPRandomizeDisable).
+		<-pool.requestReset(newTestHeader(fork-2), newTestHeader(fork-1))
+
+		for _, tc := range []struct {
+			name string
+			tx   *types.Transaction
+		}{
+			{"zero-price pending randomize", zeroPending},
+			{"zero-price queued randomize", zeroQueued},
+			{"below-minGasPrice pending randomize", belowMinPending},
+			{"below-minGasPrice queued randomize", belowMinQueued},
+			{"below-gasTip pending randomize", belowTipPending},
+			{"below-gasTip queued randomize", belowTipQueued},
+			{"stalling zero-price randomize", stallingRand},
+		} {
+			if pool.Has(tc.tx.Hash()) {
+				t.Fatalf("%s survived forward TIPRandomizeDisable fork crossing", tc.name)
+			}
+		}
+
+		for _, tc := range []struct {
+			name string
+			tx   *types.Transaction
+		}{
+			{"valid priced randomize", validRand},
+			{"BlockSigners tx", blockSignersTx},
+			{"unrelated regular tx", regularTx},
+		} {
+			if !pool.Has(tc.tx.Hash()) {
+				t.Fatalf("%s was unexpectedly dropped on forward fork crossing", tc.name)
+			}
+		}
+
+		// Stalling sender's nonce must be unblocked so a subsequent BlockSigners tx
+		// at nonce 0 is immediately admitted and executable in Pending.
+		if got := pool.Nonce(addrs[5]); got != 0 {
+			t.Fatalf("stalling sender nonce after sweep = %d, want 0", got)
+		}
+		followUpSign := signToTx(t, txSigner, keys[5], 0, common.BlockSignersBinary, common.Big0)
+		if err := pool.addRemotesSync([]*types.Transaction{followUpSign})[0]; err != nil {
+			t.Fatalf("subsequent BlockSigners tx after sweep failed: %v", err)
+		}
+		pending := pool.Pending(txpool.PendingFilter{})
+		if txs := pending[addrs[5]]; len(txs) != 1 || txs[0].Hash != followUpSign.Hash() {
+			t.Fatalf("subsequent BlockSigners tx not executable in Pending: got %v", txs)
+		}
+		if err := validatePoolInternals(pool); err != nil {
+			t.Fatalf("pool internal state corrupted: %v", err)
+		}
+	})
+
+	t.Run("forward crossing under EIP-1559 evicts randomize tx below BaseFee", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := cloneLegacyPoolTestChainConfig(params.TestChainConfig)
+		cfg.BerlinBlock = common.Big0
+		cfg.EIP1559Block = common.Big0
+		cfg.TIPRandomizeDisableBlock = big.NewInt(fork)
+
+		pool, _ := setupPoolWithConfig(cfg)
+		defer pool.Close()
+
+		if err := pool.SetGasTip(common.Big1); err != nil {
+			t.Fatalf("failed to set gas tip: %v", err)
+		}
+
+		baseFee := eip1559.CalcBaseFeeForBlockNumber(pool.chainconfig, big.NewInt(fork))
+		minGas := params.GetMinGasPrice(big.NewInt(fork), pool.chainconfig)
+		if baseFee == nil || baseFee.Cmp(common.Big1) <= 0 {
+			t.Fatalf("test setup requires BaseFee > 1, got %v", baseFee)
+		}
+		belowBaseFee := new(big.Int).Sub(baseFee, common.Big1)
+		validFeeCap := new(big.Int).Set(baseFee)
+		if minGas.Cmp(validFeeCap) > 0 {
+			validFeeCap.Set(minGas)
+		}
+
+		keyBelow, _ := crypto.GenerateKey()
+		keyValid, _ := crypto.GenerateKey()
+		addrBelow := crypto.PubkeyToAddress(keyBelow.PublicKey)
+		addrValid := crypto.PubkeyToAddress(keyValid.PublicKey)
+		testAddBalance(pool, addrBelow, balance)
+		testAddBalance(pool, addrValid, balance)
+		pool.SetSigner(func(addr common.Address) bool { return addr == addrBelow || addr == addrValid })
+
+		<-pool.requestReset(nil, newTestHeader(fork-2))
+
+		belowPending := signDynamicToTx(t, pool.signer, keyBelow, 0, common.RandomizeSMCBinary, belowBaseFee, common.Big1)
+		belowQueued := signDynamicToTx(t, pool.signer, keyBelow, 2, common.RandomizeSMCBinary, belowBaseFee, common.Big1)
+		validDynamic := signDynamicToTx(t, pool.signer, keyValid, 0, common.RandomizeSMCBinary, validFeeCap, common.Big1)
+
+		for i, err := range pool.addRemotesSync([]*types.Transaction{belowPending, belowQueued, validDynamic}) {
+			if err != nil {
+				t.Fatalf("pre-fork EIP-1559 add tx %d failed: %v", i, err)
+			}
+		}
+
+		<-pool.requestReset(newTestHeader(fork-2), newTestHeader(fork-1))
+
+		if pool.Has(belowPending.Hash()) {
+			t.Fatal("pending EIP-1559 randomize tx below BaseFee survived forward fork crossing")
+		}
+		if pool.Has(belowQueued.Hash()) {
+			t.Fatal("queued EIP-1559 randomize tx below BaseFee survived forward fork crossing")
+		}
+		if !pool.Has(validDynamic.Hash()) {
+			t.Fatal("valid EIP-1559 randomize tx at/above BaseFee was unexpectedly dropped")
+		}
+		if err := validatePoolInternals(pool); err != nil {
+			t.Fatalf("pool internal state corrupted: %v", err)
+		}
+	})
+
+	t.Run("aborted reset across fork drops nothing", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := cloneLegacyPoolTestChainConfig(params.TestChainConfig)
+		cfg.TIPRandomizeDisableBlock = big.NewInt(fork)
+
+		pool, key := setupPoolWithConfig(cfg)
+		defer pool.Close()
+
+		addr := crypto.PubkeyToAddress(key.PublicKey)
+		testAddBalance(pool, addr, balance)
+		pool.SetSigner(func(a common.Address) bool { return a == addr })
+
+		<-pool.requestReset(nil, newTestHeader(fork-2))
+
+		zeroRand := signToTx(t, pool.signer, key, 0, common.RandomizeSMCBinary, common.Big0)
+		if err := pool.addRemotesSync([]*types.Transaction{zeroRand})[0]; err != nil {
+			t.Fatalf("pre-fork add zero-price randomize tx failed: %v", err)
+		}
+
+		// Force the fork-crossing reset to abort due to unavailable state.
+		pool.mu.Lock()
+		origChain := pool.chain
+		pool.chain = statelessBlockChain{origChain}
+		pool.mu.Unlock()
+
+		<-pool.requestReset(newTestHeader(fork-2), newTestHeader(fork-1))
+
+		if head := pool.currentHead.Load().Number.Int64(); head != fork-2 {
+			t.Fatalf("head advanced past aborted reset: have %d, want %d", head, fork-2)
+		}
+		if !pool.Has(zeroRand.Hash()) {
+			t.Fatal("zero-price randomize tx was dropped by an aborted reset")
+		}
+
+		// Restore chain and confirm the recovered reset sweeps the tx even when
+		// the caller passes fork-1 as oldHead.
+		pool.mu.Lock()
+		pool.chain = origChain
+		pool.mu.Unlock()
+
+		<-pool.requestReset(newTestHeader(fork-1), newTestHeader(fork))
+
+		if head := pool.currentHead.Load().Number.Int64(); head != fork {
+			t.Fatalf("head after recovered reset: have %d, want %d", head, fork)
+		}
+		if pool.Has(zeroRand.Hash()) {
+			t.Fatal("zero-price randomize tx survived the recovered reset across fork")
+		}
+		if err := validatePoolInternals(pool); err != nil {
+			t.Fatalf("pool internal state corrupted: %v", err)
+		}
+	})
+
+	t.Run("reverse crossing evicts non-signer randomize txs and keeps signer randomize txs", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := cloneLegacyPoolTestChainConfig(params.TestChainConfig)
+		cfg.TIPRandomizeDisableBlock = big.NewInt(fork)
+
+		pool, signerKey := setupPoolWithConfig(cfg)
+		defer pool.Close()
+
+		nonSignerKey, _ := crypto.GenerateKey()
+		regularKey, _ := crypto.GenerateKey()
+		signerAddr := crypto.PubkeyToAddress(signerKey.PublicKey)
+		nonSignerAddr := crypto.PubkeyToAddress(nonSignerKey.PublicKey)
+		regularAddr := crypto.PubkeyToAddress(regularKey.PublicKey)
+
+		for _, addr := range []common.Address{signerAddr, nonSignerAddr, regularAddr} {
+			testAddBalance(pool, addr, balance)
+		}
+		pool.SetSigner(func(addr common.Address) bool { return addr == signerAddr })
+
+		// Park post-fork: head = fork -> pending = fork+1 >= fork.
+		<-pool.requestReset(nil, newTestHeader(fork))
+
+		validPrice := new(big.Int).Mul(params.GetMinGasPrice(big.NewInt(fork+1), pool.chainconfig), big.NewInt(2))
+		nonSignerPending := signToTx(t, pool.signer, nonSignerKey, 0, common.RandomizeSMCBinary, validPrice)
+		nonSignerQueued := signToTx(t, pool.signer, nonSignerKey, 2, common.RandomizeSMCBinary, validPrice)
+		signerRand := signToTx(t, pool.signer, signerKey, 0, common.RandomizeSMCBinary, validPrice)
+		nonSignerRegular := signToTx(t, pool.signer, regularKey, 0, common.Address{0x02}, validPrice)
+
+		for i, err := range pool.addRemotesSync([]*types.Transaction{nonSignerPending, nonSignerQueued, signerRand, nonSignerRegular}) {
+			if err != nil {
+				t.Fatalf("post-fork add tx %d failed: %v", i, err)
+			}
+		}
+
+		// Rewind head to fork-2 -> pending = fork-1 < fork (reverse crossing).
+		<-pool.requestReset(newTestHeader(fork), newTestHeader(fork-2))
+
+		if pool.Has(nonSignerPending.Hash()) {
+			t.Fatal("non-signer pending randomize tx survived reverse fork crossing")
+		}
+		if pool.Has(nonSignerQueued.Hash()) {
+			t.Fatal("non-signer queued randomize tx survived reverse fork crossing")
+		}
+		if !pool.Has(signerRand.Hash()) {
+			t.Fatal("signer randomize tx was unexpectedly evicted on reverse fork crossing")
+		}
+		if !pool.Has(nonSignerRegular.Hash()) {
+			t.Fatal("non-signer regular tx was unexpectedly evicted on reverse fork crossing")
+		}
+		if err := validatePoolInternals(pool); err != nil {
+			t.Fatalf("pool internal state corrupted: %v", err)
+		}
+	})
+}
+
+// TestTIPRandomizeDisableAdmissionTOCTOU verifies that LegacyPool re-enforces
+// special-transaction admission rules under pool.mu against the locked pending
+// height in both fork-crossing TOCTOU directions and during reorg reinjection.
+func TestTIPRandomizeDisableAdmissionTOCTOU(t *testing.T) {
+	t.Parallel()
+
+	const fork = int64(20)
+	balance := new(big.Int).Mul(big.NewInt(10), big.NewInt(params.Ether))
+
+	t.Run("post-fork to pre-fork rewind rejects non-signer randomize under lock", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := cloneLegacyPoolTestChainConfig(params.TestChainConfig)
+		cfg.TIPRandomizeDisableBlock = big.NewInt(fork)
+
+		pool, signerKey := setupPoolWithConfig(cfg)
+		defer pool.Close()
+
+		nonSignerKey, _ := crypto.GenerateKey()
+		signerAddr := crypto.PubkeyToAddress(signerKey.PublicKey)
+		nonSignerAddr := crypto.PubkeyToAddress(nonSignerKey.PublicKey)
+		testAddBalance(pool, signerAddr, balance)
+		testAddBalance(pool, nonSignerAddr, balance)
+		pool.SetSigner(func(addr common.Address) bool { return addr == signerAddr })
+
+		// Start post-fork: head = fork -> pending = fork+1 >= fork.
+		<-pool.requestReset(nil, newTestHeader(fork))
+
+		price := new(big.Int).Mul(params.GetMinGasPrice(big.NewInt(fork+1), pool.chainconfig), big.NewInt(2))
+		nonSignerRand := signToTx(t, pool.signer, nonSignerKey, 0, common.RandomizeSMCBinary, price)
+		signerRand := signToTx(t, pool.signer, signerKey, 0, common.RandomizeSMCBinary, price)
+
+		// Phase 1 (unlocked): both pass ValidateTxBasics under post-fork head.
+		if err := pool.ValidateTxBasics(nonSignerRand); err != nil {
+			t.Fatalf("post-fork ValidateTxBasics(non-signer randomize) failed: %v", err)
+		}
+		if err := pool.ValidateTxBasics(signerRand); err != nil {
+			t.Fatalf("post-fork ValidateTxBasics(signer randomize) failed: %v", err)
+		}
+
+		// Head rewinds pre-fork before pool.mu is acquired.
+		<-pool.requestReset(newTestHeader(fork), newTestHeader(fork-2))
+
+		// Phase 2 (locked): non-signer must now be rejected; signer still admitted.
+		pool.mu.Lock()
+		_, err := pool.add(nonSignerRand)
+		pool.mu.Unlock()
+		if !errors.Is(err, txpool.ErrSpecialTxNotFromSigner) {
+			t.Fatalf("locked add(non-signer randomize) after rewind = %v, want %v", err, txpool.ErrSpecialTxNotFromSigner)
+		}
+		if pool.Has(nonSignerRand.Hash()) {
+			t.Fatal("non-signer randomize tx entered pool after rewind TOCTOU")
+		}
+
+		pool.mu.Lock()
+		_, err = pool.add(signerRand)
+		pool.mu.Unlock()
+		if err != nil {
+			t.Fatalf("locked add(signer randomize) after rewind failed: %v", err)
+		}
+		if !pool.Has(signerRand.Hash()) {
+			t.Fatal("signer randomize tx missing after locked add")
+		}
+		if err := validatePoolInternals(pool); err != nil {
+			t.Fatalf("pool internal state corrupted: %v", err)
+		}
+	})
+
+	t.Run("pre-fork to post-fork advance rejects zero-price and below-tip randomize under lock", func(t *testing.T) {
+		t.Parallel()
+
+		cfg := cloneLegacyPoolTestChainConfig(params.TestChainConfig)
+		cfg.TIPRandomizeDisableBlock = big.NewInt(fork)
+
+		pool, signerKey := setupPoolWithConfig(cfg)
+		defer pool.Close()
+
+		signerAddr := crypto.PubkeyToAddress(signerKey.PublicKey)
+		testAddBalance(pool, signerAddr, balance)
+		pool.SetSigner(func(addr common.Address) bool { return addr == signerAddr })
+
+		minGas := params.GetMinGasPrice(big.NewInt(fork), pool.chainconfig)
+		gasTip := new(big.Int).Mul(minGas, big.NewInt(2))
+		if err := pool.SetGasTip(gasTip); err != nil {
+			t.Fatalf("failed to set gas tip: %v", err)
+		}
+
+		// Start pre-fork: head = fork-2 -> pending = fork-1 < fork.
+		<-pool.requestReset(nil, newTestHeader(fork-2))
+
+		zeroPriceTx := signToTx(t, pool.signer, signerKey, 0, common.RandomizeSMCBinary, common.Big0)
+		belowTipTx := signToTx(t, pool.signer, signerKey, 0, common.RandomizeSMCBinary, minGas)
+		validPricedTx := signToTx(t, pool.signer, signerKey, 0, common.RandomizeSMCBinary, gasTip)
+
+		// Phase 1 (unlocked): all three pass ValidateTxBasics under pre-fork head.
+		for _, tc := range []struct {
+			name string
+			tx   *types.Transaction
+		}{
+			{"zero-price", zeroPriceTx},
+			{"below-gasTip", belowTipTx},
+			{"valid-priced", validPricedTx},
+		} {
+			if err := pool.ValidateTxBasics(tc.tx); err != nil {
+				t.Fatalf("pre-fork ValidateTxBasics(%s randomize) failed: %v", tc.name, err)
+			}
+		}
+
+		// Head advances across fork before pool.mu is acquired (pending = fork).
+		<-pool.requestReset(newTestHeader(fork-2), newTestHeader(fork-1))
+
+		// Phase 2 (locked): zero-price and below-tip must be rejected; valid priced admitted.
+		pool.mu.Lock()
+		_, zeroErr := pool.add(zeroPriceTx)
+		_, tipErr := pool.add(belowTipTx)
+		_, validErr := pool.add(validPricedTx)
+		pool.mu.Unlock()
+
+		if !errors.Is(zeroErr, txpool.ErrZeroGasPrice) {
+			t.Fatalf("locked add(zero-price randomize) after fork = %v, want %v", zeroErr, txpool.ErrZeroGasPrice)
+		}
+		if !errors.Is(tipErr, txpool.ErrTxGasPriceTooLow) {
+			t.Fatalf("locked add(below-tip randomize) after fork = %v, want %v", tipErr, txpool.ErrTxGasPriceTooLow)
+		}
+		if validErr != nil {
+			t.Fatalf("locked add(valid-priced randomize) after fork failed: %v", validErr)
+		}
+		if pool.Has(zeroPriceTx.Hash()) || pool.Has(belowTipTx.Hash()) {
+			t.Fatal("invalid randomize tx entered pool after forward TOCTOU")
+		}
+		if !pool.Has(validPricedTx.Hash()) {
+			t.Fatal("valid priced randomize tx missing after locked add")
+		}
+		if err := validatePoolInternals(pool); err != nil {
+			t.Fatalf("pool internal state corrupted: %v", err)
+		}
+	})
+
+	t.Run("reorg reinjection across fork rejects newly invalid randomize txs", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("forward reorg rejects reinjected zero-price randomize tx", func(t *testing.T) {
+			t.Parallel()
+
+			cfg := cloneLegacyPoolTestChainConfig(params.TestChainConfig)
+			cfg.TIPRandomizeDisableBlock = big.NewInt(fork)
+
+			diskdb := rawdb.NewMemoryDatabase()
+			statedb, _ := state.New(types.EmptyRootHash, state.NewDatabase(diskdb))
+			baseChain := newTestBlockChain(cfg, 10_000_000, statedb, new(event.Feed))
+			chain := &reorgBlockChain{BlockChain: baseChain, blocks: make(map[common.Hash]*types.Block)}
+
+			pool, signerKey := setupPoolWithChain(chain)
+			defer pool.Close()
+
+			signerAddr := crypto.PubkeyToAddress(signerKey.PublicKey)
+			testAddBalance(pool, signerAddr, balance)
+			pool.SetSigner(func(addr common.Address) bool { return addr == signerAddr })
+
+			ancestor := types.NewBlock(&types.Header{
+				Root: types.EmptyRootHash, Number: big.NewInt(fork - 2), Difficulty: common.Big0, GasLimit: 10_000_000,
+			}, nil, nil, trie.NewStackTrie(nil))
+			zeroRand := signToTx(t, pool.signer, signerKey, 0, common.RandomizeSMCBinary, common.Big0)
+			oldBlock := types.NewBlock(&types.Header{
+				ParentHash: ancestor.Hash(), Root: types.EmptyRootHash, Number: big.NewInt(fork - 1), Difficulty: common.Big0, GasLimit: 10_000_000, Extra: []byte("old"),
+			}, &types.Body{Transactions: []*types.Transaction{zeroRand}}, nil, trie.NewStackTrie(nil))
+			newBlock := types.NewBlock(&types.Header{
+				ParentHash: ancestor.Hash(), Root: types.EmptyRootHash, Number: big.NewInt(fork - 1), Difficulty: common.Big0, GasLimit: 10_000_000, Extra: []byte("new"),
+			}, nil, nil, trie.NewStackTrie(nil))
+			chain.blocks[ancestor.Hash()] = ancestor
+			chain.blocks[oldBlock.Hash()] = oldBlock
+			chain.blocks[newBlock.Hash()] = newBlock
+
+			<-pool.requestReset(nil, oldBlock.Header())
+			// Reorg from oldBlock (contains zeroRand) to newBlock (empty; pending = fork).
+			<-pool.requestReset(oldBlock.Header(), newBlock.Header())
+
+			if pool.Has(zeroRand.Hash()) {
+				t.Fatal("zero-price randomize tx was reinjected into post-fork pool during reorg")
+			}
+			if err := validatePoolInternals(pool); err != nil {
+				t.Fatalf("pool internal state corrupted: %v", err)
+			}
+		})
+
+		t.Run("reverse reorg rejects reinjected non-signer randomize tx", func(t *testing.T) {
+			t.Parallel()
+
+			cfg := cloneLegacyPoolTestChainConfig(params.TestChainConfig)
+			cfg.TIPRandomizeDisableBlock = big.NewInt(fork)
+
+			diskdb := rawdb.NewMemoryDatabase()
+			statedb, _ := state.New(types.EmptyRootHash, state.NewDatabase(diskdb))
+			baseChain := newTestBlockChain(cfg, 10_000_000, statedb, new(event.Feed))
+			chain := &reorgBlockChain{BlockChain: baseChain, blocks: make(map[common.Hash]*types.Block)}
+
+			pool, signerKey := setupPoolWithChain(chain)
+			defer pool.Close()
+
+			nonSignerKey, _ := crypto.GenerateKey()
+			signerAddr := crypto.PubkeyToAddress(signerKey.PublicKey)
+			nonSignerAddr := crypto.PubkeyToAddress(nonSignerKey.PublicKey)
+			testAddBalance(pool, signerAddr, balance)
+			testAddBalance(pool, nonSignerAddr, balance)
+			pool.SetSigner(func(addr common.Address) bool { return addr == signerAddr })
+
+			ancestor := types.NewBlock(&types.Header{
+				Root: types.EmptyRootHash, Number: big.NewInt(fork - 3), Difficulty: common.Big0, GasLimit: 10_000_000,
+			}, nil, nil, trie.NewStackTrie(nil))
+			oldB1 := types.NewBlock(&types.Header{
+				ParentHash: ancestor.Hash(), Root: types.EmptyRootHash, Number: big.NewInt(fork - 2), Difficulty: common.Big0, GasLimit: 10_000_000, Extra: []byte("old-1"),
+			}, nil, nil, trie.NewStackTrie(nil))
+			oldB2 := types.NewBlock(&types.Header{
+				ParentHash: oldB1.Hash(), Root: types.EmptyRootHash, Number: big.NewInt(fork - 1), Difficulty: common.Big0, GasLimit: 10_000_000, Extra: []byte("old-2"),
+			}, nil, nil, trie.NewStackTrie(nil))
+			price := new(big.Int).Mul(params.GetMinGasPrice(big.NewInt(fork), pool.chainconfig), big.NewInt(2))
+			nonSignerRand := signToTx(t, pool.signer, nonSignerKey, 0, common.RandomizeSMCBinary, price)
+			oldForkBlock := types.NewBlock(&types.Header{
+				ParentHash: oldB2.Hash(), Root: types.EmptyRootHash, Number: big.NewInt(fork), Difficulty: common.Big0, GasLimit: 10_000_000, Extra: []byte("old-fork"),
+			}, &types.Body{Transactions: []*types.Transaction{nonSignerRand}}, nil, trie.NewStackTrie(nil))
+			newPreForkBlock := types.NewBlock(&types.Header{
+				ParentHash: ancestor.Hash(), Root: types.EmptyRootHash, Number: big.NewInt(fork - 2), Difficulty: common.Big0, GasLimit: 10_000_000, Extra: []byte("new-prefork"),
+			}, nil, nil, trie.NewStackTrie(nil))
+			for _, blk := range []*types.Block{ancestor, oldB1, oldB2, oldForkBlock, newPreForkBlock} {
+				chain.blocks[blk.Hash()] = blk
+			}
+
+			<-pool.requestReset(nil, oldForkBlock.Header())
+			// Reorg from oldForkBlock (contains nonSignerRand) back to newPreForkBlock (pending = fork-1 < fork).
+			<-pool.requestReset(oldForkBlock.Header(), newPreForkBlock.Header())
+
+			if pool.Has(nonSignerRand.Hash()) {
+				t.Fatal("non-signer randomize tx was reinjected into pre-fork pool during reverse reorg")
+			}
+			if err := validatePoolInternals(pool); err != nil {
+				t.Fatalf("pool internal state corrupted: %v", err)
+			}
+		})
+	})
+}

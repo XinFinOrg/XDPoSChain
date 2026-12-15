@@ -587,55 +587,186 @@ func TestCreateTransactionSignRandomizeFollowsOnchainNonce(t *testing.T) {
 }
 
 // TestCreateTransactionSignStopsRandomizeBeforeTIPRandomizeDisable checks that a
-// node stops creating randomize txs when the consuming checkpoint reaches
-// TIPRandomizeDisable, so none can be left to land after the fork as an invalid
-// zero-price regular tx. The sign tx is still created.
+// node derives the randomize cutoff from the consuming checkpoint
+// (block + (Epoch - checkNumber)) so secret and opening always run as a complete
+// pair or not at all, cleans up any stale randomize key in chainDb when disabled,
+// and handles checkNumber == 0 and Epoch == 0 without panicking.
 func TestCreateTransactionSignStopsRandomizeBeforeTIPRandomizeDisable(t *testing.T) {
-	// Block 810 of a 900-block epoch is in the secret window for checkpoint 900,
-	// so a pass there normally creates a sign tx and a setSecret tx.
-	number := int64(common.EpocBlockSecret + 10)
-	const checkpoint = 900
+	ks := keystore.NewKeyStore(t.TempDir(), keystore.LightScryptN, keystore.LightScryptP)
+	account, err := ks.ImportECDSA(acc1Key, "")
+	if err != nil {
+		t.Fatalf("failed to import signer account: %v", err)
+	}
+	if err := ks.Unlock(account, ""); err != nil {
+		t.Fatalf("failed to unlock signer account: %v", err)
+	}
+	manager := accounts.NewManager(nil, ks)
+	t.Cleanup(func() { manager.Close() })
+
+	newHarness := func(t *testing.T, fork *big.Int, epoch uint64) (*params.ChainConfig, *txpool.TxPool, *recordingSubPool, *accounts.Manager, common.Address) {
+		t.Helper()
+		subpool := &recordingSubPool{}
+		pool, err := txpool.New(0, createTxSignTestChain{}, []txpool.SubPool{subpool})
+		if err != nil {
+			t.Fatalf("failed to create txpool: %v", err)
+		}
+		t.Cleanup(func() { pool.Close() })
+
+		chainConfig := params.TestXDPoSMockChainConfig.Clone()
+		chainConfig.TIPRandomizeDisableBlock = fork
+		chainConfig.XDPoS.Epoch = epoch
+		return chainConfig, pool, subpool, manager, account.Address
+	}
+
+	const epoch = uint64(900)
+	const checkpoint = int64(900)
+	secretBlock := int64(common.EpocBlockSecret + 10) // 810: consuming checkpoint 900
+	openingBlock := int64(common.EpocBlockOpening)    // 850: consuming checkpoint 900
 
 	for _, tt := range []struct {
-		name string
-		fork *big.Int
-		want int
+		name           string
+		fork           *big.Int
+		secretWantTxs  int
+		openingWantTxs int
 	}{
-		{"fork unscheduled", nil, 2},
-		{"fork after consuming checkpoint", big.NewInt(checkpoint + 1), 2},
-		{"fork at consuming checkpoint", big.NewInt(checkpoint), 1},
+		// Fork unscheduled: both setSecret (810) and setOpening (850) run as a pair.
+		{"fork unscheduled", nil, 2, 2},
+		// Mid-epoch fork AFTER consuming checkpoint (1711 > 900):
+		// Previously `block + Epoch` allowed 810 (1710 < 1711) and skipped 850 (1750 >= 1711);
+		// with consuming-checkpoint cutoff both 810 and 850 run as a complete pair for checkpoint 900.
+		{"mid-epoch fork after consuming checkpoint (1711)", big.NewInt(1711), 2, 2},
+		// Fork right after consuming checkpoint (901 > 900): both run.
+		{"fork just after consuming checkpoint (901)", big.NewInt(checkpoint + 1), 2, 2},
+		// Fork AT consuming checkpoint (900): neither runs.
+		{"fork at consuming checkpoint (900)", big.NewInt(checkpoint), 1, 1},
+		// Mid-epoch fork BEFORE consuming checkpoint (860 < 900): neither runs.
+		{"mid-epoch fork before consuming checkpoint (860)", big.NewInt(860), 1, 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ks := keystore.NewKeyStore(t.TempDir(), keystore.LightScryptN, keystore.LightScryptP)
-			account, err := ks.ImportECDSA(acc1Key, "")
-			if err != nil {
-				t.Fatalf("failed to import signer account: %v", err)
-			}
-			if err := ks.Unlock(account, ""); err != nil {
-				t.Fatalf("failed to unlock signer account: %v", err)
-			}
-			manager := accounts.NewManager(nil, ks)
-			defer manager.Close()
+			chainConfig, pool, subpool, manager, addr := newHarness(t, tt.fork, epoch)
+			db := rawdb.NewMemoryDatabase()
 
-			subpool := &recordingSubPool{}
-			pool, err := txpool.New(0, createTxSignTestChain{}, []txpool.SubPool{subpool})
-			if err != nil {
-				t.Fatalf("failed to create txpool: %v", err)
+			// Phase 1: secret window (block 810)
+			if err := CreateTransactionSign(chainConfig, pool, manager, types.NewBlockWithHeader(&types.Header{Number: big.NewInt(secretBlock)}), db, addr); err != nil {
+				t.Fatalf("CreateTransactionSign(secret block %d) returned error: %v", secretBlock, err)
 			}
-			defer pool.Close()
-
-			chainConfig := params.TestXDPoSMockChainConfig.Clone()
-			chainConfig.TIPRandomizeDisableBlock = tt.fork
-			block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(number)})
-			if err := CreateTransactionSign(chainConfig, pool, manager, block, rawdb.NewMemoryDatabase(), account.Address); err != nil {
-				t.Fatalf("CreateTransactionSign returned error: %v", err)
-			}
-			if len(subpool.added) != tt.want {
-				t.Fatalf("pool received %d txs, want %d", len(subpool.added), tt.want)
+			if len(subpool.added) != tt.secretWantTxs {
+				t.Fatalf("secret pass: pool received %d txs, want %d", len(subpool.added), tt.secretWantTxs)
 			}
 			if to := subpool.added[0].To(); to == nil || *to != common.BlockSignersBinary {
-				t.Fatalf("first tx goes to %v, want the BlockSigners contract", to)
+				t.Fatalf("secret pass: first tx goes to %v, want BlockSigners", to)
+			}
+			if tt.secretWantTxs == 2 {
+				if to := subpool.added[1].To(); to == nil || *to != common.RandomizeSMCBinary {
+					t.Fatalf("secret pass: second tx goes to %v, want RandomizeSMC", to)
+				}
+				if !rawdb.HasRandomize(db) {
+					t.Fatal("secret pass: expected randomize key written to chainDb")
+				}
+			} else if rawdb.HasRandomize(db) {
+				t.Fatal("secret pass: unexpected randomize key written when disabled")
+			}
+
+			// Phase 2: opening window (block 850) sharing the same chainDb
+			subpool.added = nil
+			if err := CreateTransactionSign(chainConfig, pool, manager, types.NewBlockWithHeader(&types.Header{Number: big.NewInt(openingBlock)}), db, addr); err != nil {
+				t.Fatalf("CreateTransactionSign(opening block %d) returned error: %v", openingBlock, err)
+			}
+			if len(subpool.added) != tt.openingWantTxs {
+				t.Fatalf("opening pass: pool received %d txs, want %d", len(subpool.added), tt.openingWantTxs)
+			}
+			if to := subpool.added[0].To(); to == nil || *to != common.BlockSignersBinary {
+				t.Fatalf("opening pass: first tx goes to %v, want BlockSigners", to)
+			}
+			if tt.openingWantTxs == 2 {
+				if to := subpool.added[1].To(); to == nil || *to != common.RandomizeSMCBinary {
+					t.Fatalf("opening pass: second tx goes to %v, want RandomizeSMC", to)
+				}
 			}
 		})
 	}
+
+	t.Run("next epoch after mid-epoch fork 1711 suppresses both secret and opening", func(t *testing.T) {
+		chainConfig, pool, subpool, manager, addr := newHarness(t, big.NewInt(1711), epoch)
+		db := rawdb.NewMemoryDatabase()
+
+		// Epoch 2 blocks: 1710 (checkNumber=810, checkpoint=1800) and 1750 (checkNumber=850, checkpoint=1800).
+		for _, num := range []int64{int64(epoch) + secretBlock, int64(epoch) + openingBlock} {
+			subpool.added = nil
+			if err := CreateTransactionSign(chainConfig, pool, manager, types.NewBlockWithHeader(&types.Header{Number: big.NewInt(num)}), db, addr); err != nil {
+				t.Fatalf("CreateTransactionSign(block %d) returned error: %v", num, err)
+			}
+			if len(subpool.added) != 1 {
+				t.Fatalf("block %d: pool received %d txs, want 1 (BlockSigners only)", num, len(subpool.added))
+			}
+			if to := subpool.added[0].To(); to == nil || *to != common.BlockSignersBinary {
+				t.Fatalf("block %d: tx goes to %v, want BlockSigners", num, to)
+			}
+		}
+	})
+
+	t.Run("stale randomize key in chainDb is deleted when disabled", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			fork   int64
+			number int64
+		}{
+			{"at checkpoint in secret window", checkpoint, secretBlock},
+			{"mid-epoch before checkpoint in opening window", 860, openingBlock},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				chainConfig, pool, subpool, manager, addr := newHarness(t, big.NewInt(tc.fork), epoch)
+				db := rawdb.NewMemoryDatabase()
+				rawdb.WriteRandomize(db, []byte("stale-randomize-key-0123456789ab"))
+				if !rawdb.HasRandomize(db) {
+					t.Fatal("test setup: stale randomize key was not written")
+				}
+
+				if err := CreateTransactionSign(chainConfig, pool, manager, types.NewBlockWithHeader(&types.Header{Number: big.NewInt(tc.number)}), db, addr); err != nil {
+					t.Fatalf("CreateTransactionSign returned error: %v", err)
+				}
+				if rawdb.HasRandomize(db) {
+					t.Fatal("stale randomize key was not deleted from chainDb when randomize is disabled")
+				}
+				if len(subpool.added) != 1 {
+					t.Fatalf("pool received %d txs, want 1 (BlockSigners only)", len(subpool.added))
+				}
+				if to := subpool.added[0].To(); to == nil || *to != common.BlockSignersBinary {
+					t.Fatalf("tx goes to %v, want BlockSigners", to)
+				}
+			})
+		}
+	})
+
+	t.Run("checkNumber == 0 does not emit randomize tx or panic", func(t *testing.T) {
+		for _, num := range []int64{0, checkpoint} {
+			chainConfig, pool, subpool, manager, addr := newHarness(t, big.NewInt(checkpoint), epoch)
+			db := rawdb.NewMemoryDatabase()
+			if err := CreateTransactionSign(chainConfig, pool, manager, types.NewBlockWithHeader(&types.Header{Number: big.NewInt(num)}), db, addr); err != nil {
+				t.Fatalf("block %d: CreateTransactionSign returned error: %v", num, err)
+			}
+			if len(subpool.added) != 1 {
+				t.Fatalf("block %d: pool received %d txs, want 1 (BlockSigners only)", num, len(subpool.added))
+			}
+			if to := subpool.added[0].To(); to == nil || *to != common.BlockSignersBinary {
+				t.Fatalf("block %d: tx goes to %v, want BlockSigners", num, to)
+			}
+		}
+	})
+
+	t.Run("Epoch == 0 does not panic", func(t *testing.T) {
+		for _, fork := range []*big.Int{nil, big.NewInt(checkpoint)} {
+			chainConfig, pool, subpool, manager, addr := newHarness(t, fork, 0)
+			db := rawdb.NewMemoryDatabase()
+			if err := CreateTransactionSign(chainConfig, pool, manager, types.NewBlockWithHeader(&types.Header{Number: big.NewInt(secretBlock)}), db, addr); err != nil {
+				t.Fatalf("fork=%v: CreateTransactionSign returned error: %v", fork, err)
+			}
+			if len(subpool.added) != 1 {
+				t.Fatalf("fork=%v: pool received %d txs, want 1 (BlockSigners only)", fork, len(subpool.added))
+			}
+			if to := subpool.added[0].To(); to == nil || *to != common.BlockSignersBinary {
+				t.Fatalf("fork=%v: tx goes to %v, want BlockSigners", fork, to)
+			}
+		}
+	})
 }
