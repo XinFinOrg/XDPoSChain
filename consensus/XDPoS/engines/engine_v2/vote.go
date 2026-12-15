@@ -12,6 +12,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
 )
@@ -30,6 +31,12 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
 	}
 	epochSwitchNumber := epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()
 	gapNumber, _ := x.config.GapBlockNumber(epochSwitchNumber)
+	// Record the round before signing: if the node crashes after this point it
+	// skips the round on restart instead of voting in it a second time.
+	if err := rawdb.WriteXdposV2HighestVotedRound(x.db, uint64(x.currentRound)); err != nil {
+		log.Error("Failed to persist the highest voted round", "round", x.currentRound, "err", err)
+		return err
+	}
 	signedHash, err := x.signSignature(types.VoteSigHash(&types.VoteForSign{
 		ProposedBlockInfo: blockInfo,
 		GapNumber:         gapNumber,

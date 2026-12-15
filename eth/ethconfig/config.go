@@ -102,6 +102,13 @@ type Config struct {
 	// Mining options
 	Miner miner.Config
 
+	// PQKeystore is the masternode's post-quantum (XMSS) consensus key file,
+	// and PQPasswordFile the file holding its password. Consensus does not sign
+	// with the key before the PQ hybrid fork; it is loaded and checked at
+	// startup so operators can prepare.
+	PQKeystore     string `toml:",omitempty"`
+	PQPasswordFile string `toml:",omitempty"`
+
 	// This is the maximum number of addresses or topics allowed in filter criteria
 	// for eth_getLogs.
 	LogQueryLimit int

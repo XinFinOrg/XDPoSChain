@@ -147,3 +147,20 @@ func WriteValidSections(db ethdb.KeyValueWriter, sections uint64) {
 		log.Crit("Failed to store valid sections", "err", err)
 	}
 }
+
+// ReadXdposV2HighestVotedRound returns the highest round this node voted in,
+// and false when none was recorded.
+func ReadXdposV2HighestVotedRound(db ethdb.KeyValueReader) (uint64, bool) {
+	data, err := db.Get(xdposV2HighestVotedRoundKey)
+	if err != nil || len(data) != 8 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint64(data), true
+}
+
+// WriteXdposV2HighestVotedRound records the highest round this node voted in.
+func WriteXdposV2HighestVotedRound(db ethdb.KeyValueWriter, round uint64) error {
+	var data [8]byte
+	binary.BigEndian.PutUint64(data[:], round)
+	return db.Put(xdposV2HighestVotedRoundKey, data[:])
+}

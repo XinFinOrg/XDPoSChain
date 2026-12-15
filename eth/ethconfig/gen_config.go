@@ -38,6 +38,8 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		Preimages                  bool
 		FilterLogCacheSize         int
 		Miner                      miner.Config
+		PQKeystore                 string `toml:",omitempty"`
+		PQPasswordFile             string `toml:",omitempty"`
 		LogQueryLimit              int
 		TxPool                     legacypool.Config
 		GPO                        gasprice.Config
@@ -72,6 +74,8 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.Preimages = c.Preimages
 	enc.FilterLogCacheSize = c.FilterLogCacheSize
 	enc.Miner = c.Miner
+	enc.PQKeystore = c.PQKeystore
+	enc.PQPasswordFile = c.PQPasswordFile
 	enc.LogQueryLimit = c.LogQueryLimit
 	enc.TxPool = c.TxPool
 	enc.GPO = c.GPO
@@ -110,6 +114,8 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		Preimages                  *bool
 		FilterLogCacheSize         *int
 		Miner                      *miner.Config
+		PQKeystore                 *string `toml:",omitempty"`
+		PQPasswordFile             *string `toml:",omitempty"`
 		LogQueryLimit              *int
 		TxPool                     *legacypool.Config
 		GPO                        *gasprice.Config
@@ -190,6 +196,12 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.Miner != nil {
 		c.Miner = *dec.Miner
+	}
+	if dec.PQKeystore != nil {
+		c.PQKeystore = *dec.PQKeystore
+	}
+	if dec.PQPasswordFile != nil {
+		c.PQPasswordFile = *dec.PQPasswordFile
 	}
 	if dec.LogQueryLimit != nil {
 		c.LogQueryLimit = *dec.LogQueryLimit

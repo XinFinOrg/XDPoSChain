@@ -60,6 +60,8 @@ var (
 		utils.IdentityFlag,
 		utils.UnlockedAccountFlag,
 		utils.PasswordFileFlag,
+		utils.PQKeystoreFlag,
+		utils.PQPasswordFileFlag,
 		utils.PeersAllowlistFlag,
 		utils.PeersDenylistFlag,
 		utils.BootnodesFlag,
@@ -209,6 +211,8 @@ func init() {
 		// See accountcmd.go:
 		accountCommand,
 		walletCommand,
+		// See pqkeycmd.go:
+		pqkeyCommand,
 		// See consolecmd.go:
 		consoleCommand,
 		attachCommand,

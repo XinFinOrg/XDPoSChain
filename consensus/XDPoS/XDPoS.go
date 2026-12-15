@@ -25,6 +25,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/engines/engine_v1"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/engines/engine_v2"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/pqsigner"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/consensus/clique"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
@@ -369,6 +370,12 @@ func (x *XDPoS) Authorize(signer common.Address, signFn clique.SignerFn) {
 	// Authorize each consensus individually
 	x.EngineV1.Authorize(signer, signFn)
 	x.EngineV2.Authorize(signer, signFn)
+}
+
+// AuthorizePQ injects the post-quantum consensus signer. Only XDPoS 2.0 uses
+// it, and only after the PQ hybrid fork.
+func (x *XDPoS) AuthorizePQ(s *pqsigner.Signer) {
+	x.EngineV2.AuthorizePQ(s)
 }
 
 func (x *XDPoS) GetPeriod() uint64 {

@@ -19,9 +19,11 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common/countdown"
 	"github.com/XinFinOrg/XDPoSChain/common/lru"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/pqsigner"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/consensus/clique"
 	"github.com/XinFinOrg/XDPoSChain/consensus/misc"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
@@ -57,6 +59,11 @@ type XDPoS_v2 struct {
 	signFn   clique.SignerFn // Signer function to authorize hashes with
 	lock     sync.RWMutex    // Protects the signer fields
 	signLock sync.RWMutex    // Protects the signer fields
+
+	// pqSigner is the post-quantum (XMSS) consensus signer. It is loaded at
+	// startup when --pq.keystore is set, but consensus does not use it until
+	// the PQ hybrid fork (design phase 3). Protected by signLock.
+	pqSigner *pqsigner.Signer
 
 	BroadcastCh  chan interface{}
 	minePeriodCh chan int
@@ -166,6 +173,15 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		highestCommitBlock: nil,
 		ForensicsProcessor: NewForensics(),
 	}
+	// Restore the highest voted round so a restart cannot vote twice in one
+	// round (it used to start from 0 on every restart).
+	if db != nil {
+		if round, ok := rawdb.ReadXdposV2HighestVotedRound(db); ok {
+			engine.highestVotedRound = types.Round(round)
+			log.Info("Restored the highest voted round", "round", round)
+		}
+	}
+
 	// Add callback to the timer
 	timeoutTimer.OnTimeoutFn = engine.OnCountdownTimeout
 
@@ -540,6 +556,24 @@ func (x *XDPoS_v2) Authorize(signer common.Address, signFn clique.SignerFn) {
 
 	x.signer = signer
 	x.signFn = signFn
+}
+
+// AuthorizePQ injects the post-quantum consensus signer. Consensus does not
+// sign with it before the PQ hybrid fork; until then it is held so the key
+// and its slashing-protection log are checked at startup.
+func (x *XDPoS_v2) AuthorizePQ(s *pqsigner.Signer) {
+	x.signLock.Lock()
+	defer x.signLock.Unlock()
+
+	x.pqSigner = s
+}
+
+// PQSigner returns the post-quantum consensus signer, or nil if none is set.
+func (x *XDPoS_v2) PQSigner() *pqsigner.Signer {
+	x.signLock.RLock()
+	defer x.signLock.RUnlock()
+
+	return x.pqSigner
 }
 
 func (x *XDPoS_v2) Author(header *types.Header) (common.Address, error) {

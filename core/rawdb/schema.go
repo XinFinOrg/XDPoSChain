@@ -110,6 +110,10 @@ var (
 	xdposV1Prefix = []byte("XDPoS-")
 	xdposV2Prefix = []byte("XDPoS-V2-")
 
+	// xdposV2HighestVotedRoundKey tracks the highest round this node voted in,
+	// so a restart cannot vote twice in one round.
+	xdposV2HighestVotedRoundKey = []byte("XDPoSV2HighestVotedRound")
+
 	randomizeKey         = []byte("randomizeKey")
 	sectionHeadKeyPrefix = []byte("shead")
 	validSectionsKey     = []byte("count")

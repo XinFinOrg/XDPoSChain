@@ -34,6 +34,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/pqsigner"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/consensus/ethash"
 	"github.com/XinFinOrg/XDPoSChain/contracts"
@@ -112,6 +113,10 @@ type Ethereum struct {
 	// current head, and whether that answer is known. Nil unless the chain runs
 	// XDPoS. See signerStatusFor.
 	signerStatus func(common.Address) (authorised, known bool)
+
+	// pqSigner is the post-quantum consensus signer, nil unless
+	// config.PQKeystore is set. See openPQSigner.
+	pqSigner *pqsigner.Signer
 }
 
 // New creates a new Ethereum object (including the
@@ -123,6 +128,12 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 	}
 	if !config.SyncMode.IsValid() {
 		return nil, fmt.Errorf("invalid sync mode %d", config.SyncMode)
+	}
+	// Load the post-quantum key first: it is cheap to fail before the chain
+	// database is open.
+	pqSigner, err := openPQSigner(stack, config)
+	if err != nil {
+		return nil, err
 	}
 	if config.Miner.GasCeil == 0 {
 		log.Warn("Sanitizing invalid miner gas limit", "provided", config.Miner.GasCeil, "updated", ethconfig.Defaults.Miner.GasCeil)
@@ -163,6 +174,7 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 
 	// Assemble the Ethereum object.
 	eth := &Ethereum{
+		pqSigner:       pqSigner,
 		config:         config,
 		chainDb:        chainDb,
 		eventMux:       stack.EventMux(),
@@ -707,6 +719,9 @@ func (e *Ethereum) StartStaking(local bool) error {
 			return fmt.Errorf("signer missing: %v", err)
 		}
 		XDPoS.Authorize(eb, wallet.SignHash)
+		if e.pqSigner != nil {
+			XDPoS.AuthorizePQ(e.pqSigner)
+		}
 	}
 	if local {
 		// If local (CPU) mining is started, we can disable the transaction rejection
@@ -794,6 +809,10 @@ func (e *Ethereum) Stop() error {
 	log.Info("Stopping Ethereum eventMux start")
 	e.eventMux.Stop()
 	log.Info("Ethereum eventMux stopped")
+
+	if e.pqSigner != nil {
+		e.pqSigner.Close()
+	}
 
 	log.Info("Stopping Ethereum chainDb start")
 	e.chainDb.Close()

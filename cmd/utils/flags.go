@@ -402,6 +402,18 @@ var (
 		Value:    "",
 		Category: flags.AccountCategory,
 	}
+	PQKeystoreFlag = &cli.StringFlag{
+		Name:     "pq.keystore",
+		Usage:    "Post-quantum (XMSS) consensus key file of this masternode; loaded and checked at startup, inactive until the PQ fork",
+		Value:    "",
+		Category: flags.AccountCategory,
+	}
+	PQPasswordFileFlag = &cli.StringFlag{
+		Name:     "pq.password",
+		Usage:    "Password file of the post-quantum consensus key file",
+		Value:    "",
+		Category: flags.AccountCategory,
+	}
 
 	// EVM settings
 	VMEnableDebugFlag = &cli.BoolFlag{
@@ -1611,6 +1623,12 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 	setTxPool(ctx, &cfg.TxPool)
 	setMiner(ctx, &cfg.Miner)
 	setLes(ctx, cfg)
+	if ctx.IsSet(PQKeystoreFlag.Name) {
+		cfg.PQKeystore = ctx.String(PQKeystoreFlag.Name)
+	}
+	if ctx.IsSet(PQPasswordFileFlag.Name) {
+		cfg.PQPasswordFile = ctx.String(PQPasswordFileFlag.Name)
+	}
 	cfg.AllowBuiltInCustomRecovery = ctx.Bool(AllowBuiltInConfigOverrideFlag.Name)
 	cfg.ChainConfigMismatchPolicy = resolveChainConfigMismatchPolicyOrFatal(ctx, cfg.ChainConfigMismatchPolicy)
 
