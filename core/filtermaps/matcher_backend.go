@@ -158,7 +158,52 @@ func (fm *FilterMapsMatcherBackend) GetLogByLvIndex(ctx context.Context, lvIndex
 	}
 	// Retrieving the receipts is expensive and does not access the log index.
 	// Do it without holding the lock so that it does not delay the indexer.
-	return fm.f.getLogInBlock(view, blockNumber, lvPointer, lvIndex)
+	log, err := fm.f.getLogInBlock(view, blockNumber, lvPointer, lvIndex)
+	if err == nil {
+		return log, nil
+	}
+	// A rewind between releasing the index lock and reading the receipts can
+	// remove the candidate block's receipts. Re-check whether the candidate is
+	// still valid under the current index state; if it is not, invalidate the
+	// affected range and report the log as unverified instead of returning a
+	// hard error.
+	unverified, checkErr := fm.logBlockUnverified(view, blockNumber, lvIndex)
+	if checkErr != nil {
+		return nil, checkErr
+	}
+	if unverified {
+		return nil, nil
+	}
+	return nil, err
+}
+
+// logBlockUnverified reports whether the candidate block is no longer valid
+// under the current index state, narrowing validBlocks so the next
+// SyncLogIndex excludes the affected range. Index read errors are returned.
+func (fm *FilterMapsMatcherBackend) logBlockUnverified(view *ChainView, blockNumber, lvIndex uint64) (bool, error) {
+	f := fm.f
+	f.indexLock.RLock()
+	defer f.indexLock.RUnlock()
+
+	currentView := f.indexedView
+	currentBlock, _, ok, err := f.getLogBlock(lvIndex)
+	if err != nil {
+		return false, err
+	}
+	invalidated := !ok || currentBlock != blockNumber || currentView == nil || view == nil
+	if !invalidated {
+		if blockNumber > currentView.HeadNumber() || blockNumber > view.HeadNumber() {
+			invalidated = true
+		} else {
+			hash := view.BlockId(blockNumber)
+			invalidated = hash == (common.Hash{}) || currentView.BlockId(blockNumber) != hash
+		}
+	}
+	if !invalidated {
+		return false, nil
+	}
+	fm.narrowValidBlocks(blockNumber)
+	return true, nil
 }
 
 // synced delivers the sync response to the request's caller, or discards the

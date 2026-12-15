@@ -585,3 +585,70 @@ func TestMatcherSyncIndexReturnsOnStop(t *testing.T) {
 		t.Fatalf("SyncLogIndex after Stop error: %v", err)
 	}
 }
+
+// TestMatcherReceiptErrorPropagatesWhenBlockValid checks that a receipts lookup
+// error for a candidate block that is still valid under the index state is
+// returned rather than being treated as an unverified log.
+func TestMatcherReceiptErrorPropagatesWhenBlockValid(t *testing.T) {
+	ts, mb, _ := newMatcherTestSetup(t)
+	defer ts.close()
+	defer mb.Close()
+
+	ctx := context.Background()
+	lvIndex, err := mb.GetBlockLvPointer(ctx, 0)
+	if err != nil {
+		t.Fatalf("GetBlockLvPointer(0) error: %v", err)
+	}
+	ts.historyCutoff.Store(^uint64(0))
+	if _, err := mb.GetLogByLvIndex(ctx, lvIndex); err == nil {
+		t.Fatal("GetLogByLvIndex swallowed a receipts error for a still-valid block")
+	}
+}
+
+// TestMatcherInvalidatedLookupNarrowsValidBlocks checks that an invalidated log
+// candidate is reported as unverified and excludes the affected range from the
+// matcher's valid blocks.
+func TestMatcherInvalidatedLookupNarrowsValidBlocks(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(100, 2, 2, 2, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	fm := ts.fm
+	fm.Stop()
+	ts.fm = nil
+
+	mb := fm.NewMatcherBackend()
+	defer mb.Close()
+
+	oldView := fm.indexedView
+	const blockNumber = uint64(60)
+	lvIndex, err := fm.getBlockLvPointer(blockNumber)
+	if err != nil {
+		t.Fatalf("block %d pointer missing: %v", blockNumber, err)
+	}
+	gotBlock, _, ok, err := fm.getLogBlock(lvIndex)
+	if err != nil || !ok || gotBlock != blockNumber {
+		t.Fatalf("getLogBlock(%d) = (%d, %v, %v), want block %d", lvIndex, gotBlock, ok, err, blockNumber)
+	}
+	shortView := NewChainView(ts.chain, blockNumber-1, ts.chain.GetCanonicalHash(blockNumber-1))
+	if shortView == nil {
+		t.Fatal("failed to create shortened view")
+	}
+	fm.indexLock.Lock()
+	fm.indexedView = shortView
+	fm.indexLock.Unlock()
+
+	before := mb.validBlocks
+	unverified, err := mb.logBlockUnverified(oldView, blockNumber, lvIndex)
+	if err != nil {
+		t.Fatalf("logBlockUnverified error: %v", err)
+	}
+	if !unverified {
+		t.Fatal("logBlockUnverified accepted a candidate removed by the rewind")
+	}
+	want := before.Intersection(common.NewRange(uint64(0), blockNumber))
+	if mb.validBlocks != want {
+		t.Fatalf("validBlocks = %v, want %v", mb.validBlocks, want)
+	}
+}
