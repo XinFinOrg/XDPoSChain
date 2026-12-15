@@ -56,6 +56,20 @@ func TestIsSpecialTx(t *testing.T) {
 			if got := IsSpecialTx(tt.config, big.NewInt(tt.number), tt.to); got != tt.want {
 				t.Fatalf("IsSpecialTx = %v, want %v", got, tt.want)
 			}
+			var tx *Transaction
+			if tt.to == nil {
+				tx = NewContractCreation(0, big.NewInt(0), 21_000, big.NewInt(0), nil)
+			} else {
+				tx = NewTransaction(0, *tt.to, big.NewInt(0), 21_000, big.NewInt(0), nil)
+			}
+			if got := tx.IsSpecialTransaction(tt.config, big.NewInt(tt.number)); got != tt.want {
+				t.Fatalf("tx.IsSpecialTransaction = %v, want %v", got, tt.want)
+			}
 		})
+	}
+
+	var nilTx *Transaction
+	if nilTx.IsSpecialTransaction(forked, big.NewInt(fork-1)) {
+		t.Fatal("nil transaction must not be classified as special")
 	}
 }

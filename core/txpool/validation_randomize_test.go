@@ -76,4 +76,38 @@ func TestValidateTransactionTIPRandomizeDisable(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("randomize below MinTip at fork rejected", func(t *testing.T) {
+		signer := types.LatestSigner(config)
+		tx, err := types.SignTx(types.NewTransaction(0, common.RandomizeSMCBinary, big.NewInt(0), 100_000, big.NewInt(5), nil), signer, key)
+		if err != nil {
+			t.Fatalf("failed to sign tx: %v", err)
+		}
+		head := &types.Header{Number: big.NewInt(fork - 1), GasLimit: 8_000_000}
+		err = ValidateTransaction(tx, head, signer, &ValidationOptions{
+			Config:  config,
+			Accept:  1 << types.LegacyTxType,
+			MaxSize: tx.Size(),
+			MinTip:  big.NewInt(10),
+		})
+		if !errors.Is(err, ErrTxGasPriceTooLow) {
+			t.Fatalf("error = %v, want %v", err, ErrTxGasPriceTooLow)
+		}
+	})
+}
+
+func TestPendingBlockNumber(t *testing.T) {
+	t.Parallel()
+
+	if got := PendingBlockNumber(nil); got != nil {
+		t.Fatalf("PendingBlockNumber(nil) = %v, want nil", got)
+	}
+	in := big.NewInt(9)
+	got := PendingBlockNumber(in)
+	if got == nil || got.Int64() != 10 {
+		t.Fatalf("PendingBlockNumber(9) = %v, want 10", got)
+	}
+	if in.Int64() != 9 {
+		t.Fatalf("PendingBlockNumber mutated input: got %d, want 9", in.Int64())
+	}
 }
