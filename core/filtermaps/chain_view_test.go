@@ -1,0 +1,137 @@
+// Copyright 2025 The go-ethereum Authors
+// This file is part of the go-ethereum library.
+//
+// The go-ethereum library is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// The go-ethereum library is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
+
+package filtermaps
+
+import (
+	"testing"
+
+	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/core/types"
+)
+
+// reorgTestChain is a minimal blockchain whose canonical chain can be replaced
+// after a ChainView is created.
+type reorgTestChain struct {
+	canonical      map[uint64]common.Hash
+	headers        map[common.Hash]*types.Header
+	canonicalCalls int
+}
+
+func (c *reorgTestChain) GetHeader(hash common.Hash, number uint64) *types.Header {
+	return c.headers[hash]
+}
+
+func (c *reorgTestChain) GetCanonicalHash(number uint64) common.Hash {
+	c.canonicalCalls++
+	return c.canonical[number]
+}
+
+func (c *reorgTestChain) GetReceiptsByHash(hash common.Hash) types.Receipts {
+	return nil
+}
+
+func (c *reorgTestChain) GetRawReceipts(hash common.Hash, number uint64) types.Receipts {
+	return nil
+}
+
+func testBlockHash(tag byte, number uint64) common.Hash {
+	var hash common.Hash
+	hash[0] = tag
+	hash[31] = byte(number)
+	return hash
+}
+
+// TestChainViewBlockHashPinnedAncestry checks that a height below the cached
+// section resolves from the view's own parent headers, unaffected by canonical
+// chain changes and without reading canonical hashes for that height.
+func TestChainViewBlockHashPinnedAncestry(t *testing.T) {
+	const head = uint64(20)
+	chain := &reorgTestChain{
+		canonical: make(map[uint64]common.Hash),
+		headers:   make(map[common.Hash]*types.Header),
+	}
+	chainA := make(map[uint64]common.Hash)
+	chainC := make(map[uint64]common.Hash)
+	for n := uint64(0); n <= head; n++ {
+		hashA := testBlockHash(0xa, n)
+		var parent common.Hash
+		if n > 0 {
+			parent = testBlockHash(0xa, n-1)
+		}
+		chain.headers[hashA] = &types.Header{ParentHash: parent}
+		chainA[n] = hashA
+		if n >= 5 {
+			chainC[n] = testBlockHash(0xc, n)
+		} else {
+			chainC[n] = hashA
+		}
+		chain.canonical[n] = hashA
+	}
+	view := NewChainView(chain, head, chainA[head])
+	if view == nil {
+		t.Fatal("failed to create chain view")
+	}
+	for n, hash := range chainC {
+		chain.canonical[n] = hash
+	}
+	chain.canonicalCalls = 0
+	if got := view.BlockHash(5); got != chainA[5] {
+		t.Fatalf("BlockHash(5) = %x, want pinned %x", got, chainA[5])
+	}
+	if chain.canonicalCalls != 0 {
+		t.Fatalf("deep block hash lookup read %d canonical hashes, want 0", chain.canonicalCalls)
+	}
+	if want := int(head - 5 + 1); len(view.hashes) != want {
+		t.Fatalf("deep block hash lookup cached %d hashes, want %d", len(view.hashes), want)
+	}
+}
+
+// TestChainViewBlockHashInterrupt checks that an interrupted ancestry walk
+// keeps its cached progress and can be resumed later.
+func TestChainViewBlockHashInterrupt(t *testing.T) {
+	const head = uint64(10)
+	chain := &reorgTestChain{
+		canonical: make(map[uint64]common.Hash),
+		headers:   make(map[common.Hash]*types.Header),
+	}
+	for n := uint64(0); n <= head; n++ {
+		hash := testBlockHash(0xa, n)
+		var parent common.Hash
+		if n > 0 {
+			parent = testBlockHash(0xa, n-1)
+		}
+		chain.headers[hash] = &types.Header{ParentHash: parent}
+		chain.canonical[n] = hash
+	}
+	view := NewChainView(chain, head, chain.canonical[head])
+	if view == nil {
+		t.Fatal("failed to create chain view")
+	}
+	calls := 0
+	if _, ok := view.blockHashWhile(2, func() bool {
+		calls++
+		return calls > 2
+	}); ok {
+		t.Fatal("interrupted walk completed")
+	}
+	if len(view.hashes) != 3 {
+		t.Fatalf("interrupted walk cached %d hashes, want 3", len(view.hashes))
+	}
+	if got := view.BlockHash(2); got != chain.canonical[2] {
+		t.Fatalf("resumed BlockHash(2) = %x, want %x", got, chain.canonical[2])
+	}
+}

@@ -55,6 +55,9 @@ func (f *FilterMaps) indexerLoop() {
 				continue
 			}
 			if err := f.init(); err != nil {
+				if errors.Is(err, errIndexerStopped) {
+					return
+				}
 				f.disableForError("initialization", err)
 				f.reset() // remove broken index from DB
 				return

@@ -163,19 +163,26 @@ func (f *FilterMaps) lastCanonicalMapBoundaryBefore(renderBefore uint32) (nextMa
 	if !f.indexedRange.initialized {
 		return 0, 0, 0, nil
 	}
-	mapIndex := renderBefore
+	searchBefore := renderBefore
+	var lastMap uint32
+	hasLast := false
 	for {
-		var ok bool
-		if mapIndex, ok = f.lastMapBoundaryBefore(mapIndex); !ok {
+		mapIndex, ok := f.lastMapBoundaryBefore(searchBefore)
+		if !ok {
 			return 0, 0, 0, nil
 		}
+		if hasLast && mapIndex >= lastMap {
+			return 0, 0, 0, fmt.Errorf("map boundary search did not make progress at map %d", mapIndex)
+		}
+		lastMap, hasLast = mapIndex, true
 		lastBlock, lastBlockId, err := f.getLastBlockOfMap(mapIndex)
 		if err != nil {
 			return 0, 0, 0, fmt.Errorf("failed to retrieve last block of reverse iterated map %d: %v", mapIndex, err)
 		}
 		if (f.indexedRange.headIndexed && mapIndex >= f.indexedRange.maps.Last()) ||
 			lastBlock >= f.targetView.HeadNumber() || lastBlockId != f.targetView.BlockId(lastBlock) {
-			continue // map is not full or inconsistent with targetView; roll back
+			searchBefore = mapIndex + 1
+			continue
 		}
 		lvPtr, err := f.getBlockLvPointer(lastBlock)
 		if err != nil {

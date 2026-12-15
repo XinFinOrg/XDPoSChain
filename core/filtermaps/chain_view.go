@@ -183,30 +183,28 @@ func (cv *ChainView) extendNonCanonical() bool {
 
 // blockHash returns the given block hash without doing the head number check.
 func (cv *ChainView) blockHash(number uint64) common.Hash {
-	cv.lock.Lock()
-	if number+uint64(len(cv.hashes)) > cv.headNumber {
-		hash := cv.hashes[cv.headNumber-number]
-		cv.lock.Unlock()
-		return hash
-	}
-	lastNumber, lastHash := cv.headNumber-uint64(len(cv.hashes)-1), cv.hashes[len(cv.hashes)-1]
-	cv.lock.Unlock()
+	hash, _ := cv.blockHashWhile(number, nil)
+	return hash
+}
 
-	// The block is before the known non-canonical section, so the canonical hash
-	// is valid if the last hash of the section is still canonical.
-	hash := cv.chain.GetCanonicalHash(number)
-	if cv.chain.GetCanonicalHash(lastNumber) == lastHash {
-		return hash
-	}
-	// The chain has been reorged; extend the non-canonical section.
+// blockHashWhile returns the given block hash without doing the head number
+// check. It returns false without completing the walk if stop reports true.
+func (cv *ChainView) blockHashWhile(number uint64, stop func() bool) (common.Hash, bool) {
 	cv.lock.Lock()
 	defer cv.lock.Unlock()
 
-	if !cv.extendNonCanonical() {
-		return common.Hash{}
+	// Cache the pinned ancestry down to the requested height.
+	for number+uint64(len(cv.hashes)) <= cv.headNumber {
+		if stop != nil && stop() {
+			return common.Hash{}, false
+		}
+		hash, blockNumber := cv.hashes[len(cv.hashes)-1], cv.headNumber-uint64(len(cv.hashes)-1)
+		header := cv.chain.GetHeader(hash, blockNumber)
+		if header == nil {
+			log.Debug("Header not found during chain view extension", "number", blockNumber, "hash", hash)
+			return common.Hash{}, true
+		}
+		cv.hashes = append(cv.hashes, header.ParentHash)
 	}
-	if number+uint64(len(cv.hashes)) <= cv.headNumber {
-		return hash
-	}
-	return cv.hashes[cv.headNumber-number]
+	return cv.hashes[cv.headNumber-number], true
 }
