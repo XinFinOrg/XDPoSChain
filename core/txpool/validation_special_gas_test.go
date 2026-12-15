@@ -42,14 +42,15 @@ func TestValidateSpecialTxGasCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to generate key: %v", err)
 	}
+	// All cases validate against head.Number = 1 (pending block 2).
 	signing := params.TestChainConfig.Clone()
 	signing.TIPSigningBlock = big.NewInt(0) // BlockSigners takes the sign route
 	atSigning := signing.Clone()
-	atSigning.TIPSigningBlock = big.NewInt(1) // BlockSigners takes the sign route at TIPSigning block
+	atSigning.TIPSigningBlock = big.NewInt(2) // sign route activates at pending block 2
 	preSigning := signing.Clone()
 	preSigning.TIPSigningBlock = nil // BlockSigners still runs through the EVM
 	futureSigning := signing.Clone()
-	futureSigning.TIPSigningBlock = big.NewInt(10) // head is before TIPSigning
+	futureSigning.TIPSigningBlock = big.NewInt(3) // pending block 2 is one block before TIPSigning (EVM route)
 
 	randomizeAddr := common.RandomizeSMCBinary
 	blockSignersAddr := common.BlockSignersBinary
@@ -185,6 +186,96 @@ func TestValidateSpecialTxGasCap(t *testing.T) {
 			}
 			if tt.wantSubstr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantSubstr)) {
 				t.Fatalf("error string = %q, want substring %q", err, tt.wantSubstr)
+			}
+		})
+	}
+}
+
+func TestCheckSpecialTxGasLimit(t *testing.T) {
+	t.Parallel()
+
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+	atSigning := params.TestChainConfig.Clone()
+	atSigning.TIPSigningBlock = big.NewInt(2)
+	beforeSigning := params.TestChainConfig.Clone()
+	beforeSigning.TIPSigningBlock = big.NewInt(3)
+	signer := types.LatestSigner(atSigning)
+
+	signTx := func(to common.Address, gas uint64) *types.Transaction {
+		tx, err := types.SignTx(types.NewTransaction(0, to, big.NewInt(0), gas, big.NewInt(0), nil), signer, key)
+		if err != nil {
+			t.Fatalf("failed to sign tx: %v", err)
+		}
+		return tx
+	}
+
+	regularAddr := common.HexToAddress("0x0000000000000000000000000000000000001234")
+	pendingBlock2 := big.NewInt(2)
+
+	for _, tt := range []struct {
+		name       string
+		cfg        *params.ChainConfig
+		pendingNum *big.Int
+		tx         *types.Transaction
+		wantErr    error
+		wantSubstr string
+	}{
+		{
+			name:       "nil config fails closed on over-cap randomize tx",
+			cfg:        nil,
+			pendingNum: pendingBlock2,
+			tx:         signTx(common.RandomizeSMCBinary, common.SpecialTxGasLimit+1),
+			wantErr:    ErrSpecialTxGasLimit,
+			wantSubstr: "gas 1000001, cap 1000000",
+		},
+		{
+			name:       "nil config fails closed on over-cap block signers tx",
+			cfg:        nil,
+			pendingNum: pendingBlock2,
+			tx:         signTx(common.BlockSignersBinary, 2*common.SpecialTxGasLimit),
+			wantErr:    ErrSpecialTxGasLimit,
+			wantSubstr: "gas 2000000, cap 1000000",
+		},
+		{
+			name:       "block signers at exact TIPSigning boundary accepted",
+			cfg:        atSigning,
+			pendingNum: pendingBlock2,
+			tx:         signTx(common.BlockSignersBinary, 2*common.SpecialTxGasLimit),
+			wantErr:    nil,
+		},
+		{
+			name:       "block signers one block before TIPSigning rejected",
+			cfg:        beforeSigning,
+			pendingNum: pendingBlock2,
+			tx:         signTx(common.BlockSignersBinary, common.SpecialTxGasLimit+1),
+			wantErr:    ErrSpecialTxGasLimit,
+			wantSubstr: "gas 1000001, cap 1000000",
+		},
+		{
+			name:       "block signers at cap one block before TIPSigning accepted",
+			cfg:        beforeSigning,
+			pendingNum: pendingBlock2,
+			tx:         signTx(common.BlockSignersBinary, common.SpecialTxGasLimit),
+			wantErr:    nil,
+		},
+		{
+			name:       "regular tx above cap accepted",
+			cfg:        beforeSigning,
+			pendingNum: pendingBlock2,
+			tx:         signTx(regularAddr, 2*common.SpecialTxGasLimit),
+			wantErr:    nil,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := CheckSpecialTxGasLimit(tt.cfg, tt.pendingNum, tt.tx)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("CheckSpecialTxGasLimit() error = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantSubstr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantSubstr)) {
+				t.Fatalf("CheckSpecialTxGasLimit() error string = %q, want substring %q", err, tt.wantSubstr)
 			}
 		})
 	}
