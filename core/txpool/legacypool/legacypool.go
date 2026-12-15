@@ -602,11 +602,18 @@ func (pool *LegacyPool) ValidateTxBasics(tx *types.Transaction) error {
 // rules and adheres to some heuristic limits of the local node (price and size).
 func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
 	// ValidateTxBasics ran without the pool lock, so the head may have crossed
-	// a fork boundary since. Re-check the cap of the head the transaction
-	// actually lands under: the reset sweep cannot catch a transaction that was
-	// not pooled yet.
+	// a fork boundary since, and reorg reinjection skips ValidateTxBasics.
+	// Re-check the gas caps of the head the transaction actually lands under:
+	// the reset sweep cannot catch a transaction that was not pooled yet.
 	if head := pool.currentHead.Load(); head != nil {
 		if err := core.CheckGasLimitCap(tx.Gas(), pool.chainconfig.Rules(head.Number)); err != nil {
+			return err
+		}
+		var pendingNum *big.Int
+		if head.Number != nil {
+			pendingNum = new(big.Int).Add(head.Number, common.Big1)
+		}
+		if err := txpool.CheckSpecialTxGasLimit(pool.chainconfig, pendingNum, tx); err != nil {
 			return err
 		}
 	}
@@ -1547,6 +1554,19 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 				pool.dropWhere(func(tx *types.Transaction) bool {
 					return tx.Gas() <= limit
 				}, "gas-limit-cap")
+			}
+		}
+
+		// Discard pooled EVM-routed special transactions above SpecialTxGasLimit
+		// if the pending block rolled back out of TIPSigning (where BlockSigners
+		// was previously exempt on the sign route).
+		if moved && pool.chainconfig != nil && oldPoolHead != nil && newPoolHead != nil && oldPoolHead.Number != nil && newPoolHead.Number != nil {
+			oldNext := new(big.Int).Add(oldPoolHead.Number, common.Big1)
+			newNext := new(big.Int).Add(newPoolHead.Number, common.Big1)
+			if pool.chainconfig.IsTIPSigning(oldNext) && !pool.chainconfig.IsTIPSigning(newNext) {
+				pool.dropWhere(func(tx *types.Transaction) bool {
+					return txpool.CheckSpecialTxGasLimit(pool.chainconfig, newNext, tx) == nil
+				}, "special-tx-gas-cap")
 			}
 		}
 
