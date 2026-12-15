@@ -243,3 +243,163 @@ func TestMatcherCancelWhileWaitingForIndexLock(t *testing.T) {
 		t.Fatalf("Cancelled search looked up %d logs after the index lock was released", logs)
 	}
 }
+
+// TestMatcherSyncReplyWaitsForReceiver checks that a sync reply waits for the
+// caller to receive it, that the valid baseline is only advanced on actual
+// delivery, and that an abandoned request is dropped without advancing it.
+func TestMatcherSyncReplyWaitsForReceiver(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(20, 1, 1, 1, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	fm := ts.fm
+
+	mb := fm.NewMatcherBackend()
+	defer mb.Close()
+
+	// Make the baseline smaller than the index range so advancing it is observable.
+	fm.matchersLock.Lock()
+	mb.validBlocks = common.Range[uint64]{}
+	fm.matchersLock.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req := &matcherSyncRequest{fm: mb, ctx: ctx, replyCh: make(chan SyncRange)}
+	doneCh := make(chan struct{})
+	go func() {
+		req.synced()
+		close(doneCh)
+	}()
+	select {
+	case <-doneCh:
+		t.Fatal("request finished without a receiver")
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled request did not finish")
+	}
+	fm.matchersLock.Lock()
+	if !mb.validBlocks.IsEmpty() {
+		fm.matchersLock.Unlock()
+		t.Fatalf("validBlocks advanced to %v before delivery", mb.validBlocks)
+	}
+	fm.matchersLock.Unlock()
+
+	replyCh := make(chan SyncRange)
+	received := make(chan SyncRange, 1)
+	// synced holds matchersLock while sending; this receiver takes no lock.
+	go func() { received <- <-replyCh }()
+	req = &matcherSyncRequest{fm: mb, ctx: context.Background(), replyCh: replyCh}
+	req.synced()
+	select {
+	case sr := <-received:
+		if sr.IndexedBlocks != fm.indexedRange.blocks {
+			t.Fatalf("delivered IndexedBlocks = %v, want %v", sr.IndexedBlocks, fm.indexedRange.blocks)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("receiver did not get the sync range")
+	}
+	fm.matchersLock.Lock()
+	gotValid := mb.validBlocks
+	fm.matchersLock.Unlock()
+	if gotValid != fm.indexedRange.blocks {
+		t.Fatalf("validBlocks = %v, want %v after delivery", gotValid, fm.indexedRange.blocks)
+	}
+
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceled := &matcherSyncRequest{fm: mb, ctx: cctx, replyCh: make(chan SyncRange)}
+	canceled.synced()
+}
+
+// TestMatcherCloseCancelsSync checks that a closed matcher backend rejects
+// pending and new sync requests without delivering a reply.
+func TestMatcherCloseCancelsSync(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(20, 1, 1, 1, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	fm := ts.fm
+	mb := fm.NewMatcherBackend()
+	fm.matchersLock.Lock()
+	baseline := mb.validBlocks
+	fm.matchersLock.Unlock()
+
+	mb.Close()
+	replyCh := make(chan SyncRange, 1)
+	req := &matcherSyncRequest{fm: mb, ctx: context.Background(), replyCh: replyCh}
+	req.synced()
+	select {
+	case <-replyCh:
+		t.Fatal("synced delivered a reply after Close")
+	default:
+	}
+	fm.matchersLock.Lock()
+	got := mb.validBlocks
+	fm.matchersLock.Unlock()
+	if got != baseline {
+		t.Fatalf("validBlocks = %v, want %v after Close", got, baseline)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := mb.SyncLogIndex(ctx); !errors.Is(err, errMatcherClosed) {
+		t.Fatalf("SyncLogIndex after Close error = %v, want %v", err, errMatcherClosed)
+	}
+}
+
+// TestMatcherCloseCancelsPendingSync checks that Close wakes a SyncLogIndex
+// call that has not been received by the indexer yet.
+func TestMatcherCloseCancelsPendingSync(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(1, 1, 1, 1, false)
+	head := ts.chain.CurrentBlock()
+	view := NewChainView(ts.chain, head.Number.Uint64(), ts.chain.GetCanonicalHash(head.Number.Uint64()))
+	fm, err := NewFilterMaps(ts.db, view, 0, 0, ts.params, Config{})
+	if err != nil {
+		t.Fatalf("NewFilterMaps error: %v", err)
+	}
+	defer fm.Stop()
+
+	mb := fm.NewMatcherBackend()
+	done := make(chan error, 1)
+	go func() {
+		_, err := mb.SyncLogIndex(context.Background())
+		done <- err
+	}()
+	time.Sleep(10 * time.Millisecond)
+	mb.Close()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errMatcherClosed) {
+			t.Fatalf("SyncLogIndex after Close error = %v, want %v", err, errMatcherClosed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SyncLogIndex did not return after Close")
+	}
+}
+
+// TestMatcherSyncIndexReturnsOnStop checks that Stop wakes a pending
+// SyncLogIndex call without relying on context cancellation.
+func TestMatcherSyncIndexReturnsOnStop(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(20, 1, 1, 1, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	fm := ts.fm
+	ts.fm = nil
+	fm.Stop()
+
+	mb := fm.NewMatcherBackend()
+	defer mb.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := mb.SyncLogIndex(ctx); err != nil {
+		t.Fatalf("SyncLogIndex after Stop error: %v", err)
+	}
+}

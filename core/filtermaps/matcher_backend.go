@@ -18,18 +18,30 @@ package filtermaps
 
 import (
 	"context"
+	"errors"
+	"sync"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 )
 
+var errMatcherClosed = errors.New("matcher backend closed")
+
 // FilterMapsMatcherBackend implements MatcherBackend.
 type FilterMapsMatcherBackend struct {
-	f *FilterMaps
+	f         *FilterMaps
+	closeOnce sync.Once
+	closedCh  chan struct{}
 
-	// these fields should be accessed under f.matchersLock mutex.
+	// this field should be accessed under f.matchersLock mutex.
 	validBlocks common.Range[uint64]
-	syncCh      chan SyncRange
+}
+
+// matcherSyncRequest is a pending SyncLogIndex request.
+type matcherSyncRequest struct {
+	fm      *FilterMapsMatcherBackend
+	ctx     context.Context
+	replyCh chan SyncRange
 }
 
 // NewMatcherBackend returns a FilterMapsMatcherBackend after registering it in
@@ -43,7 +55,7 @@ func (f *FilterMaps) NewMatcherBackend() *FilterMapsMatcherBackend {
 		f.indexLock.RUnlock()
 	}()
 
-	fm := &FilterMapsMatcherBackend{f: f}
+	fm := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
 	if f.indexedRange.initialized {
 		fm.validBlocks = f.indexedRange.blocks
 	}
@@ -61,6 +73,9 @@ func (fm *FilterMapsMatcherBackend) GetParams() *Params {
 // any SyncLogIndex calls are cancelled.
 // Close implements MatcherBackend.
 func (fm *FilterMapsMatcherBackend) Close() {
+	if fm.closedCh != nil {
+		fm.closeOnce.Do(func() { close(fm.closedCh) })
+	}
 	fm.f.matchersLock.Lock()
 	defer fm.f.matchersLock.Unlock()
 
@@ -139,36 +154,52 @@ func (fm *FilterMapsMatcherBackend) GetLogByLvIndex(ctx context.Context, lvIndex
 	return fm.f.getLogInBlock(view, blockNumber, lvPointer, lvIndex)
 }
 
-// synced signals to the matcher that has triggered a synchronisation that it
-// has been finished and the log index is consistent with the chain head passed
-// as a parameter.
-//
-// Note that if the log index head was far behind the chain head then it might not
-// be synced up to the given head in a single step. Still, the latest chain head
-// should be passed as a parameter and the existing log index should be consistent
-// with that chain.
-//
-// Note: acquiring the indexLock read lock is unnecessary here, as this function
-// is always called within the indexLoop.
-func (fm *FilterMapsMatcherBackend) synced() {
-	fm.f.matchersLock.Lock()
-	defer fm.f.matchersLock.Unlock()
+// synced delivers the sync response to the request's caller, or discards the
+// request if it is abandoned.
+func (req *matcherSyncRequest) synced() {
+	if req.ctx.Err() != nil {
+		return
+	}
+	fm := req.fm
+	f := fm.f
+	select {
+	case <-f.disabledCh:
+		return
+	default:
+	}
 
-	indexedBlocks := fm.f.indexedRange.blocks
-	if !fm.f.indexedRange.headIndexed && !indexedBlocks.IsEmpty() {
+	f.matchersLock.Lock()
+	defer f.matchersLock.Unlock()
+	select {
+	case <-fm.closedCh:
+		return
+	default:
+	}
+	if _, ok := f.matchers[fm]; !ok {
+		return
+	}
+	indexedBlocks := f.indexedRange.blocks
+	if !f.indexedRange.headIndexed && !indexedBlocks.IsEmpty() {
 		indexedBlocks.SetAfterLast(indexedBlocks.Last()) // remove partially indexed last block
 	}
-	fm.syncCh <- SyncRange{
-		IndexedView:   fm.f.indexedView,
+	syncRange := SyncRange{
+		IndexedView:   f.indexedView,
 		ValidBlocks:   fm.validBlocks,
 		IndexedBlocks: indexedBlocks,
 	}
-	fm.validBlocks = indexedBlocks
-	fm.syncCh = nil
+	select {
+	case req.replyCh <- syncRange:
+		fm.validBlocks = indexedBlocks
+	case <-req.ctx.Done():
+	case <-fm.closedCh:
+	case <-f.disabledCh:
+	case <-f.closeCh:
+	}
 }
 
 // SyncLogIndex requests a consistent snapshot of the log index. It blocks until
-// the indexer has processed the request or the context is cancelled.
+// the indexer has processed the request, the context is cancelled, or the
+// backend is closed.
 //
 // The returned SyncRange is consistent with its IndexedView, but the index is
 // not necessarily synced up to the view's head: if a head render is still in
@@ -178,29 +209,48 @@ func (fm *FilterMapsMatcherBackend) synced() {
 // has been consistent with all states of the chain since the previous
 // SyncLogIndex or the creation of the matcher backend.
 func (fm *FilterMapsMatcherBackend) SyncLogIndex(ctx context.Context) (SyncRange, error) {
-	syncCh := make(chan SyncRange, 1)
-	fm.f.matchersLock.Lock()
-	fm.syncCh = syncCh
-	fm.f.matchersLock.Unlock()
-
 	select {
-	case fm.f.matcherSyncCh <- fm:
+	case <-fm.closedCh:
+		return SyncRange{}, errMatcherClosed
+	default:
+	}
+	req := &matcherSyncRequest{
+		fm:      fm,
+		ctx:     ctx,
+		replyCh: make(chan SyncRange),
+	}
+	select {
+	case fm.f.matcherSyncCh <- req:
 	case <-ctx.Done():
 		return SyncRange{}, ctx.Err()
+	case <-fm.closedCh:
+		return SyncRange{}, errMatcherClosed
 	case <-fm.f.disabledCh:
 		// Note: acquiring the indexLock read lock is unnecessary here,
 		// as the indexer has already been terminated.
 		return SyncRange{IndexedView: fm.f.indexedView}, nil
+	case <-fm.f.closeCh:
+		fm.f.indexLock.RLock()
+		view := fm.f.indexedView
+		fm.f.indexLock.RUnlock()
+		return SyncRange{IndexedView: view}, nil
 	}
 	select {
-	case vr := <-syncCh:
+	case vr := <-req.replyCh:
 		return vr, nil
 	case <-ctx.Done():
 		return SyncRange{}, ctx.Err()
+	case <-fm.closedCh:
+		return SyncRange{}, errMatcherClosed
 	case <-fm.f.disabledCh:
 		// Note: acquiring the indexLock read lock is unnecessary here,
 		// as the indexer has already been terminated.
 		return SyncRange{IndexedView: fm.f.indexedView}, nil
+	case <-fm.f.closeCh:
+		fm.f.indexLock.RLock()
+		view := fm.f.indexedView
+		fm.f.indexLock.RUnlock()
+		return SyncRange{IndexedView: view}, nil
 	}
 }
 

@@ -118,7 +118,7 @@ type FilterMaps struct {
 	ptrTailUnindexMap                                            uint32
 
 	targetView            *ChainView
-	matcherSyncRequests   []*FilterMapsMatcherBackend
+	matcherSyncRequests   []*matcherSyncRequest
 	historyCutoff         uint64
 	finalBlock, lastFinal uint64
 	lastFinalEpoch        uint32
@@ -126,7 +126,7 @@ type FilterMaps struct {
 	targetCh              chan targetUpdate
 	blockProcessingCh     chan bool
 	blockProcessing       bool
-	matcherSyncCh         chan *FilterMapsMatcherBackend
+	matcherSyncCh         chan *matcherSyncRequest
 	waitIdleCh            chan chan bool
 	tailRenderer          *mapRenderer
 
@@ -261,7 +261,7 @@ func NewFilterMaps(db ethdb.KeyValueStore, initView *ChainView, historyCutoff, f
 		cleanedEpochsBefore: max(rs.MapsFirst>>params.logMapsPerEpoch, 1) - 1,
 		historyCutoff:       historyCutoff,
 		finalBlock:          finalBlock,
-		matcherSyncCh:       make(chan *FilterMapsMatcherBackend),
+		matcherSyncCh:       make(chan *matcherSyncRequest),
 		matchers:            make(map[*FilterMapsMatcherBackend]struct{}),
 		filterMapCache:      lru.NewCache[uint32, filterMap](cachedFilterMaps),
 		lastBlockCache:      lru.NewCache[uint32, lastBlockOfMap](cachedLastBlocks),
