@@ -118,7 +118,14 @@ func (fm *FilterMapsMatcherBackend) GetBlockLvPointer(ctx context.Context, block
 		if fm.f.indexedRange.blocks.Count() > 0 {
 			// return index at the beginning of the last, partially indexed
 			// block (after the last fully indexed one)
-			blockNumber = fm.f.indexedRange.blocks.Last()
+			blockNumber = fm.f.indexedRange.blocks.AfterLast()
+			if _, err := fm.f.getBlockLvPointer(blockNumber); err != nil {
+				// The partially indexed block's pointer may not be committed
+				// yet while a temporary range is being written; fall back to
+				// the last fully indexed block, which is then not covered.
+				blockNumber = fm.f.indexedRange.blocks.Last()
+				fm.narrowValidBlocks(blockNumber)
+			}
 		}
 	}
 	return fm.f.getBlockLvPointer(blockNumber)
@@ -180,11 +187,15 @@ func (req *matcherSyncRequest) synced() {
 	}
 	indexedBlocks := f.indexedRange.blocks
 	if !f.indexedRange.headIndexed && !indexedBlocks.IsEmpty() {
-		indexedBlocks.SetAfterLast(indexedBlocks.Last()) // remove partially indexed last block
+		if _, err := f.getBlockLvPointer(indexedBlocks.AfterLast()); err != nil {
+			// The search clamp falls back to the last indexed block when the
+			// boundary pointer is missing, so that block is not covered.
+			indexedBlocks.SetAfterLast(indexedBlocks.Last())
+		}
 	}
 	syncRange := SyncRange{
 		IndexedView:   f.indexedView,
-		ValidBlocks:   fm.validBlocks,
+		ValidBlocks:   fm.validBlocks.Intersection(indexedBlocks),
 		IndexedBlocks: indexedBlocks,
 	}
 	select {
@@ -272,4 +283,13 @@ func (f *FilterMaps) updateMatchersValidRange() {
 		}
 		fm.validBlocks = fm.validBlocks.Intersection(f.indexedRange.blocks)
 	}
+}
+
+// narrowValidBlocks limits the valid block range to blocks before the given
+// block number.
+func (fm *FilterMapsMatcherBackend) narrowValidBlocks(before uint64) {
+	fm.f.matchersLock.Lock()
+	defer fm.f.matchersLock.Unlock()
+
+	fm.validBlocks = fm.validBlocks.Intersection(common.NewRange(uint64(0), before))
 }

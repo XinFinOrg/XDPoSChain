@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 )
 
@@ -241,6 +242,187 @@ func TestMatcherCancelWhileWaitingForIndexLock(t *testing.T) {
 	}
 	if logs := backend.servedLogs.Load(); logs != 0 {
 		t.Fatalf("Cancelled search looked up %d logs after the index lock was released", logs)
+	}
+}
+
+// TestMatcherPartialHeadBoundary pins the partial-head endpoint used by the
+// matcher when the index is being rendered and the head is not complete. The
+// end pointer of a search must point at the first block after the last fully
+// indexed one, not at the last fully indexed block itself.
+func TestMatcherPartialHeadBoundary(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(100, 5, 2, 4, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	// Stop the indexer before mutating its private range so the white-box
+	// fixture does not race with the indexer loop.
+	fm := ts.fm
+	fm.Stop()
+	ts.fm = nil
+
+	const boundaryBlock = uint64(50)
+	boundaryPtr, err := fm.getBlockLvPointer(boundaryBlock)
+	if err != nil {
+		t.Fatalf("boundary block %d pointer was not committed: %v", boundaryBlock, err)
+	}
+	lastPtr, err := fm.getBlockLvPointer(boundaryBlock - 1)
+	if err != nil {
+		t.Fatalf("last block %d pointer was not committed: %v", boundaryBlock-1, err)
+	}
+	if boundaryPtr == lastPtr {
+		t.Fatalf("blocks %d and %d have identical pointers %d; clamp bug not observable", boundaryBlock-1, boundaryBlock, boundaryPtr)
+	}
+
+	fm.indexLock.Lock()
+	fm.indexedRange.blocks = common.NewRange(uint64(0), boundaryBlock)
+	fm.indexedRange.headIndexed = false
+	fm.indexedRange.headDelimiter = 0
+	if fm.indexedRange.maps.IsEmpty() {
+		t.Fatal("partial-head fixture has an empty map range")
+	}
+	fm.indexLock.Unlock()
+
+	mb := fm.NewMatcherBackend()
+	defer mb.Close()
+	got, err := mb.GetBlockLvPointer(context.Background(), boundaryBlock)
+	if err != nil {
+		t.Fatalf("GetBlockLvPointer(%d) error: %v", boundaryBlock, err)
+	}
+	if got != boundaryPtr {
+		t.Fatalf("GetBlockLvPointer(%d) returned %d, want pointer %d of blocks.AfterLast() (last pointer is %d)", boundaryBlock, got, boundaryPtr, lastPtr)
+	}
+
+	targetLog := ts.chain.receipts[ts.chain.canonical[boundaryBlock-1]][0].Logs[0]
+	logs, err := GetPotentialMatches(context.Background(), mb, boundaryBlock-1, boundaryBlock-1, []common.Address{targetLog.Address}, nil)
+	if err != nil {
+		t.Fatalf("search ending at block %d error: %v", boundaryBlock-1, err)
+	}
+	for _, log := range logs {
+		if log == targetLog {
+			return
+		}
+	}
+	t.Fatalf("search ending at block %d omitted its log %v (got %d logs)", boundaryBlock-1, targetLog, len(logs))
+}
+
+// TestMatcherPartialHeadBoundaryFallback checks that the partial-head clamp
+// falls back to the last fully indexed block when the partially indexed block's
+// pointer has not been committed yet.
+func TestMatcherPartialHeadBoundaryFallback(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(100, 5, 2, 4, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	fm := ts.fm
+	fm.Stop()
+	ts.fm = nil
+	// Keep closeCh open so synced can deliver in this stopped fixture.
+	fm.closeCh = make(chan struct{})
+
+	const boundaryBlock = uint64(50)
+	lastPtr, err := fm.getBlockLvPointer(boundaryBlock - 1)
+	if err != nil {
+		t.Fatalf("last block %d pointer was not committed: %v", boundaryBlock-1, err)
+	}
+	batch := fm.db.NewBatch()
+	rawdb.DeleteBlockLvPointer(batch, boundaryBlock)
+	if err := batch.Write(); err != nil {
+		t.Fatalf("failed to delete boundary pointer: %v", err)
+	}
+	fm.lvPointerCache.Remove(boundaryBlock)
+
+	fm.indexLock.Lock()
+	fm.indexedRange.blocks = common.NewRange(uint64(0), boundaryBlock)
+	fm.indexedRange.headIndexed = false
+	fm.indexedRange.headDelimiter = 0
+	fm.indexLock.Unlock()
+
+	mb := fm.NewMatcherBackend()
+	defer mb.Close()
+	got, err := mb.GetBlockLvPointer(context.Background(), boundaryBlock)
+	if err != nil {
+		t.Fatalf("GetBlockLvPointer(%d) error: %v", boundaryBlock, err)
+	}
+	if got != lastPtr {
+		t.Fatalf("GetBlockLvPointer(%d) returned %d, want fallback pointer %d", boundaryBlock, got, lastPtr)
+	}
+	// The fallback clamp treats the last indexed block as uncovered, so a sync
+	// response must exclude it from both the indexed and valid ranges.
+	req := &matcherSyncRequest{fm: mb, ctx: context.Background(), replyCh: make(chan SyncRange, 1)}
+	req.synced()
+	sr := <-req.replyCh
+	covered := common.NewRange(uint64(0), boundaryBlock-1)
+	if sr.IndexedBlocks != covered {
+		t.Fatalf("IndexedBlocks = %v, want %v", sr.IndexedBlocks, covered)
+	}
+	if sr.ValidBlocks != covered {
+		t.Fatalf("ValidBlocks = %v, want %v", sr.ValidBlocks, covered)
+	}
+}
+
+// TestMatcherPartialHeadBoundaryTransientFallback checks that a fallback caused
+// by a transient boundary-pointer read failure is recorded in the validity
+// baseline even if the pointer is readable again at sync time.
+func TestMatcherPartialHeadBoundaryTransientFallback(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(100, 5, 2, 4, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	fm := ts.fm
+	fm.Stop()
+	ts.fm = nil
+	// Keep closeCh open so synced can deliver in this stopped fixture.
+	fm.closeCh = make(chan struct{})
+
+	const boundaryBlock = uint64(50)
+	boundaryPtr, err := fm.getBlockLvPointer(boundaryBlock)
+	if err != nil {
+		t.Fatalf("boundary block %d pointer missing: %v", boundaryBlock, err)
+	}
+	lastPtr, err := fm.getBlockLvPointer(boundaryBlock - 1)
+	if err != nil {
+		t.Fatalf("last block %d pointer missing: %v", boundaryBlock-1, err)
+	}
+	batch := fm.db.NewBatch()
+	rawdb.DeleteBlockLvPointer(batch, boundaryBlock)
+	if err := batch.Write(); err != nil {
+		t.Fatalf("failed to delete boundary pointer: %v", err)
+	}
+	fm.lvPointerCache.Remove(boundaryBlock)
+
+	fm.indexLock.Lock()
+	fm.indexedRange.blocks = common.NewRange(uint64(0), boundaryBlock)
+	fm.indexedRange.headIndexed = false
+	fm.indexedRange.headDelimiter = 0
+	fm.indexLock.Unlock()
+
+	mb := fm.NewMatcherBackend()
+	defer mb.Close()
+	got, err := mb.GetBlockLvPointer(context.Background(), boundaryBlock)
+	if err != nil {
+		t.Fatalf("GetBlockLvPointer(%d) error: %v", boundaryBlock, err)
+	}
+	if got != lastPtr {
+		t.Fatalf("GetBlockLvPointer(%d) returned %d, want fallback pointer %d", boundaryBlock, got, lastPtr)
+	}
+	// The transient read error is gone at sync time.
+	batch = fm.db.NewBatch()
+	fm.storeBlockLvPointer(batch, boundaryBlock, boundaryPtr)
+	if err := batch.Write(); err != nil {
+		t.Fatalf("failed to restore boundary pointer: %v", err)
+	}
+	req := &matcherSyncRequest{fm: mb, ctx: context.Background(), replyCh: make(chan SyncRange, 1)}
+	req.synced()
+	sr := <-req.replyCh
+	covered := common.NewRange(uint64(0), boundaryBlock-1)
+	if sr.ValidBlocks != covered {
+		t.Fatalf("ValidBlocks = %v, want %v", sr.ValidBlocks, covered)
 	}
 }
 
