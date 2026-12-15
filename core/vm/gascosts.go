@@ -22,6 +22,7 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
 // GasCosts denotes a vector of gas costs in the multidimensional metering
@@ -75,6 +76,17 @@ type GasBudget struct {
 // with both usage accumulators set to zero.
 func NewGasBudget(regular, state uint64) GasBudget {
 	return GasBudget{RegularGas: regular, StateGas: state}
+}
+
+// NewTxGasBudget splits a transaction gas limit into its two dimensions. Under
+// Amsterdam the regular dimension is capped at MaxTxGas and the remainder
+// becomes the state reservoir.
+func NewTxGasBudget(gasLimit uint64, amsterdam bool) GasBudget {
+	regular := gasLimit
+	if amsterdam {
+		regular = min(gasLimit, params.MaxTxGas)
+	}
+	return NewGasBudget(regular, gasLimit-regular)
 }
 
 // Used returns the total scalar gas consumed relative to an initial budget
@@ -209,6 +221,28 @@ func (g *GasBudget) RefundState(s uint64) {
 func (g *GasBudget) RefundStateToReservoir(s uint64) {
 	g.StateGas += s
 	g.UsedStateGas -= int64(s)
+}
+
+// RefundStateExact reverses a state-gas charge by restoring the exact amounts
+// it debited from each dimension: the reservoir portion back to StateGas and
+// the portion borrowed from regular gas back to RegularGas. Unlike RefundState,
+// it does not apply the LIFO spill repayment, so a spill that predates the
+// charge (for example an authorization state prepayment) stays borrowed and is
+// not converted into regular gas. Spilled must be exactly the amount the
+// reversed charge added.
+func (g *GasBudget) RefundStateExact(stateGas, spilled uint64) {
+	g.StateGas += stateGas
+	g.RegularGas += spilled
+	g.Spilled -= spilled
+	g.UsedStateGas -= int64(stateGas + spilled)
+}
+
+// DrainRegular burns the remaining regular gas. It is used at the transaction
+// boundary after a top-level halt, where a state-gas refill must not hand
+// execution gas back to the sender.
+func (g *GasBudget) DrainRegular() {
+	g.UsedRegularGas += g.RegularGas
+	g.RegularGas = 0
 }
 
 // Forward drains `regular` regular gas and the entire state reservoir from
@@ -352,6 +386,11 @@ func (g GasBudget) Exit(err error) GasBudget {
 // compared to the same refund made inline, which GAS and the 63/64 forwarding
 // base can observe.
 func (g *GasBudget) Absorb(child GasBudget) {
+	g.absorb(child)
+	g.repaySpill()
+}
+
+func (g *GasBudget) absorb(child GasBudget) {
 	g.UsedRegularGas -= child.RegularGas
 	g.RegularGas += child.RegularGas
 	g.StateGas = child.StateGas
@@ -359,9 +398,19 @@ func (g *GasBudget) Absorb(child GasBudget) {
 
 	g.UsedRegularGas -= child.Spilled
 	g.Spilled += child.Spilled
+}
 
+func (g *GasBudget) repaySpill() {
 	repay := min(g.StateGas, g.Spilled)
 	g.RegularGas += repay
 	g.StateGas -= repay
 	g.Spilled -= repay
+}
+
+// AbsorbTransaction merges a top-level frame's leftover GasBudget into the
+// transaction's running budget without repaying Spilled: at the transaction
+// boundary the reservoir and regular gas are both refunded to the sender, and
+// a halted frame burns only the regular dimension.
+func (g *GasBudget) AbsorbTransaction(child GasBudget) {
+	g.absorb(child)
 }

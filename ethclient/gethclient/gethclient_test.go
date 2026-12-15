@@ -489,10 +489,11 @@ func testTraceTransactions(t *testing.T, client *rpc.Client, txHashes []common.H
 			if failed, _ := result["failed"].(bool); failed {
 				t.Fatalf("trace of %s reports a failed transaction", txHash)
 			}
-			// Intrinsic gas and the ecrecover call the fixture makes. T16-c
-			// removed the account-creation state charge from EVM.Call.
+			// Intrinsic gas, the ecrecover call the fixture makes, and the
+			// account-creation state charge for the empty recipient.
 			gas, ok := result["gas"].(float64)
-			if want := params.TxGas + params.EcrecoverGas; !ok || uint64(gas) != want {
+			want := params.TxGas + params.EcrecoverGas + params.AccountCreationSize*params.CostPerStateByte
+			if !ok || uint64(gas) != want {
 				t.Fatalf("trace of %s reports gas %v, want %d", txHash, result["gas"], want)
 			}
 			// A plain transfer executes no opcode.
