@@ -121,6 +121,11 @@ type ChainConfig struct {
 	// epoch's leader schedule. Headers below this block keep the set check, so
 	// the chain history replays unchanged.
 	TIPValidatorOrderBlock *big.Int `json:"tipValidatorOrderBlock,omitempty"`
+	// TIPRandomizeDisableBlock ends the special treatment of the randomize
+	// contract (0x90). Its secrets and openings are only read by XDPoS v1, so
+	// from this block nodes stop creating randomize txs, and a tx to 0x90 is a
+	// regular contract call that pays gas like any other.
+	TIPRandomizeDisableBlock *big.Int `json:"tipRandomizeDisableBlock,omitempty"`
 
 	TRC21IssuerSMC         common.Address `json:"trc21IssuerSMC,omitempty"`
 	XDCXListingSMC         common.Address `json:"xdcxListingSMC,omitempty"`
@@ -994,6 +999,9 @@ func (c *ChainConfig) String() string {
 	if c.TIPValidatorOrderBlock != nil {
 		result += fmt.Sprintf(", TIPValidatorOrder: %v", c.TIPValidatorOrderBlock)
 	}
+	if c.TIPRandomizeDisableBlock != nil {
+		result += fmt.Sprintf(", TIPRandomizeDisable: %v", c.TIPRandomizeDisableBlock)
+	}
 	if c.PragueBlock != nil {
 		result += fmt.Sprintf(", Prague: %v", c.PragueBlock)
 	}
@@ -1088,6 +1096,7 @@ func (c *ChainConfig) Description() string {
 	banner += fmt.Sprintf("  - TIPProportionalReward:       %-8v\n", c.TIPProportionalRewardBlock)
 	banner += fmt.Sprintf("  - TIPFoundationWallet:         %-8v\n", c.TIPFoundationWalletBlock)
 	banner += fmt.Sprintf("  - TIPValidatorOrder:           %-8v\n", c.TIPValidatorOrderBlock)
+	banner += fmt.Sprintf("  - TIPRandomizeDisable:         %-8v\n", c.TIPRandomizeDisableBlock)
 	banner += fmt.Sprintf("  - Prague:                      %-8v\n", c.PragueBlock)
 	banner += fmt.Sprintf("  - Osaka:                       %-8v\n", c.OsakaBlock)
 	banner += fmt.Sprintf("  - Amsterdam:                   %-8v\n", c.AmsterdamBlock)
@@ -1218,6 +1227,9 @@ func (c *ChainConfig) ActiveForks(block *big.Int) []string {
 	}
 	if c.IsTIPRandomize(block) {
 		activeForks = append(activeForks, "TIPRandomize")
+	}
+	if c.IsTIPRandomizeDisable(block) {
+		activeForks = append(activeForks, "TIPRandomizeDisable")
 	}
 	if c.IsTIPSigning(block) {
 		activeForks = append(activeForks, "TIPSigning")

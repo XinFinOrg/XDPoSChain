@@ -494,6 +494,7 @@ func TestForEachChainConfigCompatibleForkBlockPairUsesForkValidationOrder(t *tes
 			want = append(want, "TIPProportionalRewardBlock")
 			want = append(want, "TIPFoundationWalletBlock")
 			want = append(want, "TIPValidatorOrderBlock")
+			want = append(want, "TIPRandomizeDisableBlock")
 			return
 		}
 		if _, specialCase := chainConfigCompatibilitySpecialCaseFieldNames[name]; specialCase {
