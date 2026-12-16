@@ -1058,3 +1058,277 @@ func TestReportBootstrapSnapshotLoad(t *testing.T) {
 		}
 	})
 }
+
+// branchTestChain serves headers by (hash, number) across multiple competing
+// branches and counts any canonical GetHeaderByNumber calls so tests can assert
+// strict parent-hash resolution.
+type branchTestChain struct {
+	byHash                 map[common.Hash]*types.Header
+	canonical              map[uint64]*types.Header
+	head                   *types.Header
+	getHeaderByNumberCalls int
+}
+
+func newBranchTestChain() *branchTestChain {
+	return &branchTestChain{
+		byHash:    make(map[common.Hash]*types.Header),
+		canonical: make(map[uint64]*types.Header),
+	}
+}
+
+func (c *branchTestChain) addHeader(h *types.Header, setCanonical bool) {
+	c.byHash[h.Hash()] = h
+	if setCanonical {
+		c.canonical[h.Number.Uint64()] = h
+		if c.head == nil || h.Number.Uint64() >= c.head.Number.Uint64() {
+			c.head = h
+		}
+	}
+}
+
+func (c *branchTestChain) Config() *params.ChainConfig  { return nil }
+func (c *branchTestChain) CurrentHeader() *types.Header { return c.head }
+func (c *branchTestChain) GetHeaderByNumber(number uint64) *types.Header {
+	c.getHeaderByNumberCalls++
+	return c.canonical[number]
+}
+func (c *branchTestChain) GetHeader(hash common.Hash, number uint64) *types.Header {
+	h := c.byHash[hash]
+	if h == nil || h.Number == nil || h.Number.Uint64() != number {
+		return nil
+	}
+	return h
+}
+func (c *branchTestChain) GetHeaderByHash(hash common.Hash) *types.Header { return c.byHash[hash] }
+func (c *branchTestChain) GetBlock(common.Hash, uint64) *types.Block      { return nil }
+
+// buildBranch appends headers from start..end chained onto parentHash.
+// extraFor can customize Extra at specific heights (e.g. switchBlock).
+func buildBranch(chain *branchTestChain, parentHash common.Hash, start, end uint64, tag string, setCanonical bool, extraFor func(uint64) []byte) (tip *types.Header, byNum map[uint64]*types.Header) {
+	byNum = make(map[uint64]*types.Header, end-start+1)
+	prev := parentHash
+	for n := start; n <= end; n++ {
+		var extra []byte
+		if extraFor != nil {
+			extra = extraFor(n)
+		}
+		if extra == nil {
+			extra = []byte(fmt.Sprintf("%s-%d", tag, n))
+		}
+		h := &types.Header{
+			ParentHash: prev,
+			Number:     new(big.Int).SetUint64(n),
+			Extra:      extra,
+		}
+		chain.addHeader(h, setCanonical)
+		byNum[n] = h
+		prev = h.Hash()
+		tip = h
+	}
+	return tip, byNum
+}
+
+// TestGetSignersFromSnapshotWalksParentHash verifies that XDPoS_v2 resolves
+// candidate snapshots strictly by walking parent hashes from the supplied
+// header, never reading canonical headers via GetHeaderByNumber.
+func TestGetSignersFromSnapshotWalksParentHash(t *testing.T) {
+	t.Parallel()
+
+	alice := common.HexToAddress("0xa1")
+	bob := common.HexToAddress("0xb0")
+
+	t.Run("divergent branches at same height resolve own gap snapshots", func(t *testing.T) {
+		t.Parallel()
+		db := rawdb.NewMemoryDatabase()
+		x := newRepairEngine(db) // Epoch=900, Gap=450, SwitchBlock=900
+		chain := newBranchTestChain()
+
+		// Shared trunk 0..449; diverge before gap block 450 so both branches
+		// reach height 950 (which maps to gap block 450) with distinct gap hashes.
+		trunkTip, _ := buildBranch(chain, common.Hash{}, 0, 449, "trunk", true, nil)
+		tipA, branchA := buildBranch(chain, trunkTip.Hash(), 450, 950, "branchA", true, nil)
+		tipB, branchB := buildBranch(chain, trunkTip.Hash(), 450, 950, "branchB", false, nil)
+
+		gapA := branchA[450]
+		gapB := branchB[450]
+		if gapA.Hash() == gapB.Hash() {
+			t.Fatal("test setup error: divergent gap headers have identical hash")
+		}
+		if err := StoreSnapshot(NewSnapshot(450, gapA.Hash(), []common.Address{alice}), db); err != nil {
+			t.Fatalf("store snapshot A: %v", err)
+		}
+		if err := StoreSnapshot(NewSnapshot(450, gapB.Hash(), []common.Address{bob}), db); err != nil {
+			t.Fatalf("store snapshot B: %v", err)
+		}
+
+		// With branch A canonical, tipA resolves [alice] and non-canonical tipB resolves [bob].
+		gotA, err := x.GetSignersFromSnapshot(chain, tipA)
+		if err != nil {
+			t.Fatalf("GetSignersFromSnapshot(tipA) = %v", err)
+		}
+		if len(gotA) != 1 || gotA[0] != alice {
+			t.Fatalf("tipA signers = %v, want [%s]", gotA, alice.Hex())
+		}
+
+		gotB, err := x.GetSignersFromSnapshot(chain, tipB)
+		if err != nil {
+			t.Fatalf("GetSignersFromSnapshot(tipB) = %v", err)
+		}
+		if len(gotB) != 1 || gotB[0] != bob {
+			t.Fatalf("tipB signers = %v, want [%s]", gotB, bob.Hex())
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("GetHeaderByNumber called %d times, want 0", chain.getHeaderByNumberCalls)
+		}
+
+		// Flip canonical chain to branch B and purge cache: both branches must
+		// still resolve deterministically to their own snapshots.
+		for n := uint64(450); n <= 950; n++ {
+			chain.canonical[n] = branchB[n]
+		}
+		x.snapshots.Purge()
+
+		gotA, err = x.GetSignersFromSnapshot(chain, tipA)
+		if err != nil {
+			t.Fatalf("after flip GetSignersFromSnapshot(tipA) = %v", err)
+		}
+		if len(gotA) != 1 || gotA[0] != alice {
+			t.Fatalf("after flip tipA signers = %v, want [%s]", gotA, alice.Hex())
+		}
+		gotB, err = x.GetSignersFromSnapshot(chain, tipB)
+		if err != nil {
+			t.Fatalf("after flip GetSignersFromSnapshot(tipB) = %v", err)
+		}
+		if len(gotB) != 1 || gotB[0] != bob {
+			t.Fatalf("after flip tipB signers = %v, want [%s]", gotB, bob.Hex())
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("after flip GetHeaderByNumber called %d times, want 0", chain.getHeaderByNumberCalls)
+		}
+	})
+
+	t.Run("header at gapBlockNum requires no parent walk", func(t *testing.T) {
+		t.Parallel()
+		db := rawdb.NewMemoryDatabase()
+		x := newBootstrapEngine(db) // SwitchBlock=0, GapBlockNumber(0)==0
+		chain := newBranchTestChain()
+
+		genesis := &types.Header{Number: big.NewInt(0), Extra: bootstrapExtra([]common.Address{alice})}
+		if err := StoreSnapshot(NewSnapshot(0, genesis.Hash(), []common.Address{alice}), db); err != nil {
+			t.Fatalf("store snapshot: %v", err)
+		}
+
+		// Even with an empty chain reader, header.Number == gapBlockNum == 0
+		// must resolve directly from header without walking parents.
+		got, err := x.GetSignersFromSnapshot(chain, genesis)
+		if err != nil {
+			t.Fatalf("GetSignersFromSnapshot(genesis) = %v", err)
+		}
+		if len(got) != 1 || got[0] != alice {
+			t.Fatalf("genesis signers = %v, want [%s]", got, alice.Hex())
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("GetHeaderByNumber called %d times, want 0", chain.getHeaderByNumberCalls)
+		}
+	})
+
+	t.Run("missing ancestor returns ErrUnknownAncestor even when canonical has height", func(t *testing.T) {
+		t.Parallel()
+		db := rawdb.NewMemoryDatabase()
+		x := newRepairEngine(db)
+		chain := newBranchTestChain()
+
+		// Populate canonical chain completely, including snapshot at canonical gap 450.
+		_, canon := buildBranch(chain, common.Hash{}, 0, 910, "canon", true, nil)
+		if err := StoreSnapshot(NewSnapshot(450, canon[450].Hash(), []common.Address{alice}), db); err != nil {
+			t.Fatalf("store canonical snapshot: %v", err)
+		}
+
+		// Build a side branch whose ancestor at 905 is missing from byHash.
+		orphanTip := &types.Header{
+			ParentHash: common.HexToHash("0xdeadbeef"),
+			Number:     big.NewInt(910),
+			Extra:      []byte("orphan"),
+		}
+		_, err := x.GetSignersFromSnapshot(chain, orphanTip)
+		if !errors.Is(err, consensus.ErrUnknownAncestor) {
+			t.Fatalf("GetSignersFromSnapshot(orphanTip) = %v, want %v", err, consensus.ErrUnknownAncestor)
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("GetHeaderByNumber called %d times, want 0", chain.getHeaderByNumberCalls)
+		}
+	})
+
+	t.Run("unset epoch returns config error and nil header fails cleanly", func(t *testing.T) {
+		t.Parallel()
+		x := newRepairEngine(rawdb.NewMemoryDatabase())
+		chain := newBranchTestChain()
+
+		if _, err := x.GetSignersFromSnapshot(chain, nil); err == nil {
+			t.Fatal("GetSignersFromSnapshot(nil) = nil, want error")
+		}
+		if _, err := x.GetSignersFromSnapshot(chain, &types.Header{}); err == nil {
+			t.Fatal("GetSignersFromSnapshot(nil Number) = nil, want error")
+		}
+
+		x.config.Epoch = 0
+		_, err := x.GetSignersFromSnapshot(chain, &types.Header{Number: big.NewInt(910)})
+		if err == nil || !strings.Contains(err.Error(), "XDPoS.Epoch is unset") {
+			t.Fatalf("unset epoch err = %v, want unset-epoch error", err)
+		}
+		if errors.Is(err, consensus.ErrGapSnapshotUnavailable) || errors.Is(err, consensus.ErrUnknownAncestor) {
+			t.Fatalf("config error must not wrap consensus sentinels: %v", err)
+		}
+	})
+
+	t.Run("bootstrap rebuild uses walked switchHeader, never canonical GetHeaderByNumber", func(t *testing.T) {
+		t.Parallel()
+		db := rawdb.NewMemoryDatabase()
+		x := newRepairEngine(db) // Epoch=900, Gap=450, SwitchBlock=900
+		chain := newBranchTestChain()
+
+		trunkTip, _ := buildBranch(chain, common.Hash{}, 0, 449, "trunk", true, nil)
+		// Canonical branch B has bob in its switch header at 900.
+		_, _ = buildBranch(chain, trunkTip.Hash(), 450, 910, "canonB", true, func(n uint64) []byte {
+			if n == 900 {
+				return bootstrapExtra([]common.Address{bob})
+			}
+			return nil
+		})
+		// Non-canonical branch A has alice in its switch header at 900, and NO stored snapshot at 450.
+		tipA, branchA := buildBranch(chain, trunkTip.Hash(), 450, 910, "sideA", false, func(n uint64) []byte {
+			if n == 900 {
+				return bootstrapExtra([]common.Address{alice})
+			}
+			return nil
+		})
+
+		gotA, err := x.GetSignersFromSnapshot(chain, tipA)
+		if err != nil {
+			t.Fatalf("bootstrap rebuild on side branch = %v", err)
+		}
+		if len(gotA) != 1 || gotA[0] != alice {
+			t.Fatalf("side branch bootstrap signers = %v, want [%s] (not canonical [%s])", gotA, alice.Hex(), bob.Hex())
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("GetHeaderByNumber called %d times, want 0", chain.getHeaderByNumberCalls)
+		}
+
+		// When the walked header is below switchBlock (so switchHeader was not
+		// traversed), bootstrap rebuild must NOT fall back to canonical GetHeaderByNumber(900).
+		x2 := newRepairEngine(rawdb.NewMemoryDatabase())
+		x2.config.V2.SwitchBlock = big.NewInt(900)
+		// Build a branch with SwitchBlock=900 where gap block 450 has no stored snapshot
+		// and query at height 899 (before switchBlock 900).
+		// GapBlockNumber(899) == 0; to hit gapBlockNum == 450 == lastGapNum(900) without
+		// passing switchBlock, use an unaligned switchBlock = 1350 (lastGapNum = 450) and query 950.
+		x2.config.V2.SwitchBlock = big.NewInt(1350)
+		_, err = x2.GetSignersFromSnapshot(chain, branchA[905])
+		if !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+			t.Fatalf("below unaligned switchBlock without stored snapshot = %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("GetHeaderByNumber called %d times on fallback path, want 0", chain.getHeaderByNumberCalls)
+		}
+	})
+}

@@ -239,3 +239,243 @@ func TestSignTxRulesWithoutSignerSource(t *testing.T) {
 		t.Fatalf("err = %v, want nil", err)
 	}
 }
+
+func TestCheckSignTxFieldsForkBoundary(t *testing.T) {
+	t.Parallel()
+
+	legacy := func(value *big.Int, data []byte) *types.Transaction {
+		return types.NewTransaction(0, common.BlockSignersBinary, value, 200000, big.NewInt(0), data)
+	}
+	invalidCases := []struct {
+		name string
+		tx   func(chainID *big.Int) *types.Transaction
+		want error
+	}{
+		{"typed tx", func(chainID *big.Int) *types.Transaction {
+			return types.NewTx(&types.DynamicFeeTx{
+				ChainID: chainID, To: &common.BlockSignersBinary, Gas: 200000,
+				GasFeeCap: big.NewInt(0), GasTipCap: big.NewInt(0), Data: signData(1995, common.Hash{1}),
+			})
+		}, core.ErrSignTxType},
+		{"malformed data", func(*big.Int) *types.Transaction { return legacy(big.NewInt(0), make([]byte, 100)) }, core.ErrSignTxData},
+		{"non-zero value", func(*big.Int) *types.Transaction { return legacy(big.NewInt(1), signData(1995, common.Hash{1})) }, core.ErrSignTxValue},
+		{"future past lookahead", func(*big.Int) *types.Transaction { return legacy(big.NewInt(0), signData(2040, common.Hash{1})) }, core.ErrSignTxFutureBlock},
+		{"non-merge block", func(*big.Int) *types.Transaction { return legacy(big.NewInt(0), signData(1996, common.Hash{1})) }, core.ErrSignTxNotMergeBlock},
+		{"out of window", func(*big.Int) *types.Transaction { return legacy(big.NewInt(0), signData(195, common.Hash{1})) }, core.ErrSignTxOutOfWindow},
+	}
+
+	// Nil guards must never panic or reject.
+	cfg := signTxRulesConfig()
+	sampleTx := legacy(big.NewInt(0), make([]byte, 100))
+	if err := core.CheckSignTxFields(nil, big.NewInt(2010), sampleTx); err != nil {
+		t.Fatalf("nil config: err = %v, want nil", err)
+	}
+	if err := core.CheckSignTxFields(cfg, nil, sampleTx); err != nil {
+		t.Fatalf("nil number: err = %v, want nil", err)
+	}
+	if err := core.CheckSignTxFields(cfg, big.NewInt(2010), nil); err != nil {
+		t.Fatalf("nil tx: err = %v, want nil", err)
+	}
+
+	for _, stage := range []struct {
+		name      string
+		forkBlock *big.Int
+		block     int64
+		enforced  bool
+	}{
+		{"nil fork", nil, 2010, false},
+		{"fork minus one", big.NewInt(2010), 2009, false},
+		{"exact fork block", big.NewInt(2010), 2010, true},
+		{"post-fork", big.NewInt(2010), 2011, true},
+	} {
+		t.Run(stage.name, func(t *testing.T) {
+			t.Parallel()
+			c := signTxRulesConfig()
+			c.TIPSignTxRulesBlock = stage.forkBlock
+			for _, tc := range invalidCases {
+				err := core.CheckSignTxFields(c, big.NewInt(stage.block), tc.tx(c.ChainID))
+				if stage.enforced {
+					if !errors.Is(err, tc.want) {
+						t.Errorf("%s: err = %v, want %v", tc.name, err, tc.want)
+					}
+				} else if err != nil {
+					t.Errorf("%s: pre-fork err = %v, want nil", tc.name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestNewSignTxRulesForkBoundaryAndGuards(t *testing.T) {
+	t.Parallel()
+
+	alice := common.HexToAddress("0xa1")
+	mallory := common.HexToAddress("0xbad")
+	parent := &types.Header{Number: big.NewInt(2009)}
+	malformed := types.NewTransaction(0, common.BlockSignersBinary, big.NewInt(1), 200000, big.NewInt(0), make([]byte, 100))
+
+	// Nil config / nil number / nil fork / fork-1 all yield nil rules.
+	unsetCfg := signTxRulesConfig()
+	unsetCfg.TIPSignTxRulesBlock = nil
+	forkCfg := signTxRulesConfig()
+	forkCfg.TIPSignTxRulesBlock = big.NewInt(2010)
+
+	for _, tc := range []struct {
+		name   string
+		cfg    *params.ChainConfig
+		number *big.Int
+	}{
+		{"nil config", nil, big.NewInt(2010)},
+		{"nil number", forkCfg, nil},
+		{"unset fork", unsetCfg, big.NewInt(2010)},
+		{"fork minus one", forkCfg, big.NewInt(2009)},
+	} {
+		source := &staticSigners{signers: []common.Address{alice}}
+		rules := core.NewSignTxRules(tc.cfg, tc.number, source, nil, parent)
+		if rules != nil {
+			t.Fatalf("%s: NewSignTxRules returned non-nil pre-fork", tc.name)
+		}
+		if err := rules.Check(malformed, mallory); err != nil {
+			t.Fatalf("%s: nil SignTxRules.Check = %v, want nil", tc.name, err)
+		}
+		rules.Record(malformed, mallory)
+		if source.calls != 0 {
+			t.Fatalf("%s: candidate source called %d times pre-fork, want 0", tc.name, source.calls)
+		}
+	}
+
+	// Post-TIPSignTxRules but pre-TIPSigning: BlockSigners txs do not take the
+	// sign route, so rules must pass them through without loading candidates.
+	preSigningCfg := signTxRulesConfig()
+	preSigningCfg.TIPSignTxRulesBlock = big.NewInt(2010)
+	preSigningCfg.TIPSigningBlock = big.NewInt(2020)
+	source := &staticSigners{signers: []common.Address{alice}}
+	preSigningRules := core.NewSignTxRules(preSigningCfg, big.NewInt(2010), source, nil, parent)
+	if preSigningRules == nil {
+		t.Fatal("expected non-nil rules at TIPSignTxRulesBlock")
+	}
+	if err := preSigningRules.Check(malformed, mallory); err != nil {
+		t.Fatalf("pre-TIPSigning Check = %v, want nil", err)
+	}
+	preSigningRules.Record(malformed, mallory)
+	if source.calls != 0 {
+		t.Fatalf("pre-TIPSigning loaded candidates %d times, want 0", source.calls)
+	}
+
+	// At exact TIPSignTxRulesBlock with TIPSigning active, rules enforce.
+	atFork := core.NewSignTxRules(forkCfg, big.NewInt(2010), source, nil, parent)
+	if atFork == nil {
+		t.Fatal("expected non-nil rules at TIPSignTxRulesBlock")
+	}
+	if err := atFork.Check(malformed, mallory); !errors.Is(err, core.ErrSignTxData) {
+		t.Fatalf("at fork malformed Check = %v, want %v", err, core.ErrSignTxData)
+	}
+}
+
+// TestCheckSignTxFieldsTIP2019KeyedOnSignedBlock verifies that the merge-block
+// requirement (signed % MergeSignRange == 0) is gated on IsTIP2019(signed)
+// rather than IsTIP2019(includingBlock), matching miner, backend, and hooks.
+func TestCheckSignTxFieldsTIP2019KeyedOnSignedBlock(t *testing.T) {
+	t.Parallel()
+
+	cfg := signTxRulesConfig()
+	cfg.TIP2019Block = big.NewInt(2000) // 2000 % 15 == 5 (not a merge block)
+
+	tests := []struct {
+		name        string
+		including   int64
+		signed      int64
+		wantFields  error
+		wantInBlock error
+	}{
+		{
+			name:        "post-TIP2019 block signing pre-TIP2019 non-merge block is accepted",
+			including:   2010,
+			signed:      1999,
+			wantFields:  nil,
+			wantInBlock: nil,
+		},
+		{
+			name:        "post-TIP2019 block signing exact TIP2019 non-merge block is rejected",
+			including:   2010,
+			signed:      2000,
+			wantFields:  core.ErrSignTxNotMergeBlock,
+			wantInBlock: core.ErrSignTxNotMergeBlock,
+		},
+		{
+			name:        "post-TIP2019 block signing post-TIP2019 non-merge block is rejected",
+			including:   2010,
+			signed:      2001,
+			wantFields:  core.ErrSignTxNotMergeBlock,
+			wantInBlock: core.ErrSignTxNotMergeBlock,
+		},
+		{
+			name:        "post-TIP2019 block signing post-TIP2019 merge block is accepted",
+			including:   2025,
+			signed:      2010,
+			wantFields:  nil,
+			wantInBlock: nil,
+		},
+		{
+			name:        "pre-TIP2019 pool lookahead signing post-TIP2019 non-merge block is rejected",
+			including:   1995, // lookahead cap is 1995 + 14 = 2009
+			signed:      2000,
+			wantFields:  core.ErrSignTxNotMergeBlock,
+			wantInBlock: core.ErrSignTxNotMergeBlock,
+		},
+		{
+			name:        "pre-TIP2019 pool lookahead signing pre-TIP2019 non-merge block is accepted",
+			including:   1995,
+			signed:      1999,
+			wantFields:  nil,
+			wantInBlock: core.ErrSignTxFutureBlock,
+		},
+		{
+			name:        "pre-TIP2019 pool lookahead signing post-TIP2019 merge block is accepted",
+			including:   1996, // lookahead cap is 1996 + 14 = 2010
+			signed:      2010,
+			wantFields:  nil,
+			wantInBlock: core.ErrSignTxFutureBlock,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tx := contracts.CreateTxSign(big.NewInt(tt.signed), common.Hash{1}, 0, common.BlockSignersBinary)
+			if err := core.CheckSignTxFields(cfg, big.NewInt(tt.including), tx); !errors.Is(err, tt.wantFields) || (tt.wantFields == nil && err != nil) {
+				t.Fatalf("CheckSignTxFields = %v, want %v", err, tt.wantFields)
+			}
+			rules := core.NewSignTxRules(cfg, big.NewInt(tt.including), nil, nil, nil)
+			if err := rules.Check(tx, common.HexToAddress("0xa1")); !errors.Is(err, tt.wantInBlock) || (tt.wantInBlock == nil && err != nil) {
+				t.Fatalf("SignTxRules.Check = %v, want %v", err, tt.wantInBlock)
+			}
+		})
+	}
+}
+
+// TestSignTxRulesCandidateLoadErrorMemoized checks that a candidate load error
+// is classified as a local insert condition, preserves the underlying cause,
+// and is memoized so repeated Check calls in the same block do not re-walk.
+func TestSignTxRulesCandidateLoadErrorMemoized(t *testing.T) {
+	t.Parallel()
+
+	cfg := signTxRulesConfig()
+	loadErr := errors.New("leveldb: I/O error")
+	source := &staticSigners{err: loadErr}
+	rules := core.NewSignTxRules(cfg, big.NewInt(2000), source, nil, &types.Header{Number: big.NewInt(1999)})
+
+	for i := range 3 {
+		tx := contracts.CreateTxSign(big.NewInt(1995), common.Hash{byte(i + 1)}, uint64(i), common.BlockSignersBinary)
+		err := rules.Check(tx, common.Address{byte(i + 1)})
+		if !errors.Is(err, loadErr) {
+			t.Fatalf("call %d: err = %v, want cause %v", i, err, loadErr)
+		}
+		if !core.IsLocalInsertError(err) {
+			t.Fatalf("call %d: err = %v, want local insert error", i, err)
+		}
+	}
+	if source.calls != 1 {
+		t.Fatalf("GetAuthorisedSignersFromSnapshot called %d times, want 1 (memoized)", source.calls)
+	}
+}

@@ -220,3 +220,108 @@ func TestValidateSpecialSetCodeTxRejectsEmptyAuthList(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateSignTxForkBoundary checks that ValidateTransaction gates
+// core.CheckSignTxFields on TIPSignTxRulesBlock evaluated at PendingBlockNumber(head.Number).
+func TestValidateSignTxForkBoundary(t *testing.T) {
+	t.Parallel()
+
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+
+	signData := func(num uint64) []byte {
+		data := common.Hex2Bytes(common.HexSignMethod)
+		data = append(data, common.LeftPadBytes(new(big.Int).SetUint64(num).Bytes(), 32)...)
+		return append(data, common.Hash{0x1}.Bytes()...)
+	}
+
+	// head = 2010 -> pending = 2011; lookahead limit = 2011 + 14 = 2025 (merge block).
+	head := &types.Header{Number: big.NewInt(2010), GasLimit: 8_000_000}
+
+	baseConfig := func(forkBlock *big.Int) *params.ChainConfig {
+		cfg := params.TestXDPoSMockChainConfig.Clone()
+		cfg.TIPSigningBlock = big.NewInt(0)
+		cfg.TIP2019Block = big.NewInt(0)
+		cfg.TIPSignTxRulesBlock = forkBlock
+		cfg.XDPoS.Epoch = 900
+		return cfg
+	}
+
+	legacySign := func(signer types.Signer, value int64, data []byte) *types.Transaction {
+		tx, err := types.SignTx(types.NewTransaction(0, common.BlockSignersBinary, big.NewInt(value), 200_000, big.NewInt(0), data), signer, key)
+		if err != nil {
+			t.Fatalf("sign legacy tx: %v", err)
+		}
+		return tx
+	}
+	dynamicSign := func(signer types.Signer, chainID *big.Int, data []byte) *types.Transaction {
+		tx, err := types.SignNewTx(key, signer, &types.DynamicFeeTx{
+			ChainID:   chainID,
+			To:        &common.BlockSignersBinary,
+			Gas:       200_000,
+			GasFeeCap: big.NewInt(0),
+			GasTipCap: big.NewInt(0),
+			Value:     big.NewInt(0),
+			Data:      data,
+		})
+		if err != nil {
+			t.Fatalf("sign dynamic tx: %v", err)
+		}
+		return tx
+	}
+
+	for _, stage := range []struct {
+		name      string
+		forkBlock *big.Int
+		enforced  bool
+	}{
+		{"unset fork (nil)", nil, false},
+		{"pending equals fork minus one", big.NewInt(2012), false},
+		{"pending equals exact fork", big.NewInt(2011), true},
+	} {
+		t.Run(stage.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := baseConfig(stage.forkBlock)
+			signer := types.LatestSigner(cfg)
+
+			cases := []struct {
+				name      string
+				tx        *types.Transaction
+				notSigner bool
+				wantPost  error
+				wantPre   error
+			}{
+				{"honest sign tx", legacySign(signer, 0, signData(1995)), false, nil, nil},
+				{"lookahead edge (head+15)", legacySign(signer, 0, signData(2025)), false, nil, nil},
+				{"lagging past lookahead", legacySign(signer, 0, signData(2040)), false, core.ErrSignTxFutureBlock, nil},
+				{"malformed calldata", legacySign(signer, 0, make([]byte, 100)), false, core.ErrSignTxData, nil},
+				{"non-zero value", legacySign(signer, 1, signData(1995)), false, core.ErrSignTxValue, nil},
+				{"typed dynamic fee tx", dynamicSign(signer, cfg.ChainID, signData(1995)), false, core.ErrSignTxType, nil},
+				{"non-merge block", legacySign(signer, 0, signData(1996)), false, core.ErrSignTxNotMergeBlock, nil},
+				{"out of 2-epoch window", legacySign(signer, 0, signData(195)), false, core.ErrSignTxOutOfWindow, nil},
+				{"non-signer always rejected", legacySign(signer, 0, signData(1995)), true, ErrSpecialTxNotFromSigner, ErrSpecialTxNotFromSigner},
+			}
+
+			for _, tc := range cases {
+				err := ValidateTransaction(tc.tx, head, signer, &ValidationOptions{
+					Config:  cfg,
+					Accept:  1<<types.LegacyTxType | 1<<types.DynamicFeeTxType,
+					MaxSize: tc.tx.Size(),
+					MinTip:  big.NewInt(0),
+					NotSigner: func(common.Address) bool {
+						return tc.notSigner
+					},
+				})
+				want := tc.wantPre
+				if stage.enforced {
+					want = tc.wantPost
+				}
+				if !errors.Is(err, want) || (want == nil && err != nil) {
+					t.Errorf("%s: err = %v, want %v", tc.name, err, want)
+				}
+			}
+		})
+	}
+}

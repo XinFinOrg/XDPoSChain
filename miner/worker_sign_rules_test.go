@@ -17,8 +17,13 @@
 package miner
 
 import (
+	"context"
 	"crypto/ecdsa"
+	"errors"
+	"log/slog"
 	"math/big"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,6 +37,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/event"
+	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/trie"
 	"github.com/holiman/uint256"
@@ -41,9 +47,15 @@ import (
 type signerSourceFaker struct {
 	consensus.Engine
 	signers []common.Address
+	err     error
+	calls   int
 }
 
 func (e *signerSourceFaker) GetAuthorisedSignersFromSnapshot(consensus.ChainReader, *types.Header) ([]common.Address, error) {
+	e.calls++
+	if e.err != nil {
+		return nil, e.err
+	}
 	return e.signers, nil
 }
 
@@ -261,4 +273,199 @@ func signTxData(number uint64) []byte {
 	data := common.Hex2Bytes(common.HexSignMethod)
 	data = append(data, common.LeftPadBytes(new(big.Int).SetUint64(number).Bytes(), 32)...)
 	return append(data, common.Hash{1}.Bytes()...)
+}
+
+type minerLogEntry struct {
+	level slog.Level
+	msg   string
+}
+
+type minerLogCapture struct {
+	mu      sync.Mutex
+	entries []minerLogEntry
+}
+
+func (c *minerLogCapture) Enabled(context.Context, slog.Level) bool { return true }
+func (c *minerLogCapture) Handle(_ context.Context, r slog.Record) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = append(c.entries, minerLogEntry{level: r.Level, msg: r.Message})
+	return nil
+}
+func (c *minerLogCapture) WithAttrs([]slog.Attr) slog.Handler { return c }
+func (c *minerLogCapture) WithGroup(string) slog.Handler      { return c }
+
+func (c *minerLogCapture) count(level slog.Level, substr string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, e := range c.entries {
+		if e.level == level && strings.Contains(e.msg, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+func captureMinerLogs(t *testing.T) *minerLogCapture {
+	t.Helper()
+	prev := log.Root()
+	c := &minerLogCapture{}
+	log.SetDefault(log.NewLogger(c))
+	t.Cleanup(func() { log.SetDefault(prev) })
+	return c
+}
+
+// TestWorkerPreForkPreservesLegacySignTxHandling verifies that when
+// TIPSignTxRules is nil or strictly above header.Number (height == fork - 1),
+// the worker leaves work.signRules nil and preserves pre-fork BlockSigners
+// behavior (packing 100-byte data, non-candidate, and duplicate-sender sign txs
+// while still skipping <68-byte and future-block txs).
+func TestWorkerPreForkPreservesLegacySignTxHandling(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		forkBlock *big.Int
+	}{
+		{"nil TIPSignTxRulesBlock", nil},
+		{"fork minus one", big.NewInt(2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSignRulesFixture(t, tc.forkBlock)
+			if f.worker.current.signRules != nil {
+				t.Fatalf("expected nil work.signRules pre-fork, got non-nil")
+			}
+
+			honestA := f.signTx(f.keyA, 0, signTxData(0))
+			secondA := f.signTx(f.keyA, 1, signTxData(0))
+			malformed100B := f.signTx(f.keyB, 0, make([]byte, 100)) // len >= 68, blkNumber == 0 < 1
+			outsiderC := f.signTx(f.keyC, 0, signTxData(0))
+			shortData := f.signTx(f.keyB, 1, make([]byte, 67)) // len < 68 -> legacy skip
+			futureSign := f.signTx(f.keyC, 1, signTxData(1))   // blkNumber == 1 >= 1 -> legacy skip
+			transfer := f.sign(f.keyD, types.NewTransaction(0, common.HexToAddress("0xaa"), big.NewInt(1), params.TxGas, big.NewInt(1), nil))
+
+			f.commit(map[common.Address][]*types.Transaction{
+				f.candidateA: {honestA, secondA},
+				f.candidateB: {malformed100B, shortData},
+				f.outsider:   {outsiderC, futureSign},
+				f.payer:      {transfer},
+			})
+
+			committed := f.committed()
+			for _, want := range []struct {
+				name string
+				tx   *types.Transaction
+				in   bool
+			}{
+				{"honest sign tx", honestA, true},
+				{"second sign tx from same sender (pre-fork allowed)", secondA, true},
+				{"100-byte sign tx (pre-fork allowed)", malformed100B, true},
+				{"non-candidate sign tx (pre-fork allowed)", outsiderC, true},
+				{"short <68-byte sign tx (legacy skipped)", shortData, false},
+				{"future block sign tx (legacy skipped)", futureSign, false},
+				{"regular transfer", transfer, true},
+			} {
+				if committed[want.tx.Hash()] != want.in {
+					t.Errorf("%s: committed = %v, want %v", want.name, committed[want.tx.Hash()], want.in)
+				}
+			}
+			if f.engine.calls != 0 {
+				t.Fatalf("candidate lookup called %d times pre-fork, want 0", f.engine.calls)
+			}
+		})
+	}
+}
+
+// TestWorkerPostForkLocalSnapshotFailureLogsWarnAndPacksRegularTxs checks that
+// when candidate lookup fails post-fork in the miner, sign txs are skipped
+// cleanly, a Warn log is emitted once per commitTransactions call (not silent
+// Trace and not N× spam), candidate lookup is memoized to 1 call, and regular
+// and non-sign special transactions are still packed without starving the block.
+func TestWorkerPostForkLocalSnapshotFailureLogsWarnAndPacksRegularTxs(t *testing.T) {
+	logs := captureMinerLogs(t)
+	f := newSignRulesFixture(t, big.NewInt(1))
+	f.engine.err = errors.New("leveldb: I/O error")
+
+	signA := f.signTx(f.keyA, 0, signTxData(0))
+	signB := f.signTx(f.keyB, 0, signTxData(0))
+	signC := f.signTx(f.keyC, 0, signTxData(0))
+	secretData := append(common.Hex2Bytes(common.HexSetSecret), make([]byte, 96)...)
+	randomizeTx := f.sign(f.keyD, types.NewTransaction(0, common.RandomizeSMCBinary, new(big.Int), 200000, new(big.Int), secretData))
+	transfer := f.sign(f.keyD, types.NewTransaction(1, common.HexToAddress("0xaa"), big.NewInt(1), params.TxGas, big.NewInt(1), nil))
+
+	f.commit(map[common.Address][]*types.Transaction{
+		f.candidateA: {signA},
+		f.candidateB: {signB},
+		f.outsider:   {signC},
+		f.payer:      {randomizeTx, transfer},
+	})
+
+	committed := f.committed()
+	if committed[signA.Hash()] || committed[signB.Hash()] || committed[signC.Hash()] {
+		t.Fatalf("sign transactions must be skipped when candidate snapshot lookup fails")
+	}
+	if !committed[randomizeTx.Hash()] || !committed[transfer.Hash()] || len(f.worker.current.txs) != 2 {
+		t.Fatalf("non-sign special tx and regular transfer must still be packed; got %d committed txs", len(f.worker.current.txs))
+	}
+	if f.engine.calls != 1 {
+		t.Fatalf("candidate lookup called %d times, want 1 (memoized failure)", f.engine.calls)
+	}
+	if warns := logs.count(slog.LevelWarn, "Skipping sign transaction due to local candidate lookup error"); warns != 1 {
+		t.Fatalf("Warn log count = %d, want 1", warns)
+	}
+
+	// Contrast: a non-local invalid sign tx (e.g. malformed data) must not log at Warn.
+	logs2 := captureMinerLogs(t)
+	f2 := newSignRulesFixture(t, big.NewInt(1))
+	f2.commit(map[common.Address][]*types.Transaction{
+		f2.candidateA: {f2.signTx(f2.keyA, 0, make([]byte, 100))},
+	})
+	if warns := logs2.count(slog.LevelWarn, "Skipping sign transaction"); warns != 0 {
+		t.Fatalf("non-local invalid sign tx logged %d Warn(s), want 0", warns)
+	}
+}
+
+// TestWorkerPostForkBeforeTIPSigningPreservesLegacyBranch verifies that if
+// TIPSignTxRules activates before TIPSigning, BlockSigners txs do not take the
+// sign route and the legacy BlockSignersBinary length/future check still runs.
+func TestWorkerPostForkBeforeTIPSigningPreservesLegacyBranch(t *testing.T) {
+	f := newSignRulesFixture(t, big.NewInt(1))
+	// Reconfigure TIPSigning in the future and rebuild current work for block 1.
+	f.config.TIPSigningBlock = big.NewInt(10)
+	header := &types.Header{
+		ParentHash: f.parent.Hash(),
+		Difficulty: big.NewInt(1),
+		Number:     big.NewInt(1),
+		Time:       f.parent.Time() + 1,
+		GasLimit:   params.XDCGenesisGasLimit,
+	}
+	if err := f.worker.makeCurrent(f.parent, header); err != nil {
+		t.Fatalf("makeCurrent: %v", err)
+	}
+	if f.worker.current.signRules == nil {
+		t.Fatal("expected non-nil signRules when TIPSignTxRulesBlock == 1")
+	}
+
+	shortData := f.signTx(f.keyA, 0, make([]byte, 67))
+	futureSign := f.signTx(f.keyB, 0, signTxData(1))
+	transfer := f.sign(f.keyD, types.NewTransaction(0, common.HexToAddress("0xaa"), big.NewInt(1), params.TxGas, big.NewInt(1), nil))
+
+	f.commit(map[common.Address][]*types.Transaction{
+		f.candidateA: {shortData},
+		f.candidateB: {futureSign},
+		f.payer:      {transfer},
+	})
+
+	committed := f.committed()
+	if committed[shortData.Hash()] {
+		t.Error("expected <68-byte tx to be skipped by legacy branch before TIPSigning")
+	}
+	if committed[futureSign.Hash()] {
+		t.Error("expected future-block tx to be skipped by legacy branch before TIPSigning")
+	}
+	if !committed[transfer.Hash()] {
+		t.Error("expected regular transfer to be committed")
+	}
+	if f.engine.calls != 0 {
+		t.Fatalf("candidate lookup called %d times before TIPSigning, want 0", f.engine.calls)
+	}
 }
