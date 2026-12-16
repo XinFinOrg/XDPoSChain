@@ -17,17 +17,24 @@
 package engine_v2_tests
 
 import (
+	"crypto/ecdsa"
 	"errors"
 	"math/big"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/engines/engine_v2"
+	"github.com/XinFinOrg/XDPoSChain/consensus/ethash"
+	"github.com/XinFinOrg/XDPoSChain/contracts"
 	"github.com/XinFinOrg/XDPoSChain/core"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
+	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
+	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/trie"
 )
@@ -240,4 +247,290 @@ func TestProcessSignTxRulesDivergentV2Branches(t *testing.T) {
 	}
 
 	verifyBothBranches("fork-is-canonical")
+}
+
+// xdposSignerFaker uses ethash.NewFaker for fast block generation and sealing
+// while delegating SignerSource.GetAuthorisedSignersFromSnapshot to the real
+// XDPoS engine under test.
+type xdposSignerFaker struct {
+	consensus.Engine
+	xdpos *XDPoS.XDPoS
+}
+
+func (e *xdposSignerFaker) GetAuthorisedSignersFromSnapshot(chain consensus.ChainReader, header *types.Header) ([]common.Address, error) {
+	return e.xdpos.GetAuthorisedSignersFromSnapshot(chain, header)
+}
+
+var _ core.SignerSource = (*xdposSignerFaker)(nil)
+
+// TestInsertChainV2SidechainReorgSignTxRules verifies that full
+// BlockChain.InsertChain can validate and reorg onto a longer XDPoS v2
+// sidechain that forks before a gap block (with no manual StoreSnapshot) and
+// carries valid sign transactions after TIPSignTxRules, while keeping
+// non-canonical sidechain validation read-only (not persisting the sidechain
+// gap snapshot before reorg) and still rejecting invalid sign transactions on
+// that sidechain.
+func TestInsertChainV2SidechainReorgSignTxRules(t *testing.T) {
+	t.Parallel()
+
+	type fixture struct {
+		cfg         *params.ChainConfig
+		genesis     *core.Genesis
+		genBlock    *types.Block
+		db          ethdb.Database
+		bc          *core.BlockChain
+		faker       consensus.Engine
+		candKey     *ecdsa.PrivateKey
+		outsiderKey *ecdsa.PrivateKey
+		canonBlocks []*types.Block
+	}
+
+	newFixture := func(t *testing.T) *fixture {
+		t.Helper()
+		candKey, err := crypto.GenerateKey()
+		if err != nil {
+			t.Fatalf("generate candKey: %v", err)
+		}
+		outsiderKey, err := crypto.GenerateKey()
+		if err != nil {
+			t.Fatalf("generate outsiderKey: %v", err)
+		}
+		candAddr := crypto.PubkeyToAddress(candKey.PublicKey)
+		outsiderAddr := crypto.PubkeyToAddress(outsiderKey.PublicKey)
+
+		// Schedule: Epoch=10, Gap=5, SwitchBlock=0 -> V2 from block 1, gap
+		// block = 5, epoch 1 starts at block 10 with GapBlockNumber(10..19) == 5.
+		cfg := params.AllEthashProtocolChanges.Clone()
+		cfg.ChainID = big.NewInt(1337)
+		cfg.TIP2019Block = big.NewInt(0)
+		cfg.TIPSigningBlock = big.NewInt(0)
+		cfg.TIPSignTxRulesBlock = big.NewInt(0)
+		v2Cfg := &params.V2Config{
+			SwitchRound:          0,
+			MinePeriod:           2,
+			TimeoutPeriod:        10,
+			TimeoutSyncThreshold: 2,
+			CertThreshold:        0.667,
+			MaxMasternodes:       108,
+		}
+		cfg.XDPoS = &params.XDPoSConfig{
+			Epoch:                10,
+			Gap:                  5,
+			MaxMasternodesV2:     108,
+			FoundationWalletAddr: common.HexToAddress("0x0000000000000000000000000000000000000068"),
+			V2: &params.V2{
+				SwitchBlock:   big.NewInt(0),
+				CurrentConfig: v2Cfg,
+				AllConfigs:    map[uint64]*params.V2Config{0: v2Cfg},
+			},
+		}
+		cfg.XDPoS.V2.BuildConfigIndex()
+
+		// Seed masternode voting contract storage in genesis so
+		// BuildSnapshotFromState derives [candAddr] at gap block 5 on both branches.
+		slotHash := common.BigToHash(big.NewInt(8)) // slotValidatorMapping["candidates"]
+		locCap := new(big.Int).Add(state.GetLocMappingAtKey(candAddr.Hash(), 1), big.NewInt(1))
+		extra := make([]byte, 32+common.AddressLength+65)
+		copy(extra[32:], candAddr.Bytes())
+		genesis := &core.Genesis{
+			Config:    cfg,
+			GasLimit:  8_000_000,
+			ExtraData: extra,
+			Alloc: core.GenesisAlloc{
+				candAddr:     {Balance: new(big.Int).Mul(big.NewInt(100), big.NewInt(params.Ether))},
+				outsiderAddr: {Balance: new(big.Int).Mul(big.NewInt(100), big.NewInt(params.Ether))},
+				common.MasternodeVotingSMCBinary: {
+					Balance: big.NewInt(0),
+					Storage: map[common.Hash]common.Hash{
+						slotHash: common.BigToHash(big.NewInt(1)),
+						state.GetLocDynamicArrAtElement(slotHash, 0, 1): candAddr.Hash(),
+						common.BigToHash(locCap):                        common.BigToHash(big.NewInt(1000)),
+					},
+				},
+			},
+		}
+
+		db := rawdb.NewMemoryDatabase()
+		genBlock := genesis.MustCommit(db)
+
+		xdposEngine, err := XDPoS.New(cfg, db)
+		if err != nil {
+			t.Fatalf("XDPoS.New: %v", err)
+		}
+		faker := ethash.NewFaker()
+		engine := &xdposSignerFaker{Engine: faker, xdpos: xdposEngine}
+
+		bc, err := core.NewBlockChain(db, nil, genesis, engine, vm.Config{})
+		if err != nil {
+			t.Fatalf("NewBlockChain: %v", err)
+		}
+		t.Cleanup(bc.Stop)
+
+		// Build and insert canonical chain 1..12 (includes canonical gap block 5).
+		canonGenDB := rawdb.NewMemoryDatabase()
+		genBlockCanon := genesis.MustCommit(canonGenDB)
+		canonBlocks, _ := core.GenerateChain(cfg, genBlockCanon, faker, canonGenDB, 12, func(i int, b *core.BlockGen) {
+			b.SetExtra([]byte("canon"))
+		})
+		if n, err := bc.InsertChain(canonBlocks); err != nil {
+			t.Fatalf("insert canonical chain failed at %d: %v", n, err)
+		}
+
+		// Canonical gap block 5 must have its V2 snapshot stored in db.
+		canonGap := canonBlocks[4] // height 5
+		if has, err := rawdb.HasXdposV2Snapshot(db, canonGap.Hash()); err != nil || !has {
+			t.Fatalf("canonical gap block 5 snapshot missing: has=%v err=%v", has, err)
+		}
+
+		return &fixture{
+			cfg:         cfg,
+			genesis:     genesis,
+			genBlock:    genBlock,
+			db:          db,
+			bc:          bc,
+			faker:       faker,
+			candKey:     candKey,
+			outsiderKey: outsiderKey,
+			canonBlocks: canonBlocks,
+		}
+	}
+
+	makeSignTx := func(t *testing.T, cfg *params.ChainConfig, blockNum uint64, signed *types.Block, nonce uint64, key *ecdsa.PrivateKey) *types.Transaction {
+		t.Helper()
+		signer := types.MakeSigner(cfg, new(big.Int).SetUint64(blockNum))
+		tx, err := types.SignTx(
+			contracts.CreateTxSign(signed.Number(), signed.Hash(), nonce, common.BlockSignersBinary),
+			signer,
+			key,
+		)
+		if err != nil {
+			t.Fatalf("sign tx: %v", err)
+		}
+		return tx
+	}
+
+	t.Run("reorgs onto longer sidechain with valid sign tx in a single InsertChain batch", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+
+		// Diverge at block 4 (before gap block 5) and run to block 13 with a
+		// valid sign tx in block 13 (the reorg-triggering tip), without ever
+		// manually calling StoreSnapshot.
+		signTx13 := makeSignTx(t, f.cfg, 13, f.genBlock, 0, f.candKey)
+		sideDB := rawdb.NewMemoryDatabase()
+		genBlock2 := f.genesis.MustCommit(sideDB)
+		trunk, _ := core.GenerateChain(f.cfg, genBlock2, f.faker, sideDB, 4, func(i int, b *core.BlockGen) {
+			b.SetExtra([]byte("canon"))
+		})
+		if trunk[3].Hash() != f.canonBlocks[3].Hash() {
+			t.Fatal("shared trunk mismatch at height 4")
+		}
+		sideBlocks, _ := core.GenerateChain(f.cfg, trunk[3], f.faker, sideDB, 9, func(i int, b *core.BlockGen) {
+			b.SetExtra([]byte("side"))
+			if 5+i == 13 {
+				b.AddTx(signTx13)
+			}
+		})
+
+		sideGap := sideBlocks[0] // height 5
+		if sideGap.Hash() == f.canonBlocks[4].Hash() {
+			t.Fatal("sidechain gap block 5 must differ from canonical gap block 5")
+		}
+		if has, err := rawdb.HasXdposV2Snapshot(f.db, sideGap.Hash()); err != nil || has {
+			t.Fatalf("precondition failed: sidechain gap snapshot already in db: has=%v err=%v", has, err)
+		}
+
+		n, err := f.bc.InsertChain(sideBlocks)
+		if err != nil {
+			t.Fatalf("InsertChain(sideBlocks 5..13) failed at %d/%d: %v", n, len(sideBlocks), err)
+		}
+		if n != len(sideBlocks) {
+			t.Fatalf("InsertChain inserted %d blocks, want %d", n, len(sideBlocks))
+		}
+		head := f.bc.CurrentBlock()
+		if head.Number.Uint64() != 13 || head.Hash() != sideBlocks[8].Hash() {
+			t.Fatalf("canonical head = (%d, %s), want (13, %s)", head.Number.Uint64(), head.Hash().Hex(), sideBlocks[8].Hash().Hex())
+		}
+		if has, err := rawdb.HasXdposV2Snapshot(f.db, sideGap.Hash()); err != nil || !has {
+			t.Fatalf("reorg did not persist sidechain gap snapshot: has=%v err=%v", has, err)
+		}
+	})
+
+	t.Run("validates non-canonical sidechain read-only, rejects invalid sign tx, and reorgs on valid tip", func(t *testing.T) {
+		t.Parallel()
+		f := newFixture(t)
+
+		signTx11 := makeSignTx(t, f.cfg, 11, f.genBlock, 0, f.candKey)
+		signTx13 := makeSignTx(t, f.cfg, 13, f.genBlock, 1, f.candKey)
+		badSignTx12 := makeSignTx(t, f.cfg, 12, f.genBlock, 0, f.outsiderKey)
+
+		sideDB := rawdb.NewMemoryDatabase()
+		genBlock2 := f.genesis.MustCommit(sideDB)
+		trunk, _ := core.GenerateChain(f.cfg, genBlock2, f.faker, sideDB, 4, func(i int, b *core.BlockGen) {
+			b.SetExtra([]byte("canon"))
+		})
+		if trunk[3].Hash() != f.canonBlocks[3].Hash() {
+			t.Fatal("shared trunk mismatch at height 4")
+		}
+		sideBlocks, _ := core.GenerateChain(f.cfg, trunk[3], f.faker, sideDB, 9, func(i int, b *core.BlockGen) {
+			b.SetExtra([]byte("side"))
+			switch 5 + i {
+			case 11:
+				b.AddTx(signTx11)
+			case 13:
+				b.AddTx(signTx13)
+			}
+		})
+		// Build an invalid block 12 on top of sidechain block 11 carrying a
+		// non-candidate sign transaction.
+		badBlocks, _ := core.GenerateChain(f.cfg, sideBlocks[6], f.faker, sideDB, 1, func(i int, b *core.BlockGen) {
+			b.SetExtra([]byte("side-bad-12"))
+			b.AddTx(badSignTx12)
+		})
+		badBlock12 := badBlocks[0]
+		sideGap := sideBlocks[0] // height 5
+
+		// Step 1: Insert non-canonical sidechain blocks 5..11 (including valid
+		// sign tx at height 11). Must succeed without reorging or persisting
+		// the sidechain gap snapshot in db.
+		n, err := f.bc.InsertChain(sideBlocks[:7])
+		if err != nil {
+			t.Fatalf("InsertChain(sideBlocks 5..11) failed at %d/7: %v", n, err)
+		}
+		if head := f.bc.CurrentBlock(); head.Number.Uint64() != 12 || head.Hash() != f.canonBlocks[11].Hash() {
+			t.Fatalf("canonical head changed unexpectedly to (%d, %s), want (12, %s)",
+				head.Number.Uint64(), head.Hash().Hex(), f.canonBlocks[11].Hash().Hex())
+		}
+		if has, err := rawdb.HasXdposV2Snapshot(f.db, sideGap.Hash()); err != nil || has {
+			t.Fatalf("non-canonical sidechain validation persisted gap snapshot before reorg: has=%v err=%v", has, err)
+		}
+
+		// Step 2: Insert invalid sidechain block 12 (non-candidate sign tx).
+		// Must be rejected with ErrSignTxNotCandidate and leave canonical head
+		// and db snapshot state unchanged.
+		if _, err := f.bc.InsertChain([]*types.Block{badBlock12}); !errors.Is(err, core.ErrSignTxNotCandidate) {
+			t.Fatalf("InsertChain(badBlock12) = %v, want %v", err, core.ErrSignTxNotCandidate)
+		}
+		if head := f.bc.CurrentBlock(); head.Number.Uint64() != 12 || head.Hash() != f.canonBlocks[11].Hash() {
+			t.Fatalf("canonical head changed after rejected block: (%d, %s)", head.Number.Uint64(), head.Hash().Hex())
+		}
+		if has, err := rawdb.HasXdposV2Snapshot(f.db, sideGap.Hash()); err != nil || has {
+			t.Fatalf("rejected sidechain block persisted gap snapshot: has=%v err=%v", has, err)
+		}
+
+		// Step 3: Insert valid sidechain blocks 12..13 (with valid sign tx at
+		// height 13). Must cleanly reorg canonical head to height 13 and
+		// persist the sidechain gap snapshot.
+		n, err = f.bc.InsertChain(sideBlocks[7:])
+		if err != nil {
+			t.Fatalf("InsertChain(sideBlocks 12..13) failed at %d/2: %v", n, err)
+		}
+		if head := f.bc.CurrentBlock(); head.Number.Uint64() != 13 || head.Hash() != sideBlocks[8].Hash() {
+			t.Fatalf("canonical head after reorg = (%d, %s), want (13, %s)",
+				head.Number.Uint64(), head.Hash().Hex(), sideBlocks[8].Hash().Hex())
+		}
+		if has, err := rawdb.HasXdposV2Snapshot(f.db, sideGap.Hash()); err != nil || !has {
+			t.Fatalf("reorg did not persist sidechain gap snapshot: has=%v err=%v", has, err)
+		}
+	})
 }
