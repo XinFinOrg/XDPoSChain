@@ -761,8 +761,12 @@ func newPricedList(all *lookup) *pricedList {
 	}
 }
 
-// Put inserts a new transaction into the heap.
+// Put inserts a new transaction into the heap. Exempt (special-lane)
+// transactions have their own budget and are kept out of the price heap.
 func (l *pricedList) Put(tx *types.Transaction) {
+	if l.all.IsExempt(tx.Hash()) {
+		return
+	}
 	// Insert every new transaction to the urgent heap first; Discard will balance the heaps
 	heap.Push(&l.urgent, tx)
 }
@@ -860,7 +864,7 @@ func (l *pricedList) Reheap() {
 	start := time.Now()
 	l.stales.Store(0)
 	l.urgent.list = make([]*types.Transaction, 0, l.all.Count())
-	l.all.Range(func(hash common.Hash, tx *types.Transaction) bool {
+	l.all.RangePriced(func(hash common.Hash, tx *types.Transaction) bool {
 		l.urgent.list = append(l.urgent.list, tx)
 		return true
 	})

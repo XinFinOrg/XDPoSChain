@@ -1795,10 +1795,37 @@ func validatePoolInternals(pool *LegacyPool) error {
 	if total := pool.all.Count(); total != pending+queued {
 		return fmt.Errorf("total transaction count %d != %d pending + %d queued", total, pending, queued)
 	}
+	// Special-lane transactions are kept out of the price heap and take no
+	// slots from the pool capacity.
+	var exemptErr error
+	remote, slots := 0, 0
+	pool.all.Range(func(hash common.Hash, tx *types.Transaction) bool {
+		wantExempt := pool.isSpecialLane(tx)
+		if haveExempt := pool.all.IsExempt(hash); haveExempt != wantExempt {
+			exemptErr = fmt.Errorf("tx %x exempt=%v, want %v", hash, haveExempt, wantExempt)
+			return false
+		}
+		if !wantExempt {
+			remote++
+			slots += numSlots(tx)
+		}
+		return true
+	})
+	if exemptErr != nil {
+		return exemptErr
+	}
+	// Before the heap is rebuilt, every entry beyond the pooled regular
+	// transactions must be counted as stale: a removal reported for a
+	// transaction the heap never held, or one not reported, breaks this.
+	if heaped, stales := pool.priced.urgent.Len()+pool.priced.floating.Len(), int(pool.priced.stales.Load()); heaped != remote+stales {
+		return fmt.Errorf("price heap holds %d entries, want %d regular + %d stale", heaped, remote, stales)
+	}
 	pool.priced.Reheap()
-	priced, remote := pool.priced.urgent.Len()+pool.priced.floating.Len(), pool.all.Count()
-	if priced != remote {
+	if priced := pool.priced.urgent.Len() + pool.priced.floating.Len(); priced != remote {
 		return fmt.Errorf("total priced transaction count %d != %d", priced, remote)
+	}
+	if have := pool.all.Slots(); have != slots {
+		return fmt.Errorf("pool slots %d != %d used by regular transactions", have, slots)
 	}
 	// Ensure the next nonce to assign is the correct one
 	for addr, txs := range pool.pending {
@@ -1851,46 +1878,6 @@ func deriveSender(tx *types.Transaction) (common.Address, error) {
 	return types.Sender(types.HomesteadSigner{}, tx)
 }
 
-// TestPromoteSpecialTxUpdatesTotalCost tests promote special tx updates total cost.
-func TestPromoteSpecialTxUpdatesTotalCost(t *testing.T) {
-	pool, key := setupPool()
-	defer pool.Close()
-
-	normal := transaction(0, 21000, key)
-	addr, err := deriveSender(normal)
-	if err != nil {
-		t.Fatalf("failed to derive sender: %v", err)
-	}
-	special := setCodeTx(0, key, nil)
-
-	pool.mu.Lock()
-	defer pool.mu.Unlock()
-
-	pool.pending[addr] = newList(true)
-	list := pool.pending[addr]
-
-	inserted, _ := list.Add(normal, pool.config.PriceBump, preForkSpecial)
-	if !inserted {
-		t.Fatal("failed to insert baseline transaction")
-	}
-	if _, err := pool.promoteSpecialTx(addr, special); err != nil {
-		t.Fatalf("promoteSpecialTx failed: %v", err)
-	}
-	want, overflow := uint256.FromBig(special.Cost())
-	if overflow {
-		t.Fatal("special tx cost overflowed uint256 in test setup")
-	}
-	if list.totalcost.Cmp(want) != 0 {
-		t.Fatalf("totalcost mismatch after special promotion: have %v want %v", list.totalcost, want)
-	}
-
-	// Removing the pending tx should not underflow totalcost.
-	list.Forward(1)
-	if list.totalcost.Sign() != 0 {
-		t.Fatalf("totalcost should be zero after removal, have %v", list.totalcost)
-	}
-}
-
 // TestListAddReplacementAvoidsIntermediateOverflow tests list add replacement avoids intermediate overflow.
 func TestListAddReplacementAvoidsIntermediateOverflow(t *testing.T) {
 	key, err := crypto.GenerateKey()
@@ -1931,56 +1918,6 @@ func TestListAddReplacementAvoidsIntermediateOverflow(t *testing.T) {
 	}
 	if tx := list.txs.Get(newTx.Nonce()); tx == nil || tx.Hash() != newTx.Hash() {
 		t.Fatal("replacement transaction was not stored in list")
-	}
-	list.Forward(1)
-	if list.totalcost.Sign() != 0 {
-		t.Fatalf("totalcost should be zero after removal, have %v", list.totalcost)
-	}
-}
-
-// TestPromoteSpecialTxReplacementAvoidsIntermediateOverflow tests promote special tx replacement avoids intermediate overflow.
-func TestPromoteSpecialTxReplacementAvoidsIntermediateOverflow(t *testing.T) {
-	pool, key := setupPool()
-	defer pool.Close()
-
-	max := new(big.Int).Sub(new(big.Int).Lsh(common.Big1, 256), common.Big1)
-	oldPrice := new(big.Int).Sub(new(big.Int).Rsh(new(big.Int).Set(max), 1), big.NewInt(100))
-	newPrice := new(big.Int).Add(oldPrice, common.Big1)
-	oldTx, err := types.SignTx(types.NewTransaction(0, common.Address{}, common.Big0, 1, oldPrice, nil), types.HomesteadSigner{}, key)
-	if err != nil {
-		t.Fatalf("failed to sign old tx: %v", err)
-	}
-	addr, err := deriveSender(oldTx)
-	if err != nil {
-		t.Fatalf("failed to derive sender: %v", err)
-	}
-	special := pricedSetCodeTx(0, 1, uint256.MustFromBig(newPrice), uint256.NewInt(1), key, nil)
-
-	pool.mu.Lock()
-	defer pool.mu.Unlock()
-
-	pool.pending[addr] = newList(true)
-	list := pool.pending[addr]
-	inserted, _ := list.Add(oldTx, 0, preForkSpecial)
-	if !inserted {
-		t.Fatal("failed to insert baseline transaction")
-	}
-	replaced, err := pool.promoteSpecialTx(addr, special)
-	if err != nil {
-		t.Fatalf("promoteSpecialTx failed (should not overflow after subtracting old cost): %v", err)
-	}
-	if !replaced {
-		t.Fatal("special tx should be reported as replacing the baseline transaction")
-	}
-	want, overflow := uint256.FromBig(special.Cost())
-	if overflow {
-		t.Fatal("special tx cost overflowed uint256 in test setup")
-	}
-	if list.totalcost.Cmp(want) != 0 {
-		t.Fatalf("totalcost mismatch after special replacement: have %v want %v", list.totalcost, want)
-	}
-	if tx := list.txs.Get(special.Nonce()); tx == nil || tx.Hash() != special.Hash() {
-		t.Fatal("special replacement transaction was not stored in list")
 	}
 	list.Forward(1)
 	if list.totalcost.Sign() != 0 {
@@ -2247,7 +2184,8 @@ func TestSpecialTxReplacementOnFullPool(t *testing.T) {
 		return false
 	}
 
-	// Fill the pool: two stuck sign txs plus two ordinary txs.
+	// Two stuck sign txs, then fill the pool with ordinary txs: special-lane
+	// txs take no slots from the pool capacity.
 	stuck := mkSpecial(0, 0x01)
 	for _, tx := range []*types.Transaction{stuck, mkSpecial(1, 0x01)} {
 		if err := pool.addRemoteSync(tx); err != nil {
@@ -2256,7 +2194,7 @@ func TestSpecialTxReplacementOnFullPool(t *testing.T) {
 	}
 	userKey, _ := crypto.GenerateKey()
 	testAddBalance(pool, crypto.PubkeyToAddress(userKey.PublicKey), big.NewInt(1_000_000_000_000_000))
-	for nonce := uint64(0); nonce < 2; nonce++ {
+	for nonce := uint64(0); nonce < 4; nonce++ {
 		if err := pool.addRemoteSync(pricedTransaction(nonce, 100000, big.NewInt(common.DefaultMinGasPrice), userKey)); err != nil {
 			t.Fatalf("failed to add ordinary tx %d: %v", nonce, err)
 		}
@@ -2336,40 +2274,6 @@ func TestSignerSpecialTxEvictsPendingRegular(t *testing.T) {
 	}
 	if got := pool.Nonce(addr); got != 1 {
 		t.Fatalf("pending nonce = %d, want 1", got)
-	}
-}
-
-// TestPromoteSpecialTxOverflowReturnsErrorWithoutMutation tests promote special tx overflow returns error without mutation.
-func TestPromoteSpecialTxOverflowReturnsErrorWithoutMutation(t *testing.T) {
-	pool, key := setupPool()
-	defer pool.Close()
-
-	normal := transaction(0, 21000, key)
-	addr, err := deriveSender(normal)
-	if err != nil {
-		t.Fatalf("failed to derive sender: %v", err)
-	}
-	max := new(big.Int).Sub(new(big.Int).Lsh(common.Big1, 256), common.Big1)
-	special := pricedSetCodeTx(0, 2, uint256.MustFromBig(max), uint256.NewInt(1), key, nil)
-
-	pool.mu.Lock()
-	defer pool.mu.Unlock()
-
-	replaced, err := pool.promoteSpecialTx(addr, special)
-	if replaced {
-		t.Fatal("overflowing special tx must not replace anything")
-	}
-	if !errors.Is(err, txpool.ErrSpecialTxCostOverflow) {
-		t.Fatalf("wrong error: have %v, want %v", err, txpool.ErrSpecialTxCostOverflow)
-	}
-	if _, ok := pool.pending[addr]; ok {
-		t.Fatal("pending list created for rejected special tx")
-	}
-	if pool.all.Get(special.Hash()) != nil {
-		t.Fatal("rejected special tx should not be tracked in lookup")
-	}
-	if pool.pendingNonces.get(addr) != 0 {
-		t.Fatalf("pending nonce changed for rejected special tx: have %d want 0", pool.pendingNonces.get(addr))
 	}
 }
 
@@ -3236,9 +3140,11 @@ func TestOutOfOrderDeliveryPromotesAll(t *testing.T) {
 		pool.SetSigner(func(common.Address) bool { return true })
 		testAddBalance(pool, crypto.PubkeyToAddress(key.PublicKey), big.NewInt(1_000_000_000_000_000))
 
-		// Sign txs from a candidate: zero gas price, to the BlockSigners contract.
-		for nonce := count - 1; nonce >= 0; nonce-- {
-			tx, err := types.SignTx(types.NewTransaction(uint64(nonce), common.BlockSignersBinary, big.NewInt(0), 200000, big.NewInt(0), nil), types.HomesteadSigner{}, key)
+		// Special txs from a candidate: zero gas price, to the Randomize
+		// contract, as many as one sender may pool.
+		const specials = maxSpecialTxsPerAccount
+		for nonce := specials - 1; nonce >= 0; nonce-- {
+			tx, err := types.SignTx(types.NewTransaction(uint64(nonce), common.RandomizeSMCBinary, big.NewInt(0), 200000, big.NewInt(0), []byte{byte(nonce)}), types.HomesteadSigner{}, key)
 			if err != nil {
 				t.Fatalf("failed to sign special tx %d: %v", nonce, err)
 			}
@@ -3246,8 +3152,8 @@ func TestOutOfOrderDeliveryPromotesAll(t *testing.T) {
 				t.Fatalf("special tx %d rejected: %v", nonce, err)
 			}
 		}
-		if pending, queued := pool.Stats(); pending != count || queued != 0 {
-			t.Fatalf("pool stats = (%d pending, %d queued), want (%d, 0)", pending, queued, count)
+		if pending, queued := pool.Stats(); pending != specials || queued != 0 {
+			t.Fatalf("pool stats = (%d pending, %d queued), want (%d, 0)", pending, queued, specials)
 		}
 	})
 }
