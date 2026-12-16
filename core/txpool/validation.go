@@ -138,7 +138,10 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 			return fmt.Errorf("%w: %s", ErrSpecialTxNotFromSigner, from.Hex())
 		}
 		if core.IsSignTransactionRoute(opts.Config, pendingNumber, tx) {
-			return nil
+			// A sign transaction has to be valid for the next block under the
+			// rules block validation applies from TIPSignTxRules on; the
+			// sender rule is NotSigner above.
+			return core.CheckSignTxFields(opts.Config, pendingNumber, tx)
 		}
 		if err := validateIntrinsicAndFloor(tx, from, value, rules); err != nil {
 			return err

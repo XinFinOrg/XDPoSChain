@@ -620,6 +620,9 @@ func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
 				return fmt.Errorf("%w: %s", txpool.ErrSpecialTxNotFromSigner, from.Hex())
 			}
 		}
+		if err := core.CheckSignTxFields(pool.chainconfig, pool.pendingBlockNumber(), tx); err != nil {
+			return err
+		}
 	} else {
 		if tx.GasPrice().Sign() == 0 {
 			return txpool.ErrZeroGasPrice
@@ -1761,7 +1764,18 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) bool {
 	// Inject any transactions discarded due to reorgs
 	log.Debug("Reinjecting stale transactions", "count", len(reinject))
 	core.SenderCacher().Recover(pool.signer, reinject)
-	pool.addTxsLocked(reinject, make([]error, len(reinject)), false)
+	// Reinjected transactions skip the basic validation Add runs. A special
+	// transaction runs it anyway: the pool admits fewer of them than block
+	// validation does before TIPSignTxRules, so a dropped block can carry
+	// special transactions the pool would refuse. While syncing the signer
+	// check answers false, so reinjected special transactions are dropped.
+	errs := make([]error, len(reinject))
+	for i, tx := range reinject {
+		if pool.isSpecial(tx) {
+			errs[i] = pool.ValidateTxBasics(tx)
+		}
+	}
+	pool.addTxsLocked(reinject, errs, false)
 	return true
 }
 
