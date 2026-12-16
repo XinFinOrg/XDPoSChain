@@ -19,6 +19,8 @@ package legacypool
 import (
 	"errors"
 	"math/big"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -444,5 +446,76 @@ func TestSpecialLaneSignTxPredicateConsistency(t *testing.T) {
 	}
 	if err := validatePoolInternals(pool); err != nil {
 		t.Fatalf("validatePoolInternals: %v", err)
+	}
+}
+
+// TestValidateTxBasicsConcurrentSetSignerCheck verifies that unlocked
+// ValidateTxBasics loads pool.signerCheck atomically once so concurrent
+// SetSignerCheck(nil) toggling under -race never causes a false
+// ErrSpecialTxNotFromSigner rejection.
+func TestValidateTxBasicsConcurrentSetSignerCheck(t *testing.T) {
+	t.Parallel()
+
+	chainCfg := signTxRulesTestConfig()
+	chainCfg.TIPRandomizeDisableBlock = big.NewInt(1000)
+
+	pool, _ := newSpecialLanePool(t, chainCfg, testTxPoolConfig, 60)
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+
+	signTx := makeSignTx(pool.signer, key, 0, 60, 1)
+	randTx := makeRandomizeTx(pool.signer, key, 1, common.Big0, 2)
+
+	allowSigner := func(_ *types.Header, from common.Address) (bool, error) {
+		return from == addr, nil
+	}
+	pool.SetSignerCheck(allowSigner)
+
+	var (
+		done     atomic.Bool
+		checks   atomic.Int64
+		firstErr atomic.Pointer[error]
+		ready    sync.WaitGroup
+		wg       sync.WaitGroup
+	)
+	recordErr := func(err error) {
+		if err != nil {
+			firstErr.CompareAndSwap(nil, &err)
+		}
+	}
+
+	// Concurrent readers repeatedly validate both sign and randomize txs.
+	const readers = 4
+	ready.Add(readers)
+	for range readers {
+		wg.Go(func() {
+			ready.Done()
+			for !done.Load() {
+				recordErr(pool.ValidateTxBasics(signTx))
+				recordErr(pool.ValidateTxBasics(randTx))
+				checks.Add(2)
+			}
+		})
+	}
+
+	// Wait until all readers are live, then toggle between an authorized signer check and nil.
+	wg.Go(func() {
+		defer done.Store(true)
+		ready.Wait()
+		for range 2000 {
+			pool.SetSignerCheck(nil)
+			pool.SetSignerCheck(allowSigner)
+		}
+	})
+	wg.Wait()
+
+	if checks.Load() == 0 {
+		t.Fatal("expected concurrent ValidateTxBasics calls to execute")
+	}
+	if errPtr := firstErr.Load(); errPtr != nil {
+		t.Fatalf("concurrent ValidateTxBasics + SetSignerCheck returned unexpected error: %v", *errPtr)
 	}
 }
