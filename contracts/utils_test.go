@@ -585,3 +585,48 @@ func TestCreateTransactionSignRandomizeFollowsOnchainNonce(t *testing.T) {
 		t.Fatalf("secret tx used nonce %d, want on-chain nonce + 1 = 1", got)
 	}
 }
+
+// TestGetRewardForCheckpointFailsOnMissingData pins that a header or block the V1 reward
+// walk cannot read is reported as an error instead of a nil dereference.
+func TestGetRewardForCheckpointFailsOnMissingData(t *testing.T) {
+	config := params.TestXDPoSMockChainConfig
+	engine, err := XDPoS.New(config, rawdb.NewMemoryDatabase())
+	if err != nil {
+		t.Fatalf("failed to create XDPoS engine: %v", err)
+	}
+	block15 := types.NewBlock(&types.Header{Number: big.NewInt(15)}, nil, nil, trie.NewStackTrie(nil))
+	block16 := types.NewBlock(&types.Header{Number: big.NewInt(16), ParentHash: block15.Hash()}, nil, nil, trie.NewStackTrie(nil))
+	block17 := types.NewBlock(&types.Header{Number: big.NewInt(17), ParentHash: block16.Hash()}, nil, nil, trie.NewStackTrie(nil))
+	checkpoint := types.NewBlock(&types.Header{Number: big.NewInt(18), ParentHash: block17.Hash()}, nil, nil, trie.NewStackTrie(nil))
+
+	tests := []struct {
+		name    string
+		headers map[uint64]*types.Header
+		blocks  map[uint64]*types.Block
+	}{
+		{
+			name:    "missing header",
+			headers: map[uint64]*types.Header{17: block17.Header(), 18: checkpoint.Header()},
+			blocks:  map[uint64]*types.Block{17: block17},
+		},
+		{
+			name:    "missing block",
+			headers: map[uint64]*types.Header{15: block15.Header(), 16: block16.Header(), 17: block17.Header(), 18: checkpoint.Header()},
+			blocks:  map[uint64]*types.Block{17: block17},
+		},
+		{
+			name:    "missing checkpoint header",
+			headers: map[uint64]*types.Header{15: block15.Header(), 16: block16.Header(), 17: block17.Header(), 18: checkpoint.Header()},
+			blocks:  map[uint64]*types.Block{15: block15, 16: block16, 17: block17},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chain := &rewardReplayChain{config: config, current: checkpoint.Header(), headers: tt.headers, blocks: tt.blocks}
+			totalSigner := uint64(0)
+			if _, err := GetRewardForCheckpoint(engine, chain, checkpoint.Header(), 2, &totalSigner); err == nil {
+				t.Fatal("GetRewardForCheckpoint succeeded with missing chain data")
+			}
+		})
+	}
+}
