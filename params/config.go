@@ -126,6 +126,11 @@ type ChainConfig struct {
 	// from this block nodes stop creating randomize txs, and a tx to 0x90 is a
 	// regular contract call that pays gas like any other.
 	TIPRandomizeDisableBlock *big.Int `json:"tipRandomizeDisableBlock,omitempty"`
+	// TIPSignTxRulesBlock makes the sign transaction rules part of block
+	// validation: from this block on, a transaction to BlockSigners must be a
+	// legacy sign call from a current candidate for a recent merge block, with at
+	// most one per sender per block. See core.SignTxRules.
+	TIPSignTxRulesBlock *big.Int `json:"tipSignTxRulesBlock,omitempty"`
 
 	TRC21IssuerSMC         common.Address `json:"trc21IssuerSMC,omitempty"`
 	XDCXListingSMC         common.Address `json:"xdcxListingSMC,omitempty"`
@@ -1002,6 +1007,9 @@ func (c *ChainConfig) String() string {
 	if c.TIPRandomizeDisableBlock != nil {
 		result += fmt.Sprintf(", TIPRandomizeDisable: %v", c.TIPRandomizeDisableBlock)
 	}
+	if c.TIPSignTxRulesBlock != nil {
+		result += fmt.Sprintf(", TIPSignTxRules: %v", c.TIPSignTxRulesBlock)
+	}
 	if c.PragueBlock != nil {
 		result += fmt.Sprintf(", Prague: %v", c.PragueBlock)
 	}
@@ -1097,6 +1105,7 @@ func (c *ChainConfig) Description() string {
 	banner += fmt.Sprintf("  - TIPFoundationWallet:         %-8v\n", c.TIPFoundationWalletBlock)
 	banner += fmt.Sprintf("  - TIPValidatorOrder:           %-8v\n", c.TIPValidatorOrderBlock)
 	banner += fmt.Sprintf("  - TIPRandomizeDisable:         %-8v\n", c.TIPRandomizeDisableBlock)
+	banner += fmt.Sprintf("  - TIPSignTxRules:              %-8v\n", c.TIPSignTxRulesBlock)
 	banner += fmt.Sprintf("  - Prague:                      %-8v\n", c.PragueBlock)
 	banner += fmt.Sprintf("  - Osaka:                       %-8v\n", c.OsakaBlock)
 	banner += fmt.Sprintf("  - Amsterdam:                   %-8v\n", c.AmsterdamBlock)
@@ -1137,7 +1146,7 @@ func (c *ChainConfig) GatherForks() []uint64 {
 // ActiveForks returns the list of active forks at the given block height.
 // The returned list is sorted in ascending ASCII order.
 func (c *ChainConfig) ActiveForks(block *big.Int) []string {
-	activeForks := make([]string, 0, 39)
+	activeForks := make([]string, 0, 40)
 	if c.IsAmsterdam(block) {
 		activeForks = append(activeForks, "Amsterdam")
 	}
@@ -1230,6 +1239,9 @@ func (c *ChainConfig) ActiveForks(block *big.Int) []string {
 	}
 	if c.IsTIPRandomizeDisable(block) {
 		activeForks = append(activeForks, "TIPRandomizeDisable")
+	}
+	if c.IsTIPSignTxRules(block) {
+		activeForks = append(activeForks, "TIPSignTxRules")
 	}
 	if c.IsTIPSigning(block) {
 		activeForks = append(activeForks, "TIPSigning")

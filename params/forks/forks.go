@@ -79,6 +79,7 @@ const (
 	TIPFoundationWallet
 	TIPValidatorOrder
 	TIPRandomizeDisable
+	TIPSignTxRules
 
 	// lastFork is a sentinel marking the end of the enum, not a real fork.
 	// It is only used by test cases, not referenced by the production code.
@@ -140,4 +141,5 @@ var forkToString = map[Fork]string{
 	TIPFoundationWallet:    "TIPFoundationWallet",
 	TIPValidatorOrder:      "TIPValidatorOrder",
 	TIPRandomizeDisable:    "TIPRandomizeDisable",
+	TIPSignTxRules:         "TIPSignTxRules",
 }
