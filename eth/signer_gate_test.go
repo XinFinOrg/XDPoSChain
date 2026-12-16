@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/core/types"
 )
 
 func TestSignerGateFor(t *testing.T) {
@@ -53,9 +54,9 @@ func TestSignerStatusFor(t *testing.T) {
 	syncing := false
 	checked := 0
 	authorised := true
-	status := signerStatusFor(func() bool { return syncing }, func(common.Address) bool {
+	status := signerStatusFor(func() bool { return syncing }, func(*types.Header, common.Address) (bool, error) {
 		checked++
-		return authorised
+		return authorised, nil
 	})
 
 	syncing = true
@@ -86,15 +87,15 @@ func TestSignerStatusFor(t *testing.T) {
 func TestSignerChecksAdmitIgnoresSync(t *testing.T) {
 	candidate := common.HexToAddress("0x01")
 	stranger := common.HexToAddress("0x02")
-	isAuthorised := func(a common.Address) bool { return a == candidate }
+	isAuthorised := func(_ *types.Header, a common.Address) (bool, error) { return a == candidate, nil }
 
 	admit, status := signerChecks(func() bool { return true }, isAuthorised)
 
-	if !admit(candidate) {
-		t.Fatal("a syncing node rejected a candidate's special transaction")
+	if ok, err := admit(nil, candidate); err != nil || !ok {
+		t.Fatalf("a syncing node rejected a candidate's special transaction: ok=%v err=%v", ok, err)
 	}
-	if admit(stranger) {
-		t.Fatal("a syncing node admitted a special transaction from a non-candidate")
+	if ok, err := admit(nil, stranger); err != nil || ok {
+		t.Fatalf("a syncing node admitted a special transaction from a non-candidate: ok=%v err=%v", ok, err)
 	}
 	if ok, known := status(candidate); ok || known {
 		t.Fatalf("own status during a sync = (%v, %v), want (false, false)", ok, known)
