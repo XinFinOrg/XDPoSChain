@@ -367,10 +367,41 @@ func (p *TxPool) Add(txs []*types.Transaction, sync bool) []error {
 	return errs
 }
 
+// untrackLocalTracker is optionally implemented by a LocalTracker to retire
+// transactions evicted permanently by a subpool.
+type untrackLocalTracker interface {
+	Untrack(hashes ...common.Hash)
+}
+
+// specialEvictSubPool is optionally implemented by a SubPool that can notify
+// a callback when pooled special transactions are permanently evicted.
+type specialEvictSubPool interface {
+	SetSpecialEvictCallback(fn func([]common.Hash))
+}
+
+// signerCheckSubPool is optionally implemented by a SubPool that accepts a
+// head-scoped, error-aware signer check.
+type signerCheckSubPool interface {
+	SetSignerCheck(f SignerCheckFunc)
+}
+
 // SetLocalTracker configures an optional tracker that will receive all local
 // transaction submissions.
 func (p *TxPool) SetLocalTracker(tracker LocalTracker) {
 	p.localTracker = tracker
+	var cb func([]common.Hash)
+	if tracker != nil {
+		if ut, ok := tracker.(untrackLocalTracker); ok {
+			cb = func(hashes []common.Hash) {
+				ut.Untrack(hashes...)
+			}
+		}
+	}
+	for _, subpool := range p.subpools {
+		if sp, ok := subpool.(specialEvictSubPool); ok {
+			sp.SetSpecialEvictCallback(cb)
+		}
+	}
 }
 
 // AddLocal enqueues a single local transaction into the pool and return the
@@ -535,6 +566,16 @@ func (p *TxPool) Status(hash common.Hash) TxStatus {
 func (p *TxPool) SetSigner(f func(address common.Address) bool) {
 	for _, subpool := range p.subpools {
 		subpool.SetSigner(f)
+	}
+}
+
+// SetSignerCheck sets a head-scoped, error-aware function to identify signer
+// accounts on subpools that support it.
+func (p *TxPool) SetSignerCheck(f SignerCheckFunc) {
+	for _, subpool := range p.subpools {
+		if sp, ok := subpool.(signerCheckSubPool); ok {
+			sp.SetSignerCheck(f)
+		}
 	}
 }
 

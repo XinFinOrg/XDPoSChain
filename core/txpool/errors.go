@@ -82,6 +82,19 @@ var (
 	// by an account that is not an authorized signer.
 	ErrSpecialTxNotFromSigner = errors.New("special transaction sender is not a signer")
 
+	// ErrSpecialTxLimit is returned if a special transaction would take its sender
+	// over the per-account pooled special transaction limit.
+	ErrSpecialTxLimit = errors.New("too many special transactions from sender")
+
+	// ErrSignTxNotNewer is returned if a transaction would replace a pooled sign
+	// transaction at the same nonce without being a sign transaction for a newer
+	// block.
+	ErrSignTxNotNewer = errors.New("pooled sign transaction can only be replaced by a sign transaction for a newer block")
+
+	// ErrDuplicateSignTx is returned if the sender already has a sign transaction
+	// for the same block pooled at another nonce.
+	ErrDuplicateSignTx = errors.New("sign transaction for this block already pooled")
+
 	// ErrMissingChainConfig is returned when txpool validation is invoked without
 	// a chain config. This prevents silently skipping fork-gated checks.
 	ErrMissingChainConfig = errors.New("missing chain config")
