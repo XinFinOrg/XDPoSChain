@@ -115,6 +115,11 @@ type Work struct {
 	receipts []*types.Receipt
 	uncles   map[common.Hash]*types.Header
 
+	// signRules are the sign transaction rules of the block from
+	// TIPSignTxRules on (nil pre-fork), shared by every commitTransactions
+	// call on it so a sender gets at most one sign tx per block.
+	signRules *core.SignTxRules
+
 	createdAt time.Time
 }
 
@@ -725,6 +730,11 @@ func (w *worker) makeCurrent(parent *types.Block, header *types.Header) error {
 		}
 	}
 
+	var signRules *core.SignTxRules
+	if w.chainConfig.IsTIPSignTxRules(header.Number) {
+		signRules = core.SignTxRulesFor(w.chainConfig, w.chain, w.chain.Engine(), header)
+	}
+
 	work := &Work{
 		config:       w.chainConfig,
 		signer:       types.MakeSigner(w.chainConfig, header.Number),
@@ -739,6 +749,7 @@ func (w *worker) makeCurrent(parent *types.Block, header *types.Header) error {
 		gasPool:      core.NewGasPool(header.GasLimit),
 		evm:          vm.NewEVM(core.NewEVMBlockContext(header, w.chain, &header.Coinbase), state, XDCxState, w.chainConfig, vm.Config{}),
 		uncles:       make(map[common.Hash]*types.Header),
+		signRules:    signRules,
 		createdAt:    time.Now(),
 	}
 
@@ -1123,6 +1134,8 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 	balanceUpdated := map[common.Address]*big.Int{}
 	totalFeeUsed := big.NewInt(0)
 	var coalescedLogs []*types.Log
+	signRules := w.signRules
+	loggedLocalSignErr := false
 	// first priority for special Txs
 	for _, tx := range specialTxs {
 		if !w.txFitsSize(tx) {
@@ -1183,7 +1196,18 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 			log.Trace("Ignoring reply protected special transaction", "hash", hash, "eip155", w.config.EIP155Block)
 			continue
 		}
-		if *to == common.BlockSignersBinary {
+		if signRules != nil {
+			if err := signRules.Check(tx, from); err != nil {
+				if core.IsLocalInsertError(err) && !loggedLocalSignErr {
+					log.Warn("Skipping sign transaction due to local candidate lookup error", "hash", hash, "sender", from, "number", w.header.Number, "err", err)
+					loggedLocalSignErr = true
+				} else {
+					log.Trace("Skipping invalid sign transaction", "hash", hash, "sender", from, "err", err)
+				}
+				continue
+			}
+		}
+		if *to == common.BlockSignersBinary && (signRules == nil || !core.IsSignTransactionRoute(w.config, w.header.Number, tx)) {
 			if len(data) < 68 {
 				log.Trace("Data special transaction invalid length", "hash", hash, "data", len(data))
 				continue
@@ -1215,6 +1239,7 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 			// Everything ok, collect the logs and shift in the next transaction from the same account
 			coalescedLogs = append(coalescedLogs, logs...)
 			w.tcount++
+			signRules.Record(tx, from)
 
 		default:
 			// Strange error, discard the transaction and get the next in line (note, the
