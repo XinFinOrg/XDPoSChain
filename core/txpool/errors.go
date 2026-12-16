@@ -80,6 +80,13 @@ var (
 	// by an account that is not an authorized signer.
 	ErrSpecialTxNotFromSigner = errors.New("special transaction sender is not a signer")
 
+	// ErrSignerCheckUnavailable is wrapped alongside ErrSpecialTxNotFromSigner
+	// when the authorized signer set could not be loaded (for example, a
+	// transient snapshot lookup failure during sync). Admission remains
+	// fail-closed, while callers such as the local transaction tracker can
+	// distinguish transient outages from confirmed non-signers.
+	ErrSignerCheckUnavailable = errors.New("special transaction signer check unavailable")
+
 	// ErrSpecialTxLimit is returned if a special transaction would take its sender
 	// over the per-account pooled special transaction limit.
 	ErrSpecialTxLimit = errors.New("too many special transactions from sender")

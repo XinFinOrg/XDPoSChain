@@ -246,13 +246,16 @@ func capRegular(l *list, threshold int, isSpecial func(*types.Transaction) bool)
 	if isSpecial == nil {
 		return l.Cap(threshold)
 	}
-	txs := l.Flatten()
 	regular := 0
-	for _, tx := range txs {
+	for _, tx := range l.txs.items {
 		if !isSpecial(tx) {
 			regular++
 		}
 	}
+	if regular <= threshold {
+		return nil
+	}
+	txs := l.Flatten()
 	var caps types.Transactions
 	for i := len(txs) - 1; i >= 0 && regular > threshold; i-- {
 		if isSpecial(txs[i]) {
@@ -279,7 +282,7 @@ func (q *queue) truncate(isSpecial func(*types.Transaction) bool) ([]common.Hash
 			queued += uint64(list.Len())
 			continue
 		}
-		for _, tx := range list.Flatten() {
+		for _, tx := range list.txs.items {
 			if !isSpecial(tx) {
 				queued++
 			}

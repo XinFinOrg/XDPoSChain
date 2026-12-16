@@ -611,13 +611,11 @@ func (pool *LegacyPool) ValidateTxBasics(tx *types.Transaction) error {
 			1<<types.SetCodeTxType,
 		MaxSize: txMaxSize,
 		MinTip:  pool.gasTip.Load().ToBig(),
-		NotSigner: func(from common.Address) bool {
-			if !pool.hasSignerCheck() {
-				return false
-			}
-			ok, err := pool.checkSignerAt(head, from)
-			return err != nil || !ok
-		},
+	}
+	if lookup := pool.signerCheck.Load(); lookup != nil {
+		opts.SignerCheck = func(from common.Address) (bool, error) {
+			return lookup.check(head, from)
+		}
 	}
 	return txpool.ValidateTransaction(tx, head, pool.signer, opts)
 }
@@ -636,13 +634,16 @@ func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
 		}
 	}
 	if pool.isSpecial(tx) {
-		if pool.hasSignerCheck() {
+		if lookup := pool.signerCheck.Load(); lookup != nil {
 			from, err := types.Sender(pool.signer, tx)
 			if err != nil {
 				return fmt.Errorf("%w: %v", txpool.ErrInvalidSender, err)
 			}
-			ok, err := pool.checkSignerAt(head, from)
-			if err != nil || !ok {
+			ok, err := lookup.check(head, from)
+			if err != nil {
+				return fmt.Errorf("%w: %w: %w", txpool.ErrSpecialTxNotFromSigner, txpool.ErrSignerCheckUnavailable, err)
+			}
+			if !ok {
 				return fmt.Errorf("%w: %s", txpool.ErrSpecialTxNotFromSigner, from.Hex())
 			}
 		}
@@ -1029,8 +1030,11 @@ func hasHash(m map[common.Hash]struct{}, h common.Hash) bool {
 // left for list.Forward so demoting them does not push later executable
 // transactions back to the queue.
 //
-// Returns the hashes of all dropped transactions so the caller can retire them
-// from any local transaction tracker after releasing pool.mu.
+// Returns the hashes of permanently invalid dropped transactions so the caller
+// can retire them from any local transaction tracker after releasing pool.mu.
+// Transactions dropped solely for core.ErrSignTxFutureBlock (for example after
+// a head rewind) are removed from the pool without being retired so a local
+// tracker can resubmit them once the head advances.
 //
 // Note, this method assumes the pool lock is held!
 func (pool *LegacyPool) dropInvalidSpecialTxs(discardedHashes map[common.Hash]struct{}) []common.Hash {
@@ -1049,7 +1053,11 @@ func (pool *LegacyPool) dropInvalidSpecialTxs(discardedHashes map[common.Hash]st
 	accounts := make(map[common.Address]accountInfo)
 	snapshotUnavailable := false
 
-	var drop []common.Hash
+	type dropItem struct {
+		hash   common.Hash
+		retire bool
+	}
+	var drop []dropItem
 	check := func(addr common.Address, l *list) {
 		info, loaded := accounts[addr]
 		for _, tx := range l.txs.items {
@@ -1075,11 +1083,16 @@ func (pool *LegacyPool) dropInvalidSpecialTxs(discardedHashes map[common.Hash]st
 			}
 			switch {
 			case info.known && !info.isSigner:
-				drop = append(drop, tx.Hash())
+				drop = append(drop, dropItem{hash: tx.Hash(), retire: true})
 			case len(discardedHashes) > 0 && tx.IsSigningTransaction() && hasHash(discardedHashes, core.SignedBlockHash(tx)):
-				drop = append(drop, tx.Hash())
-			case core.CheckSignTxFields(pool.chainconfig, next, tx) != nil:
-				drop = append(drop, tx.Hash())
+				drop = append(drop, dropItem{hash: tx.Hash(), retire: true})
+			default:
+				if err := core.CheckSignTxFields(pool.chainconfig, next, tx); err != nil {
+					drop = append(drop, dropItem{
+						hash:   tx.Hash(),
+						retire: !errors.Is(err, core.ErrSignTxFutureBlock),
+					})
+				}
 			}
 		}
 	}
@@ -1094,16 +1107,18 @@ func (pool *LegacyPool) dropInvalidSpecialTxs(discardedHashes map[common.Hash]st
 	if len(drop) == 0 {
 		return nil
 	}
-	evicted := make([]common.Hash, 0, len(drop))
-	for _, hash := range drop {
-		if pool.all.Get(hash) == nil {
+	var retired []common.Hash
+	for _, item := range drop {
+		if pool.all.Get(item.hash) == nil {
 			continue
 		}
-		pool.removeTx(hash, true, true)
-		evicted = append(evicted, hash)
-		log.Trace("Dropped special transaction no longer valid", "hash", hash)
+		pool.removeTx(item.hash, true, true)
+		if item.retire {
+			retired = append(retired, item.hash)
+		}
+		log.Trace("Dropped special transaction no longer valid", "hash", item.hash)
 	}
-	return evicted
+	return retired
 }
 
 // admitFutureTx reports whether tx may enter the account's future queue.
@@ -1731,8 +1746,11 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 		oldPoolHead := pool.currentHead.Load()
 
 		// Reset from the old head to the new, rescheduling any reorged transactions
-		var discardedHashes map[common.Hash]struct{}
-		moved, discardedHashes = pool.reset(reset.oldHead, reset.newHead)
+		var (
+			discardedHashes map[common.Hash]struct{}
+			skippedOrphans  []common.Hash
+		)
+		moved, discardedHashes, skippedOrphans = pool.reset(reset.oldHead, reset.newHead)
 		newPoolHead = pool.currentHead.Load()
 
 		// Drop special transactions invalidated at the new head (resigned
@@ -1741,6 +1759,7 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 		// queued txs cannot be promoted back into pending.
 		if moved {
 			evictedSpecial = pool.dropInvalidSpecialTxs(discardedHashes)
+			evictedSpecial = append(evictedSpecial, skippedOrphans...)
 		}
 
 		// Discard transactions above the gas cap that applies at the head the
@@ -1876,10 +1895,11 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 
 // reset retrieves the current state of the blockchain and ensures the content
 // of the transaction pool is valid with regard to the chain state. It reports
-// whether the pool moved to newHead and the set of block hashes discarded by
-// any reorg walk (nil on normal non-reorg advances); on false the pool stays
-// on its previous head and state.
-func (pool *LegacyPool) reset(oldHead, newHead *types.Header) (bool, map[common.Hash]struct{}) {
+// whether the pool moved to newHead, the set of block hashes discarded by any
+// reorg walk (nil on normal non-reorg advances), and the hashes of any
+// orphaned sign transactions skipped from reinjection so they can be retired
+// from a local tracker; on false the pool stays on its previous head and state.
+func (pool *LegacyPool) reset(oldHead, newHead *types.Header) (bool, map[common.Hash]struct{}, []common.Hash) {
 	// If we're reorging an old state, reinject all dropped transactions
 	var (
 		reinject        types.Transactions
@@ -1908,7 +1928,7 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) (bool, map[common.
 					// If we reorged to a same or higher number, then it's not a case of setHead
 					log.Warn("Transaction pool reset with missing old head",
 						"old", oldHead.Hash(), "oldnum", oldNum, "new", newHead.Hash(), "newnum", newNum)
-					return false, nil
+					return false, nil, nil
 				}
 				// If the reorg ended up on a lower number, it's indicative of setHead being the cause
 				log.Debug("Skipping transaction reset caused by setHead",
@@ -1921,7 +1941,7 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) (bool, map[common.
 					// reorg caused by sync-reversion or explicit sethead back to an
 					// earlier block.
 					log.Warn("Transaction pool reset with missing new head", "number", newHead.Number, "hash", newHead.Hash())
-					return false, nil
+					return false, nil, nil
 				}
 				var discarded, included types.Transactions
 				recordDiscarded := func(b *types.Block) {
@@ -1935,26 +1955,26 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) (bool, map[common.
 					recordDiscarded(rem)
 					if rem = pool.chain.GetBlock(rem.ParentHash(), rem.NumberU64()-1); rem == nil {
 						log.Error("Unrooted old chain seen by tx pool", "block", oldHead.Number, "hash", oldHead.Hash())
-						return false, nil
+						return false, nil, nil
 					}
 				}
 				for add.NumberU64() > rem.NumberU64() {
 					included = append(included, add.Transactions()...)
 					if add = pool.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 						log.Error("Unrooted new chain seen by tx pool", "block", newHead.Number, "hash", newHead.Hash())
-						return false, nil
+						return false, nil, nil
 					}
 				}
 				for rem.Hash() != add.Hash() {
 					recordDiscarded(rem)
 					if rem = pool.chain.GetBlock(rem.ParentHash(), rem.NumberU64()-1); rem == nil {
 						log.Error("Unrooted old chain seen by tx pool", "block", oldHead.Number, "hash", oldHead.Hash())
-						return false, nil
+						return false, nil, nil
 					}
 					included = append(included, add.Transactions()...)
 					if add = pool.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 						log.Error("Unrooted new chain seen by tx pool", "block", newHead.Number, "hash", newHead.Hash())
-						return false, nil
+						return false, nil, nil
 					}
 				}
 				lost := make([]*types.Transaction, 0, len(discarded))
@@ -1974,7 +1994,7 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) (bool, map[common.
 	statedb, err := pool.chain.StateAt(newHead.Root)
 	if err != nil {
 		log.Error("Failed to reset txpool state", "err", err)
-		return false, nil
+		return false, nil, nil
 	}
 	pool.currentHead.Store(newHead)
 	pool.currentState = statedb
@@ -1988,11 +2008,14 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) (bool, map[common.
 	// transaction runs it anyway: the pool admits fewer of them than block
 	// validation does before TIPSignTxRules, so a dropped block can carry
 	// special transactions the pool would refuse. Skip reinjecting any sign
-	// transaction targeting a discarded block hash from the reorg.
+	// transaction targeting a discarded block hash from the reorg and record
+	// its hash so the caller retires it from any local transaction tracker.
+	var skippedOrphans []common.Hash
 	errs := make([]error, len(reinject))
 	for i, tx := range reinject {
 		if len(discardedHashes) > 0 && tx.IsSigningTransaction() && hasHash(discardedHashes, core.SignedBlockHash(tx)) {
 			errs[i] = txpool.ErrSignTxNotNewer
+			skippedOrphans = append(skippedOrphans, tx.Hash())
 			continue
 		}
 		if pool.isSpecial(tx) {
@@ -2000,7 +2023,7 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) (bool, map[common.
 		}
 	}
 	pool.addTxsLocked(reinject, errs, false)
-	return true, discardedHashes
+	return true, discardedHashes, skippedOrphans
 }
 
 // promoteExecutables moves transactions that have become processable from the

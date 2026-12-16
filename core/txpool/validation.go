@@ -52,7 +52,8 @@ type ValidationOptions struct {
 	MaxSize uint64   // Maximum size of a transaction that the caller can meaningfully handle
 	MinTip  *big.Int // Minimum gas tip needed to allow a transaction into the caller pool
 
-	NotSigner func(addr common.Address) bool
+	NotSigner   func(addr common.Address) bool
+	SignerCheck func(addr common.Address) (bool, error)
 }
 
 // ValidateTransaction is a helper method to check whether a transaction is valid
@@ -134,7 +135,15 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	// lands in; the earliest is the one after head.
 	pendingNumber := PendingBlockNumber(head.Number)
 	if tx.IsSpecialTransaction(opts.Config, pendingNumber) {
-		if opts.NotSigner(from) {
+		if opts.SignerCheck != nil {
+			ok, err := opts.SignerCheck(from)
+			if err != nil {
+				return fmt.Errorf("%w: %w: %w", ErrSpecialTxNotFromSigner, ErrSignerCheckUnavailable, err)
+			}
+			if !ok {
+				return fmt.Errorf("%w: %s", ErrSpecialTxNotFromSigner, from.Hex())
+			}
+		} else if opts.NotSigner != nil && opts.NotSigner(from) {
 			return fmt.Errorf("%w: %s", ErrSpecialTxNotFromSigner, from.Hex())
 		}
 		if core.IsSignTransactionRoute(opts.Config, pendingNumber, tx) {
