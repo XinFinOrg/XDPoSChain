@@ -75,12 +75,14 @@ var (
 )
 
 // bftLane is a queue and its workers. msgs and bytes count its live jobs
-// waiting or running, under the dispatcher's lock.
+// waiting or running, under the dispatcher's lock. replaySlots holds one
+// token per replayed job waiting or running.
 type bftLane struct {
 	bftLaneConfig
-	jobs  chan bftJob
-	msgs  int
-	bytes uint64
+	jobs        chan bftJob
+	replaySlots chan struct{}
+	msgs        int
+	bytes       uint64
 }
 
 // bftConn identifies the connection a message came on. conn tells apart two
@@ -125,9 +127,11 @@ type bftConnJobs struct {
 // node id, shared by all its connections and both lanes.
 //
 // Messages replayed from the sync queue go through submitWait. They are not
-// counted against the live bounds, so a replay cannot crowd out live traffic,
-// and they are bounded by bftQueue instead: up to maxQueuedBFTMsgs messages
-// and maxQueuedBFTBytes. Each lane's queue has room for both.
+// counted against the live bounds; instead each lane lets at most replay of
+// them wait or run at once, each holding a slot from queueing until it has
+// run. A lane's queue has room for maxMsgs live jobs and replay replayed
+// ones, so a live message within the live bounds always finds room, however
+// many drains overlap: a further replay waits for a slot, not for live room.
 type bftDispatcher struct {
 	votes, syncInfos *bftLane
 	penalize         func(peer string, conn *ethproto.Peer)
@@ -140,11 +144,16 @@ type bftDispatcher struct {
 }
 
 // newBFTDispatcher returns a dispatcher with a vote and a syncInfo lane, each
-// with room in its queue for replay messages beyond its live bound. penalize
+// with replay slots for replayed messages and room for them in its queue
+// beyond its live bound. With replay 0, submitWait blocks until quit. penalize
 // disconnects a connection that sent an invalid message.
 func newBFTDispatcher(votes, syncInfos bftLaneConfig, replay int, penalize func(peer string, conn *ethproto.Peer)) *bftDispatcher {
 	lane := func(cfg bftLaneConfig) *bftLane {
-		return &bftLane{bftLaneConfig: cfg, jobs: make(chan bftJob, cfg.maxMsgs+replay)}
+		return &bftLane{
+			bftLaneConfig: cfg,
+			jobs:          make(chan bftJob, cfg.maxMsgs+replay),
+			replaySlots:   make(chan struct{}, replay),
+		}
 	}
 	return &bftDispatcher{
 		votes:     lane(votes),
@@ -222,19 +231,27 @@ func (d *bftDispatcher) submit(kind bftLaneKind, from bftConn, size uint32, run 
 }
 
 // submitWait queues run like submit, for a message replayed from the sync
-// queue. It ignores the live bounds and waits for room in the lane's queue
-// instead of refusing: the senders marked these messages known and will not
-// send them again, and bftQueue already bounds them in number and size. It
-// returns false only if quit is closed first.
+// queue. It ignores the live bounds and waits for one of the lane's replay
+// slots instead of refusing: the senders marked these messages known and will
+// not send them again. It returns false only if quit is closed first.
 func (d *bftDispatcher) submitWait(kind bftLaneKind, from bftConn, size uint32, run func() error, quit <-chan struct{}) bool {
 	job := bftJob{from: from, lane: d.lane(kind), size: size, run: run}
+	// Wait for a slot without the lock: the workers need it to finish the
+	// jobs that free one. The job is not counted yet, so there is nothing to
+	// undo if quit closes first.
+	select {
+	case job.lane.replaySlots <- struct{}{}:
+	case <-quit:
+		return false
+	}
 	// Count the job before sending it, so the worker that takes it cannot
-	// release it first. The lock is not held while waiting: the workers need
-	// it to finish the jobs that make room.
+	// release it first. From here release returns the slot.
 	d.mu.Lock()
 	d.add(job)
 	d.mu.Unlock()
 
+	// The send does not block: the lane's queue has room for maxMsgs live
+	// jobs, which submit never exceeds, and for one job per replay slot.
 	select {
 	case job.lane.jobs <- job:
 		return true
@@ -286,8 +303,8 @@ func (d *bftDispatcher) process(job bftJob) {
 	d.penalize(job.from.peer, job.from.conn)
 }
 
-// release ends a job. When a peer, or a connection, has none left, its
-// counters are forgotten.
+// release ends a job, and returns a replayed job's slot. When a peer, or a
+// connection, has none left, its counters are forgotten.
 func (d *bftDispatcher) release(job bftJob) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -303,6 +320,8 @@ func (d *bftDispatcher) release(job bftJob) {
 		} else {
 			d.pending[job.from.peer] = load
 		}
+	} else {
+		<-job.lane.replaySlots // held since submitWait, so never blocks
 	}
 	if c := d.conns[job.from]; c != nil {
 		if c.jobs--; c.jobs <= 0 {

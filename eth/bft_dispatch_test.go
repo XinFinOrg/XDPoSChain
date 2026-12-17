@@ -369,11 +369,14 @@ func TestBFTDispatcherReleasesCounters(t *testing.T) {
 		t.Fatalf("after draining: votes %d/%d, syncInfos %d/%d, peers %d, want all zero",
 			d.votes.msgs, d.votes.bytes, d.syncInfos.msgs, d.syncInfos.bytes, len(d.pending))
 	}
+	if n := len(d.votes.replaySlots); n != 0 {
+		t.Fatalf("after draining: %d replay slots held, want 0", n)
+	}
 }
 
 // TestBFTDispatcherSubmitWait checks the replay path: it ignores the live
-// bounds and is not counted against them, waits for room when the queue is
-// full, and gives up, with its counters undone, when quit is closed.
+// bounds and is not counted against them, waits while every replay slot is
+// held, and gives up, counting nothing, when quit is closed.
 func TestBFTDispatcherSubmitWait(t *testing.T) {
 	quit := make(chan struct{})
 	d := newTestDispatcher(bftLaneConfig{workers: 1, maxMsgs: 0, maxBytes: 0}, 2, nopPenalize) // not started: nothing drains
@@ -386,15 +389,15 @@ func TestBFTDispatcherSubmitWait(t *testing.T) {
 		t.Fatal("replayed message refused at the peer limit")
 	}
 	if !d.submitWait(bftVoteLane, from("peer"), 100, noop, quit) {
-		t.Fatal("replayed message refused with room in the queue")
+		t.Fatal("replayed message refused with a replay slot free")
 	}
 
-	// The queue is full: the next one waits until quit.
+	// Both replay slots are held: the next one waits until quit.
 	done := make(chan bool)
 	go func() { done <- d.submitWait(bftVoteLane, from("peer"), 100, noop, quit) }()
 	select {
 	case ok := <-done:
-		t.Fatalf("submitWait returned %v with the queue full", ok)
+		t.Fatalf("submitWait returned %v with every replay slot held", ok)
 	case <-time.After(20 * time.Millisecond):
 	}
 	close(quit)
@@ -408,6 +411,65 @@ func TestBFTDispatcherSubmitWait(t *testing.T) {
 	}
 	if c := d.conns[from("peer")]; c == nil || c.jobs != 2 {
 		t.Fatalf("connection jobs = %v, want the 2 queued replays", c)
+	}
+	if n := len(d.votes.replaySlots); n != 2 {
+		t.Fatalf("replay slots held = %d, want the 2 queued replays'", n)
+	}
+}
+
+// TestBFTDispatcherOverlappingReplaysLeaveRoomForLive checks that a second
+// drain, started while the first one's replays still wait in the queue, waits
+// for a replay slot instead of taking the room live messages need: the lane
+// still admits its full live bound, and the second drain proceeds once the
+// workers run the first one's jobs and return their slots.
+func TestBFTDispatcherOverlappingReplaysLeaveRoomForLive(t *testing.T) {
+	const replay, live = 4, 8
+	quit := make(chan struct{})
+	defer close(quit)
+	d := newTestDispatcher(bftLaneConfig{workers: 2, maxMsgs: live, maxBytes: maxPendingBFTBytes}, replay, nopPenalize) // started below
+
+	// The first drain fills every replay slot.
+	for i := 0; i < replay; i++ {
+		if !d.submitWait(bftVoteLane, from("replayer"), 150, noop, quit) {
+			t.Fatalf("first drain: replay %d refused", i)
+		}
+	}
+	// The second drain waits for a slot.
+	done := make(chan bool)
+	go func() {
+		for i := 0; i < replay; i++ {
+			if !d.submitWait(bftVoteLane, from("replayer"), 150, noop, quit) {
+				done <- false
+				return
+			}
+		}
+		done <- true
+	}()
+	select {
+	case ok := <-done:
+		t.Fatalf("second drain returned %v while the first one's replays held every slot", ok)
+	case <-time.After(20 * time.Millisecond):
+	}
+	// Live messages still get the lane's whole live bound.
+	for i := 0; i < live; i++ {
+		if !d.submit(bftVoteLane, from(fmt.Sprint("peer", i)), 150, noop) {
+			t.Fatalf("live vote %d refused behind overlapping replays (queue %d/%d)", i, len(d.votes.jobs), cap(d.votes.jobs))
+		}
+	}
+
+	// Once the workers run the first drain's jobs, the second drain goes on.
+	d.start(quit)
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("second drain gave up")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second drain did not proceed after the workers ran the first")
+	}
+	waitIdle(t, d)
+	if n := len(d.votes.replaySlots); n != 0 {
+		t.Fatalf("after draining: %d replay slots held, want 0", n)
 	}
 }
 
