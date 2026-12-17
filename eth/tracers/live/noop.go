@@ -51,6 +51,7 @@ func newNoopTracer(_ json.RawMessage) (*tracing.Hooks, error) {
 		OnBlockchainInit: t.OnBlockchainInit,
 		OnBlockStart:     t.OnBlockStart,
 		OnBlockEnd:       t.OnBlockEnd,
+		OnBlockCommitted: t.OnBlockCommitted,
 		OnSkippedBlock:   t.OnSkippedBlock,
 		OnGenesisBlock:   t.OnGenesisBlock,
 		OnBalanceChange:  t.OnBalanceChange,
@@ -84,6 +85,9 @@ func (t *noop) OnBlockStart(ev tracing.BlockEvent) {
 }
 
 func (t *noop) OnBlockEnd(err error) {
+}
+
+func (t *noop) OnBlockCommitted(hash common.Hash, err error) {
 }
 
 func (t *noop) OnSkippedBlock(ev tracing.BlockEvent) {}

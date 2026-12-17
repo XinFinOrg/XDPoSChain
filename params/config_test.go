@@ -1550,7 +1550,7 @@ func TestXDCNetworkConfigsGatherForks(t *testing.T) {
 		{
 			name:   "DevnetChainConfig",
 			config: DevnetChainConfig,
-			want:   []uint64{2700, 25000, 50000, 1218600},
+			want:   []uint64{2700, 25000, 50000, 1218600, 1782900},
 		},
 	}
 
@@ -1780,6 +1780,8 @@ func activeForksLegacyMapSort(c *ChainConfig, block *big.Int) []string {
 		"TIPUpgradePenalty":      c.IsTIPUpgradePenalty(block),
 		"TIPEpochHalving":        c.IsTIPEpochHalving(block),
 		"TIPProportionalReward":  c.IsTIPProportionalReward(block),
+		"TIPFoundationWallet":    c.IsTIPFoundationWallet(block),
+		"TIPValidatorOrder":      c.IsTIPValidatorOrder(block),
 		"Prague":                 c.IsPrague(block),
 		"Osaka":                  c.IsOsaka(block),
 		"Amsterdam":              c.IsAmsterdam(block),

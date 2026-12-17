@@ -241,7 +241,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	}
 
 	// Construct the different synchronisation mechanisms
-	manager.downloader = downloader.New(config.Database, manager.eventMux, config.Chain, nil, manager.removePeer, handleProposedBlock)
+	manager.downloader = downloader.New(config.Database, manager.eventMux, config.Chain, nil, manager.removePeerIfCurrent, handleProposedBlock)
 
 	validator := func(header *types.Header) error {
 		return config.Engine.VerifyHeader(config.Chain, header, true)
@@ -395,6 +395,20 @@ func (pm *handler) removePeer(id string) {
 	}
 	pm.doUnregister(id)
 	// Hard disconnect at the networking layer
+	peer.Peer.Disconnect(p2p.DiscUselessPeer)
+}
+
+// removePeerIfCurrent claims removal only if the peer is still the connection
+// the downloader judged; a reconnect may have reused the id.
+func (pm *handler) removePeerIfCurrent(id string, expected downloader.Peer) {
+	peer := pm.peers.Peer(id)
+	if peer == nil || expected == nil || downloader.Peer(peer) != expected {
+		return
+	}
+	if !peer.markRemoved() {
+		return
+	}
+	pm.doUnregister(id)
 	peer.Peer.Disconnect(p2p.DiscUselessPeer)
 }
 

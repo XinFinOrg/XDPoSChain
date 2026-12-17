@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -198,7 +199,7 @@ func TestDispatcherRequestResponse(t *testing.T) {
 
 	resErr := make(chan error, 1)
 	go func() {
-		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}})
+		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}}, nil)
 	}()
 
 	select {
@@ -218,12 +219,75 @@ func TestDispatcherRequestResponse(t *testing.T) {
 	}
 }
 
+func TestDispatcherResponseMeta(t *testing.T) {
+	peer, app := newDispatcherTestPeer(t)
+
+	sink := make(chan *Response, 1)
+	req := &Request{
+		id:   1,
+		sink: sink,
+		code: GetBlockHeadersMsg,
+		want: BlockHeadersMsg,
+		data: []common.Hash{},
+	}
+	dispatchTestRequest(t, peer, app, req)
+
+	var (
+		called = make(chan struct{})
+		meta   = []common.Hash{{0x01}}
+	)
+	resErr := make(chan error, 1)
+	go func() {
+		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}}, func(got *Request) interface{} {
+			if got != req {
+				t.Errorf("metadata request mismatch: have %p, want %p", got, req)
+			}
+			close(called)
+			return meta
+		})
+	}()
+
+	select {
+	case res := <-sink:
+		select {
+		case <-called:
+		default:
+			t.Fatal("metadata not generated before delivery")
+		}
+		hashes, ok := res.Meta.([]common.Hash)
+		if !ok || len(hashes) != 1 || hashes[0] != meta[0] {
+			t.Fatalf("metadata mismatch: have %v, want %v", res.Meta, meta)
+		}
+		res.Done <- nil
+	case <-time.After(3 * time.Second):
+		t.Fatal("response not delivered")
+	}
+	if err := dispatchTestVerdict(t, resErr); err != nil {
+		t.Fatalf("dispatchResponse failed: %v", err)
+	}
+}
+
+func TestDispatcherDanglingResponseSkipsMeta(t *testing.T) {
+	peer, _ := newDispatcherTestPeer(t)
+
+	called := false
+	if err := peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}}, func(*Request) interface{} {
+		called = true
+		return []common.Hash{{0x01}}
+	}); err != nil {
+		t.Fatalf("dangling response returned %v, want nil", err)
+	}
+	if called {
+		t.Fatal("metadata generated for a dangling response")
+	}
+}
+
 // TestDispatcherDanglingResponse checks that responses with an unknown request
 // id are dropped silently and the dispatcher keeps serving later requests.
 func TestDispatcherDanglingResponse(t *testing.T) {
 	peer, app := newDispatcherTestPeer(t)
 
-	if err := peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}}); err != nil {
+	if err := peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}}, nil); err != nil {
 		t.Fatalf("dangling response returned %v, want nil", err)
 	}
 	// The dispatcher must stay alive after a dangling response.
@@ -239,7 +303,7 @@ func TestDispatcherDanglingResponse(t *testing.T) {
 
 	resErr := make(chan error, 1)
 	go func() {
-		resErr <- peer.dispatchResponse(&Response{id: 2, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}})
+		resErr <- peer.dispatchResponse(&Response{id: 2, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}}, nil)
 	}()
 
 	select {
@@ -270,7 +334,7 @@ func TestDispatcherMismatchingResponseType(t *testing.T) {
 
 	resErr := make(chan error, 1)
 	go func() {
-		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockBodiesMsg, Res: &BlockBodiesPacket{}})
+		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockBodiesMsg, Res: &BlockBodiesPacket{}}, nil)
 	}()
 	select {
 	case res := <-sink:
@@ -316,7 +380,7 @@ func TestDispatcherCancelledRequest(t *testing.T) {
 	}
 	resErr := make(chan error, 1)
 	go func() {
-		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}})
+		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}}, nil)
 	}()
 	select {
 	case res := <-sink:
@@ -360,7 +424,7 @@ func TestDispatcherCloseDuringDelivery(t *testing.T) {
 	res := &Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}, accepted: make(chan struct{})}
 	resErr := make(chan error, 1)
 	go func() {
-		resErr <- peer.dispatchResponse(res)
+		resErr <- peer.dispatchResponse(res, nil)
 	}()
 	select {
 	case <-res.accepted:
@@ -405,7 +469,7 @@ func TestDispatcherCloseDuringAck(t *testing.T) {
 	res := &Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}, accepted: make(chan struct{})}
 	resErr := make(chan error, 1)
 	go func() {
-		resErr <- peer.dispatchResponse(res)
+		resErr <- peer.dispatchResponse(res, nil)
 	}()
 	select {
 	case <-res.accepted:
@@ -448,7 +512,7 @@ func TestDispatcherCloseAfterBufferedDelivery(t *testing.T) {
 	res := &Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}, accepted: make(chan struct{})}
 	resErr := make(chan error, 1)
 	go func() {
-		resErr <- peer.dispatchResponse(res)
+		resErr <- peer.dispatchResponse(res, nil)
 	}()
 	select {
 	case <-res.accepted:
@@ -502,7 +566,7 @@ func TestDispatcherCloseAfterOwnership(t *testing.T) {
 	res := &Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}, accepted: make(chan struct{})}
 	resErr := make(chan error, 1)
 	go func() {
-		resErr <- peer.dispatchResponse(res)
+		resErr <- peer.dispatchResponse(res, nil)
 	}()
 	select {
 	case <-res.accepted:
@@ -555,7 +619,7 @@ func TestDispatcherCloseAfterClosedSink(t *testing.T) {
 	res := &Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}, accepted: make(chan struct{})}
 	resErr := make(chan error, 1)
 	go func() {
-		resErr <- peer.dispatchResponse(res)
+		resErr <- peer.dispatchResponse(res, nil)
 	}()
 	select {
 	case <-res.accepted:
@@ -588,6 +652,79 @@ func TestDispatcherCloseAfterClosedSink(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("dispatchResponse hung waiting for the handler verdict")
 	}
+}
+
+// TestDispatcherSharedSinkNoSteal verifies that cancelling a request does not
+// drain a response another request is delivering on the shared sink.
+func TestDispatcherSharedSinkNoSteal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer, app := newDispatcherTestPeer(t)
+
+		// Both requests share one unbuffered sink, as the concurrent fetcher does.
+		sink := make(chan *Response)
+		reqB := &Request{id: 1, sink: sink, code: GetBlockHeadersMsg, want: BlockHeadersMsg, data: []common.Hash{}}
+		reqA := &Request{id: 2, sink: sink, code: GetBlockHeadersMsg, want: BlockHeadersMsg, data: []common.Hash{}}
+		dispatchTestRequest(t, peer, app, reqB)
+		dispatchTestRequest(t, peer, app, reqA)
+
+		// Take B's response; its dispatch now waits for the Done verdict.
+		resB := &Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}, accepted: make(chan struct{})}
+		verdictB := make(chan error, 1)
+		go func() { verdictB <- peer.dispatchResponse(resB, nil) }()
+		select {
+		case <-resB.accepted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("response B was not accepted")
+		}
+		select {
+		case res := <-sink:
+			if res != resB {
+				t.Fatalf("received response %p, want %p", res, resB)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("response B was not delivered")
+		}
+		// A parks on the sink because no reader is waiting.
+		resA := &Response{id: 2, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}, accepted: make(chan struct{})}
+		verdictA := make(chan error, 1)
+		go func() { verdictA <- peer.dispatchResponse(resA, nil) }()
+		select {
+		case <-resA.accepted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("response A was not accepted")
+		}
+		// Wait until A is durably blocked on the sink send. A received the
+		// dispatcher's acceptance hook before this select, so with no reader on the
+		// unbuffered sink the only remaining block is the send itself.
+		synctest.Wait()
+
+		// Cancel B; A's response must stay on the sink and B must keep waiting.
+		if err := reqB.Close(); err != nil {
+			t.Fatalf("failed to cancel request B: %v", err)
+		}
+		synctest.Wait() // let B process the cancellation before receiving A
+		select {
+		case err := <-verdictB:
+			t.Fatalf("cancelled request B returned (%v) instead of waiting for its verdict: response A was stolen", err)
+		default:
+		}
+		select {
+		case res := <-sink:
+			if res != resA {
+				t.Fatalf("received response %p, want %p", res, resA)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("response A is gone after cancelling request B")
+		}
+		resA.Done <- nil
+		resB.Done <- nil
+		if err := dispatchTestVerdict(t, verdictA); err != nil {
+			t.Fatalf("response A verdict: %v", err)
+		}
+		if err := dispatchTestVerdict(t, verdictB); err != nil {
+			t.Fatalf("response B verdict: %v", err)
+		}
+	})
 }
 
 // TestDispatcherDoubleClose checks that closing a request twice is a no-op
@@ -647,7 +784,7 @@ func TestDispatcherDoubleClose(t *testing.T) {
 
 	resErr := make(chan error, 1)
 	go func() {
-		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}})
+		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}}, nil)
 	}()
 	select {
 	case res := <-third.sink:
@@ -684,7 +821,7 @@ func TestDispatcherCloseAfterFulfilmentIDReuse(t *testing.T) {
 
 	resErr := make(chan error, 1)
 	go func() {
-		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}})
+		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}}, nil)
 	}()
 	select {
 	case res := <-first.sink:
@@ -714,7 +851,7 @@ func TestDispatcherCloseAfterFulfilmentIDReuse(t *testing.T) {
 	}
 	resErr = make(chan error, 1)
 	go func() {
-		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}})
+		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}}, nil)
 	}()
 	select {
 	case res := <-second.sink:
@@ -770,7 +907,7 @@ func TestDispatcherDuplicateRequestID(t *testing.T) {
 	// The first request must still own the id and receive its response.
 	resErr := make(chan error, 1)
 	go func() {
-		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}})
+		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}}, nil)
 	}()
 	select {
 	case res := <-sink:
@@ -868,7 +1005,7 @@ func TestDispatcherTracksRequest(t *testing.T) {
 	}
 	resErr := make(chan error, 1)
 	go func() {
-		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}})
+		resErr <- peer.dispatchResponse(&Response{id: 1, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}}, nil)
 	}()
 	select {
 	case res := <-sink:
@@ -1082,7 +1219,7 @@ func TestDispatcherCloseRacingWithRead(t *testing.T) {
 
 		res := &Response{id: id, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}, accepted: make(chan struct{})}
 		resErr := make(chan error, 1)
-		go func() { resErr <- peer.dispatchResponse(res) }()
+		go func() { resErr <- peer.dispatchResponse(res, nil) }()
 		select {
 		case <-res.accepted:
 		case <-time.After(3 * time.Second):
@@ -1145,7 +1282,7 @@ func dispatchTestResponse(t *testing.T, peer *Peer, id uint64, want *Request) (*
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- peer.dispatchResponse(&Response{id: id, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}})
+		errCh <- peer.dispatchResponse(&Response{id: id, code: BlockHeadersMsg, Res: &BlockHeadersPacket{}}, nil)
 	}()
 	if want == nil {
 		select {

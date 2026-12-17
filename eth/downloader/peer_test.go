@@ -325,3 +325,81 @@ func TestFetchNodeDataKeepsSlotOnSendFailure(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestConcurrentPeersFiltersLegacy(t *testing.T) {
+	ps := newPeerSet()
+	for _, version := range []uint{xdc100, xdc164, xdc165, xdc166} {
+		id := fmt.Sprintf("peer-%d", version)
+		if err := ps.Register(newPeerConnection(id, version, nil, log.New("id", id), nil, nil)); err != nil {
+			t.Fatalf("failed to register version %d peer: %v", version, err)
+		}
+	}
+	peers := ps.ConcurrentPeers()
+	if len(peers) != 1 || peers[0].version != xdc166 {
+		t.Fatalf("concurrent peers = %v, want only the xdc/166 peer", peers)
+	}
+}
+
+func TestUpdateRateMeasuresThroughput(t *testing.T) {
+	p := newPeerConnection("peer", xdc166, nil, log.New("id", "peer"), nil, nil)
+
+	if got := p.HeaderCapacity(time.Second); got != 2 {
+		t.Fatalf("initial header capacity = %d, want 2", got)
+	}
+	p.UpdateHeaderRate(100, time.Millisecond)
+	if got := p.HeaderCapacity(time.Second); got != MaxHeaderFetch {
+		t.Fatalf("header capacity after measurement = %d, want %d", got, MaxHeaderFetch)
+	}
+	p.lock.RLock()
+	throughput, rtt := p.headerThroughput, p.rtt
+	p.lock.RUnlock()
+	if throughput <= 0 || rtt <= 0 {
+		t.Fatalf("measurement not recorded: throughput %f rtt %v", throughput, rtt)
+	}
+}
+
+func TestMedianRTTIndexSelection(t *testing.T) {
+	const base = 2 * time.Second
+
+	ascending := func(n int, step time.Duration) []time.Duration {
+		rtts := make([]time.Duration, n)
+		for i := range rtts {
+			rtts[i] = base + time.Duration(i)*step
+		}
+		return rtts
+	}
+
+	for _, tt := range []struct {
+		name string
+		rtts []time.Duration
+		want time.Duration
+	}{
+		{"no peers", nil, rttMaxEstimate},
+		{"single peer", []time.Duration{3 * time.Second}, 3 * time.Second},
+		{"single fast peer clamped", []time.Duration{100 * time.Millisecond}, rttMinEstimate},
+		{"single slow peer clamped", []time.Duration{rttMaxEstimate + time.Minute}, rttMaxEstimate},
+		{"unsorted input", []time.Duration{3 * time.Second, 2 * time.Second, 4 * time.Second}, 3 * time.Second},
+		{"four peers", []time.Duration{2 * time.Second, 3 * time.Second, 4 * time.Second, 5 * time.Second}, 4 * time.Second},
+		{"five peers", ascending(5, 100*time.Millisecond), 2200 * time.Millisecond},
+		{"nine peers", ascending(9, 100*time.Millisecond), 2300 * time.Millisecond},
+		{"sixteen peers", ascending(16, 100*time.Millisecond), 2400 * time.Millisecond},
+		{"200 peers", ascending(200, 10*time.Millisecond), 2140 * time.Millisecond},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ps := newPeerSet()
+			for i, rtt := range tt.rtts {
+				id := fmt.Sprintf("peer-%d", i)
+				p := newPeerConnection(id, xdc166, nil, log.New("id", id), nil, nil)
+				if err := ps.Register(p); err != nil {
+					t.Fatalf("failed to register %s: %v", id, err)
+				}
+				p.lock.Lock()
+				p.rtt = rtt
+				p.lock.Unlock()
+			}
+			if got := ps.medianRTT(); got != tt.want {
+				t.Fatalf("median RTT = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

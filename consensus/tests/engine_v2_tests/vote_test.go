@@ -1,6 +1,7 @@
 package engine_v2_tests
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 	"strconv"
@@ -9,8 +10,11 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/accounts"
 	"github.com/XinFinOrg/XDPoSChain/accounts/abi/bind/backends"
+	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/stretchr/testify/assert"
 )
@@ -731,4 +735,143 @@ func TestVotePoolKeepGoodHygiene(t *testing.T) {
 			assert.Fail(t, "Did not clean up the vote pool")
 		}
 	}
+}
+
+func TestVotePoolKeepsOneVotePerSignerPerRound(t *testing.T) {
+	t.Parallel()
+	blockchain, _, _, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 915, params.TestXDPoSMockChainConfig, nil)
+	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+	engineV2.SetNewRoundFaker(blockchain, types.Round(14), false)
+
+	const n = 100
+	rejected := 0
+	for i := 0; i < n; i++ {
+		blockInfo := &types.BlockInfo{
+			Hash:   common.BigToHash(big.NewInt(int64(i + 1))),
+			Round:  types.Round(14),
+			Number: big.NewInt(915),
+		}
+		signedHash, err := signFn(accounts.Account{Address: signer}, types.VoteSigHash(&types.VoteForSign{
+			ProposedBlockInfo: blockInfo,
+			GapNumber:         450,
+		}).Bytes())
+		assert.Nil(t, err)
+		voteMsg := &types.Vote{ProposedBlockInfo: blockInfo, Signature: signedHash, GapNumber: 450}
+
+		verified, err := engineV2.VerifyVoteMessage(blockchain, voteMsg)
+		assert.Nil(t, err)
+		assert.True(t, verified)
+
+		err = engineV2.VoteHandler(blockchain, voteMsg)
+		if errors.Is(err, utils.ErrDuplicatePoolSigner) {
+			rejected++
+		}
+	}
+
+	assert.Equal(t, 1, len(engineV2.ReceivedVotes()), "one signer must hold one pool key per round")
+	assert.Equal(t, n-1, rejected)
+}
+
+// TestVoteHandlerRejectsSignatureVariants checks, through the engine, that one
+// masternode cannot grow the vote pool by re-signing the same vote with fresh
+// nonces. Every copy is a distinct valid signature that passes
+// VerifyVoteMessage, but only the first is pooled, and the honest votes still
+// form the QC.
+func TestVoteHandlerRejectsSignatureVariants(t *testing.T) {
+	t.Parallel()
+	blockchain, _, currentBlock, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 905, params.TestXDPoSMockChainConfig, nil)
+	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+	engineV2.SetNewRoundFaker(blockchain, types.Round(5), false)
+
+	blockInfo := &types.BlockInfo{Hash: currentBlock.Hash(), Round: types.Round(5), Number: big.NewInt(905)}
+	voteSigningHash := types.VoteSigHash(&types.VoteForSign{ProposedBlockInfo: blockInfo, GapNumber: 450}).Bytes()
+
+	const n = 200
+	seen := make(map[string]struct{}, n)
+	var first *types.Vote
+	for i := 0; i < n; i++ {
+		voteMsg := &types.Vote{ProposedBlockInfo: blockInfo, Signature: signVariant(t, acc1Key, voteSigningHash), GapNumber: 450}
+		seen[string(voteMsg.Signature)] = struct{}{}
+
+		verified, err := engineV2.VerifyVoteMessage(blockchain, voteMsg)
+		assert.Nil(t, err)
+		assert.True(t, verified)
+		assert.Equal(t, acc1Addr, voteMsg.GetSigner())
+
+		err = engineV2.VoteHandler(blockchain, voteMsg)
+		if i == 0 {
+			assert.Nil(t, err)
+			first = voteMsg
+		} else {
+			assert.ErrorIs(t, err, utils.ErrDuplicatePoolSigner, "copy %d", i)
+		}
+	}
+	assert.Len(t, seen, n, "variants must be distinct signatures")
+	assert.Equal(t, 1, engineV2.GetVotePoolSizeFaker(first))
+	assert.Equal(t, types.Round(5), engineV2.GetCurrentRoundFaker())
+
+	// Three honest votes join the one pooled copy and reach the threshold.
+	ownSig, err := signFn(accounts.Account{Address: signer}, voteSigningHash)
+	assert.Nil(t, err)
+	for _, sig := range [][]byte{ownSig, SignHashByPK(acc2Key, voteSigningHash), SignHashByPK(acc3Key, voteSigningHash)} {
+		voteMsg := &types.Vote{ProposedBlockInfo: blockInfo, Signature: sig, GapNumber: 450}
+		verified, err := engineV2.VerifyVoteMessage(blockchain, voteMsg)
+		assert.Nil(t, err)
+		assert.True(t, verified)
+		assert.Nil(t, engineV2.VoteHandler(blockchain, voteMsg))
+	}
+	assert.Equal(t, types.Round(6), engineV2.GetCurrentRoundFaker(), "QC must form from the honest votes")
+}
+
+// TestQCUsesAdmittedSignersOnly checks the QC built without verifying the pool
+// again. Votes admitted through VerifyVoteMessage carry their recovered signer
+// and go into the QC as they are; a vote pooled without a signer whose
+// signature does not recover is left out. Every QC signature must still
+// recover to a distinct masternode.
+func TestQCUsesAdmittedSignersOnly(t *testing.T) {
+	t.Parallel()
+	blockchain, _, currentBlock, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 905, params.TestXDPoSMockChainConfig, nil)
+	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+	engineV2.SetNewRoundFaker(blockchain, types.Round(5), false)
+
+	blockInfo := &types.BlockInfo{Hash: currentBlock.Hash(), Round: types.Round(5), Number: big.NewInt(905)}
+	voteSigningHash := types.VoteSigHash(&types.VoteForSign{ProposedBlockInfo: blockInfo, GapNumber: 450})
+
+	// Pooled without a signer, as the node's own vote is, but unrecoverable.
+	garbage := &types.Vote{ProposedBlockInfo: blockInfo, Signature: make([]byte, 65), GapNumber: 450}
+	assert.Nil(t, engineV2.VoteHandler(blockchain, garbage))
+
+	ownSig, err := signFn(accounts.Account{Address: signer}, voteSigningHash.Bytes())
+	assert.Nil(t, err)
+	sigs := [][]byte{
+		SignHashByPK(acc1Key, voteSigningHash.Bytes()),
+		SignHashByPK(acc2Key, voteSigningHash.Bytes()),
+		ownSig, // 4 pooled: threshold reached, but only 3 usable signatures
+		SignHashByPK(acc3Key, voteSigningHash.Bytes()),
+	}
+	for i, sig := range sigs {
+		voteMsg := &types.Vote{ProposedBlockInfo: blockInfo, Signature: sig, GapNumber: 450}
+		verified, err := engineV2.VerifyVoteMessage(blockchain, voteMsg)
+		assert.Nil(t, err)
+		assert.True(t, verified)
+		assert.Nil(t, engineV2.VoteHandler(blockchain, voteMsg))
+		if i < len(sigs)-1 {
+			assert.Equal(t, types.Round(5), engineV2.GetCurrentRoundFaker(), "no QC from %d usable votes", i+1)
+		}
+	}
+	assert.Equal(t, types.Round(6), engineV2.GetCurrentRoundFaker(), "QC must form from the four admitted votes")
+
+	_, _, highestQC, _, _, _ := engineV2.GetPropertiesFaker()
+	assert.Len(t, highestQC.Signatures, 4)
+	want := map[common.Address]bool{signer: true, acc1Addr: true, acc2Addr: true, acc3Addr: true}
+	got := map[common.Address]bool{}
+	for _, sig := range highestQC.Signatures {
+		pub, err := crypto.Ecrecover(voteSigningHash.Bytes(), sig)
+		assert.Nil(t, err)
+		var addr common.Address
+		copy(addr[:], crypto.Keccak256(pub[1:])[12:])
+		assert.True(t, want[addr], "QC signature from %s", addr.Hex())
+		got[addr] = true
+	}
+	assert.Len(t, got, 4, "QC signatures from distinct masternodes")
 }

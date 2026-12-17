@@ -37,6 +37,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 	"github.com/XinFinOrg/XDPoSChain/p2p/netutil"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
+	"github.com/stretchr/testify/require"
 )
 
 // Real sockets, real crypto: this test checks end-to-end connectivity for UDPv5.
@@ -176,7 +177,7 @@ func TestUDPv5_findnodeHandling(t *testing.T) {
 	defer test.close()
 
 	// Create test nodes and insert them into the table.
-	nodes253 := nodesAtDistance(test.table.self().ID(), 253, 10)
+	nodes253 := nodesAtDistance(test.table.self().ID(), 253, 16)
 	nodes249 := nodesAtDistance(test.table.self().ID(), 249, 4)
 	nodes248 := nodesAtDistance(test.table.self().ID(), 248, 10)
 	fillTable(test.table, wrapNodes(nodes253))
@@ -201,7 +202,7 @@ func TestUDPv5_findnodeHandling(t *testing.T) {
 
 	// This request gets all the distance-253 nodes.
 	test.packetIn(&v5wire.Findnode{ReqID: []byte{4}, Distances: []uint{253}})
-	test.expectNodes([]byte{4}, 4, nodes253)
+	test.expectNodes([]byte{4}, 1, nodes253)
 
 	// This request gets all the distance-249 nodes and some more at 248 because
 	// the bucket at 249 is not full.
@@ -209,7 +210,7 @@ func TestUDPv5_findnodeHandling(t *testing.T) {
 	var nodes []*enode.Node
 	nodes = append(nodes, nodes249...)
 	nodes = append(nodes, nodes248[:10]...)
-	test.expectNodes([]byte{5}, 5, nodes)
+	test.expectNodes([]byte{5}, 1, nodes)
 }
 
 func (test *udpV5Test) expectNodes(wantReqID []byte, wantTotal uint8, wantNodes []*enode.Node) {
@@ -222,9 +223,6 @@ func (test *udpV5Test) expectNodes(wantReqID []byte, wantTotal uint8, wantNodes 
 		test.waitPacketOut(func(p *v5wire.Nodes, addr *net.UDPAddr, _ v5wire.Nonce) {
 			if !bytes.Equal(p.ReqID, wantReqID) {
 				test.t.Fatalf("wrong request ID %v in response, want %v", p.ReqID, wantReqID)
-			}
-			if len(p.Nodes) > 3 {
-				test.t.Fatalf("too many nodes in response")
 			}
 			if p.Total != wantTotal {
 				test.t.Fatalf("wrong total response count %d, want %d", p.Total, wantTotal)
@@ -245,6 +243,69 @@ func (test *udpV5Test) expectNodes(wantReqID []byte, wantTotal uint8, wantNodes 
 			return
 		}
 	}
+}
+
+// This test checks that packNodes splits the response into multiple packets
+// based on the encoded record size and fills a packet up to the size limit.
+func TestUDPv5_packNodes(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sizeLimit = 1000 // mirrors the limit in packNodes
+		small     = sizeLimit - 3*enr.SizeLimit
+	)
+	reqid := []byte{1}
+
+	// Three full-size records plus a small one exactly fill the first packet,
+	// which also holds more than three records. The last record must start a
+	// new packet.
+	nodes := []*enode.Node{
+		nodeWithRecordSize(t, enode.ID{1}, enr.SizeLimit),
+		nodeWithRecordSize(t, enode.ID{2}, enr.SizeLimit),
+		nodeWithRecordSize(t, enode.ID{3}, enr.SizeLimit),
+		nodeWithRecordSize(t, enode.ID{4}, small),
+		nodeWithRecordSize(t, enode.ID{5}, small),
+	}
+	resp := packNodes(reqid, nodes)
+	if len(resp) != 2 {
+		t.Fatalf("wrong number of response packets %d, want 2", len(resp))
+	}
+	if want := []int{4, 1}; len(resp[0].Nodes) != want[0] || len(resp[1].Nodes) != want[1] {
+		t.Fatalf("wrong nodes per packet [%d %d], want %d", len(resp[0].Nodes), len(resp[1].Nodes), want)
+	}
+	for i, p := range resp {
+		if !bytes.Equal(p.ReqID, reqid) {
+			t.Errorf("packet %d has wrong request ID %v, want %v", i, p.ReqID, reqid)
+		}
+		if p.Total != uint8(len(resp)) {
+			t.Errorf("packet %d has wrong total %d, want %d", i, p.Total, len(resp))
+		}
+	}
+}
+
+// nodeWithRecordSize creates a node whose ENR record encodes to exactly size bytes.
+func nodeWithRecordSize(t *testing.T, id enode.ID, size uint64) *enode.Node {
+	t.Helper()
+
+	// SignNull panics once the record grows past enr.SizeLimit, which happens while
+	// searching for a size the RLP headers skip over. Turn that panic into a failure.
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("can't create record of size %d: %v", size, r)
+		}
+	}()
+
+	for padding := 0; padding < int(size); padding++ {
+		var r enr.Record
+		r.Set(enr.IP{10, 0, 0, 1})
+		r.Set(enr.WithEntry("padding", make([]byte, padding)))
+		n := enode.SignNull(&r, id)
+		if n.Record().Size() == size {
+			return n
+		}
+	}
+	t.Fatalf("can't create record of size %d", size)
+	return nil
 }
 
 // This test checks that outgoing PING calls work.
@@ -544,6 +605,43 @@ func TestUDPv5_talkRequest(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+}
+
+// This test checks that lookupDistances works.
+func TestUDPv5_lookupDistances(t *testing.T) {
+	test := newUDPV5Test(t)
+	defer test.close()
+	lnID := test.table.self().ID()
+
+	t.Run("target distance of 1", func(t *testing.T) {
+		node := nodeAtDistance(lnID, 1, intIP(0))
+		dists := lookupDistances(lnID, node.ID())
+		require.Equal(t, []uint{1, 2, 3}, dists)
+	})
+
+	t.Run("target distance of 2", func(t *testing.T) {
+		node := nodeAtDistance(lnID, 2, intIP(0))
+		dists := lookupDistances(lnID, node.ID())
+		require.Equal(t, []uint{2, 3, 1}, dists)
+	})
+
+	t.Run("target distance of 128", func(t *testing.T) {
+		node := nodeAtDistance(lnID, 128, intIP(0))
+		dists := lookupDistances(lnID, node.ID())
+		require.Equal(t, []uint{128, 129, 127}, dists)
+	})
+
+	t.Run("target distance of 255", func(t *testing.T) {
+		node := nodeAtDistance(lnID, 255, intIP(0))
+		dists := lookupDistances(lnID, node.ID())
+		require.Equal(t, []uint{255, 256, 254}, dists)
+	})
+
+	t.Run("target distance of 256", func(t *testing.T) {
+		node := nodeAtDistance(lnID, 256, intIP(0))
+		dists := lookupDistances(lnID, node.ID())
+		require.Equal(t, []uint{256, 255, 254}, dists)
+	})
 }
 
 // This test checks that lookup works.

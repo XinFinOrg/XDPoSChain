@@ -70,7 +70,7 @@ func runGasEvents(t *testing.T, code map[common.Address][]byte, target common.Ad
 	}
 	evm := newCallGasTestEVM(t, statedb, params.Rules{IsEIP150: true, IsEIP158: true})
 	evm.Config.Tracer = hooks
-	if _, _, err := evm.Call(common.Address{}, target, nil, NewGasBudget(100_000), new(uint256.Int)); err != nil {
+	if _, _, err := evm.Call(common.Address{}, target, nil, NewGasBudget(100_000, 0), new(uint256.Int)); err != nil {
 		t.Fatalf("call failed: %v", err)
 	}
 	return events
@@ -198,30 +198,30 @@ func TestGasTracingV2CallSites(t *testing.T) {
 		{
 			"Call", func(evm *EVM, statedb StateDB) {
 				statedb.SetCode(callee, []byte{0xfe})
-				evm.Call(caller, callee, nil, NewGasBudget(100_000), new(uint256.Int))
+				evm.Call(caller, callee, nil, NewGasBudget(100_000, 0), new(uint256.Int))
 			}, failing,
 		},
 		{
 			"CallCode", func(evm *EVM, statedb StateDB) {
 				statedb.SetCode(callee, []byte{0xfe})
-				evm.CallCode(caller, callee, nil, NewGasBudget(100_000), new(uint256.Int))
+				evm.CallCode(caller, callee, nil, NewGasBudget(100_000, 0), new(uint256.Int))
 			}, failing,
 		},
 		{
 			"DelegateCall", func(evm *EVM, statedb StateDB) {
 				statedb.SetCode(callee, []byte{0xfe})
-				evm.DelegateCall(caller, caller, callee, nil, NewGasBudget(100_000), new(uint256.Int))
+				evm.DelegateCall(caller, caller, callee, nil, NewGasBudget(100_000, 0), new(uint256.Int))
 			}, failing,
 		},
 		{
 			"StaticCall", func(evm *EVM, statedb StateDB) {
 				statedb.SetCode(callee, []byte{0xfe})
-				evm.StaticCall(caller, callee, nil, NewGasBudget(100_000))
+				evm.StaticCall(caller, callee, nil, NewGasBudget(100_000, 0))
 			}, failing,
 		},
 		{
 			"precompiled contract", func(evm *EVM, statedb StateDB) {
-				evm.Call(caller, common.BytesToAddress([]byte{0x01}), nil, NewGasBudget(100_000), new(uint256.Int))
+				evm.Call(caller, common.BytesToAddress([]byte{0x01}), nil, NewGasBudget(100_000, 0), new(uint256.Int))
 			},
 			[]gasEvent{
 				ev(0, 100_000, tracing.GasChangeCallInitialBalance),
@@ -231,7 +231,7 @@ func TestGasTracingV2CallSites(t *testing.T) {
 		},
 		{
 			"creation", func(evm *EVM, statedb StateDB) {
-				evm.Create(caller, initcode, NewGasBudget(100_000), new(uint256.Int))
+				evm.Create(caller, initcode, NewGasBudget(100_000, 0), new(uint256.Int))
 			},
 			[]gasEvent{
 				ev(0, 100_000, tracing.GasChangeCallInitialBalance),
@@ -246,7 +246,7 @@ func TestGasTracingV2CallSites(t *testing.T) {
 			"address collision", func(evm *EVM, statedb StateDB) {
 				addr := crypto.CreateAddress(caller, statedb.GetNonce(caller))
 				statedb.SetNonce(addr, 1, tracing.NonceChangeNewContract)
-				evm.Create(caller, initcode, NewGasBudget(100_000), new(uint256.Int))
+				evm.Create(caller, initcode, NewGasBudget(100_000, 0), new(uint256.Int))
 			},
 			[]gasEvent{
 				ev(0, 100_000, tracing.GasChangeCallInitialBalance),
@@ -284,7 +284,8 @@ func TestGasTracingV2CarriesStateDimension(t *testing.T) {
 	failing := []gasEvent{
 		evs(0, 100_000, 0, 7, tracing.GasChangeCallInitialBalance),
 		evs(100_000, 100_000, 7, 7, tracing.GasChangeCallOpCode),
-		evs(100_000, 0, 7, 0, tracing.GasChangeCallFailedExecution),
+		evs(100_000, 0, 7, 7, tracing.GasChangeCallFailedExecution),
+		evs(0, 0, 7, 0, tracing.GasChangeCallLeftOverReturned),
 	}
 	cases := []struct {
 		name string
@@ -350,5 +351,61 @@ func TestGasTracingV2CarriesStateDimension(t *testing.T) {
 			checkGasEvents(t, "V1", runGasSite(t, false, tc.fn), zeroState(tc.want))
 			checkGasEvents(t, "V2", runGasSite(t, true, tc.fn), tc.want)
 		})
+	}
+}
+
+// TestGasTracingV2OpcodeStateCharge pins that an opcode paying state gas
+// reports the reservoir movement. The old side is the budget before the
+// charge, so the event exposes the debit; reconstructing the result from the
+// regular cost would repeat the post-charge reservoir on both sides and hide
+// it.
+func TestGasTracingV2OpcodeStateCharge(t *testing.T) {
+	var events []gasEvent
+	hooks := &tracing.Hooks{
+		OnGasChangeV2: func(old, new tracing.Gas, reason tracing.GasChangeReason) {
+			events = append(events, gasEvent{
+				old: old.Regular, new: new.Regular,
+				oldState: old.State, newState: new.State,
+				reason: reason,
+			})
+		},
+	}
+	statedb := newCallGasTestStateDB(t)
+	target := common.HexToAddress("0xcccc")
+	// PUSH1 1, PUSH1 0, SSTORE: a cold write of a new slot.
+	statedb.SetCode(target, []byte{byte(PUSH1), 0x01, byte(PUSH1), 0x00, byte(SSTORE), byte(STOP)})
+
+	evm := newCallGasTestEVM(t, statedb, params.Rules{IsEIP150: true, IsEIP158: true, IsBerlin: true, IsAmsterdam: true})
+	evm.Config.Tracer = hooks
+	evm.Context.CostPerStateByte = params.CostPerStateByte
+
+	const stateBudget = 150_000
+	if _, _, err := evm.Call(common.Address{}, target, nil, NewGasBudget(100_000, stateBudget), new(uint256.Int)); err != nil {
+		t.Fatalf("call failed: %v", err)
+	}
+	var sstore *gasEvent
+	for i := range events {
+		if events[i].reason != tracing.GasChangeCallOpCode {
+			continue
+		}
+		if events[i].oldState != events[i].newState {
+			if sstore != nil {
+				t.Fatalf("multiple state-charging opcodes: %v", events)
+			}
+			sstore = &events[i]
+		}
+	}
+	if sstore == nil {
+		t.Fatalf("no opcode event reported the state charge: %v", events)
+	}
+	charged := uint64(params.StorageCreationSize * params.CostPerStateByte)
+	if sstore.oldState != stateBudget || sstore.newState != stateBudget-charged {
+		t.Errorf("state dimension: have %d -> %d, want %d -> %d", sstore.oldState, sstore.newState, stateBudget, stateBudget-charged)
+	}
+	if sstore.reason != tracing.GasChangeCallOpCode {
+		t.Errorf("reason mismatch: have %v, want %v", sstore.reason, tracing.GasChangeCallOpCode)
+	}
+	if sstore.new >= sstore.old {
+		t.Errorf("regular dimension did not move: %d -> %d", sstore.old, sstore.new)
 	}
 }
