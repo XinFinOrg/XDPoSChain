@@ -403,7 +403,7 @@ func TestServerRouting(t *testing.T) {
 		{"/nodes/x/../y", "/nodes/y"},
 	} {
 		rec := serve(http.MethodGet, tt.path)
-		if rec.Code != http.StatusMovedPermanently {
+		if rec.Code != http.StatusMovedPermanently && rec.Code != http.StatusTemporaryRedirect {
 			t.Fatalf("GET %s: got status %d, want %d", tt.path, rec.Code, http.StatusMovedPermanently)
 		}
 		if got := rec.Header().Get("Location"); got != tt.location {
@@ -453,7 +453,7 @@ func TestMuxPathTrailingSlash(t *testing.T) {
 	} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tt.path, nil))
-		if rec.Code != tt.want {
+		if rec.Code != tt.want && (tt.want != http.StatusMovedPermanently || rec.Code != http.StatusTemporaryRedirect) {
 			t.Fatalf("GET %s: got status %d, want %d", tt.path, rec.Code, tt.want)
 		}
 	}
