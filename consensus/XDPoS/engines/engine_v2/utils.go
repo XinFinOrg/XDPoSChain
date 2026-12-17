@@ -123,20 +123,16 @@ func RecoverUniqueSigners(signedHash common.Hash, signatureList []types.Signatur
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			pubkey, err := crypto.Ecrecover(signedHash.Bytes(), signature)
+			signer, err := recoverSigner(signedHash, signature)
 			if err != nil {
 				log.Debug("[RecoverUniqueSigners] error while recovering public key", "error", err, "signature", common.Bytes2Hex(signature), "signedHash", signedHash.Hex())
-				return fmt.Errorf("%w: %v", utils.ErrUnrecoverableSignature, err)
+				return err
 			}
-			copy(signers[i][:], crypto.Keccak256(pubkey[1:])[12:])
+			signers[i] = signer
 
 			// check flipped signature
 			if !hasLowS(signature) {
-				if ok, suppressed := highSWarn.allow(time.Now()); ok {
-					log.Warn("[RecoverUniqueSigners] found evidence of attack", "signer", signers[i], "message", signedHash.Hex(), "suppressed", suppressed)
-				} else {
-					log.Debug("[RecoverUniqueSigners] found evidence of attack", "signer", signers[i], "message", signedHash.Hex())
-				}
+				peerSigWarns.highS.log("[RecoverUniqueSigners] found evidence of attack", "signer", signer, "message", signedHash.Hex())
 				return utils.ErrInvalidSignature
 			}
 			return nil
@@ -241,69 +237,87 @@ func pooledSignatures(pooled map[common.Hash]utils.PoolObj, masternodes []common
 	return signatures, signers, duplicates
 }
 
-func (x *XDPoS_v2) verifyMsgSignature(signedHashToBeVerified common.Hash, signature types.Signature, masternodes []common.Address) (bool, common.Address, error) {
-	var signerAddress common.Address
-	if len(masternodes) == 0 {
-		return false, signerAddress, errors.New("empty masternode list detected when verifying message signatures")
+// recoverSigner returns the address that signed hash. A signature that
+// utils.CheckSignatureFormat rejects fails with ErrUnrecoverableSignature, and
+// one that passes it but still does not recover with ErrInvalidSignature.
+func recoverSigner(hash common.Hash, signature types.Signature) (common.Address, error) {
+	var signer common.Address
+	if err := utils.CheckSignatureFormat(signature); err != nil {
+		return signer, err
 	}
-
-	// Recover the public key and the Ethereum address
-	pubkey, err := crypto.Ecrecover(signedHashToBeVerified.Bytes(), signature)
+	pubkey, err := crypto.Ecrecover(hash.Bytes(), signature)
 	if err != nil {
-		return false, signerAddress, fmt.Errorf("error while verifying message: %w: %v", utils.ErrUnrecoverableSignature, err)
+		return signer, fmt.Errorf("%w: %v", utils.ErrInvalidSignature, err)
 	}
+	copy(signer[:], crypto.Keccak256(pubkey[1:])[12:])
+	return signer, nil
+}
 
-	copy(signerAddress[:], crypto.Keccak256(pubkey[1:])[12:])
+// verifyMsgSignature verifies a vote or timeout signature, or one in a peer's
+// certificate, against masternodes. Its warnings are throttled, since a peer
+// can make them for free.
+func (x *XDPoS_v2) verifyMsgSignature(signedHashToBeVerified common.Hash, signature types.Signature, masternodes []common.Address) (bool, common.Address, error) {
+	return verifySignature(signedHashToBeVerified, signature, masternodes, &peerSigWarns)
+}
+
+// verifySignature reports whether signature over hash is by one of
+// masternodes, with a low S, and the address it recovers to. warns throttles
+// its warnings; with nil, each is logged.
+func verifySignature(hash common.Hash, signature types.Signature, masternodes []common.Address, warns *sigWarns) (bool, common.Address, error) {
+	if len(masternodes) == 0 {
+		return false, common.Address{}, errors.New("empty masternode list detected when verifying message signatures")
+	}
+	signerAddress, err := recoverSigner(hash, signature)
+	if err != nil {
+		return false, signerAddress, fmt.Errorf("error while verifying message: %w", err)
+	}
 	for _, mn := range masternodes {
 		if mn == signerAddress {
 			// check flipped signature
 			if !hasLowS(signature) {
-				if ok, suppressed := highSWarn.allow(time.Now()); ok {
-					log.Warn("[verifyMsgSignature] found evidence of attack", "signer", signerAddress, "message", signedHashToBeVerified.Hex(), "suppressed", suppressed)
-				} else {
-					log.Debug("[verifyMsgSignature] found evidence of attack", "signer", signerAddress, "message", signedHashToBeVerified.Hex())
-				}
+				warns.highSWarn().log("[verifyMsgSignature] found evidence of attack", "signer", signerAddress, "message", hash.Hex())
 				return false, signerAddress, utils.ErrInvalidSignature
 			}
 			return true, signerAddress, nil
 		}
 	}
-
-	// Anyone can sign a message with a key outside the list, so log the full
-	// list at most once per interval.
-	if ok, suppressed := notMasternodeWarn.allow(time.Now()); ok {
-		log.Warn("[verifyMsgSignature] signer is not part of masternode list", "signer", signerAddress, "masternodes", masternodes, "suppressed", suppressed)
-	} else {
-		log.Debug("[verifyMsgSignature] signer is not part of masternode list", "signer", signerAddress, "masternodes", len(masternodes))
-	}
+	warns.notMasternodeWarn().log("[verifyMsgSignature] signer is not part of masternode list", "signer", signerAddress, "masternodes", masternodes)
 	return false, signerAddress, nil
 }
 
-// sigFaultLog picks the level for a certificate verification error: Debug
-// when a signature the peer chose caused it (unrecoverable, high S, or not a
-// masternode), since any peer can produce those with every message it sends,
-// and fallback for this node's own failures, such as a missing snapshot.
-func sigFaultLog(err error, fallback func(msg string, ctx ...interface{})) func(msg string, ctx ...interface{}) {
-	if errors.Is(err, utils.ErrUnrecoverableSignature) ||
-		errors.Is(err, utils.ErrInvalidSignature) ||
-		errors.Is(err, utils.ErrSignerNotMasternode) {
-		return log.Debug
-	}
-	return fallback
+// sigWarns throttles the warnings a peer can cause for free with a signature:
+// a high S, or a key outside the committee.
+type sigWarns struct {
+	highS, notMasternode *warnThrottle
 }
 
-// Peer-driven warnings in RecoverUniqueSigners and verifyMsgSignature. A peer
-// can make either for free, so each logs at Warn at most once per
-// warnInterval and at Debug otherwise.
-var (
-	highSWarn         = &warnThrottle{interval: warnInterval}
-	notMasternodeWarn = &warnThrottle{interval: warnInterval}
-)
+// peerSigWarns throttles the warnings for network messages and certificates.
+// Header validation does not share it, so a flood of bad votes cannot hide a
+// bad block's validator.
+var peerSigWarns = sigWarns{
+	highS:         &warnThrottle{interval: warnInterval},
+	notMasternode: &warnThrottle{interval: warnInterval},
+}
+
+func (w *sigWarns) highSWarn() *warnThrottle {
+	if w == nil {
+		return nil
+	}
+	return w.highS
+}
+
+func (w *sigWarns) notMasternodeWarn() *warnThrottle {
+	if w == nil {
+		return nil
+	}
+	return w.notMasternode
+}
 
 const warnInterval = 30 * time.Second
 
 // warnThrottle lets one warning through per interval and counts the ones it
-// holds back, so the next warning can report them.
+// holds back, so the next warning can report them. A nil throttle lets every
+// warning through.
 type warnThrottle struct {
 	interval   time.Duration
 	next       atomic.Int64 // UnixNano before which warnings are held back
@@ -313,12 +327,25 @@ type warnThrottle struct {
 // allow reports whether a warning may be logged at now and, if so, how many
 // were held back since the last one.
 func (t *warnThrottle) allow(now time.Time) (bool, uint64) {
+	if t == nil {
+		return true, 0
+	}
 	next := t.next.Load()
 	if now.UnixNano() < next || !t.next.CompareAndSwap(next, now.Add(t.interval).UnixNano()) {
 		t.suppressed.Add(1)
 		return false, 0
 	}
 	return true, t.suppressed.Swap(0)
+}
+
+// log logs msg at Warn if t allows it, with the count of warnings held back,
+// and at Debug otherwise.
+func (t *warnThrottle) log(msg string, ctx ...interface{}) {
+	if ok, suppressed := t.allow(time.Now()); ok {
+		log.Warn(msg, append(ctx, "suppressed", suppressed)...)
+		return
+	}
+	log.Debug(msg, ctx...)
 }
 
 func (x *XDPoS_v2) getExtraFields(header *types.Header) (*types.QuorumCert, types.Round, []common.Address, error) {

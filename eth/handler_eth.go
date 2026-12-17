@@ -236,28 +236,28 @@ func (pm *handler) Handle(p *ethproto.Peer, packet ethproto.Packet, size uint32)
 
 		// The sender never resends a message it marked as known to us, so queue
 		// it while synchronising instead of dropping it.
-		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, p.ID(), hash, size, vote) {
+		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, bftConn{p.ID(), p}, hash, size, vote) {
 			break
 		}
-		pm.handleVote(p.ID(), vote, hash, size, false)
+		pm.handleVote(bftConn{p.ID(), p}, vote, hash, size, false)
 
 	case *ethproto.TimeoutPacket:
 		timeout := (*types.Timeout)(packet)
 		p.MarkTimeout(timeout.Hash())
 
-		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, p.ID(), timeout.Hash(), size, timeout) {
+		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, bftConn{p.ID(), p}, timeout.Hash(), size, timeout) {
 			break
 		}
-		pm.handleTimeout(p.ID(), timeout, size, false)
+		pm.handleTimeout(bftConn{p.ID(), p}, timeout, size, false)
 
 	case *ethproto.SyncInfoPacket:
 		syncInfo := (*types.SyncInfo)(packet)
 		p.MarkSyncInfo(syncInfo.Hash())
 
-		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, p.ID(), syncInfo.Hash(), size, syncInfo) {
+		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, bftConn{p.ID(), p}, syncInfo.Hash(), size, syncInfo) {
 			break
 		}
-		pm.handleSyncInfo(p.ID(), syncInfo, size, false)
+		pm.handleSyncInfo(bftConn{p.ID(), p}, syncInfo, size, false)
 	}
 	return nil
 }
@@ -277,67 +277,66 @@ func (pm *handler) handleTransactions(peer *ethproto.Peer, txs []*types.Transact
 	pm.txFetcher.Enqueue(peer.ID(), txs, direct)
 }
 
-// handleVote passes a vote of size bytes on the wire to the BFT handler unless
-// it is already known. replay marks a vote queued during a sync; see
-// dispatchBFT.
-func (pm *handler) handleVote(peer string, vote *types.Vote, hash common.Hash, size uint32, replay bool) {
+// handleVote passes a vote of size bytes on the wire from conn to the BFT
+// handler unless it is already known. replay marks a vote queued during a
+// sync; see dispatchBFT.
+func (pm *handler) handleVote(from bftConn, vote *types.Vote, hash common.Hash, size uint32, replay bool) {
 	// The wire decoder rejects a vote without ProposedBlockInfo, so this only guards internal callers
 	if vote == nil || vote.ProposedBlockInfo == nil || vote.ProposedBlockInfo.Number == nil {
 		return
 	}
-	if pm.knownVotes.Contains(hash) {
-		log.Trace("Discarded vote, known vote", "vote hash", hash, "voted block hash", vote.ProposedBlockInfo.Hash.Hex(), "number", vote.ProposedBlockInfo.Number, "round", vote.ProposedBlockInfo.Round)
-		return
-	}
-	pm.knownVotes.Add(hash, struct{}{})
-	pm.dispatchBFT(peer, "vote", hash, size, replay, pm.knownVotes, func() error { return pm.bft.Vote(peer, vote) })
+	pm.dispatchBFT(from, bftVoteLane, "vote", hash, size, replay, pm.knownVotes, func() error { return pm.bft.Vote(from.peer, vote) })
 }
 
 // handleTimeout passes a timeout to the BFT handler unless it is already known.
 // size and replay are as for handleVote.
-func (pm *handler) handleTimeout(peer string, timeout *types.Timeout, size uint32, replay bool) {
-	hash := timeout.Hash()
-	if pm.knownTimeouts.Contains(hash) {
-		log.Trace("Discarded Timeout, known Timeout", "Signature", timeout.Signature, "hash", hash, "round", timeout.Round)
-		return
-	}
-	pm.knownTimeouts.Add(hash, struct{}{})
-	pm.dispatchBFT(peer, "timeout", hash, size, replay, pm.knownTimeouts, func() error { return pm.bft.Timeout(peer, timeout) })
+func (pm *handler) handleTimeout(from bftConn, timeout *types.Timeout, size uint32, replay bool) {
+	pm.dispatchBFT(from, bftVoteLane, "timeout", timeout.Hash(), size, replay, pm.knownTimeouts, func() error { return pm.bft.Timeout(from.peer, timeout) })
 }
 
 // handleSyncInfo passes a syncInfo to the BFT handler unless it is already known.
 // size and replay are as for handleVote.
-func (pm *handler) handleSyncInfo(peer string, syncInfo *types.SyncInfo, size uint32, replay bool) {
-	hash := syncInfo.Hash()
-	if pm.knownSyncInfos.Contains(hash) {
-		log.Trace("Discarded SyncInfo, known SyncInfo", "hash", hash)
-		return
-	}
-	pm.knownSyncInfos.Add(hash, struct{}{})
-	pm.dispatchBFT(peer, "syncInfo", hash, size, replay, pm.knownSyncInfos, func() error { return pm.bft.SyncInfo(peer, syncInfo) })
+func (pm *handler) handleSyncInfo(from bftConn, syncInfo *types.SyncInfo, size uint32, replay bool) {
+	pm.dispatchBFT(from, bftSyncInfoLane, "syncInfo", syncInfo.Hash(), size, replay, pm.knownSyncInfos, func() error { return pm.bft.SyncInfo(from.peer, syncInfo) })
 }
 
-// dispatchBFT queues run on the BFT workers. A live message is dropped, and
-// its hash forgotten so the same message relayed by another peer is still
-// handled, if the queue is full, the peer is at maxPendingBFTMsgsPerPeer or
-// maxPendingBFTBytesPerPeer, or all peers together would pass
-// maxPendingBFTBytes, even when this peer is under its own limits.
+// dispatchBFT queues run on the BFT workers of lane, unless hash is known.
+//
+// A live message marks hash known only once it is admitted, and a refused one
+// never does, so a copy relayed by another peer, or replayed, is skipped only
+// when a copy was admitted. Copies from two peers that pass the known check
+// at once may both be admitted. For a vote or timeout that costs a second
+// verification and nothing else: the vote pool and relay keep one vote per
+// signer and round, and the timeout pool and relay one timeout per signer,
+// round and gap. A second syncInfo is broadcast only to peers that have not
+// seen it, but processQC and processTC run again on its certificates: they
+// leave the highest QC or TC alone when it is not newer, yet processQC still
+// updates the lock QC and commits blocks, and either calls setNewRound if the
+// certificate's round is at least the current round. A
+// live message is dropped if the lane is full, or the peer is at
+// maxPendingBFTMsgsPerPeer or maxPendingBFTBytesPerPeer.
 //
 // A replayed message, one queued during a sync, waits for room instead and
-// ignores the per-peer limits: its sender marked it known and will not send
-// it again, and copies from other peers were deduplicated in the sync queue,
-// so dropping it would lose it. It is dropped only on shutdown.
-func (pm *handler) dispatchBFT(peer, kind string, hash common.Hash, size uint32, replay bool, known *lru.Cache[common.Hash, struct{}], run func() error) {
-	if replay {
-		if pm.bftDispatch.submitWait(peer, size, run, pm.quitSync) {
-			return
-		}
-	} else if pm.bftDispatch.submit(peer, size, run) {
+// ignores the live bounds: its sender marked it known and will not send it
+// again, and copies from other peers were deduplicated in the sync queue, so
+// dropping it would lose it. It is marked known before the wait, so live
+// copies meanwhile are skipped, and dropped only on shutdown.
+func (pm *handler) dispatchBFT(from bftConn, lane bftLaneKind, kind string, hash common.Hash, size uint32, replay bool, known *lru.Cache[common.Hash, struct{}], run func() error) {
+	if known.Contains(hash) {
+		log.Trace("Discarded known BFT message", "peer", from.peer, "kind", kind, "hash", hash)
 		return
 	}
-	known.Remove(hash)
+	if replay {
+		known.Add(hash, struct{}{})
+		if pm.bftDispatch.submitWait(lane, from, size, run, pm.quitSync) {
+			return
+		}
+	} else if pm.bftDispatch.submit(lane, from, size, run) {
+		known.Add(hash, struct{}{})
+		return
+	}
 	bftDroppedMeter.Mark(1)
-	log.Debug("Dropped BFT message, no room to queue it", "peer", peer, "kind", kind, "hash", hash, "replay", replay)
+	log.Debug("Dropped BFT message, no room to queue it", "peer", from.peer, "kind", kind, "hash", hash, "replay", replay)
 }
 
 // drainBFTQueue processes the BFT messages queued during a sync. It does
@@ -352,11 +351,11 @@ func (pm *handler) drainBFTQueue() {
 	for _, m := range msgs {
 		switch v := m.msg.(type) {
 		case *types.Vote:
-			pm.handleVote(m.peer, v, m.hash, m.size, true)
+			pm.handleVote(m.from, v, m.hash, m.size, true)
 		case *types.Timeout:
-			pm.handleTimeout(m.peer, v, m.size, true)
+			pm.handleTimeout(m.from, v, m.size, true)
 		case *types.SyncInfo:
-			pm.handleSyncInfo(m.peer, v, m.size, true)
+			pm.handleSyncInfo(m.from, v, m.size, true)
 		}
 	}
 }

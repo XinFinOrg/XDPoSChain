@@ -1593,7 +1593,7 @@ func TestNewBlockHashesAnnounceBudget(t *testing.T) {
 	}
 	before := propHashInRejectedMeter.Snapshot().Count()
 	// Sink the bucket so refill cannot pay for the second batch however long the test stalls
-	peer.Peer.announceTokens = -float64(maxAnnounceRate * maxAnnounceBurst)
+	peer.Peer.announceBudget.tokens = -float64(maxAnnounceRate * maxAnnounceBurst)
 	go p2p.Send(peer.app, NewBlockHashesMsg, announces(maxBlockHashesAnnounce))
 
 	select {
@@ -1622,14 +1622,14 @@ func TestAnnounceBudget(t *testing.T) {
 	if peer.spendAnnounceBudget(maxAnnounceRate) {
 		t.Fatal("empty bucket paid another announcement")
 	}
-	peer.announceRefill = peer.announceRefill.Add(-time.Second)
+	peer.announceBudget.refill = peer.announceBudget.refill.Add(-time.Second)
 	if !peer.spendAnnounceBudget(maxAnnounceRate) {
 		t.Fatalf("one second of refill did not buy %d announcements", maxAnnounceRate)
 	}
 	if peer.spendAnnounceBudget(maxAnnounceRate) {
 		t.Fatal("bucket paid beyond the refill")
 	}
-	peer.announceRefill = peer.announceRefill.Add(-time.Hour)
+	peer.announceBudget.refill = peer.announceBudget.refill.Add(-time.Hour)
 	if !peer.spendAnnounceBudget(maxAnnounceBurst) {
 		t.Fatal("an hour of refill did not reach the burst")
 	}

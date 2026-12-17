@@ -117,11 +117,8 @@ type Peer struct {
 
 	tipNumber uint64 // Highest block number announced by the peer (live network high-water mark)
 
-	// Inbound NewBlockHashes announcement budget, touched only by the peer's message loop
-	announceTokens float64
-	announceRefill time.Time
-
-	// Inbound BFT budgets, touched only by the peer's message loop
+	// Inbound budgets, touched only by the peer's message loop
+	announceBudget inboundBudget // NewBlockHashes announcements
 	bftBudget      inboundBudget // votes and timeouts
 	syncInfoBudget inboundBudget
 
@@ -865,22 +862,10 @@ func (p *Peer) String() string {
 	)
 }
 
+// spendAnnounceBudget takes n announcements from the peer's budget, and
+// reports whether it had them.
 func (p *Peer) spendAnnounceBudget(n int) bool {
-	now := time.Now()
-	if p.announceRefill.IsZero() {
-		p.announceTokens = maxAnnounceBurst
-	} else if refilled := p.announceTokens + now.Sub(p.announceRefill).Seconds()*maxAnnounceRate; refilled < maxAnnounceBurst {
-		p.announceTokens = refilled
-	} else {
-		p.announceTokens = maxAnnounceBurst
-	}
-	p.announceRefill = now
-
-	if p.announceTokens < float64(n) {
-		return false
-	}
-	p.announceTokens -= float64(n)
-	return true
+	return p.announceBudget.spendN(float64(n), maxAnnounceRate, maxAnnounceBurst)
 }
 
 // inboundBudget is a token bucket for one kind of inbound message. Its zero
@@ -894,6 +879,12 @@ type inboundBudget struct {
 // spend takes one token from a bucket of burst refilled at rate per second,
 // and reports whether there was one.
 func (b *inboundBudget) spend(rate, burst float64) bool {
+	return b.spendN(1, rate, burst)
+}
+
+// spendN takes n tokens from a bucket of burst refilled at rate per second,
+// and reports whether there were n. Nothing is taken when there were not.
+func (b *inboundBudget) spendN(n, rate, burst float64) bool {
 	now := time.Now()
 	if b.refill.IsZero() {
 		b.tokens = burst
@@ -902,9 +893,9 @@ func (b *inboundBudget) spend(rate, burst float64) bool {
 	}
 	b.refill = now
 
-	if b.tokens < 1 {
+	if b.tokens < n {
 		return false
 	}
-	b.tokens--
+	b.tokens -= n
 	return true
 }

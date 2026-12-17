@@ -5,100 +5,173 @@ import (
 	"sync"
 
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
+	ethproto "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/metrics"
 )
 
 const (
 	// bftWorkers is the number of goroutines that verify and handle inbound
-	// votes, timeouts and syncInfos. Verification is a signature recovery and
-	// handling serialises on the engine lock, so a few workers keep up with an
-	// honest network; before, every unseen message started its own goroutine.
+	// votes and timeouts. Verification is a signature recovery and handling
+	// serialises on the engine lock, so a few workers keep up with an honest
+	// network.
 	bftWorkers = 16
 
-	// maxPendingBFTMsgs bounds the inbound BFT messages waiting for a worker.
-	// It matches maxQueuedBFTMsgs, the sync-time queue that drains into it.
-	maxPendingBFTMsgs = maxQueuedBFTMsgs
+	// bftSyncInfoWorkers is the number of goroutines for inbound syncInfos.
+	// They have their own: rejecting a syncInfo can cost far more than a vote
+	// (a TC for an old round walks the chain back epoch by epoch), so a few
+	// peers sending such syncInfos must not hold the workers votes and
+	// timeouts need.
+	bftSyncInfoWorkers = 4
 
-	// maxPendingBFTMsgsPerPeer bounds the messages one peer can have waiting
-	// or running, so one peer cannot fill the queue for everyone. An honest
-	// peer relays about one vote and one timeout per masternode per round, a
-	// few hundred at most on mainnet. Messages replayed from the sync queue
-	// are counted but not refused (see submitWait).
-	maxPendingBFTMsgsPerPeer = 512
+	// maxPendingBFTMsgs and maxPendingBFTBytes bound the live votes and
+	// timeouts waiting or running, in number and wire size. A vote or timeout
+	// frame is at most 1 KiB, so the byte bound does not bind before the count.
+	maxPendingBFTMsgs  = 4096
+	maxPendingBFTBytes = 8 * 1024 * 1024
 
-	// maxPendingBFTBytes and maxPendingBFTBytesPerPeer bound the wire size of
-	// the messages waiting or running, overall and per peer. The message
-	// counts alone do not bound memory: a syncInfo frame may be 256 KiB, so
-	// maxPendingBFTMsgsPerPeer syncInfos from one peer would be 128 MiB. An
-	// honest peer's backlog is votes of about 150 bytes and syncInfos of about
-	// 15 KiB (a QC and a TC from 108 masternodes), far below the peer bound.
-	// Ingress drops a syncInfo with a signature that is not 65 bytes, so a
-	// decoded message is close to its wire size.
-	maxPendingBFTBytes        = 64 * 1024 * 1024
+	// maxPendingSyncInfos and maxPendingSyncInfoBytes bound the live
+	// syncInfos waiting or running. Ingress drops a syncInfo frame over
+	// 256 KiB, so the count binds first and the byte bound, 256 full frames,
+	// is a backstop should that frame limit grow. An honest syncInfo is about
+	// 15 KiB (a QC and a TC from 108 masternodes), and a node relays about one
+	// per round.
+	maxPendingSyncInfos     = 256
+	maxPendingSyncInfoBytes = 64 * 1024 * 1024
+
+	// maxPendingBFTMsgsPerPeer and maxPendingBFTBytesPerPeer bound the live
+	// messages of one peer waiting or running, over both lanes, so one peer
+	// cannot fill a lane for everyone. An honest peer relays about one vote
+	// and one timeout per masternode per round, a few hundred at most on
+	// mainnet, and a backlog of votes of about 150 bytes and syncInfos of
+	// about 15 KiB, far below the byte bound.
+	maxPendingBFTMsgsPerPeer  = 512
 	maxPendingBFTBytesPerPeer = 2 * 1024 * 1024
 )
 
 var (
-	bftDroppedMeter   = metrics.NewRegisteredMeter("eth/bft/dropped", nil)   // refused: a queue, peer or byte limit full, or shutting down
+	bftDroppedMeter   = metrics.NewRegisteredMeter("eth/bft/dropped", nil)   // refused: a lane, peer or byte limit full, or shutting down
 	bftPenalizedMeter = metrics.NewRegisteredMeter("eth/bft/penalized", nil) // peers disconnected for an invalid message
 )
 
+// bftLaneKind selects the lane a message runs on.
+type bftLaneKind int
+
+const (
+	bftVoteLane     bftLaneKind = iota // votes and timeouts
+	bftSyncInfoLane                    // syncInfos
+)
+
+// bftLaneConfig sets a lane's workers and the bounds on its live jobs.
+type bftLaneConfig struct {
+	workers  int
+	maxMsgs  int
+	maxBytes uint64
+}
+
+var (
+	bftVoteLaneConfig     = bftLaneConfig{workers: bftWorkers, maxMsgs: maxPendingBFTMsgs, maxBytes: maxPendingBFTBytes}
+	bftSyncInfoLaneConfig = bftLaneConfig{workers: bftSyncInfoWorkers, maxMsgs: maxPendingSyncInfos, maxBytes: maxPendingSyncInfoBytes}
+)
+
+// bftLane is a queue and its workers. msgs and bytes count its live jobs
+// waiting or running, under the dispatcher's lock.
+type bftLane struct {
+	bftLaneConfig
+	jobs  chan bftJob
+	msgs  int
+	bytes uint64
+}
+
+// bftConn identifies the connection a message came on. conn tells apart two
+// connections of the same node id, a reconnect after a disconnect.
+type bftConn struct {
+	peer string
+	conn *ethproto.Peer
+}
+
 // bftJob is one inbound BFT message waiting to be verified and handled.
 type bftJob struct {
-	peer string
+	from bftConn
+	lane *bftLane
 	size uint32 // wire size of the message
+	live bool   // counted against the live bounds; false for a replay
 	run  func() error
 }
 
-// bftLoad is what one peer has waiting or running.
+// bftLoad is what one peer has waiting or running, live.
 type bftLoad struct {
 	msgs  int
 	bytes uint64
 }
 
-// bftDispatcher runs inbound BFT messages on a fixed set of workers, with a
-// bound on the messages, and their wire size, waiting overall and per peer.
-// A peer that sends a message no honest node relays is disconnected.
+// bftConnJobs is what one connection has waiting or running, live or
+// replayed, and whether it was penalised.
+type bftConnJobs struct {
+	jobs      int
+	penalized bool
+}
+
+// bftDispatcher runs inbound BFT messages on a fixed set of workers per lane,
+// with a bound on the live messages, and their wire size, waiting overall and
+// per peer. A connection that sends a message no honest node relays is
+// disconnected.
 //
-// The messages a penalised peer queued are still run, not skipped. Their
-// hashes are already in the known caches, so skipping them would let a peer
-// relay honest votes and timeouts, then send an invalid message, and have
+// The messages a penalised connection queued are still run, not skipped.
+// Their hashes are already in the known caches, so skipping them would let a
+// peer relay honest votes and timeouts, then send an invalid message, and have
 // every copy honest peers sent meanwhile discarded as already seen. Running
 // the live messages costs at most maxPendingBFTMsgsPerPeer verifications per
-// connection. Messages replayed from the sync queue go through submitWait,
-// which ignores the per-peer limits, so a penalised peer's replayed backlog
-// also runs: up to maxQueuedBFTMsgs messages and maxQueuedBFTBytes, the
-// bounds of bftQueue.
+// node id, shared by all its connections and both lanes.
+//
+// Messages replayed from the sync queue go through submitWait. They are not
+// counted against the live bounds, so a replay cannot crowd out live traffic,
+// and they are bounded by bftQueue instead: up to maxQueuedBFTMsgs messages
+// and maxQueuedBFTBytes. Each lane's queue has room for both.
 type bftDispatcher struct {
-	jobs     chan bftJob
-	penalize func(peer string)
+	votes, syncInfos *bftLane
+	penalize         func(peer string, conn *ethproto.Peer)
 
-	mu        sync.Mutex
-	pending   map[string]bftLoad  // per peer, jobs waiting or running
-	bytes     uint64              // wire size of all jobs waiting or running
-	penalized map[string]struct{} // peers already penalised while they have jobs pending
+	mu      sync.Mutex
+	pending map[string]bftLoad       // per peer, live jobs waiting or running
+	conns   map[bftConn]*bftConnJobs // per connection, all jobs waiting or running
 
 	wg sync.WaitGroup // the workers
 }
 
-func newBFTDispatcher(capacity int, penalize func(peer string)) *bftDispatcher {
+// newBFTDispatcher returns a dispatcher with a vote and a syncInfo lane, each
+// with room in its queue for replay messages beyond its live bound. penalize
+// disconnects a connection that sent an invalid message.
+func newBFTDispatcher(votes, syncInfos bftLaneConfig, replay int, penalize func(peer string, conn *ethproto.Peer)) *bftDispatcher {
+	lane := func(cfg bftLaneConfig) *bftLane {
+		return &bftLane{bftLaneConfig: cfg, jobs: make(chan bftJob, cfg.maxMsgs+replay)}
+	}
 	return &bftDispatcher{
-		jobs:      make(chan bftJob, capacity),
+		votes:     lane(votes),
+		syncInfos: lane(syncInfos),
 		penalize:  penalize,
 		pending:   make(map[string]bftLoad),
-		penalized: make(map[string]struct{}),
+		conns:     make(map[bftConn]*bftConnJobs),
 	}
 }
 
-// start runs workers until quit is closed. Once it is, a worker may still
-// take a job already queued, since select picks at random, but the rest are
-// dropped.
-// After closing quit, call wait before releasing what the jobs use.
-func (d *bftDispatcher) start(workers int, quit <-chan struct{}) {
-	d.wg.Add(workers)
-	for i := 0; i < workers; i++ {
-		go d.loop(quit)
+func (d *bftDispatcher) lane(kind bftLaneKind) *bftLane {
+	if kind == bftSyncInfoLane {
+		return d.syncInfos
+	}
+	return d.votes
+}
+
+// start runs each lane's workers until quit is closed. Once it is, a worker
+// may still take a job already queued, since select picks at random, but the
+// rest are dropped. After closing quit, call wait before releasing what the
+// jobs use.
+func (d *bftDispatcher) start(quit <-chan struct{}) {
+	for _, lane := range []*bftLane{d.votes, d.syncInfos} {
+		d.wg.Add(lane.workers)
+		for i := 0; i < lane.workers; i++ {
+			go d.loop(lane, quit)
+		}
 	}
 }
 
@@ -108,119 +181,142 @@ func (d *bftDispatcher) wait() {
 	d.wg.Wait()
 }
 
-func (d *bftDispatcher) loop(quit <-chan struct{}) {
+func (d *bftDispatcher) loop(lane *bftLane, quit <-chan struct{}) {
 	defer d.wg.Done()
 	for {
 		select {
 		case <-quit:
 			return
-		case job := <-d.jobs:
+		case job := <-lane.jobs:
 			d.process(job)
 		}
 	}
 }
 
-// submit queues run for peer, a message of size bytes on the wire. It returns
-// false, without queueing, when that would take peer past
-// maxPendingBFTMsgsPerPeer or maxPendingBFTBytesPerPeer, all peers past
-// maxPendingBFTBytes, or the queue is full. It never blocks, so a peer's
-// message loop never waits on verification.
-func (d *bftDispatcher) submit(peer string, size uint32, run func() error) bool {
+// submit queues run on the lane of kind for a live message of size bytes on
+// the wire from conn. It returns false, without queueing, when that would take
+// the peer past maxPendingBFTMsgsPerPeer or maxPendingBFTBytesPerPeer, or the
+// lane past its bounds. It never blocks, so a peer's message loop never waits
+// on verification.
+func (d *bftDispatcher) submit(kind bftLaneKind, from bftConn, size uint32, run func() error) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	load := d.pending[peer]
+	lane := d.lane(kind)
+	load := d.pending[from.peer]
 	if load.msgs >= maxPendingBFTMsgsPerPeer ||
 		load.bytes+uint64(size) > maxPendingBFTBytesPerPeer ||
-		d.bytes+uint64(size) > maxPendingBFTBytes {
+		lane.msgs >= lane.maxMsgs ||
+		lane.bytes+uint64(size) > lane.maxBytes {
 		return false
 	}
+	job := bftJob{from: from, lane: lane, size: size, live: true, run: run}
 	select {
-	case d.jobs <- bftJob{peer: peer, size: size, run: run}:
+	case lane.jobs <- job:
 		// Counted under the lock, so a worker cannot release it first.
-		d.add(peer, size)
+		d.add(job)
 		return true
 	default:
 		return false
 	}
 }
 
-// submitWait queues run for peer like submit, but waits for room in the queue
-// instead of refusing, and ignores the per-peer and byte limits. It is for the
-// messages buffered during a sync: their senders marked them known and will
-// not send them again, and bftQueue already bounds them in number and size. It
+// submitWait queues run like submit, for a message replayed from the sync
+// queue. It ignores the live bounds and waits for room in the lane's queue
+// instead of refusing: the senders marked these messages known and will not
+// send them again, and bftQueue already bounds them in number and size. It
 // returns false only if quit is closed first.
-func (d *bftDispatcher) submitWait(peer string, size uint32, run func() error, quit <-chan struct{}) bool {
+func (d *bftDispatcher) submitWait(kind bftLaneKind, from bftConn, size uint32, run func() error, quit <-chan struct{}) bool {
+	job := bftJob{from: from, lane: d.lane(kind), size: size, run: run}
 	// Count the job before sending it, so the worker that takes it cannot
 	// release it first. The lock is not held while waiting: the workers need
 	// it to finish the jobs that make room.
 	d.mu.Lock()
-	d.add(peer, size)
+	d.add(job)
 	d.mu.Unlock()
 
 	select {
-	case d.jobs <- bftJob{peer: peer, size: size, run: run}:
+	case job.lane.jobs <- job:
 		return true
 	case <-quit:
-		d.release(peer, size)
+		d.release(job)
 		return false
 	}
 }
 
-// add counts a job for peer. d.mu must be held.
-func (d *bftDispatcher) add(peer string, size uint32) {
-	load := d.pending[peer]
-	load.msgs++
-	load.bytes += uint64(size)
-	d.pending[peer] = load
-	d.bytes += uint64(size)
+// add counts a job. d.mu must be held.
+func (d *bftDispatcher) add(job bftJob) {
+	if job.live {
+		load := d.pending[job.from.peer]
+		load.msgs++
+		load.bytes += uint64(job.size)
+		d.pending[job.from.peer] = load
+		job.lane.msgs++
+		job.lane.bytes += uint64(job.size)
+	}
+	c := d.conns[job.from]
+	if c == nil {
+		c = new(bftConnJobs)
+		d.conns[job.from] = c
+	}
+	c.jobs++
 }
 
 func (d *bftDispatcher) process(job bftJob) {
-	defer d.release(job.peer, job.size)
+	defer d.release(job)
 
 	err := job.run()
 	if !isBFTPeerFault(err) {
 		return
 	}
-	// Penalise once: further invalid messages the peer queued before its
-	// disconnect would only repeat the log line.
+	// Penalise each connection once: further invalid messages it queued
+	// before its disconnect would only repeat the log line. A reconnect is a
+	// new connection, penalised afresh.
 	d.mu.Lock()
-	_, done := d.penalized[job.peer]
-	d.penalized[job.peer] = struct{}{}
+	c := d.conns[job.from]
+	done := c.penalized
+	c.penalized = true
 	d.mu.Unlock()
 	if done {
 		return
 	}
 
 	bftPenalizedMeter.Mark(1)
-	log.Warn("Disconnecting peer that sent an invalid BFT message", "peer", job.peer, "err", err)
-	d.penalize(job.peer)
+	log.Warn("Disconnecting peer that sent an invalid BFT message", "peer", job.from.peer, "err", err)
+	d.penalize(job.from.peer, job.from.conn)
 }
 
-// release ends a job. When a peer has none left, its counters are forgotten,
-// so a reconnect under the same id starts afresh.
-func (d *bftDispatcher) release(peer string, size uint32) {
+// release ends a job. When a peer, or a connection, has none left, its
+// counters are forgotten.
+func (d *bftDispatcher) release(job bftJob) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	d.bytes -= uint64(size)
-	load := d.pending[peer]
-	load.msgs--
-	load.bytes -= uint64(size)
-	if load.msgs <= 0 {
-		delete(d.pending, peer)
-		delete(d.penalized, peer)
-		return
+	if job.live {
+		job.lane.msgs--
+		job.lane.bytes -= uint64(job.size)
+		load := d.pending[job.from.peer]
+		load.msgs--
+		load.bytes -= uint64(job.size)
+		if load.msgs <= 0 {
+			delete(d.pending, job.from.peer)
+		} else {
+			d.pending[job.from.peer] = load
+		}
 	}
-	d.pending[peer] = load
+	if c := d.conns[job.from]; c != nil {
+		if c.jobs--; c.jobs <= 0 {
+			delete(d.conns, job.from)
+		}
+	}
 }
 
 // isBFTPeerFault reports whether err shows the sending peer misbehaved. Only
-// a signature no key can be recovered from qualifies, in a vote, a timeout,
-// or a syncInfo's QC or TC: every node, of any version, verifies each before
-// relaying it, so an honest peer never forwards one. A high-S signature does
-// not qualify, because a node without the low-S check accepts and relays it.
+// a signature utils.CheckSignatureFormat rejects qualifies, in a vote, a
+// timeout, or a syncInfo's QC or TC: every node of every build refuses one
+// before recovery, and every node verifies each before relaying it, so an
+// honest peer never forwards one. A high-S signature does not qualify, because a node
+// without the low-S check accepts and relays it.
 func isBFTPeerFault(err error) bool {
 	return err != nil && errors.Is(err, utils.ErrUnrecoverableSignature)
 }

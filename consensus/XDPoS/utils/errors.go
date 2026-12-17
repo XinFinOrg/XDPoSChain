@@ -96,10 +96,13 @@ var (
 	ErrCoinbaseAndValidatorMismatch  = errors.New("validator and coinbase address in header does not match")
 	ErrNotItsTurn                    = errors.New("not validator's turn to mine this block")
 
-	// ErrUnrecoverableSignature marks a signature no public key can be
-	// recovered from. Every node verifies a vote, a timeout or a syncInfo's
-	// certificates before relaying them, so a peer that sends one is at fault,
-	// not relaying another's.
+	// ErrUnrecoverableSignature marks a signature CheckSignatureFormat
+	// rejects, which every node of every build refuses before recovery. Every
+	// node verifies a vote, a timeout or a syncInfo's certificates before
+	// relaying them, so a peer that sends one is at fault, not relaying
+	// another's. A
+	// signature that passes the check but still fails recovery is reported as
+	// ErrInvalidSignature instead, since backends may differ on it.
 	ErrUnrecoverableSignature = errors.New("unrecoverable signature")
 
 	// ErrSignerNotMasternode marks a certificate signature that recovers to

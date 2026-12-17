@@ -805,7 +805,7 @@ func TestHandleVoteToleratesIncompleteVote(t *testing.T) {
 		{"missing proposed block info", incomplete, known},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pm.handleVote("peer", tc.vote, tc.hash, 0, false)
+			pm.handleVote(from("peer"), tc.vote, tc.hash, 0, false)
 		})
 	}
 }

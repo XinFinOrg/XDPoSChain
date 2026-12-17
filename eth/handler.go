@@ -211,7 +211,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 		knownTimeouts:  lru.NewCache[common.Hash, struct{}](ethproto.MaxKnownTimeout),
 		bftQueue:       newBFTQueue(),
 	}
-	manager.bftDispatch = newBFTDispatcher(maxPendingBFTMsgs, manager.removePeer)
+	manager.bftDispatch = newBFTDispatcher(bftVoteLaneConfig, bftSyncInfoLaneConfig, maxQueuedBFTMsgs, manager.removePeerConn)
 	// Figure out whether to allow fast sync or not
 	mode := config.Sync
 	if mode == downloader.FastSync && config.Chain.CurrentBlock().Number.Sign() > 0 {
@@ -414,6 +414,21 @@ func (pm *handler) removePeerIfCurrent(id string, expected downloader.Peer) {
 	peer.Peer.Disconnect(p2p.DiscUselessPeer)
 }
 
+// removePeerConn removes the peer only if conn is still its connection, so a
+// verdict on a message from an earlier connection does not drop a reconnect
+// that reused the id.
+func (pm *handler) removePeerConn(id string, conn *ethproto.Peer) {
+	peer := pm.peers.Peer(id)
+	if peer == nil || peer.Peer != conn {
+		return
+	}
+	if !peer.markRemoved() {
+		return
+	}
+	pm.doUnregister(id)
+	peer.Peer.Disconnect(p2p.DiscUselessPeer)
+}
+
 // registerDownloaderPeer registers the peer with the downloader, undoing the
 // registration if the peer's removal was claimed in the meantime; otherwise a
 // stale entry would block a reconnect of the same node id. Returns
@@ -453,7 +468,7 @@ func (pm *handler) Start(maxPeers int) {
 	go pm.minedBroadcastLoop()
 
 	// verify and handle inbound votes, timeouts and syncInfos
-	pm.bftDispatch.start(bftWorkers, pm.quitSync)
+	pm.bftDispatch.start(pm.quitSync)
 
 	// start sync handlers
 	go pm.syncer()

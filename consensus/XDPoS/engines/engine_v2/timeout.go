@@ -256,10 +256,11 @@ func isLocalTCFailure(err error) bool {
 
 // gapNumberInWindow bounds a peer-supplied gap before verifyTC,
 // VerifyVoteMessage or VerifyTimeoutMessage resolves a snapshot for it: zero
-// or a gap block of this schedule, at or below the head, within the epoch*3
-// window Bfter.Vote and Bfter.Timeout apply. A gap above the head has no
-// canonical header, and that snapshot miss is not the drop sentinel. Without a
-// head only the schedule judgement runs.
+// or a gap block of this schedule, at or below the head and at most epoch*3
+// below it. It is stricter than the window Bfter.Vote and Bfter.Timeout apply,
+// which also admits a gap up to epoch*3 above the head: a gap above the head
+// has no canonical header, and that snapshot miss is not the drop sentinel.
+// Without a head only the schedule judgement runs.
 func (x *XDPoS_v2) gapNumberInWindow(chain consensus.ChainReader, gap uint64) bool {
 	if _, ok := x.config.GapTrigger(); !ok {
 		return true
@@ -313,7 +314,7 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 	})
 	signatures, duplicates, err := RecoverUniqueSigners(signedTimeoutObj, timeoutCert.Signatures)
 	if err != nil {
-		sigFaultLog(err, log.Error)("[verifyTC] Error while getting unique signatures", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(timeoutCert.Signatures), "error", err)
+		utils.SigFaultLog(err, log.Error)("[verifyTC] Error while getting unique signatures", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(timeoutCert.Signatures), "error", err)
 		return err
 	}
 
@@ -332,9 +333,10 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 		return utils.ErrInvalidTCSignatures
 	}
 
-	// As in verifyQC: at most NumCPU goroutines, stopping at the first
-	// signature that fails, so a peer's TC cannot start one goroutine and one
-	// log line per signature.
+	// At most NumCPU goroutines run at once. After the first signature that
+	// fails, the rest return on the cancelled context without recovering, so
+	// a bad TC costs few recoveries; each still starts a goroutine, and a
+	// throttled warning held back is still logged at Debug.
 	eg, ctx := errgroup.WithContext(context.Background())
 	eg.SetLimit(runtime.NumCPU())
 	for _, sig := range signatures {
@@ -353,7 +355,7 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 		})
 	}
 	if err := eg.Wait(); err != nil {
-		sigFaultLog(err, log.Warn)("[verifyTC] TC signature verification failed", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(signatures), "error", err)
+		utils.SigFaultLog(err, log.Warn)("[verifyTC] TC signature verification failed", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(signatures), "error", err)
 		return err
 	}
 	return nil

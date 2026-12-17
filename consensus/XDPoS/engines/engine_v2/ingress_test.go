@@ -1,10 +1,7 @@
 package engine_v2
 
 import (
-	"errors"
-	"fmt"
-	"math"
-	"reflect"
+	"math/big"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -14,7 +11,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
-	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/stretchr/testify/assert"
 )
@@ -37,9 +33,22 @@ func TestVerifyMsgSignature_MarksUnrecoverableSignature(t *testing.T) {
 	assert.False(t, verified)
 	assert.ErrorIs(t, err, utils.ErrUnrecoverableSignature, "wrong length")
 
+	// The pure-Go backend recovers a key from recovery ids 4 to 7 and the cgo
+	// one does not, so the format check refuses them in every build.
+	bumped := signMsg(t, k, msg)
+	bumped[64] += 4
+	verified, _, err = x.verifyMsgSignature(msg, bumped, masternodes)
+	assert.False(t, verified)
+	assert.ErrorIs(t, err, utils.ErrUnrecoverableSignature, "recovery id 4")
+
 	_, _, err = x.verifyMsgSignature(msg, flipSignature(signMsg(t, k, msg)), masternodes)
 	assert.ErrorIs(t, err, utils.ErrInvalidSignature)
 	assert.NotErrorIs(t, err, utils.ErrUnrecoverableSignature, "a high-S signature is not the sender's fault")
+
+	verified, _, err = x.verifyMsgSignature(msg, offCurveSignature(t, msg), masternodes)
+	assert.False(t, verified)
+	assert.ErrorIs(t, err, utils.ErrInvalidSignature)
+	assert.NotErrorIs(t, err, utils.ErrUnrecoverableSignature, "a recovery failure past the format check is not grounds to disconnect")
 
 	verified, _, err = x.verifyMsgSignature(msg, signMsg(t, k, msg), masternodes)
 	assert.True(t, verified)
@@ -79,14 +88,43 @@ func TestRecoverUniqueSigners_MarksUnrecoverableSignature(t *testing.T) {
 	_, _, err := RecoverUniqueSigners(msg, []types.Signature{good, make(types.Signature, 65)})
 	assert.ErrorIs(t, err, utils.ErrUnrecoverableSignature)
 
+	bumped := append(types.Signature(nil), good...)
+	bumped[64] += 4
+	_, _, err = RecoverUniqueSigners(msg, []types.Signature{good, bumped})
+	assert.ErrorIs(t, err, utils.ErrUnrecoverableSignature, "recovery id 4")
+
 	_, _, err = RecoverUniqueSigners(msg, []types.Signature{good, flipSignature(good)})
+	assert.ErrorIs(t, err, utils.ErrInvalidSignature)
+	assert.NotErrorIs(t, err, utils.ErrUnrecoverableSignature)
+
+	_, _, err = RecoverUniqueSigners(msg, []types.Signature{good, offCurveSignature(t, msg)})
 	assert.ErrorIs(t, err, utils.ErrInvalidSignature)
 	assert.NotErrorIs(t, err, utils.ErrUnrecoverableSignature)
 }
 
+// offCurveSignature returns a signature over msg that passes
+// utils.CheckSignatureFormat but recovers no key: r is not the x coordinate
+// of any curve point.
+func offCurveSignature(t *testing.T, msg common.Hash) types.Signature {
+	t.Helper()
+	for r := int64(1); r < 1000; r++ {
+		sig := make(types.Signature, 65)
+		big.NewInt(r).FillBytes(sig[:32])
+		sig[63] = 1
+		if utils.CheckSignatureFormat(sig) != nil {
+			t.Fatal("constructed signature fails the format check")
+		}
+		if _, err := crypto.Ecrecover(msg.Bytes(), sig); err != nil {
+			return sig
+		}
+	}
+	t.Fatal("no off-curve r found")
+	return nil
+}
+
 // TestRecoverUniqueSigners_BoundsGoroutines checks that recovering a large
-// certificate runs on at most NumCPU goroutines. Before, it started one per
-// signature, and a peer's syncInfo could carry about 10^5 of them.
+// certificate runs on at most NumCPU goroutines, not one per signature: a
+// peer's syncInfo can carry thousands of them.
 func TestRecoverUniqueSigners_BoundsGoroutines(t *testing.T) {
 	msg := common.HexToHash("0xabc4")
 	k, _ := crypto.GenerateKey()
@@ -148,21 +186,31 @@ func TestCertSignatureCapCoversPreviousCommittee(t *testing.T) {
 	assert.Equal(t, 216, x.certSignatureCap(1000), "the 108-member committee still signs after the switch")
 	assert.Equal(t, 216, x.certSignatureCap(5000))
 
-	noLimit := &XDPoS_v2{config: &params.XDPoSConfig{V2: &params.V2{AllConfigs: map[uint64]*params.V2Config{0: {}}}}}
-	assert.Equal(t, math.MaxInt, noLimit.certSignatureCap(1), "no limit configured")
+	// No V2 config sets a limit (a V2 MaxMasternodes of 0 empties the
+	// committee, it does not lift the limit): the last V1 committee's limit
+	// still bounds the certificate.
+	unset := &XDPoS_v2{config: &params.XDPoSConfig{V2: &params.V2{AllConfigs: map[uint64]*params.V2Config{0: {}}}}}
+	assert.Equal(t, 2*common.MaxMasternodes, unset.certSignatureCap(1))
 }
 
-// TestSigFaultLog checks that certificate failures a peer causes with its
-// signatures log at Debug, wrapped or not, and that this node's own failures
-// keep the caller's level.
-func TestSigFaultLog(t *testing.T) {
-	ptr := func(f func(string, ...interface{})) uintptr { return reflect.ValueOf(f).Pointer() }
-	for _, err := range []error{
-		utils.ErrUnrecoverableSignature,
-		utils.ErrInvalidSignature,
-		fmt.Errorf("fail to verify TC due to signature mis-match: %w", utils.ErrSignerNotMasternode),
-	} {
-		assert.Equal(t, ptr(log.Debug), ptr(sigFaultLog(err, log.Warn)), err.Error())
-	}
-	assert.Equal(t, ptr(log.Error), ptr(sigFaultLog(errors.New("snapshot not found"), log.Error)))
+// TestCertSignatureCapCoversBootstrapCommittee checks that the cap admits a
+// certificate from the switch block's committee when the V2 configs set a
+// lower MaxMasternodes: before the first V2 epoch switch, a TC is verified
+// against that committee. V1 capped it at MaxMasternodesV2 after
+// TIPIncreaseMasternodesBlock, and at common.MaxMasternodes before it.
+func TestCertSignatureCapCoversBootstrapCommittee(t *testing.T) {
+	v2 := &params.V2{AllConfigs: map[uint64]*params.V2Config{
+		0: {MaxMasternodes: 10, SwitchRound: 0},
+	}}
+	v2.BuildConfigIndex()
+
+	x := &XDPoS_v2{config: &params.XDPoSConfig{MaxMasternodesV2: 108, V2: v2}}
+	assert.Equal(t, 216, x.certSignatureCap(1), "108 switch-block signers need 73 signatures")
+	assert.Equal(t, 216, x.certSignatureCap(5000))
+
+	// A chain that never reached TIPIncreaseMasternodesBlock: the switch
+	// block's committee is capped at common.MaxMasternodes, above
+	// MaxMasternodesV2.
+	noTIP := &XDPoS_v2{config: &params.XDPoSConfig{MaxMasternodesV2: 5, V2: v2}}
+	assert.Equal(t, 2*common.MaxMasternodes, noTIP.certSignatureCap(1))
 }

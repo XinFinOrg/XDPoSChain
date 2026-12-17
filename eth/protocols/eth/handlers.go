@@ -81,10 +81,10 @@ const (
 	maxAnnounceBurst = maxBlockHashesAnnounce
 
 	// maxBFTMsgFrameSize bounds a vote or timeout frame; a larger one is
-	// dropped before the RLP decode. Either is a block info or round, a gap number and a 65-byte
-	// signature, about 150 bytes; the signature is an unbounded byte string on
-	// the wire, so without the bound one message could be megabytes to decode
-	// and hash.
+	// dropped before the RLP decode. Either is a block info or round, a gap
+	// number and a 65-byte signature, about 150 bytes; the signature is an
+	// unbounded byte string on the wire, so the bound keeps one message from
+	// being megabytes to decode and hash.
 	maxBFTMsgFrameSize = 1024
 
 	// maxSyncInfoFrameSize bounds a syncInfo frame. It carries a QC and a TC,
@@ -764,15 +764,15 @@ func handleSyncInfo(backend Backend, msg p2p.Msg, peer *Peer) error {
 // The message is dropped without a disconnect, like an oversized frame, and
 // is not marked known, so another peer's copy is still handled.
 func wellFormedCertSignatures(syncInfo *types.SyncInfo) bool {
+	var certs [2][]types.Signature
 	if qc := syncInfo.HighestQuorumCert; qc != nil {
-		for _, sig := range qc.Signatures {
-			if len(sig) != crypto.SignatureLength {
-				return false
-			}
-		}
+		certs[0] = qc.Signatures
 	}
 	if tc := syncInfo.HighestTimeoutCert; tc != nil {
-		for _, sig := range tc.Signatures {
+		certs[1] = tc.Signatures
+	}
+	for _, sigs := range certs {
+		for _, sig := range sigs {
 			if len(sig) != crypto.SignatureLength {
 				return false
 			}

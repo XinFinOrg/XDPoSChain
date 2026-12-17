@@ -11,8 +11,11 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/accounts"
 	"github.com/XinFinOrg/XDPoSChain/accounts/abi/bind/backends"
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/engines/engine_v2"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/params"
@@ -551,11 +554,9 @@ func TestVerifyVoteMsg(t *testing.T) {
 	engineV2.SetNewRoundFaker(blockchain, types.Round(14), false)
 	verified, err = engineV2.VerifyVoteMessage(blockchain, voteMsg)
 	assert.False(t, verified)
-	// The exact error string depends on which crypto.Ecrecover backend is compiled in:
-	// the cgo backend returns "invalid signature length" while the pure-Go (nocgo)
-	// backend returns "invalid signature" for a malformed signature. Both contain
-	// "invalid signature", so assert on the shared substring to avoid flakiness.
-	assert.ErrorContains(t, err, "invalid signature")
+	// The format check runs before either crypto.Ecrecover backend, so the
+	// error is the same in every build.
+	assert.ErrorIs(t, err, utils.ErrUnrecoverableSignature)
 
 	// Valid vote message from a master node
 	signHash, _ := signFn(accounts.Account{Address: signer}, types.VoteSigHash(voteForSign).Bytes())
@@ -571,7 +572,10 @@ func TestVerifyVoteMsg(t *testing.T) {
 	assert.Nil(t, err)
 }
 
-func TestVoteMsgMissingSnapshot(t *testing.T) {
+// TestVoteMsgFutureGap checks that a vote naming a gap block above the head is
+// refused before the snapshot lookup: no error, and no Error log from
+// getSnapshot for a gap any peer can name.
+func TestVoteMsgFutureGap(t *testing.T) {
 	t.Parallel()
 	blockchain, _, currentBlock, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 915, params.TestXDPoSMockChainConfig, nil)
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
@@ -590,15 +594,38 @@ func TestVoteMsgMissingSnapshot(t *testing.T) {
 	voteMsg := &types.Vote{
 		ProposedBlockInfo: blockInfo,
 		Signature:         signHash,
-		GapNumber:         1350, // missing 1350 snapshot
+		GapNumber:         1350, // a gap block above the head
 	}
 	engineV2.SetNewRoundFaker(blockchain, types.Round(14), false)
 	verified, err := engineV2.VerifyVoteMessage(blockchain, voteMsg)
 	assert.False(t, verified)
-	// Gap block 1350 is above the head (915), so the vote is refused before
-	// the snapshot lookup: no error, and no Error log from getSnapshot for a
-	// gap any peer can name.
 	assert.Nil(t, err)
+}
+
+// TestVoteMsgMissingSnapshot checks that a vote whose gap block is in reach of
+// the head, but has no snapshot, fails with the snapshot error.
+func TestVoteMsgMissingSnapshot(t *testing.T) {
+	t.Parallel()
+	blockchain, _, currentBlock, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 1365, params.TestXDPoSMockChainConfig, nil)
+
+	const gap = 1350
+	rawdb.DeleteXdposSnapshot(blockchain.ChainDb(), blockchain.GetHeaderByNumber(gap).Hash())
+	// A fresh engine, so no snapshot is cached in memory either.
+	engineV2, err := engine_v2.NewFaker(blockchain.Config(), blockchain.ChainDb(), make(chan int, 1), make(chan types.Round, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	extra, _ := engineV2.GetRoundNumber(currentBlock.Header())
+	blockInfo := &types.BlockInfo{Hash: currentBlock.Hash(), Round: extra, Number: currentBlock.Number()}
+	voteForSign := &types.VoteForSign{ProposedBlockInfo: blockInfo, GapNumber: gap}
+	signHash, _ := signFn(accounts.Account{Address: signer}, types.VoteSigHash(voteForSign).Bytes())
+	voteMsg := &types.Vote{ProposedBlockInfo: blockInfo, Signature: signHash, GapNumber: gap}
+
+	engineV2.SetNewRoundFaker(blockchain, extra, false)
+	verified, err := engineV2.VerifyVoteMessage(blockchain, voteMsg)
+	assert.False(t, verified)
+	assert.ErrorIs(t, err, consensus.ErrGapSnapshotUnavailable)
 }
 
 func TestVoteMessageHandlerWrongGapNumber(t *testing.T) {

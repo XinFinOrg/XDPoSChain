@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -843,7 +842,7 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 
 	err := x.verifyQC(chain, syncInfo.HighestQuorumCert, nil)
 	if err != nil {
-		sigFaultLog(err, log.Warn)("[VerifySyncInfoMessage] SyncInfo message verification failed due to QC", "blockNum", syncInfo.HighestQuorumCert.ProposedBlockInfo.Number, "round", syncInfo.HighestQuorumCert.ProposedBlockInfo.Round, "error", err)
+		utils.SigFaultLog(err, log.Warn)("[VerifySyncInfoMessage] SyncInfo message verification failed due to QC", "blockNum", syncInfo.HighestQuorumCert.ProposedBlockInfo.Number, "round", syncInfo.HighestQuorumCert.ProposedBlockInfo.Round, "error", err)
 		return false, err
 	}
 
@@ -871,7 +870,7 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 				}
 				return true, nil
 			}
-			sigFaultLog(err, log.Warn)("[VerifySyncInfoMessage] SyncInfo message verification failed due to TC", "gapNum", syncInfo.HighestTimeoutCert.GapNumber, "round", syncInfo.HighestTimeoutCert.Round, "error", err)
+			utils.SigFaultLog(err, log.Warn)("[VerifySyncInfoMessage] SyncInfo message verification failed due to TC", "gapNum", syncInfo.HighestTimeoutCert.GapNumber, "round", syncInfo.HighestTimeoutCert.Round, "error", err)
 			return false, err
 		}
 	} else {
@@ -882,14 +881,19 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 }
 
 // certSignatureCap is the most signatures a relayed certificate for round may
-// carry: twice the largest masternode limit of any config in force at or
-// before round. A certificate needs one per masternode at most; the rest is
-// room for the duplicates verifyQC tolerates. The limit at round alone is not
-// enough: when a config lowers MaxMasternodes, the committee chosen under the
-// previous config signs until the next epoch switch, and getTCEpochInfo
-// verifies a TC for those rounds against it.
+// carry: twice the largest committee that can sign it. A certificate needs one
+// per masternode at most; the rest is room for the duplicates verifyQC
+// tolerates. That committee is bounded by:
+//   - the largest MaxMasternodes of any config in force at or before round:
+//     when a config lowers it, the committee chosen under the previous config
+//     signs until the next epoch switch;
+//   - the last V1 committee's limit, max(MaxMasternodesV2,
+//     common.MaxMasternodes): before the first V2 epoch switch, getTCEpochInfo
+//     verifies a TC against the switch block's committee, which V1 capped at
+//     MaxMasternodesV2 after TIPIncreaseMasternodesBlock and at
+//     common.MaxMasternodes before it.
 func (x *XDPoS_v2) certSignatureCap(round types.Round) int {
-	maxMasternodes := 0
+	maxMasternodes := max(x.config.MaxMasternodesV2, common.MaxMasternodes)
 	x.config.V2.WithReadOnlyView(func(_ uint64, _ *big.Int, _ *params.V2Config, allConfigs map[uint64]*params.V2Config, _ []uint64) {
 		for switchRound, cfg := range allConfigs {
 			if cfg != nil && switchRound <= uint64(round) && cfg.MaxMasternodes > maxMasternodes {
@@ -897,9 +901,6 @@ func (x *XDPoS_v2) certSignatureCap(round types.Round) int {
 			}
 		}
 	})
-	if maxMasternodes <= 0 {
-		return math.MaxInt
-	}
 	return 2 * maxMasternodes
 }
 
@@ -950,13 +951,12 @@ func (x *XDPoS_v2) VerifyVoteMessage(chain consensus.ChainReader, vote *types.Vo
 		return false, nil
 	}
 
-	// GapNumber is peer-controlled and getSnapshot reads a canonical header at any
-	// height. With a gap trigger only gap blocks and GapBlockNumber's chain-start
-	// fallback 0 pass, at or below the head and within epoch*3 of it: a gap
-	// above it has no header yet, and getSnapshot would log an Error for each
-	// such vote. Without a trigger,
-	// any GapNumber passes (faker chains only, since New rejects such a
-	// schedule).
+	// GapNumber is peer-controlled and getSnapshot reads a canonical header at
+	// any height. With a gap trigger only gap blocks and GapBlockNumber's
+	// chain-start fallback 0 pass, at or below the head and within epoch*3 of
+	// it: a gap above the head has no header yet, and getSnapshot would log an
+	// Error for each such vote. Without a trigger, any GapNumber passes (faker
+	// chains only, since New rejects such a schedule).
 	if !x.gapNumberInWindow(chain, vote.GapNumber) {
 		log.Debug("[VerifyVoteMessage] Disqualified vote message as the gap number is not a gap block within reach of the head", "voteHash", vote.Hash(), "gapNumber", vote.GapNumber)
 		return false, nil
@@ -1004,10 +1004,10 @@ func (x *XDPoS_v2) VerifyTimeoutMessage(chain consensus.ChainReader, timeoutMsg 
 		log.Debug("[VerifyTimeoutMessage] Disqualified timeout message as the proposed round does not match currentRound", "timeoutHash", timeoutMsg.Hash(), "timeoutRound", timeoutMsg.Round, "currentRound", x.currentRound)
 		return false, nil
 	}
-	// The same gap check as VerifyVoteMessage and verifyTC: sendTimeout only
-	// signs a gap block it has (or the chain-start fallback 0). Without it, any
-	// number in Bfter.Timeout's window cost a header and snapshot lookup, and a
-	// gap above the head an Error log from getSnapshot.
+	// GapNumber is peer-controlled, and sendTimeout only signs a gap block it
+	// has (or the chain-start fallback 0). Anything else would cost a header
+	// and snapshot lookup, and a gap above the head an Error log from
+	// getSnapshot.
 	if !x.gapNumberInWindow(chain, timeoutMsg.GapNumber) {
 		log.Debug("[VerifyTimeoutMessage] Disqualified timeout message as the gap number is not a gap block within reach of the head", "timeoutHash", timeoutMsg.Hash(), "gapNumber", timeoutMsg.GapNumber)
 		return false, nil
@@ -1028,8 +1028,8 @@ func (x *XDPoS_v2) VerifyTimeoutMessage(chain consensus.ChainReader, timeoutMsg 
 	}), timeoutMsg.Signature, snap.NextEpochCandidates)
 
 	if err != nil {
-		// Debug, as in VerifyVoteMessage: the caller gets the error, and a
-		// peer can produce it with every message it sends.
+		// Debug: the caller gets the error, and a peer can produce it with
+		// every message it sends.
 		log.Debug("[VerifyTimeoutMessage] cannot verify timeout signature", "err", err)
 		return false, err
 	}
@@ -1189,7 +1189,7 @@ func (x *XDPoS_v2) verifyQC(blockChainReader consensus.ChainReader, quorumCert *
 
 	signatures, duplicates, err := RecoverUniqueSigners(signedVoteObj, quorumCert.Signatures)
 	if err != nil {
-		sigFaultLog(err, log.Error)("[verifyQC] Error while getting unique signatures from QC", "qcBlockNum", quorumCert.ProposedBlockInfo.Number, "qcRound", quorumCert.ProposedBlockInfo.Round, "qcBlockHash", quorumCert.ProposedBlockInfo.Hash, "qcSignLen", len(quorumCert.Signatures), "error", err)
+		utils.SigFaultLog(err, log.Error)("[verifyQC] Error while getting unique signatures from QC", "qcBlockNum", quorumCert.ProposedBlockInfo.Number, "qcRound", quorumCert.ProposedBlockInfo.Round, "qcBlockHash", quorumCert.ProposedBlockInfo.Hash, "qcSignLen", len(quorumCert.Signatures), "error", err)
 		return err
 	}
 
@@ -1223,7 +1223,6 @@ func (x *XDPoS_v2) verifyQC(blockChainReader consensus.ChainReader, quorumCert *
 					return errors.New("error while verfying QC message signatures")
 				}
 				if !verified {
-					// verifyMsgSignature has logged the signer, throttled.
 					log.Debug("[verifyQC] Signature not verified doing QC verification", "QC", quorumCert)
 					return fmt.Errorf("fail to verify QC due to signature mis-match: %w", utils.ErrSignerNotMasternode)
 				}

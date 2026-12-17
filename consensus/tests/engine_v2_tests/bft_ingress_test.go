@@ -1,6 +1,7 @@
 package engine_v2_tests
 
 import (
+	"crypto/ecdsa"
 	"math/big"
 	"testing"
 
@@ -14,8 +15,8 @@ import (
 
 // TestVerifyTimeoutMessageRejectsNonGapNumber checks that a timeout naming a
 // block that is not a gap block is refused before any snapshot lookup, as a
-// vote is. Before, it cost a header and snapshot read and an Error log, and a
-// peer could pick any such number in Bfter.Timeout's window.
+// vote is: a peer can pick any such number in Bfter.Timeout's window, and
+// each would cost a header and snapshot read and an Error log.
 func TestVerifyTimeoutMessageRejectsNonGapNumber(t *testing.T) {
 	t.Parallel()
 	blockchain, _, _, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 905, params.TestXDPoSMockChainConfig, nil)
@@ -86,15 +87,26 @@ func garbageSigs(sigs []types.Signature) {
 	}
 }
 
+// relayCap is certSignatureCap for any round of config: twice the largest of
+// MaxMasternodesV2, common.MaxMasternodes and every V2 config's
+// MaxMasternodes.
+func relayCap(config *params.ChainConfig) int {
+	limit := max(config.XDPoS.MaxMasternodesV2, common.MaxMasternodes)
+	for _, cfg := range config.XDPoS.V2.AllConfigs {
+		limit = max(limit, cfg.MaxMasternodes)
+	}
+	return 2 * limit
+}
+
 // TestVerifySyncInfoRefusesOversizedCertificates checks that a syncInfo whose
 // QC or TC carries more than twice the masternode limit in signatures is
-// refused before any recovery. Before, each signature started a goroutine and
-// a public key recovery.
+// refused before any recovery, since each signature costs a public key
+// recovery.
 func TestVerifySyncInfoRefusesOversizedCertificates(t *testing.T) {
 	t.Parallel()
 	blockchain, _, currentBlock, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 905, params.TestXDPoSMockChainConfig, nil)
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
-	limit := 2 * blockchain.Config().XDPoS.V2.Config(100).MaxMasternodes
+	limit := relayCap(blockchain.Config())
 
 	// The QC names a block the node has, so only the cap stops it short of
 	// recovering the (unrecoverable) signatures.
@@ -113,8 +125,8 @@ func TestVerifySyncInfoRefusesOversizedCertificates(t *testing.T) {
 }
 
 // TestVerifySyncInfoRefusesUnknownQCBlock checks that a QC for a block the
-// node does not have is refused quietly. A peer can name any hash; before,
-// each such syncInfo failed the epoch lookup with an Error log.
+// node does not have is refused quietly: a peer can name any hash, and the
+// epoch lookup would fail with an Error log for each.
 func TestVerifySyncInfoRefusesUnknownQCBlock(t *testing.T) {
 	t.Parallel()
 	blockchain, _, _, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 905, params.TestXDPoSMockChainConfig, nil)
@@ -160,4 +172,37 @@ func TestVerifyTimeoutMessageRefusesFutureGap(t *testing.T) {
 	verified, err := engineV2.VerifyTimeoutMessage(blockchain, timeoutMsg)
 	assert.False(t, verified)
 	assert.NoError(t, err)
+}
+
+// TestBlockWithQCOverRelayCapImports checks that certSignatureCap is a relay
+// rule only: a syncInfo whose QC carries more signatures than the cap is not
+// relayed, but a block carrying the same QC still imports, since verifyQC
+// accepts duplicate signatures and every node must agree on the block.
+func TestBlockWithQCOverRelayCapImports(t *testing.T) {
+	t.Parallel()
+	config := params.TestXDPoSMockChainConfig
+	blockchain, _, currentBlock, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 905, config, nil)
+	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+
+	limit := relayCap(config)
+	// Each masternode signs once, and acc1 signs again until the QC is past
+	// the cap.
+	keys := []*ecdsa.PrivateKey{acc1Key, acc2Key, acc3Key, voterKey}
+	for len(keys) < limit+1 {
+		keys = append(keys, acc1Key)
+	}
+	block := CreateBlock(blockchain, config, currentBlock, 906, 6, "0x111000000000000000000000000000000123", signer, signFn, nil, keys, "")
+
+	var extra types.ExtraFields_v2
+	assert.NoError(t, utils.DecodeBytesExtraFields(block.Extra(), &extra))
+	qc := extra.QuorumCert
+	assert.Greater(t, len(qc.Signatures), limit)
+
+	syncInfo := &types.SyncInfo{HighestQuorumCert: qc, HighestTimeoutCert: &types.TimeoutCert{}}
+	verified, err := engineV2.VerifySyncInfoMessage(blockchain, syncInfo)
+	assert.False(t, verified, "not relayed over the cap")
+	assert.NoError(t, err)
+
+	assert.NoError(t, blockchain.InsertBlock(block), "the block still imports")
+	assert.Equal(t, block.Hash(), blockchain.CurrentBlock().Hash())
 }
