@@ -2508,11 +2508,25 @@ func (bc *BlockChain) committedBranchBeatsHead(header, head *types.Header) bool 
 		return false
 	}
 	number := committed.Number.Uint64()
-	if head.Number.Uint64() >= number && bc.GetCanonicalHash(number) == committed.Hash {
+	headNumber := head.Number.Uint64()
+	if headNumber >= number && bc.GetCanonicalHash(number) == committed.Hash {
 		return false
 	}
 	if header.Number.Uint64() < number {
 		return false
+	}
+	// A head at or above the committed height is now known to be off the committed branch, and
+	// so is every block whose chain runs through the head's chain above that height. Blocks that
+	// are already canonical, and blocks whose parent is, need no walk down to the committed
+	// height. Without this, replaying the head's own blocks or extending the head one block at a
+	// time walked a gap that grows with each block, under chainmu, while the commit stalled.
+	if n := header.Number.Uint64(); headNumber >= number && n > number {
+		if n <= headNumber && bc.GetCanonicalHash(n) == header.Hash() {
+			return false
+		}
+		if n-1 <= headNumber && bc.GetCanonicalHash(n-1) == header.ParentHash {
+			return false
+		}
 	}
 	for header.Number.Uint64() > number {
 		header = bc.GetHeader(header.ParentHash, header.Number.Uint64()-1)
@@ -4524,7 +4538,18 @@ func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 b
 			return nil, nil, nil, false, localErr
 		}
 		if localTd.Cmp(externTd) > 0 {
-			return nil, nil, nil, false, err
+			// A lighter block on the committed branch still has its ancestors rebuilt when the
+			// head is off that branch, as insertSideChain and reimportPrunedAncestors do: it is
+			// what lets beatsHead move the head back. committedBranchBeatsHead reads the
+			// canonical index, which only chainmu keeps whole, and neither caller holds it yet.
+			if !bc.chainmu.TryLock() {
+				return nil, nil, nil, false, ErrChainStopped
+			}
+			onCommitted := bc.committedBranchBeatsHead(block.Header(), bc.CurrentBlock())
+			bc.chainmu.Unlock()
+			if !onCommitted {
+				return nil, nil, nil, false, err
+			}
 		}
 		// Competitor chain beat canonical, gather all blocks from the common ancestor
 		var winner []*types.Block

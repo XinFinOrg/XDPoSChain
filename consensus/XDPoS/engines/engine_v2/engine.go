@@ -1434,19 +1434,42 @@ func (x *XDPoS_v2) restoreCommittedBlock(chain consensus.ChainReader, head *type
 // initial took them from the head's QC, and a head verified on its own may carry a valid QC
 // for an older block than its parent, which leaves them below the restored commit. processQC
 // skips QCs at or below the committed round, so nothing would raise them later. qc certifies
-// the 3-chain's top block and certifiedQC, the QC that block carries, is its lock; neither
-// is lowered. The caller holds x.lock.
+// the 3-chain's top block and certifiedQC, the QC that block carries, is its lock.
+//
+// Neither is lowered while it stays on the committed branch. The head's QC can also certify a
+// block of another fork at a higher round, one that commits nothing, so processQC set no
+// commit and kept it. Comparing rounds would then keep a highestQC or lock that processQC now
+// refuses to build on, and parent selection would keep picking that fork. Such a certificate
+// is replaced by the recovered one whatever its round. The round itself is never lowered, so
+// the node does not step back into an earlier round and vote there. That does not stop a
+// second vote in the round that is kept: highestVotedRound is not persisted and is 0 after a
+// restart. The caller holds x.lock.
 func (x *XDPoS_v2) raiseToRestoredCommit(chain consensus.ChainReader, qc, certifiedQC *types.QuorumCert) {
-	if qc.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round {
+	if qc.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round || x.certifiesOffCommit(chain, x.highestQuorumCert) {
 		x.highestQuorumCert = qc
 	}
 	if certifiedQC != nil && certifiedQC.ProposedBlockInfo != nil &&
-		(x.lockQuorumCert == nil || certifiedQC.ProposedBlockInfo.Round > x.lockQuorumCert.ProposedBlockInfo.Round) {
+		(x.lockQuorumCert == nil || certifiedQC.ProposedBlockInfo.Round > x.lockQuorumCert.ProposedBlockInfo.Round || x.certifiesOffCommit(chain, x.lockQuorumCert)) {
 		x.lockQuorumCert = certifiedQC
 	}
 	if qc.ProposedBlockInfo.Round >= x.currentRound {
 		x.setNewRound(chain, qc.ProposedBlockInfo.Round+1)
 	}
+}
+
+// certifiesOffCommit reports whether qc certifies a block above the committed round that does
+// not descend from the committed block, as conflictsWithCommittedBlock judges it. A block this
+// node does not store cannot be shown to descend from the commit, so it counts as off it.
+// The caller holds x.lock.
+func (x *XDPoS_v2) certifiesOffCommit(chain consensus.ChainReader, qc *types.QuorumCert) bool {
+	if qc == nil || qc.ProposedBlockInfo == nil {
+		return false
+	}
+	header := chain.GetHeaderByHash(qc.ProposedBlockInfo.Hash)
+	if header == nil {
+		return true
+	}
+	return x.conflictsWithCommittedBlock(chain, qc, header)
 }
 
 // Get master nodes over extra data of epoch switch block.
