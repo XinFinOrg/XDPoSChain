@@ -100,6 +100,11 @@ var (
 
 	ErrAlreadyMined        = errors.New("already mined")
 	ErrDuplicatePoolSigner = errors.New("duplicate signer in message pool")
+
+	// ErrQCConflictsWithCommit is a QC above the committed round whose block is
+	// not on the committed chain. processQC refuses it before it can move
+	// highestQC, the lock or the commit.
+	ErrQCConflictsWithCommit = errors.New("quorum certificate conflicts with the committed block")
 )
 
 type ErrIncomingMessageRoundNotEqualCurrentRound struct {
