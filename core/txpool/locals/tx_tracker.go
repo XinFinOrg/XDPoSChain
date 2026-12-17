@@ -19,12 +19,14 @@ package locals
 
 import (
 	"cmp"
+	"errors"
 	"math/big"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool/legacypool"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
@@ -96,6 +98,52 @@ func (tracker *TxTracker) IsRetryableReject(err error) bool {
 	return IsTemporaryReject(err)
 }
 
+// Untrack removes the given transactions from the tracked set. It acquires
+// only tracker.mu and never calls back into the pool, so subpool eviction
+// hooks can invoke it safely after releasing their own locks.
+func (tracker *TxTracker) Untrack(hashes ...common.Hash) {
+	if len(hashes) == 0 {
+		return
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+
+	for _, hash := range hashes {
+		tx, ok := tracker.all[hash]
+		if !ok {
+			continue
+		}
+		delete(tracker.all, hash)
+		if addr, err := types.Sender(tracker.signer, tx); err == nil {
+			if list := tracker.byAddr[addr]; list != nil {
+				if current := list.Get(tx.Nonce()); current != nil && current.Hash() == hash {
+					list.Remove(tx.Nonce())
+				}
+				if list.Len() == 0 {
+					delete(tracker.byAddr, addr)
+				}
+			}
+		}
+	}
+	localGauge.Update(int64(len(tracker.all)))
+}
+
+// isPermanentSpecialTxError reports whether err indicates a special
+// transaction can no longer become valid by retrying. ErrSignTxFutureBlock and
+// ErrSignerCheckUnavailable are deliberately excluded because advancing the
+// chain head or recovering the signer snapshot can make the transaction valid.
+func isPermanentSpecialTxError(err error) bool {
+	if errors.Is(err, txpool.ErrSignerCheckUnavailable) {
+		return false
+	}
+	return errors.Is(err, core.ErrSignTxOutOfWindow) ||
+		errors.Is(err, core.ErrSignTxData) ||
+		errors.Is(err, core.ErrSignTxType) ||
+		errors.Is(err, core.ErrSignTxValue) ||
+		errors.Is(err, core.ErrSignTxNotMergeBlock) ||
+		errors.Is(err, txpool.ErrSpecialTxNotFromSigner)
+}
+
 // TrackAll adds a list of transactions to the tracked set.
 func (tracker *TxTracker) TrackAll(txs []*types.Transaction) {
 	tracker.mu.Lock()
@@ -161,17 +209,25 @@ func (tracker *TxTracker) TrackAll(txs []*types.Transaction) {
 		// set.
 		if replaced := list.Get(tx.Nonce()); replaced != nil {
 			switch {
-			case tracker.pool.Has(tx.Hash()):
+			case tracker.pool != nil && tracker.pool.Has(tx.Hash()):
 				// The pool accepted this one, so it holds the nonce. A tracked
 				// transaction that is dearer does not change that: it is one an
 				// older version journalled after the pool rejected it as
 				// retryable, and resubmitting it would evict this one.
-			case tracker.pool.Has(replaced.Hash()):
+			case tracker.pool != nil && tracker.pool.Has(replaced.Hash()):
 				// The pool still holds the transaction this one would replace:
 				// it lost the race for the nonce there.
 				log.Debug("Ignoring tracked local transaction the pool superseded", "nonce", tx.Nonce(),
 					"kept", replaced.Hash(), "ignored", tx.Hash())
 				continue
+			case replaced.IsSigningTransaction():
+				// A pooled sign transaction may only be superseded by a sign
+				// transaction for a strictly newer block.
+				if legacypool.CheckSignTxReplacement(replaced, tx) != nil {
+					log.Debug("Ignoring tracked local transaction that cannot supersede sign tx", "nonce", tx.Nonce(),
+						"kept", replaced.Hash(), "ignored", tx.Hash())
+					continue
+				}
 			case tx.IsSpecialTransaction(tracker.chainConfig, pendingNum):
 				// A special transaction always claims its nonce.
 			case replaced.IsSpecialTransaction(tracker.chainConfig, pendingNum):
@@ -237,6 +293,15 @@ func (tracker *TxTracker) recheck(journalCheck bool) []*types.Transaction {
 				numOk++
 				continue
 			}
+			// Retire tracked sign transactions that permanently fail
+			// field/window rules (e.g. reloaded from a pre-crash journal after
+			// leaving the 2-epoch window) before rotating the journal.
+			if tracker.chainConfig != nil && isPermanentSpecialTxError(core.CheckSignTxFields(tracker.chainConfig, pendingNum, tx)) {
+				txs.Remove(tx.Nonce())
+				delete(tracker.all, tx.Hash())
+				numStales++
+				continue
+			}
 			// A gas schedule fork can raise the floor above transactions that
 			// were admitted under the previous tier. Re-submitting them only
 			// yields ErrUnderMinGasPrice, so hold them back until the floor
@@ -249,6 +314,9 @@ func (tracker *TxTracker) recheck(journalCheck bool) []*types.Transaction {
 				continue
 			}
 			resubmits = append(resubmits, tx)
+		}
+		if txs.Len() == 0 {
+			delete(tracker.byAddr, sender)
 		}
 	}
 
@@ -334,10 +402,27 @@ func (tracker *TxTracker) loop() {
 				log.Debug("Rejournal the transaction tracker")
 			}
 			resubmits := tracker.recheck(rejournal)
-			if len(resubmits) > 0 {
-				tracker.pool.Add(resubmits, false)
-			}
+			tracker.resubmit(resubmits)
 			timer.Reset(recheckInterval)
 		}
+	}
+}
+
+// resubmit re-adds missing tracked transactions to the pool and retires any
+// special transactions rejected for a permanent reason so they are not retried
+// or re-journaled indefinitely.
+func (tracker *TxTracker) resubmit(resubmits []*types.Transaction) {
+	if len(resubmits) == 0 {
+		return
+	}
+	errs := tracker.pool.Add(resubmits, false)
+	var retire []common.Hash
+	for i, err := range errs {
+		if isPermanentSpecialTxError(err) {
+			retire = append(retire, resubmits[i].Hash())
+		}
+	}
+	if len(retire) > 0 {
+		tracker.Untrack(retire...)
 	}
 }

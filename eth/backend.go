@@ -457,11 +457,16 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 			return eth.Downloader().Synchronising()
 		}
 
-		admit, status := signerChecks(eth.Downloader().Synchronising, func(address common.Address) bool {
-			return c.IsAuthorisedAddress(eth.blockchain, eth.blockchain.CurrentHeader(), address)
-		})
+		checkSigner := signerCheckFor(
+			eth.Downloader().Synchronising,
+			func(header *types.Header) ([]common.Address, error) {
+				return c.GetAuthorisedSignersFromSnapshot(eth.blockchain, header)
+			},
+			eth.blockchain.CurrentHeader,
+		)
+		admit, status := signerChecks(eth.Downloader().Synchronising, checkSigner)
 		eth.signerStatus = status
-		eth.txPool.SetSigner(admit)
+		eth.txPool.SetSignerCheck(admit)
 		// Gate parking on the same check the sign hook starts with: a node that
 		// cannot sign would only build parked entries and report their drops.
 		eth.handler.blockFetcher.SetSignerGate(signerGateFor(eth.Etherbase, eth.canSign))
@@ -476,6 +481,52 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 	return eth, nil
 }
 
+type cachedSignerSet struct {
+	hash    common.Hash
+	signers map[common.Address]struct{}
+}
+
+// signerCheckFor builds a head-scoped, error-aware signer check backed by
+// getSigners. Successful lookups are cached for the last header hash so
+// inspecting multiple accounts at the same head avoids repeated snapshot walks;
+// errors are never cached and are logged at Debug while syncing.
+func signerCheckFor(
+	syncing func() bool,
+	getSigners func(*types.Header) ([]common.Address, error),
+	currentHeader func() *types.Header,
+) txpool.SignerCheckFunc {
+	var cache atomic.Pointer[cachedSignerSet]
+	return func(header *types.Header, addr common.Address) (bool, error) {
+		if header == nil && currentHeader != nil {
+			header = currentHeader()
+		}
+		if header == nil {
+			return false, errors.New("chain header unavailable")
+		}
+		headerHash := header.Hash()
+		if cached := cache.Load(); cached != nil && cached.hash == headerHash {
+			_, ok := cached.signers[addr]
+			return ok, nil
+		}
+		signers, err := getSigners(header)
+		if err != nil {
+			logFn := log.Error
+			if syncing != nil && syncing() {
+				logFn = log.Debug
+			}
+			logFn("[signerCheckFor] Can't get snapshot", "number", header.Number, "hash", headerHash.Hex(), "err", err)
+			return false, err
+		}
+		set := make(map[common.Address]struct{}, len(signers))
+		for _, signer := range signers {
+			set[signer] = struct{}{}
+		}
+		cache.Store(&cachedSignerSet{hash: headerHash, signers: set})
+		_, ok := set[addr]
+		return ok, nil
+	}
+}
+
 // signerChecks splits the signer question by who asks it.
 //
 // admit is the txpool's test: is the sender of a special transaction a signer?
@@ -485,23 +536,26 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 // offer it again.
 //
 // status is this node's own question, see signerStatusFor.
-func signerChecks(syncing func() bool, isAuthorised func(common.Address) bool) (admit func(common.Address) bool, status func(common.Address) (authorised, known bool)) {
-	return isAuthorised, signerStatusFor(syncing, isAuthorised)
+func signerChecks(syncing func() bool, checkSigner txpool.SignerCheckFunc) (admit txpool.SignerCheckFunc, status func(common.Address) (authorised, known bool)) {
+	return checkSigner, signerStatusFor(syncing, checkSigner)
 }
 
 // signerStatusFor builds the test this node runs on itself before it signs a
-// block or decides whether to stake. While the downloader is syncing, the head
-// snapshot may not be built yet, so IsAuthorisedAddress would fail and spam the
-// log: the answer is unknown and known is false. What an unknown answer means is
-// up to the caller: signing and parking treat it as "no", the staking loop keeps
-// its current state. It must never be read as "not a signer" by a caller that
-// changes state on it.
-func signerStatusFor(syncing func() bool, isAuthorised func(common.Address) bool) func(common.Address) (authorised, known bool) {
+// block or decides whether to stake. While the downloader is syncing, or when
+// the signer snapshot cannot be loaded, the answer is unknown and known is
+// false. What an unknown answer means is up to the caller: signing and parking
+// treat it as "no", the staking loop keeps its current state. It must never be
+// read as "not a signer" by a caller that changes state on it.
+func signerStatusFor(syncing func() bool, checkSigner txpool.SignerCheckFunc) func(common.Address) (authorised, known bool) {
 	return func(address common.Address) (bool, bool) {
 		if syncing() {
 			return false, false
 		}
-		return isAuthorised(address), true
+		ok, err := checkSigner(nil, address)
+		if err != nil {
+			return false, false
+		}
+		return ok, true
 	}
 }
 

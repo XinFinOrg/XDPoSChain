@@ -24,6 +24,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1038,4 +1039,816 @@ func TestTxTrackerTrackAllRandomizeReplacementAcrossFork(t *testing.T) {
 			t.Fatalf("post-fork BlockSigners must still replace unconditionally: got %v want %v", kept, signZero.Hash())
 		}
 	})
+}
+
+func testXDPoSConfig(epoch uint64) *params.XDPoSConfig {
+	xdpos := params.TestXDPoSMockChainConfig.Clone().XDPoS
+	xdpos.Epoch = epoch
+	if xdpos.Gap >= epoch {
+		xdpos.Gap = max(uint64(1), epoch/2)
+	}
+	return xdpos
+}
+
+func makeTrackerSignTxData(number uint64, blockHash common.Hash) []byte {
+	data := common.Hex2Bytes(common.HexSignMethod)
+	data = append(data, common.LeftPadBytes(new(big.Int).SetUint64(number).Bytes(), 32)...)
+	return append(data, blockHash.Bytes()...)
+}
+
+func makeTrackerSignTx(t *testing.T, signer types.Signer, nonce, blockNum uint64, blockHash common.Hash) *types.Transaction {
+	t.Helper()
+	tx, err := types.SignTx(types.NewTransaction(
+		nonce, common.BlockSignersBinary, common.Big0, 200_000, common.Big0,
+		makeTrackerSignTxData(blockNum, blockHash),
+	), signer, key)
+	if err != nil {
+		t.Fatalf("sign signTx: %v", err)
+	}
+	return tx
+}
+
+// TestTxTrackerTrackAllSignTxReplacementOrder verifies B12/F8: when the pool
+// holds neither tx (such as during journal reload), TrackAll enforces
+// legacypool.CheckSignTxReplacement so an older sign tx, equal-height sign tx,
+// randomize tx, or regular tx can never overwrite a tracked newer sign tx,
+// regardless of journal entry order.
+func TestTxTrackerTrackAllSignTxReplacementOrder(t *testing.T) {
+	cfg := params.TestChainConfig.Clone()
+	cfg.TIPRandomizeDisableBlock = big.NewInt(1000)
+
+	env := newTestEnvWithConfig(t, 10, 0, "", cfg)
+	defer env.close()
+
+	nonce := env.nonce()
+	sign15a := makeTrackerSignTx(t, env.signer, nonce, 15, common.Hash{0x15, 0x01})
+	sign15b := makeTrackerSignTx(t, env.signer, nonce, 15, common.Hash{0x15, 0x02})
+	sign30 := makeTrackerSignTx(t, env.signer, nonce, 30, common.Hash{0x30, 0x01})
+	randTx, err := types.SignTx(types.NewTransaction(nonce, common.RandomizeSMCBinary, common.Big0, 200_000, common.Big0, []byte{0x01}), env.signer, key)
+	if err != nil {
+		t.Fatalf("sign randomize tx: %v", err)
+	}
+	regHigh, err := types.SignTx(types.NewTransaction(nonce, common.Address{0xaa}, big.NewInt(1000), params.TxGas, bumpedPrice(env.gasPrice()), nil), env.signer, key)
+	if err != nil {
+		t.Fatalf("sign regular tx: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		order []*types.Transaction
+		want  *types.Transaction
+	}{
+		{"old then new sign", []*types.Transaction{sign15a, sign30}, sign30},
+		{"new then old sign", []*types.Transaction{sign30, sign15a}, sign30},
+		{"same-height signs keep first", []*types.Transaction{sign15a, sign15b}, sign15a},
+		{"sign then pre-fork randomize keeps sign", []*types.Transaction{sign30, randTx}, sign30},
+		{"pre-fork randomize then sign replaces with sign", []*types.Transaction{randTx, sign30}, sign30},
+		{"sign then regular keeps sign", []*types.Transaction{sign30, regHigh}, sign30},
+		{"pre-fork randomize then regular keeps randomize", []*types.Transaction{randTx, regHigh}, randTx},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := New("", time.Minute, cfg, env.pool)
+			tracker.TrackAll(tc.order)
+
+			tracker.mu.Lock()
+			kept := tracker.byAddr[address].Get(nonce)
+			count := len(tracker.all)
+			tracker.mu.Unlock()
+			if count != 1 || kept == nil || kept.Hash() != tc.want.Hash() {
+				t.Fatalf("kept = %v (count=%d), want %s", kept, count, tc.want.Hash().Hex())
+			}
+		})
+	}
+
+	// End-to-end journal file load in reverse order ([new, old]) must keep sign30.
+	t.Run("journal file reload [new, old] keeps newer sign", func(t *testing.T) {
+		var blob []byte
+		for _, tx := range []*types.Transaction{sign30, sign15a} {
+			enc, err := rlp.EncodeToBytes(tx)
+			if err != nil {
+				t.Fatalf("rlp encode: %v", err)
+			}
+			blob = append(blob, enc...)
+		}
+		jpath := filepath.Join(t.TempDir(), "txs.rlp")
+		if err := os.WriteFile(jpath, blob, 0o644); err != nil {
+			t.Fatalf("write journal: %v", err)
+		}
+
+		reloaded := New(jpath, time.Minute, cfg, env.pool)
+		if err := reloaded.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer reloaded.Stop()
+
+		reloaded.mu.Lock()
+		kept := reloaded.byAddr[address].Get(nonce)
+		count := len(reloaded.all)
+		reloaded.mu.Unlock()
+		if count != 1 || kept == nil || kept.Hash() != sign30.Hash() {
+			t.Fatalf("journal reload kept = %v (count=%d), want sign30 %s", kept, count, sign30.Hash().Hex())
+		}
+	})
+}
+
+// TestTxTrackerRetiresEvictedAndExpiredSignTxs verifies B13/F9:
+//   - Evicted expired local sign txs are immediately retired via Untrack, omitted
+//     from journal rotation, and not resurrected on reload.
+//   - Reorg-orphaned local sign txs are immediately retired via Untrack and not
+//     resurrected by recheck.
+//   - Pre-crash / direct recheck retires permanent CheckSignTxFields failures
+//     before journal rotation while retaining ErrSignTxFutureBlock.
+//   - resubmit retires permanent pool rejections (e.g., ErrSpecialTxNotFromSigner)
+//     while retaining ErrSignTxFutureBlock.
+func TestTxTrackerRetiresEvictedAndExpiredSignTxs(t *testing.T) {
+	t.Run("evicted expired local sign tx is untracked and not re-journaled", func(t *testing.T) {
+		cfg := params.TestChainConfig.Clone()
+		cfg.XDPoS = testXDPoSConfig(15) // 2-epoch window = 30 blocks
+		cfg.TIPSignTxRulesBlock = big.NewInt(0)
+		cfg.TIPRandomizeDisableBlock = big.NewInt(1000)
+
+		gspec := &core.Genesis{
+			Config:    cfg,
+			Alloc:     types.GenesisAlloc{address: {Balance: new(big.Int).Set(funds)}},
+			BaseFee:   big.NewInt(params.InitialBaseFee),
+			ExtraData: append(append(make([]byte, 32), address.Bytes()...), make([]byte, 65)...),
+		}
+		signer := types.LatestSigner(cfg)
+		_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 32, func(int, *core.BlockGen) {})
+
+		chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{})
+		if err != nil {
+			t.Fatalf("NewBlockChain: %v", err)
+		}
+		defer chain.Stop()
+
+		legacyPool := legacypool.New(legacypool.DefaultConfig, chain)
+		pool, err := txpool.New(0, chain, []txpool.SubPool{legacyPool})
+		if err != nil {
+			t.Fatalf("txpool.New: %v", err)
+		}
+		defer pool.Close()
+
+		pool.SetSignerCheck(func(_ *types.Header, addr common.Address) (bool, error) {
+			return addr == address, nil
+		})
+
+		journalPath := filepath.Join(t.TempDir(), "expired.rlp")
+		tracker := New(journalPath, time.Hour, cfg, pool)
+		pool.SetLocalTracker(tracker)
+		if err := tracker.Start(); err != nil {
+			t.Fatalf("tracker.Start: %v", err)
+		}
+		defer tracker.Stop()
+
+		sign0 := makeTrackerSignTx(t, signer, 0, 0, chain.Genesis().Hash())
+		if err := pool.AddLocal(sign0, true); err != nil {
+			t.Fatalf("AddLocal sign(0): %v", err)
+		}
+		tracker.mu.Lock()
+		_, initiallyTracked := tracker.all[sign0.Hash()]
+		tracker.mu.Unlock()
+		if !initiallyTracked {
+			t.Fatal("sign(0) should be tracked immediately after AddLocal")
+		}
+
+		// Advance past 2 epochs (head=31 -> pending=32; 32 - 0 > 30 -> expired).
+		if n, err := chain.InsertChain(blocks[:31]); err != nil {
+			t.Fatalf("InsertChain(%d): %v", n, err)
+		}
+		if err := pool.Sync(); err != nil {
+			t.Fatalf("pool.Sync: %v", err)
+		}
+		if pool.Has(sign0.Hash()) {
+			t.Fatal("expired sign(0) must be evicted from pool")
+		}
+		tracker.mu.Lock()
+		trackedCount := len(tracker.all)
+		_, addrEntry := tracker.byAddr[address]
+		tracker.mu.Unlock()
+		if trackedCount != 0 || addrEntry {
+			t.Fatalf("evicted expired sign(0) must be retired from tracker: all=%d byAddrEntry=%v", trackedCount, addrEntry)
+		}
+
+		// Rotate journal and reload into a fresh tracker: sign(0) must NOT return.
+		if resubmits := tracker.recheck(true); len(resubmits) != 0 {
+			t.Fatalf("recheck after eviction returned %d resubmits, want 0", len(resubmits))
+		}
+		reloaded := New(journalPath, time.Hour, cfg, pool)
+		if err := reloaded.journal.load(func(txs []*types.Transaction) []error {
+			reloaded.TrackAll(txs)
+			return nil
+		}); err != nil {
+			t.Fatalf("reload journal: %v", err)
+		}
+		reloaded.mu.Lock()
+		reloadedCount := len(reloaded.all)
+		reloaded.mu.Unlock()
+		if reloadedCount != 0 {
+			t.Fatalf("reloaded journal resurrected %d tx(s), want 0", reloadedCount)
+		}
+	})
+
+	t.Run("reorg-orphaned local sign tx is retired via Untrack and not resurrected", func(t *testing.T) {
+		cfg := params.TestChainConfig.Clone()
+		cfg.XDPoS = testXDPoSConfig(900)
+		cfg.TIPSignTxRulesBlock = big.NewInt(0)
+		cfg.TIPRandomizeDisableBlock = big.NewInt(1000)
+
+		gspec := &core.Genesis{
+			Config:    cfg,
+			Alloc:     types.GenesisAlloc{address: {Balance: new(big.Int).Set(funds)}},
+			BaseFee:   big.NewInt(params.InitialBaseFee),
+			ExtraData: append(append(make([]byte, 32), address.Bytes()...), make([]byte, 65)...),
+		}
+		signer := types.LatestSigner(cfg)
+
+		// Shared trunk 0..14; fork A has 15A; fork B has 15B -> 16B (higher TD).
+		genDb, trunk, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 14, func(int, *core.BlockGen) {})
+		forkA, _ := core.GenerateChain(cfg, trunk[len(trunk)-1], ethash.NewFaker(), genDb, 1, func(i int, gen *core.BlockGen) {
+			gen.SetExtra([]byte("fork-A-15"))
+		})
+		forkB, _ := core.GenerateChain(cfg, trunk[len(trunk)-1], ethash.NewFaker(), genDb, 2, func(i int, gen *core.BlockGen) {
+			gen.SetExtra([]byte("fork-B"))
+		})
+
+		chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{})
+		if err != nil {
+			t.Fatalf("NewBlockChain: %v", err)
+		}
+		defer chain.Stop()
+
+		legacyPool := legacypool.New(legacypool.DefaultConfig, chain)
+		pool, err := txpool.New(0, chain, []txpool.SubPool{legacyPool})
+		if err != nil {
+			t.Fatalf("txpool.New: %v", err)
+		}
+		defer pool.Close()
+
+		pool.SetSignerCheck(func(_ *types.Header, addr common.Address) (bool, error) {
+			return addr == address, nil
+		})
+		tracker := New("", time.Hour, cfg, pool)
+		pool.SetLocalTracker(tracker)
+
+		if _, err := chain.InsertChain(trunk); err != nil {
+			t.Fatalf("insert trunk: %v", err)
+		}
+		if _, err := chain.InsertChain(forkA); err != nil {
+			t.Fatalf("insert forkA: %v", err)
+		}
+		if err := pool.Sync(); err != nil {
+			t.Fatalf("pool.Sync on forkA: %v", err)
+		}
+
+		// Submit local sign(15, forkA[0].Hash()).
+		orphanSign := makeTrackerSignTx(t, signer, 0, 15, forkA[0].Hash())
+		if err := pool.AddLocal(orphanSign, true); err != nil {
+			t.Fatalf("AddLocal orphanSign: %v", err)
+		}
+
+		// Reorg to forkB (discards forkA[0]).
+		if _, err := chain.InsertChain(forkB); err != nil {
+			t.Fatalf("insert forkB: %v", err)
+		}
+		if err := pool.Sync(); err != nil {
+			t.Fatalf("pool.Sync on forkB: %v", err)
+		}
+		if pool.Has(orphanSign.Hash()) {
+			t.Fatal("reorg-orphaned sign tx must be evicted from pool")
+		}
+		tracker.mu.Lock()
+		trackedCount := len(tracker.all)
+		tracker.mu.Unlock()
+		if trackedCount != 0 {
+			t.Fatalf("reorg-orphaned sign tx must be retired from tracker, still tracking %d", trackedCount)
+		}
+		if resubmits := tracker.recheck(false); len(resubmits) != 0 {
+			t.Fatalf("recheck must not resurrect reorg-orphaned sign tx, got %d resubmits", len(resubmits))
+		}
+	})
+
+	t.Run("recheck retires permanent CheckSignTxFields errors but keeps ErrSignTxFutureBlock", func(t *testing.T) {
+		cfg := params.TestChainConfig.Clone()
+		cfg.XDPoS = testXDPoSConfig(15) // 2-epoch window = 30 blocks
+		cfg.TIPSignTxRulesBlock = big.NewInt(0)
+		cfg.TIPRandomizeDisableBlock = big.NewInt(1000)
+
+		gspec := &core.Genesis{
+			Config:    cfg,
+			Alloc:     types.GenesisAlloc{address: {Balance: new(big.Int).Set(funds)}},
+			BaseFee:   big.NewInt(params.InitialBaseFee),
+			ExtraData: append(append(make([]byte, 32), address.Bytes()...), make([]byte, 65)...),
+		}
+		signer := types.LatestSigner(cfg)
+		_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 32, func(int, *core.BlockGen) {})
+
+		chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{})
+		if err != nil {
+			t.Fatalf("NewBlockChain: %v", err)
+		}
+		defer chain.Stop()
+		if _, err := chain.InsertChain(blocks[:31]); err != nil {
+			t.Fatalf("InsertChain: %v", err)
+		}
+
+		legacyPool := legacypool.New(legacypool.DefaultConfig, chain)
+		pool, err := txpool.New(0, chain, []txpool.SubPool{legacyPool})
+		if err != nil {
+			t.Fatalf("txpool.New: %v", err)
+		}
+		defer pool.Close()
+		if err := pool.Sync(); err != nil {
+			t.Fatalf("pool.Sync: %v", err)
+		}
+		pool.SetSignerCheck(func(_ *types.Header, addr common.Address) (bool, error) {
+			return addr == address, nil
+		})
+
+		journalPath := filepath.Join(t.TempDir(), "recheck.rlp")
+		tracker := New(journalPath, time.Hour, cfg, pool)
+		if err := tracker.Start(); err != nil {
+			t.Fatalf("tracker.Start: %v", err)
+		}
+		defer tracker.Stop()
+
+		// head=31 -> pending=32. Build all 5 permanent CheckSignTxFields failures +
+		// 1 transient ErrSignTxFutureBlock (signed block 60 > 32 + 14).
+		expired := makeTrackerSignTx(t, signer, 0, 0, common.Hash{0x01})
+		badData, _ := types.SignTx(types.NewTransaction(1, common.BlockSignersBinary, common.Big0, 200_000, common.Big0, make([]byte, 100)), signer, key)
+		nonZeroVal, _ := types.SignTx(types.NewTransaction(2, common.BlockSignersBinary, big.NewInt(1), 200_000, common.Big0, makeTrackerSignTxData(30, common.Hash{0x02})), signer, key)
+		notMerge := makeTrackerSignTx(t, signer, 3, 31, common.Hash{0x03})
+		typedSign, _ := types.SignTx(types.NewTx(&types.DynamicFeeTx{
+			ChainID: cfg.ChainID, Nonce: 4, To: &common.BlockSignersBinary, Gas: 200_000,
+			GasFeeCap: common.Big0, GasTipCap: common.Big0, Value: common.Big0,
+			Data: makeTrackerSignTxData(30, common.Hash{0x04}),
+		}), signer, key)
+		futureSign := makeTrackerSignTx(t, signer, 5, 60, common.Hash{0x05})
+
+		tracker.TrackAll([]*types.Transaction{expired, badData, nonZeroVal, notMerge, typedSign, futureSign})
+
+		resubmits := tracker.recheck(true)
+		if len(resubmits) != 1 || resubmits[0].Hash() != futureSign.Hash() {
+			t.Fatalf("recheck resubmits = %v, want only futureSign %s", resubmits, futureSign.Hash().Hex())
+		}
+		tracker.mu.Lock()
+		_, futureStillTracked := tracker.all[futureSign.Hash()]
+		trackedCount := len(tracker.all)
+		tracker.mu.Unlock()
+		if trackedCount != 1 || !futureStillTracked {
+			t.Fatalf("tracker must retire all 5 permanent errors and keep futureSign: count=%d futureStillTracked=%v", trackedCount, futureStillTracked)
+		}
+
+		// Calling resubmit with futureSign (which pool rejects with ErrSignTxFutureBlock)
+		// MUST NOT prematurely retire futureSign.
+		tracker.resubmit(resubmits)
+		tracker.mu.Lock()
+		_, futureAfterResubmit := tracker.all[futureSign.Hash()]
+		tracker.mu.Unlock()
+		if !futureAfterResubmit {
+			t.Fatal("ErrSignTxFutureBlock must NOT prematurely retire a local sign tx in resubmit")
+		}
+
+		// Reloading rotated journal must contain only futureSign.
+		reloaded := New(journalPath, time.Hour, cfg, pool)
+		if err := reloaded.journal.load(func(txs []*types.Transaction) []error {
+			reloaded.TrackAll(txs)
+			return nil
+		}); err != nil {
+			t.Fatalf("reload journal: %v", err)
+		}
+		reloaded.mu.Lock()
+		_, reloadedFuture := reloaded.all[futureSign.Hash()]
+		reloadedCount := len(reloaded.all)
+		reloaded.mu.Unlock()
+		if reloadedCount != 1 || !reloadedFuture {
+			t.Fatalf("rotated journal must hold only futureSign: count=%d reloadedFuture=%v", reloadedCount, reloadedFuture)
+		}
+	})
+
+	t.Run("resubmit retires ErrSpecialTxNotFromSigner while retaining ErrSignTxFutureBlock", func(t *testing.T) {
+		cfg := params.TestChainConfig.Clone()
+		cfg.TIPSignTxRulesBlock = big.NewInt(0)
+		cfg.TIPRandomizeDisableBlock = big.NewInt(1000)
+
+		env := newTestEnvWithConfig(t, 15, 0, "", cfg)
+		defer env.close()
+
+		// Address is NOT a signer; pool rejects special txs from it with ErrSpecialTxNotFromSigner.
+		env.pool.SetSignerCheck(func(*types.Header, common.Address) (bool, error) {
+			return false, nil
+		})
+		nonce := env.nonce()
+		notSignerTx := makeTrackerSignTx(t, env.signer, nonce, 15, common.Hash{0xaa})
+		env.tracker.Track(notSignerTx)
+
+		resubmits := env.tracker.recheck(false)
+		if len(resubmits) != 1 || resubmits[0].Hash() != notSignerTx.Hash() {
+			t.Fatalf("recheck resubmits = %v, want notSignerTx", resubmits)
+		}
+		env.tracker.resubmit(resubmits)
+
+		env.tracker.mu.Lock()
+		trackedCount := len(env.tracker.all)
+		_, hasAddr := env.tracker.byAddr[address]
+		env.tracker.mu.Unlock()
+		if trackedCount != 0 || hasAddr {
+			t.Fatalf("resubmit must retire ErrSpecialTxNotFromSigner: count=%d hasAddr=%v", trackedCount, hasAddr)
+		}
+	})
+}
+
+// TestTxTrackerTransientSignerCheckRetainsLocalSpecialTxs verifies that a
+// transient signer-snapshot error during resubmit retains valid local sign and
+// randomize transactions across resubmit and journal rotation, admits them once
+// the snapshot recovers, and still permanently untracks confirmed non-signers.
+func TestTxTrackerTransientSignerCheckRetainsLocalSpecialTxs(t *testing.T) {
+	cfg := params.TestChainConfig.Clone()
+	cfg.XDPoS = testXDPoSConfig(900)
+	cfg.TIPSignTxRulesBlock = big.NewInt(0)
+	cfg.TIPRandomizeDisableBlock = big.NewInt(1000)
+
+	gspec := &core.Genesis{
+		Config:    cfg,
+		Alloc:     types.GenesisAlloc{address: {Balance: new(big.Int).Set(funds)}},
+		BaseFee:   big.NewInt(params.InitialBaseFee),
+		ExtraData: append(append(make([]byte, 32), address.Bytes()...), make([]byte, 65)...),
+	}
+	signer := types.LatestSigner(cfg)
+
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	defer chain.Stop()
+
+	legacyPool := legacypool.New(legacypool.DefaultConfig, chain)
+	pool, err := txpool.New(0, chain, []txpool.SubPool{legacyPool})
+	if err != nil {
+		t.Fatalf("txpool.New: %v", err)
+	}
+	defer pool.Close()
+
+	const (
+		modeUnavailable int32 = iota
+		modeSigner
+		modeNonSigner
+	)
+	var checkMode atomic.Int32
+	checkMode.Store(modeUnavailable)
+
+	pool.SetSignerCheck(func(_ *types.Header, addr common.Address) (bool, error) {
+		switch checkMode.Load() {
+		case modeUnavailable:
+			return false, errors.New("transient snapshot unavailable during sync")
+		case modeSigner:
+			return addr == address, nil
+		default:
+			return false, nil
+		}
+	})
+
+	journalPath := filepath.Join(t.TempDir(), "transient.rlp")
+	tracker := New(journalPath, time.Hour, cfg, pool)
+	pool.SetLocalTracker(tracker)
+	if err := tracker.Start(); err != nil {
+		t.Fatalf("tracker.Start: %v", err)
+	}
+	defer tracker.Stop()
+
+	sign0 := makeTrackerSignTx(t, signer, 0, 0, chain.Genesis().Hash())
+	randData := append(common.Hex2Bytes(common.HexSetOpening), make([]byte, 32)...)
+	rand1, err := types.SignTx(types.NewTransaction(1, common.RandomizeSMCBinary, common.Big0, 200_000, common.Big0, randData), signer, key)
+	if err != nil {
+		t.Fatalf("sign randomize tx: %v", err)
+	}
+	tracker.TrackAll([]*types.Transaction{sign0, rand1})
+
+	// Phase 1: transient snapshot error during resubmit + journal rotation keeps both tracked.
+	resubmits := tracker.recheck(true)
+	if len(resubmits) != 2 {
+		t.Fatalf("expected 2 resubmits during transient error, got %d", len(resubmits))
+	}
+	tracker.resubmit(resubmits)
+
+	tracker.mu.Lock()
+	_, signStillTracked := tracker.all[sign0.Hash()]
+	_, randStillTracked := tracker.all[rand1.Hash()]
+	trackedCount := len(tracker.all)
+	tracker.mu.Unlock()
+	if trackedCount != 2 || !signStillTracked || !randStillTracked {
+		t.Fatalf("transient snapshot error must keep both special txs tracked: count=%d sign=%v rand=%v", trackedCount, signStillTracked, randStillTracked)
+	}
+	if pool.Has(sign0.Hash()) || pool.Has(rand1.Hash()) {
+		t.Fatal("admission must remain fail-closed while snapshot is unavailable")
+	}
+
+	// Verify rotated journal retained both txs.
+	reloaded := New(journalPath, time.Hour, cfg, pool)
+	if err := reloaded.journal.load(func(txs []*types.Transaction) []error {
+		reloaded.TrackAll(txs)
+		return nil
+	}); err != nil {
+		t.Fatalf("reload journal after transient error: %v", err)
+	}
+	reloaded.mu.Lock()
+	_, reloadedSign := reloaded.all[sign0.Hash()]
+	_, reloadedRand := reloaded.all[rand1.Hash()]
+	reloadedCount := len(reloaded.all)
+	reloaded.mu.Unlock()
+	if reloadedCount != 2 || !reloadedSign || !reloadedRand {
+		t.Fatalf("rotated journal lost special txs during transient error: count=%d sign=%v rand=%v", reloadedCount, reloadedSign, reloadedRand)
+	}
+
+	// Phase 2: once snapshot recovers, resubmit admits both into the pool.
+	checkMode.Store(modeSigner)
+	resubmits = tracker.recheck(false)
+	if len(resubmits) != 2 {
+		t.Fatalf("expected 2 resubmits after snapshot recovery, got %d", len(resubmits))
+	}
+	tracker.resubmit(resubmits)
+	if !pool.Has(sign0.Hash()) || !pool.Has(rand1.Hash()) {
+		t.Fatalf("recovered special txs must enter pool: hasSign=%v hasRand=%v", pool.Has(sign0.Hash()), pool.Has(rand1.Hash()))
+	}
+
+	// Phase 3: confirmed (false, nil) non-signer still permanently untracks both sign and randomize txs.
+	checkMode.Store(modeNonSigner)
+	sign2 := makeTrackerSignTx(t, signer, 2, 0, chain.Genesis().Hash())
+	rand3, err := types.SignTx(types.NewTransaction(3, common.RandomizeSMCBinary, common.Big0, 200_000, common.Big0, randData), signer, key)
+	if err != nil {
+		t.Fatalf("sign randomize tx nonce 3: %v", err)
+	}
+	tracker.TrackAll([]*types.Transaction{sign2, rand3})
+
+	resubmits = tracker.recheck(false)
+	if len(resubmits) != 2 {
+		t.Fatalf("expected 2 resubmits for non-signer txs, got %d", len(resubmits))
+	}
+	tracker.resubmit(resubmits)
+
+	tracker.mu.Lock()
+	_, sign2Tracked := tracker.all[sign2.Hash()]
+	_, rand3Tracked := tracker.all[rand3.Hash()]
+	tracker.mu.Unlock()
+	if sign2Tracked || rand3Tracked {
+		t.Fatalf("confirmed non-signer special txs must be permanently untracked: sign2=%v rand3=%v", sign2Tracked, rand3Tracked)
+	}
+
+	// Rotate journal and verify untracked non-signer txs do not come back.
+	tracker.recheck(true)
+	reloadedAfter := New(journalPath, time.Hour, cfg, pool)
+	if err := reloadedAfter.journal.load(func(txs []*types.Transaction) []error {
+		reloadedAfter.TrackAll(txs)
+		return nil
+	}); err != nil {
+		t.Fatalf("reload journal after non-signer retirement: %v", err)
+	}
+	reloadedAfter.mu.Lock()
+	_, sign2Reloaded := reloadedAfter.all[sign2.Hash()]
+	_, rand3Reloaded := reloadedAfter.all[rand3.Hash()]
+	reloadedAfter.mu.Unlock()
+	if sign2Reloaded || rand3Reloaded {
+		t.Fatalf("retired non-signer special txs returned on journal reload: sign2=%v rand3=%v", sign2Reloaded, rand3Reloaded)
+	}
+}
+
+// TestTxTrackerReorgMinedOrphanSignTxNotResurrected verifies that when a local
+// sign(15, H15a) was mined in discarded block H16a and then reorged out to
+// H15b->H16b->H17b, LegacyPool.reset untracks sign(15, H15a) via onSpecialEvict
+// so TxTracker does not resurrect it and canonical sign(15, H15b) enters cleanly.
+func TestTxTrackerReorgMinedOrphanSignTxNotResurrected(t *testing.T) {
+	cfg := params.TestChainConfig.Clone()
+	cfg.XDPoS = testXDPoSConfig(900)
+	cfg.TIPSignTxRulesBlock = big.NewInt(0)
+	cfg.TIPRandomizeDisableBlock = big.NewInt(1000)
+
+	gspec := &core.Genesis{
+		Config:    cfg,
+		Alloc:     types.GenesisAlloc{address: {Balance: new(big.Int).Set(funds)}},
+		BaseFee:   big.NewInt(params.InitialBaseFee),
+		ExtraData: append(append(make([]byte, 32), address.Bytes()...), make([]byte, 65)...),
+	}
+	signer := types.LatestSigner(cfg)
+
+	genDB, trunk, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 14, func(int, *core.BlockGen) {})
+
+	// Fork A: block 15a, followed by block 16a mining sign(15, H15a).
+	forkA15, _ := core.GenerateChain(cfg, trunk[len(trunk)-1], ethash.NewFaker(), genDB, 1, func(i int, b *core.BlockGen) {
+		b.SetExtra([]byte("forkA-15"))
+	})
+	block15a := forkA15[0]
+	sign15a := makeTrackerSignTx(t, signer, 0, 15, block15a.Hash())
+
+	forkA16, _ := core.GenerateChain(cfg, block15a, ethash.NewFaker(), genDB, 1, func(i int, b *core.BlockGen) {
+		b.SetExtra([]byte("forkA-16"))
+		b.AddTx(sign15a)
+	})
+	block16a := forkA16[0]
+
+	// Fork B: blocks 15b->16b->17b (longer chain triggering reorg from 16a to 17b).
+	forkB, _ := core.GenerateChain(cfg, trunk[len(trunk)-1], ethash.NewFaker(), genDB, 3, func(i int, b *core.BlockGen) {
+		b.SetExtra([]byte("forkB"))
+	})
+	block15b := forkB[0]
+
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	defer chain.Stop()
+
+	if _, err := chain.InsertChain(trunk); err != nil {
+		t.Fatalf("InsertChain trunk: %v", err)
+	}
+
+	legacyPool := legacypool.New(legacypool.DefaultConfig, chain)
+	pool, err := txpool.New(0, chain, []txpool.SubPool{legacyPool})
+	if err != nil {
+		t.Fatalf("txpool.New: %v", err)
+	}
+	defer pool.Close()
+
+	pool.SetSignerCheck(func(_ *types.Header, addr common.Address) (bool, error) {
+		return addr == address, nil
+	})
+	journalPath := filepath.Join(t.TempDir(), "reorg-mined-orphan.rlp")
+	tracker := New(journalPath, time.Hour, cfg, pool)
+	pool.SetLocalTracker(tracker)
+	if err := tracker.Start(); err != nil {
+		t.Fatalf("tracker.Start: %v", err)
+	}
+	defer tracker.Stop()
+
+	// Import 15a and submit local sign(15, H15a) at nonce 0.
+	if _, err := chain.InsertChain(types.Blocks{block15a}); err != nil {
+		t.Fatalf("InsertChain 15a: %v", err)
+	}
+	if err := pool.Sync(); err != nil {
+		t.Fatalf("pool.Sync 15a: %v", err)
+	}
+	if err := pool.AddLocal(sign15a, true); err != nil {
+		t.Fatalf("AddLocal sign15a: %v", err)
+	}
+
+	// Import 16a mining sign15a (pool removes it on Forward; tracker still holds it).
+	if _, err := chain.InsertChain(types.Blocks{block16a}); err != nil {
+		t.Fatalf("InsertChain 16a: %v", err)
+	}
+	if err := pool.Sync(); err != nil {
+		t.Fatalf("pool.Sync 16a: %v", err)
+	}
+	if pool.Has(sign15a.Hash()) {
+		t.Fatal("sign15a should be removed from pool after being mined in 16a")
+	}
+
+	// Reorg from 16a to 17b (discarding 16a and 15a).
+	if _, err := chain.InsertChain(forkB); err != nil {
+		t.Fatalf("InsertChain forkB: %v", err)
+	}
+	if err := pool.Sync(); err != nil {
+		t.Fatalf("pool.Sync forkB: %v", err)
+	}
+	if pool.Has(sign15a.Hash()) {
+		t.Fatal("reset must not reinject orphaned sign15a")
+	}
+
+	// reset() must have untracked sign15a via onSpecialEvict.
+	tracker.mu.Lock()
+	trackedCount := len(tracker.all)
+	_, hasAddr := tracker.byAddr[address]
+	tracker.mu.Unlock()
+	if trackedCount != 0 || hasAddr {
+		t.Fatalf("orphaned sign15a mined in discarded block must be untracked: count=%d hasAddr=%v", trackedCount, hasAddr)
+	}
+
+	// Recheck + resubmit + journal rotation must NOT resurrect sign15a.
+	resubmits := tracker.recheck(true)
+	if len(resubmits) != 0 {
+		t.Fatalf("recheck must not resurrect orphaned sign15a, got %d resubmits", len(resubmits))
+	}
+	tracker.resubmit(resubmits)
+	if pool.Has(sign15a.Hash()) {
+		t.Fatal("orphaned sign15a was resurrected into pool by TxTracker")
+	}
+
+	// Canonical sign(15, H15b) at nonce 0 enters LegacyPool cleanly.
+	sign15b := makeTrackerSignTx(t, signer, 0, 15, block15b.Hash())
+	if err := pool.AddLocal(sign15b, true); err != nil {
+		t.Fatalf("canonical sign15b rejected: %v", err)
+	}
+	if !pool.Has(sign15b.Hash()) {
+		t.Fatal("canonical sign15b must be present in pool")
+	}
+	tracker.mu.Lock()
+	_, canonicalTracked := tracker.all[sign15b.Hash()]
+	trackedCount = len(tracker.all)
+	tracker.mu.Unlock()
+	if trackedCount != 1 || !canonicalTracked {
+		t.Fatalf("tracker must hold only canonical sign15b: count=%d tracked=%v", trackedCount, canonicalTracked)
+	}
+}
+
+// TestTxTrackerHeadRewindFutureBlockSignTxRetainedAndResubmitted verifies that
+// when a head rewind causes dropInvalidSpecialTxs to drop a local sign tx for
+// core.ErrSignTxFutureBlock, it is removed from LegacyPool without being
+// untracked from TxTracker, and is resubmitted cleanly once the head advances.
+func TestTxTrackerHeadRewindFutureBlockSignTxRetainedAndResubmitted(t *testing.T) {
+	cfg := params.TestChainConfig.Clone()
+	cfg.XDPoS = testXDPoSConfig(900)
+	cfg.TIPSignTxRulesBlock = big.NewInt(0)
+	cfg.TIPRandomizeDisableBlock = big.NewInt(1000)
+
+	gspec := &core.Genesis{
+		Config:    cfg,
+		Alloc:     types.GenesisAlloc{address: {Balance: new(big.Int).Set(funds)}},
+		BaseFee:   big.NewInt(params.InitialBaseFee),
+		ExtraData: append(append(make([]byte, 32), address.Bytes()...), make([]byte, 65)...),
+	}
+	signer := types.LatestSigner(cfg)
+
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	defer chain.Stop()
+
+	_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 15, func(int, *core.BlockGen) {})
+	if _, err := chain.InsertChain(blocks); err != nil {
+		t.Fatalf("InsertChain: %v", err)
+	}
+
+	legacyPool := legacypool.New(legacypool.DefaultConfig, chain)
+	pool, err := txpool.New(0, chain, []txpool.SubPool{legacyPool})
+	if err != nil {
+		t.Fatalf("txpool.New: %v", err)
+	}
+	defer pool.Close()
+
+	pool.SetSignerCheck(func(_ *types.Header, addr common.Address) (bool, error) {
+		return addr == address, nil
+	})
+	tracker := New("", time.Hour, cfg, pool)
+	pool.SetLocalTracker(tracker)
+
+	// Submit sign(30) while head=15 (pending=16, lookahead limit 16+14=30 -> valid).
+	sign30 := makeTrackerSignTx(t, signer, 0, 30, common.HexToHash("0x30"))
+	if err := pool.AddLocal(sign30, true); err != nil {
+		t.Fatalf("AddLocal sign(30): %v", err)
+	}
+	if !pool.Has(sign30.Hash()) {
+		t.Fatal("sign(30) should be in pool at head=15")
+	}
+
+	// Rewind head to 14 (pending=15 -> lookahead limit 29 < 30 -> ErrSignTxFutureBlock).
+	if err := chain.SetHead(14); err != nil {
+		t.Fatalf("SetHead(14): %v", err)
+	}
+	if err := pool.Sync(); err != nil {
+		t.Fatalf("pool.Sync after rewind: %v", err)
+	}
+	if pool.Has(sign30.Hash()) {
+		t.Fatal("sign(30) should be dropped from LegacyPool after head rewind")
+	}
+
+	// Must remain tracked in TxTracker (not retired via onSpecialEvict).
+	tracker.mu.Lock()
+	_, stillTracked := tracker.all[sign30.Hash()]
+	tracker.mu.Unlock()
+	if !stillTracked {
+		t.Fatal("ErrSignTxFutureBlock drop in dropInvalidSpecialTxs must NOT untrack sign(30) from TxTracker")
+	}
+
+	// A resubmit attempt while head is still 14 must also leave sign(30) tracked.
+	resubmits := tracker.recheck(false)
+	if len(resubmits) != 1 || resubmits[0].Hash() != sign30.Hash() {
+		t.Fatalf("expected sign(30) in recheck at head=14, got %v", resubmits)
+	}
+	tracker.resubmit(resubmits)
+	if pool.Has(sign30.Hash()) {
+		t.Fatal("sign(30) should still be rejected at head=14")
+	}
+	tracker.mu.Lock()
+	_, stillTracked = tracker.all[sign30.Hash()]
+	tracker.mu.Unlock()
+	if !stillTracked {
+		t.Fatal("resubmit ErrSignTxFutureBlock must retain sign(30) in TxTracker")
+	}
+
+	// Advance head back to 15 (pending=16 -> lookahead limit 30): TxTracker resubmits cleanly.
+	if _, err := chain.InsertChain(blocks[14:15]); err != nil {
+		t.Fatalf("re-insert block 15: %v", err)
+	}
+	if err := pool.Sync(); err != nil {
+		t.Fatalf("pool.Sync after advancing head: %v", err)
+	}
+	resubmits = tracker.recheck(false)
+	if len(resubmits) != 1 || resubmits[0].Hash() != sign30.Hash() {
+		t.Fatalf("expected sign(30) in recheck at head=15, got %v", resubmits)
+	}
+	tracker.resubmit(resubmits)
+	if !pool.Has(sign30.Hash()) {
+		t.Fatal("sign(30) must re-enter LegacyPool once head advances back to 15")
+	}
 }

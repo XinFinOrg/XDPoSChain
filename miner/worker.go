@@ -1136,6 +1136,7 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 	var coalescedLogs []*types.Log
 	signRules := w.signRules
 	loggedLocalSignErr := false
+	loggedLowGasSpecial := false
 	// first priority for special Txs
 	for _, tx := range specialTxs {
 		if !w.txFitsSize(tx) {
@@ -1181,7 +1182,12 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 		// unaffordable transaction and keep looking: a later sign transaction may still
 		// fit, and the per-transaction nonce and validity checks below stay in force.
 		if gp.Available(isAmsterdam) < minTxGas && tx.Gas() > 0 && !core.IsSignTransactionRoute(w.config, w.header.Number, tx) {
-			log.Trace("Not enough gas for further transactions", "hash", tx.Hash().Hex(), "tx.Gas", tx.Gas(), "gp", gp, "need", minTxGas)
+			if !loggedLowGasSpecial {
+				log.Warn("Skipping special transaction, not enough block gas left", "hash", tx.Hash().Hex(), "tx.Gas", tx.Gas(), "gp", gp, "need", minTxGas)
+				loggedLowGasSpecial = true
+			} else {
+				log.Debug("Skipping special transaction, not enough block gas left", "hash", tx.Hash().Hex(), "tx.Gas", tx.Gas(), "gp", gp, "need", minTxGas)
+			}
 			continue
 		}
 		// Error may be ignored here. The error has already been checked
