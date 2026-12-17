@@ -128,6 +128,110 @@ func TestAmsterdamRuntimeGasIncludesStateReservoir(t *testing.T) {
 	}
 }
 
+// TestAmsterdamRuntimeReusedStateGasIsPerInvocation pins that a state-gas
+// refund only credits storage created in the same runtime invocation. Reusing
+// the StateDB without finalising the previous call must not let the second call
+// refund the first call's creation charge and exceed its entry budget.
+func TestAmsterdamRuntimeReusedStateGasIsPerInvocation(t *testing.T) {
+	const gasLimit = 1_000_000
+	var (
+		address = common.BytesToAddress([]byte("contract"))
+		write   = func(value byte) []byte {
+			return []byte{
+				byte(vm.PUSH1), value,
+				byte(vm.PUSH1), 0x00,
+				byte(vm.SSTORE),
+				byte(vm.STOP),
+			}
+		}
+	)
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	var gasUsed uint64
+	cfg := &Config{
+		ChainConfig: params.TestChainConfig,
+		BlockNumber: big.NewInt(1),
+		GasLimit:    gasLimit,
+		State:       statedb,
+		EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+			OnTxEnd: func(receipt *types.Receipt, err error) {
+				if receipt != nil {
+					gasUsed = receipt.GasUsed
+				}
+			},
+		}},
+	}
+	statedb.CreateAccount(address)
+	statedb.SetCode(address, write(1))
+	if _, _, err := Call(address, nil, cfg); err != nil {
+		t.Fatalf("first Call: %v", err)
+	}
+	statedb.SetCode(address, write(0))
+	gasUsed = 0
+	if _, gasLeft, err := Call(address, nil, cfg); err != nil {
+		t.Fatalf("second Call: %v", err)
+	} else {
+		if gasLeft > gasLimit {
+			t.Errorf("second Call gas left = %d, exceeds entry budget %d", gasLeft, gasLimit)
+		}
+		if uint64(gasLimit)-gasLeft != gasUsed {
+			t.Errorf("second Call receipt gas = %d, want %d", gasUsed, uint64(gasLimit)-gasLeft)
+		}
+	}
+	if slot := statedb.GetState(address, common.Hash{}); slot != (common.Hash{}) {
+		t.Errorf("slot 0 = %x, want it cleared", slot)
+	}
+}
+
+// TestRuntimePreAmsterdamKeepsLegacySstoreOriginal pins that the invocation
+// StateDB wrapper is Amsterdam-only, so reused-state SSTORE pricing before
+// Amsterdam keeps the legacy committed original.
+func TestRuntimePreAmsterdamKeepsLegacySstoreOriginal(t *testing.T) {
+	config := params.TestChainConfig.Clone()
+	config.AmsterdamBlock = nil
+	config.OsakaBlock = nil
+	config.PragueBlock = nil
+	config.CancunBlock = nil
+	config.ShanghaiBlock = nil
+	config.LondonBlock = nil
+	config.BerlinBlock = nil
+	config.EIP1559Block = nil
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	address := common.BytesToAddress([]byte("contract"))
+	write := func(value byte) []byte {
+		return []byte{
+			byte(vm.PUSH1), value,
+			byte(vm.PUSH1), 0x00,
+			byte(vm.SSTORE),
+			byte(vm.STOP),
+		}
+	}
+	statedb.CreateAccount(address)
+	statedb.SetCode(address, write(1))
+	cfg := &Config{
+		ChainConfig: config,
+		BlockNumber: big.NewInt(1),
+		GasLimit:    100_000,
+		State:       statedb,
+	}
+	if _, _, err := Call(address, nil, cfg); err != nil {
+		t.Fatalf("first Call: %v", err)
+	}
+	statedb.SetCode(address, write(0))
+	cfg.GasLimit = 4_000
+	if _, _, err := Call(address, nil, cfg); err != nil {
+		t.Fatalf("second Call: %v", err)
+	}
+	if slot := statedb.GetState(address, common.Hash{}); slot != (common.Hash{}) {
+		t.Errorf("slot 0 = %x, want it cleared", slot)
+	}
+}
+
 // TestAmsterdamRuntimeCapsRegularGas pins that the runtime helpers cap the
 // execution-gas budget at MaxTxGas under Amsterdam and move the excess into
 // the state reservoir, mirroring the transaction-level split.

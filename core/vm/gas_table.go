@@ -95,13 +95,20 @@ var (
 	gasReturnDataCopy = memoryCopierGas(2)
 )
 
+func sstoreState(evm *EVM, contract *Contract, key common.Hash) (common.Hash, common.Hash) {
+	if reader, ok := evm.StateDB.(meteredStateReader); ok {
+		return reader.GetStateAndCommittedStateMetered(contract.Address(), key)
+	}
+	return evm.StateDB.GetStateAndCommittedState(contract.Address(), key)
+}
+
 func gasSStore(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
 	if evm.readOnly {
 		return GasCosts{}, ErrWriteProtection
 	}
 	var (
 		y, x              = stack.Back(1), stack.Back(0)
-		current, original = evm.StateDB.GetStateAndCommittedState(contract.Address(), x.Bytes32())
+		current, original = sstoreState(evm, contract, x.Bytes32())
 	)
 	// The legacy gas metering only takes into consideration the current state
 	// Legacy rules should be applied if we are in Petersburg (removal of EIP-1283)
@@ -190,7 +197,7 @@ func gasSStoreEIP2200(evm *EVM, contract *Contract, stack *Stack, mem *Memory, m
 	// Gas sentry honoured, do the actual gas calculation based on the stored value
 	var (
 		y, x              = stack.Back(1), stack.Back(0)
-		current, original = evm.StateDB.GetStateAndCommittedState(contract.Address(), x.Bytes32())
+		current, original = sstoreState(evm, contract, x.Bytes32())
 	)
 	value := common.Hash(y.Bytes32())
 
@@ -671,7 +678,7 @@ func gasSStore8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memo
 	var (
 		y, x              = stack.Back(1), stack.Back(0)
 		slot              = common.Hash(x.Bytes32())
-		current, original = evm.StateDB.GetStateAndCommittedState(contract.Address(), slot)
+		current, original = sstoreState(evm, contract, slot)
 		cost              GasCosts
 	)
 	// Check slot presence in the access list
