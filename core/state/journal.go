@@ -25,7 +25,6 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
-	"github.com/XinFinOrg/XDPoSChain/crypto"
 )
 
 type revision struct {
@@ -206,9 +205,10 @@ func (j *journal) balanceChange(addr common.Address, previous *big.Int) {
 	})
 }
 
-func (j *journal) setCode(address common.Address, prevCode []byte) {
+func (j *journal) setCode(address common.Address, prevHash common.Hash, prevCode []byte) {
 	j.append(codeChange{
 		account:  address,
+		prevHash: prevHash,
 		prevCode: prevCode,
 	})
 }
@@ -282,6 +282,7 @@ type (
 	}
 	codeChange struct {
 		account  common.Address
+		prevHash common.Hash
 		prevCode []byte
 	}
 
@@ -304,7 +305,6 @@ type (
 		address common.Address
 		slot    common.Hash
 	}
-
 	// Changes to transient storage
 	transientStorageChange struct {
 		account       common.Address
@@ -646,7 +646,7 @@ func (ch nonceChange) copy() journalEntry {
 }
 
 func (ch codeChange) revert(s *StateDB) {
-	s.getStateObject(ch.account).setCode(crypto.Keccak256Hash(ch.prevCode), ch.prevCode)
+	s.getStateObject(ch.account).setCode(ch.prevHash, ch.prevCode)
 }
 
 func (ch codeChange) dirtied() *common.Address {
@@ -656,6 +656,7 @@ func (ch codeChange) dirtied() *common.Address {
 func (ch codeChange) copy() journalEntry {
 	return codeChange{
 		account:  ch.account,
+		prevHash: ch.prevHash,
 		prevCode: common.CopyBytes(ch.prevCode),
 	}
 }

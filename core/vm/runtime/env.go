@@ -30,7 +30,12 @@ type invocationStateDB struct {
 	slots     map[storageSlot]invocationSlot
 	priced    map[storageSlot]common.Hash
 	journal   []slotJournalEntry
-	snapshots map[int]int
+	snapshots []invocationSnapshot
+}
+
+type invocationSnapshot struct {
+	id   int
+	mark int
 }
 
 type storageSlot struct {
@@ -51,10 +56,9 @@ type slotJournalEntry struct {
 
 func newInvocationStateDB(db vm.StateDB) *invocationStateDB {
 	return &invocationStateDB{
-		StateDB:   db,
-		slots:     make(map[storageSlot]invocationSlot),
-		priced:    make(map[storageSlot]common.Hash),
-		snapshots: make(map[int]int),
+		StateDB: db,
+		slots:   make(map[storageSlot]invocationSlot),
+		priced:  make(map[storageSlot]common.Hash),
 	}
 }
 
@@ -62,8 +66,8 @@ func newInvocationStateDB(db vm.StateDB) *invocationStateDB {
 func (db *invocationStateDB) ResetInvocationState() {
 	clear(db.slots)
 	clear(db.priced)
-	clear(db.snapshots)
-	db.journal = nil
+	db.snapshots = db.snapshots[:0]
+	db.journal = db.journal[:0]
 }
 
 func (db *invocationStateDB) rememberSlot(slot storageSlot) {
@@ -76,16 +80,20 @@ func (db *invocationStateDB) rememberSlot(slot storageSlot) {
 
 func (db *invocationStateDB) Snapshot() int {
 	id := db.StateDB.Snapshot()
-	db.snapshots[id] = len(db.journal)
+	db.snapshots = append(db.snapshots, invocationSnapshot{id: id, mark: len(db.journal)})
 	return id
 }
 
 func (db *invocationStateDB) RevertToSnapshot(id int) {
 	db.StateDB.RevertToSnapshot(id)
-	mark, ok := db.snapshots[id]
-	if !ok {
+	idx := len(db.snapshots) - 1
+	for idx >= 0 && db.snapshots[idx].id != id {
+		idx--
+	}
+	if idx < 0 {
 		return
 	}
+	mark := db.snapshots[idx].mark
 	for i := len(db.journal) - 1; i >= mark; i-- {
 		entry := db.journal[i]
 		if entry.existed {
@@ -95,11 +103,7 @@ func (db *invocationStateDB) RevertToSnapshot(id int) {
 		}
 	}
 	db.journal = db.journal[:mark]
-	for rev := range db.snapshots {
-		if rev >= id {
-			delete(db.snapshots, rev)
-		}
-	}
+	db.snapshots = db.snapshots[:idx]
 }
 
 func (db *invocationStateDB) GetStateAndCommittedState(address common.Address, key common.Hash) (common.Hash, common.Hash) {

@@ -237,6 +237,13 @@ func (g *GasBudget) RefundStateExact(stateGas, spilled uint64) {
 	g.UsedStateGas -= int64(stateGas + spilled)
 }
 
+// RefundRegularExact reverses a regular-gas charge by restoring the exact
+// amount to RegularGas and decrementing the usage accumulator.
+func (g *GasBudget) RefundRegularExact(regular uint64) {
+	g.RegularGas += regular
+	g.UsedRegularGas -= regular
+}
+
 // DrainRegular burns the remaining regular gas. It is used at the transaction
 // boundary after a top-level halt, where a state-gas refill must not hand
 // execution gas back to the sender.
