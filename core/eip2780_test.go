@@ -561,6 +561,152 @@ func TestCallRecipientChargeGasEvent(t *testing.T) {
 	}
 }
 
+// TestCallRecipientRejectedCallDoesNotReadDelegationTarget pins that a call
+// rejected by the post-OnEnter balance check does not latch a target-code read
+// error for the delegation it never dispatches.
+func TestCallRecipientRejectedCallDoesNotReadDelegationTarget(t *testing.T) {
+	config := eip8037CreateConfig()
+	var (
+		recipient = common.HexToAddress("0x00000000000000000000000000000000000000e8")
+		target    = common.HexToAddress("0x00000000000000000000000000000000000000e9")
+	)
+	disk := rawdb.NewMemoryDatabase()
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(disk))
+	if err != nil {
+		t.Fatalf("failed to open state: %v", err)
+	}
+	statedb.SetBalance(testSender, big.NewInt(1_000_000_000), 0)
+	statedb.SetCode(recipient, types.AddressToDelegation(target))
+	targetCode := []byte{byte(vm.STOP)}
+	statedb.SetCode(target, targetCode)
+	root, err := statedb.Commit(0, false)
+	if err != nil {
+		t.Fatalf("failed to commit state: %v", err)
+	}
+	if err := statedb.Database().TrieDB().Commit(root, false); err != nil {
+		t.Fatalf("failed to flush trie: %v", err)
+	}
+	rawdb.DeleteCode(disk, crypto.Keccak256Hash(targetCode))
+	statedb, err = state.New(root, state.NewDatabase(disk))
+	if err != nil {
+		t.Fatalf("failed to reopen state: %v", err)
+	}
+	header := &types.Header{
+		Number:     common.Big1,
+		Difficulty: new(big.Int),
+		GasLimit:   30_000_000,
+		BaseFee:    new(big.Int),
+	}
+	author := common.Address{}
+	tracer := &tracing.Hooks{
+		OnEnter: func(depth int, _ byte, from common.Address, _ common.Address, _ []byte, _ uint64, _ *big.Int) {
+			if depth == 0 {
+				statedb.SetBalance(from, new(big.Int), tracing.BalanceChangeUnspecified)
+			}
+		},
+	}
+	evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, config, vm.Config{NoBaseFee: true, Tracer: tracer})
+	msg := newTestMessage()
+	msg.To = &recipient
+	msg.Value = big.NewInt(1)
+	msg.GasLimit = 100_000
+	res, err := ApplyMessage(evm, msg, NewGasPool(header.GasLimit), common.Address{})
+	if err != nil {
+		t.Fatalf("ApplyMessage failed: %v", err)
+	}
+	if !errors.Is(res.Err, vm.ErrInsufficientBalance) {
+		t.Fatalf("execution error = %v, want %v", res.Err, vm.ErrInsufficientBalance)
+	}
+	intrinsic, err := IntrinsicGas(msg.Data, msg.AccessList, msg.SetCodeAuthorizations, msg.From, msg.To, uint256.MustFromBig(msg.Value), config.Rules(header.Number), params.CostPerStateByte)
+	if err != nil {
+		t.Fatalf("IntrinsicGas failed: %v", err)
+	}
+	if res.UsedGas != intrinsic.Sum() {
+		t.Fatalf("used gas = %d, want %d (only intrinsic gas)", res.UsedGas, intrinsic.Sum())
+	}
+	if err := statedb.Error(); err != nil {
+		t.Fatalf("state error = %v, want nil (rejected call must not read the target code)", err)
+	}
+}
+
+// TestCallRecipientPinsPricedCodeSelection pins that the recipient code
+// selection read while pricing is the one dispatched, even if OnEnter replaces
+// the recipient code with a delegation to another contract.
+func TestCallRecipientPinsPricedCodeSelection(t *testing.T) {
+	var (
+		recipient  = common.HexToAddress("0x00000000000000000000000000000000000000ea")
+		target     = common.HexToAddress("0x00000000000000000000000000000000000000eb")
+		targetCode = []byte{
+			byte(vm.PUSH1), 0x2a,
+			byte(vm.PUSH1), 0x00,
+			byte(vm.MSTORE),
+			byte(vm.PUSH1), 0x20,
+			byte(vm.PUSH1), 0x00,
+			byte(vm.RETURN),
+		}
+		statedb *state.StateDB
+	)
+	hooks := &tracing.Hooks{
+		OnEnter: func(depth int, _ byte, _ common.Address, _ common.Address, _ []byte, _ uint64, _ *big.Int) {
+			if depth == 0 {
+				statedb.SetCode(recipient, types.AddressToDelegation(target))
+			}
+		},
+	}
+	msg := newTestMessage()
+	msg.To = &recipient
+	msg.GasLimit = 100_000
+	res, _, _ := applyEIP2780MessageState(t, func(db *state.StateDB) {
+		statedb = db
+		db.SetCode(recipient, []byte{byte(vm.STOP)})
+		db.SetCode(target, targetCode)
+	}, msg, hooks, true)
+	if res.Err != nil {
+		t.Fatalf("execution error = %v", res.Err)
+	}
+	if len(res.ReturnData) != 0 {
+		t.Fatalf("return data = %x, want none from the priced STOP code", res.ReturnData)
+	}
+	if statedb.AddressInAccessList(target) {
+		t.Fatalf("target %s was warmed after dispatch used the priced selection", target)
+	}
+}
+
+// TestCallRecipientPinsCodeForDeletedRecipient pins that a priced selection
+// still executes when OnEnter removes a zero-value recipient account.
+func TestCallRecipientPinsCodeForDeletedRecipient(t *testing.T) {
+	recipient := common.HexToAddress("0x00000000000000000000000000000000000000ec")
+	code := []byte{
+		byte(vm.PUSH1), 0x2a,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.MSTORE),
+		byte(vm.PUSH1), 0x20,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.RETURN),
+	}
+	var statedb *state.StateDB
+	hooks := &tracing.Hooks{
+		OnEnter: func(depth int, _ byte, _ common.Address, _ common.Address, _ []byte, _ uint64, _ *big.Int) {
+			if depth == 0 {
+				statedb.DeleteAddress(recipient)
+			}
+		},
+	}
+	msg := newTestMessage()
+	msg.To = &recipient
+	msg.GasLimit = 100_000
+	res, _, _ := applyEIP2780MessageState(t, func(db *state.StateDB) {
+		statedb = db
+		db.SetCode(recipient, code)
+	}, msg, hooks, true)
+	if res.Err != nil {
+		t.Fatalf("execution error = %v", res.Err)
+	}
+	if want := common.LeftPadBytes([]byte{0x2a}, 32); !bytes.Equal(res.ReturnData, want) {
+		t.Fatalf("return data = %x, want %x from the priced code", res.ReturnData, want)
+	}
+}
+
 // TestCallRecipientFailedCallRefundsCreation pins that a failed top-level call
 // to an absent recipient refills the account-creation charge. The top frame
 // halts, so the refilled execution gas must be burnt rather than returned.
@@ -584,7 +730,7 @@ func TestCallRecipientFailedCallRefundsCreation(t *testing.T) {
 				reason: reason,
 			}
 			switch reason {
-			case tracing.GasChangeRefundAccountCreation:
+			case tracing.GasChangeTxRefundAccountCreation:
 				refunds = append(refunds, event)
 			case tracing.GasChangeTxFailedExecution:
 				drains = append(drains, event)
@@ -613,7 +759,7 @@ func TestCallRecipientFailedCallRefundsCreation(t *testing.T) {
 	}
 	// The whole charge spilled into regular gas, so the refund refills it and
 	// the halt drain then burns it.
-	if want := (txGasEvent{new: creation, reason: tracing.GasChangeRefundAccountCreation}); len(refunds) != 1 || refunds[0] != want {
+	if want := (txGasEvent{new: creation, reason: tracing.GasChangeTxRefundAccountCreation}); len(refunds) != 1 || refunds[0] != want {
 		t.Fatalf("account-creation refund events = %v, want [%+v]", refunds, want)
 	}
 	if want := (txGasEvent{old: creation, reason: tracing.GasChangeTxFailedExecution}); len(drains) != 1 || drains[0] != want {

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
@@ -668,53 +669,74 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 
 		// EIP-2780: charge the transaction recipient before entering the frame.
 		var (
-			charge      recipientCharge
-			executeCall = true
+			charge        vm.CallRecipientCharge
+			executeCall   = true
+			preCharge     vm.GasBudget
+			recipient     = *msg.To
+			isPrecompile  bool
+			target        common.Address
+			delegated     bool
+			recipientCode []byte
+			pinned        bool
 		)
 		if rules.IsAmsterdam {
+			preCharge = st.gasRemaining
+			isPrecompile = st.evm.IsPrecompile(recipient)
+			if rules.IsPrague && !isPrecompile {
+				code := st.state.GetCode(recipient)
+				// Only a callback can mutate the recipient code between pricing and
+				// dispatch; ordinary calls keep the stored code hash path.
+				if st.evm.Config.Tracer != nil && st.evm.Config.Tracer.OnEnter != nil {
+					recipientCode = slices.Clone(code)
+					pinned = true
+					code = recipientCode
+				}
+				target, delegated = types.ParseDelegation(code)
+			}
 			var covered bool
-			charge, covered = st.chargeCallRecipientEIP2780(rules, value)
+			charge, covered = vm.ChargeCallRecipient(rules, st.evm.Config.Tracer, &st.gasRemaining, vm.CallRecipientFacts{
+				CreateAccount:    !value.IsZero() && st.state.Empty(recipient),
+				CostPerStateByte: st.evm.Context.CostPerStateByte,
+				IsPrecompile:     isPrecompile,
+				Delegated:        delegated,
+				WarmTarget:       delegated && st.state.AddressInAccessList(target),
+			})
 			if !covered {
 				st.state.RevertToSnapshot(preExecSnapshot)
 				st.revertAuthChanges()
 				vmerr = vm.ErrOutOfGas
-				entry := st.gasRemaining
-				st.gasRemaining = entry.ExitHalt()
-				st.evm.CaptureTopFrameHalt(vm.CALL, msg.From, *msg.To, msg.Data, entry, st.gasRemaining, value.ToBig(), vmerr)
+				vm.HaltTopFrame(st.evm, &st.gasRemaining, vm.CALL, msg.From, recipient, msg.Data, value.ToBig(), vmerr)
 				executeCall = false
 			}
 		}
 		if executeCall {
 			// Warm the recipient's final delegation target after the pre-execution phase.
-			if !rules.IsAmsterdam || !st.evm.IsPrecompile(*msg.To) {
-				if addr, ok := types.ParseDelegation(st.state.GetCode(*msg.To)); ok {
+			if rules.IsAmsterdam && rules.IsPrague {
+				if delegated {
+					st.state.AddAddressToAccessList(target)
+				}
+				if pinned {
+					st.evm.SetTopFrameCode(recipient, recipientCode, nil)
+				}
+			} else if !rules.IsAmsterdam || !st.evm.IsPrecompile(recipient) {
+				if addr, ok := types.ParseDelegation(st.state.GetCode(recipient)); ok {
 					st.state.AddAddressToAccessList(addr)
-					// Only Prague resolves the designator, so only then is the code loaded.
-					if rules.IsAmsterdam && rules.IsPrague {
-						st.state.GetCode(addr)
-					}
 				}
 			}
 			// Execute the transaction's call.
 			to := st.to()
 			ret, result, vmerr = st.evm.Call(msg.From, to, msg.Data, st.gasRemaining.ForwardAll(), value)
 			st.gasRemaining.AbsorbTransaction(result)
-
-			// Undo the creation charge exactly; RefundState would turn an older spill into regular gas.
-			if rules.IsAmsterdam && charge.creation && vmerr != nil && st.state.Empty(to) {
+			// Preserve returned gas when a callback invalidates the
+			// pre-checked transfer balance; otherwise settle the halt.
+			if rules.IsAmsterdam && vmerr == vm.ErrInsufficientBalance {
 				prior := st.gasRemaining
-				st.gasRemaining.RefundStateExact(charge.stateGas, charge.spilled)
-				if st.evm.Config.Tracer.HasGasHook() {
-					st.evm.Config.Tracer.EmitGasChange(prior.AsTracing(), st.gasRemaining.AsTracing(), tracing.GasChangeRefundAccountCreation)
-				}
-			}
-			// Burn the remaining regular gas on a top-level halt.
-			if rules.IsAmsterdam && vmerr != nil && vmerr != vm.ErrExecutionReverted {
-				prior := st.gasRemaining
-				st.gasRemaining.DrainRegular()
+				st.gasRemaining = preCharge
 				if st.evm.Config.Tracer.HasGasHook() && prior.AsTracing() != st.gasRemaining.AsTracing() {
-					st.evm.Config.Tracer.EmitGasChange(prior.AsTracing(), st.gasRemaining.AsTracing(), tracing.GasChangeTxFailedExecution)
+					st.evm.Config.Tracer.EmitGasChange(prior.AsTracing(), st.gasRemaining.AsTracing(), tracing.GasChangeTxRecipientRefund)
 				}
+			} else {
+				vm.SettleTopFrameCall(rules, st.evm.Config.Tracer, &st.gasRemaining, charge, st.state, to, vmerr)
 			}
 		}
 	}
@@ -768,69 +790,6 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 		Err:        vmerr,
 		ReturnData: ret,
 	}, nil
-}
-
-// recipientCharge records the EIP-2780 top-level recipient charge and how its
-// state component split across the two gas dimensions. A failed call must undo
-// exactly these debits.
-type recipientCharge struct {
-	creation bool
-	stateGas uint64 // charged to the state reservoir
-	spilled  uint64 // borrowed from regular gas
-}
-
-// chargeCallRecipientEIP2780 applies the EIP-2780 transaction top-level gas costs for
-// a message-call transaction, charged before any opcode executes:
-//
-//   - if the recipient is EIP-161 non-existent and the transaction carries value,
-//     charge for account creation.
-//
-//   - if the recipient is an EIP-7702 delegated account, resolving the delegation
-//     loads the target's code, charged an additional cold account access in
-//     regular gas. EIP-7702 is only resolved from Prague on, and a precompile
-//     recipient runs instead of its code, so neither case loads the target.
-//
-// It reports the applied charge and whether the budget covered the whole cost.
-// The charge is atomic: on failure neither dimension is debited.
-func (st *stateTransition) chargeCallRecipientEIP2780(rules params.Rules, value *uint256.Int) (recipientCharge, bool) {
-	var (
-		cost   vm.GasCosts
-		to     = *st.msg.To
-		charge recipientCharge
-	)
-	// Match the opcode path, which uses StateDB.Empty: a state override can
-	// leave an existing EIP-161-empty account that a value transfer recreates.
-	if !value.IsZero() && st.state.Empty(to) {
-		cost.StateGas += params.AccountCreationSize * st.evm.Context.CostPerStateByte
-		charge.creation = true
-	}
-	if rules.IsPrague && !st.evm.IsPrecompile(to) {
-		if target, ok := types.ParseDelegation(st.state.GetCode(to)); ok {
-			// EIP-2780: resolving the delegation loads the target's code. The
-			// target is warmed right after this charge, so it takes the warm rate
-			// only when the transaction's access list already contains it.
-			access := params.ColdAccountAccessAmsterdam
-			if st.state.AddressInAccessList(target) {
-				access = params.WarmAccountAccessAmsterdam
-			}
-			cost.RegularGas += access
-		}
-	}
-	if cost == (vm.GasCosts{}) {
-		return charge, true
-	}
-	prior, covered := st.gasRemaining.Charge(cost)
-	if !covered {
-		return recipientCharge{}, false
-	}
-	if cost.StateGas > 0 {
-		charge.stateGas = min(cost.StateGas, prior.StateGas)
-		charge.spilled = cost.StateGas - charge.stateGas
-	}
-	if st.evm.Config.Tracer.HasGasHook() {
-		st.evm.Config.Tracer.EmitGasChange(prior.AsTracing(), st.gasRemaining.AsTracing(), tracing.GasChangeTxRuntimeGas)
-	}
-	return charge, true
 }
 
 // validateAuthorization validates an EIP-7702 authorization against the state.
@@ -1056,7 +1015,7 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 	if st.evm.Config.Tracer.HasGasHook() {
 		refunded := left
 		refunded.Regular += refund
-		st.emitSettlementGasChange(left, refunded, tracing.GasChangeTxRefunds)
+		st.evm.Config.Tracer.EmitGasChange(left, refunded, tracing.GasChangeTxRefunds)
 		left = refunded
 	}
 	gasLeft += refund
@@ -1071,7 +1030,7 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 			deducted := min(diff, floored.Regular)
 			floored.Regular -= deducted
 			floored.State -= diff - deducted
-			st.emitSettlementGasChange(left, floored, tracing.GasChangeTxDataFloor)
+			st.evm.Config.Tracer.EmitGasChange(left, floored, tracing.GasChangeTxDataFloor)
 			left = floored
 		}
 		gasLeft -= diff
@@ -1096,20 +1055,10 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 			st.state.AddBalance(st.from(), refund, tracing.BalanceIncreaseGasReturn)
 		}
 		if st.evm.Config.Tracer.HasGasHook() {
-			st.emitSettlementGasChange(left, tracing.Gas{}, tracing.GasChangeTxLeftOverReturned)
+			st.evm.Config.Tracer.EmitGasChange(left, tracing.Gas{}, tracing.GasChangeTxLeftOverReturned)
 		}
 	}
 	return gasUsed, peakUsed, nil
-}
-
-// emitSettlementGasChange reports a settlement gas movement: V2 sees the
-// two-dimensional vector, while V1 keeps the scalar total in Regular.
-func (st *stateTransition) emitSettlementGasChange(old, new tracing.Gas, reason tracing.GasChangeReason) {
-	if st.evm.Config.Tracer.OnGasChangeV2 == nil {
-		old = tracing.Gas{Regular: old.Regular + old.State}
-		new = tracing.Gas{Regular: new.Regular + new.State}
-	}
-	st.evm.Config.Tracer.EmitGasChange(old, new, reason)
 }
 
 // calcRefund computes the EIP-3529 refund cap against tx_gas_used_before_refund.

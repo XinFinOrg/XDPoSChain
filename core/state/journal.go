@@ -25,7 +25,6 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
-	"github.com/XinFinOrg/XDPoSChain/crypto"
 )
 
 type revision struct {
@@ -206,9 +205,10 @@ func (j *journal) balanceChange(addr common.Address, previous *big.Int) {
 	})
 }
 
-func (j *journal) setCode(address common.Address, prevCode []byte) {
+func (j *journal) setCode(address common.Address, prevHash common.Hash, prevCode []byte) {
 	j.append(codeChange{
 		account:  address,
+		prevHash: prevHash,
 		prevCode: prevCode,
 	})
 }
@@ -240,6 +240,10 @@ func (j *journal) accessListAddSlot(addr common.Address, slot common.Hash) {
 		address: addr,
 		slot:    slot,
 	})
+}
+
+func (j *journal) accessListReset(prev *accessList) {
+	j.append(accessListResetChange{prev: prev})
 }
 
 type (
@@ -282,6 +286,7 @@ type (
 	}
 	codeChange struct {
 		account  common.Address
+		prevHash common.Hash
 		prevCode []byte
 	}
 
@@ -303,6 +308,9 @@ type (
 	accessListAddSlotChange struct {
 		address common.Address
 		slot    common.Hash
+	}
+	accessListResetChange struct {
+		prev *accessList
 	}
 
 	// Changes to transient storage
@@ -646,7 +654,7 @@ func (ch nonceChange) copy() journalEntry {
 }
 
 func (ch codeChange) revert(s *StateDB) {
-	s.getStateObject(ch.account).setCode(crypto.Keccak256Hash(ch.prevCode), ch.prevCode)
+	s.getStateObject(ch.account).setCode(ch.prevHash, ch.prevCode)
 }
 
 func (ch codeChange) dirtied() *common.Address {
@@ -656,6 +664,7 @@ func (ch codeChange) dirtied() *common.Address {
 func (ch codeChange) copy() journalEntry {
 	return codeChange{
 		account:  ch.account,
+		prevHash: ch.prevHash,
 		prevCode: common.CopyBytes(ch.prevCode),
 	}
 }
@@ -762,5 +771,19 @@ func (ch accessListAddSlotChange) copy() journalEntry {
 	return accessListAddSlotChange{
 		address: ch.address,
 		slot:    ch.slot,
+	}
+}
+
+func (ch accessListResetChange) revert(s *StateDB) {
+	s.accessList = ch.prev
+}
+
+func (ch accessListResetChange) dirtied() *common.Address {
+	return nil
+}
+
+func (ch accessListResetChange) copy() journalEntry {
+	return accessListResetChange{
+		prev: ch.prev.Copy(),
 	}
 }

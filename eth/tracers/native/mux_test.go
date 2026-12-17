@@ -45,6 +45,25 @@ func TestMuxTracerGasChangeV1Fallback(t *testing.T) {
 	}
 }
 
+// TestMuxTracerGasChangeV1Settlement pins that a V1-only child receives the
+// scalar total for transaction settlement events and regular gas for frames.
+func TestMuxTracerGasChangeV1Settlement(t *testing.T) {
+	var events []uint64
+	mux := &muxTracer{names: []string{"v1"}, tracers: []*tracers.Tracer{v1GasTracer(&events)}}
+	mux.OnGasChangeV2(tracing.Gas{State: 100}, tracing.Gas{}, tracing.GasChangeTxLeftOverReturned)
+	mux.OnGasChangeV2(tracing.Gas{Regular: 10, State: 1}, tracing.Gas{Regular: 5, State: 2}, tracing.GasChangeTxRefunds)
+	mux.OnGasChangeV2(tracing.Gas{Regular: 10, State: 1}, tracing.Gas{Regular: 5, State: 2}, tracing.GasChangeCallOpCode)
+	want := []uint64{100, 0, 11, 7, 10, 5}
+	if len(events) != len(want) {
+		t.Fatalf("V1-only child got %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("V1-only child got %v, want %v", events, want)
+		}
+	}
+}
+
 // TestMuxTracerGasChangeV2Preference pins that a child implementing both hook
 // variants is only called through V2.
 func TestMuxTracerGasChangeV2Preference(t *testing.T) {

@@ -72,6 +72,10 @@ func (s *hookedStateDB) GetCode(addr common.Address) []byte {
 	return s.inner.GetCode(addr)
 }
 
+func (s *hookedStateDB) PeekCode(addr common.Address) ([]byte, error) {
+	return s.inner.PeekCode(addr)
+}
+
 func (s *hookedStateDB) GetCodeSize(addr common.Address) int {
 	return s.inner.GetCodeSize(addr)
 }

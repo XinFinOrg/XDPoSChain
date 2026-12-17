@@ -61,8 +61,34 @@ func TestHooksEmitGasChange(t *testing.T) {
 
 	v1Calls, v1Old, v1New = 0, 0, 0
 	(&Hooks{OnGasChange: v1}).EmitGasChange(old, new, GasChangeTxRefunds)
+	if v1Calls != 1 || v1Old != 11 || v1New != 7 {
+		t.Errorf("V1 fallback settlement: calls %d, have %d -> %d, want 11 -> 7", v1Calls, v1Old, v1New)
+	}
+
+	v1Calls, v1Old, v1New = 0, 0, 0
+	(&Hooks{OnGasChange: v1}).EmitGasChange(old, new, GasChangeTxRuntimeGas)
+	if v1Calls != 1 || v1Old != 11 || v1New != 7 {
+		t.Errorf("V1 fallback charge: calls %d, have %d -> %d, want 11 -> 7", v1Calls, v1Old, v1New)
+	}
+
+	v1Calls, v1Old, v1New = 0, 0, 0
+	(&Hooks{OnGasChange: v1}).EmitGasChange(old, new, GasChangeTxRefundAccountCreation)
+	if v1Calls != 1 || v1Old != 11 || v1New != 7 {
+		t.Errorf("V1 fallback tx creation refund: calls %d, have %d -> %d, want 11 -> 7", v1Calls, v1Old, v1New)
+	}
+
+	v1Calls, v1Old, v1New = 0, 0, 0
+	(&Hooks{OnGasChange: v1}).EmitGasChange(old, new, GasChangeCallOpCode)
 	if v1Calls != 1 || v1Old != 10 || v1New != 5 {
-		t.Errorf("V1 fallback: calls %d, have %d -> %d, want 10 -> 5", v1Calls, v1Old, v1New)
+		t.Errorf("V1 fallback frame: calls %d, have %d -> %d, want 10 -> 5", v1Calls, v1Old, v1New)
+	}
+
+	for _, reason := range []GasChangeReason{GasChangeRefundAccountCreation, GasChangeRefundRevertedState} {
+		v1Calls, v1Old, v1New = 0, 0, 0
+		(&Hooks{OnGasChange: v1}).EmitGasChange(old, new, reason)
+		if v1Calls != 1 || v1Old != 10 || v1New != 5 {
+			t.Errorf("V1 fallback frame refund %v: calls %d, have %d -> %d, want 10 -> 5", reason, v1Calls, v1Old, v1New)
+		}
 	}
 
 	v1Calls, v2Calls = 0, 0

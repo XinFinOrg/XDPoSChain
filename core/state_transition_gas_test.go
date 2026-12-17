@@ -18,6 +18,7 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -288,6 +289,111 @@ func TestTxGasChangeStreamStateLeftover(t *testing.T) {
 		txev(authRefund, 0, tracing.GasChangeTxLeftOverReturned),
 	}
 	checkTxGasEvents(t, "V1 settlement", run(false), wantV1)
+}
+
+// TestTopFrameInsufficientBalanceRefundsRecipientCharge pins that a transfer
+// rejected after OnEnter, once the sender can no longer pay, returns the
+// untouched frame budget and undoes the EIP-2780 recipient charge while keeping
+// the intrinsic cost and the transaction nonce.
+func TestTopFrameInsufficientBalanceRefundsRecipientCharge(t *testing.T) {
+	config := eip8037CreateConfig()
+	const gasLimit = 300_000
+	var (
+		fresh     = common.HexToAddress("0x00000000000000000000000000000000000000f1")
+		delegated = common.HexToAddress("0x00000000000000000000000000000000000000f2")
+		target    = common.HexToAddress("0x00000000000000000000000000000000000000f3")
+		creation  = uint64(params.AccountCreationSize * params.CostPerStateByte)
+	)
+	tests := []struct {
+		name      string
+		to        common.Address
+		value     *big.Int
+		charge    uint64
+		wantEmpty bool
+		setup     func(*state.StateDB)
+	}{
+		{
+			name:      "creation charge",
+			to:        fresh,
+			value:     big.NewInt(1),
+			charge:    creation,
+			wantEmpty: true,
+		},
+		{
+			name:   "delegation charge",
+			to:     delegated,
+			value:  big.NewInt(1),
+			charge: params.ColdAccountAccessAmsterdam,
+			setup: func(db *state.StateDB) {
+				db.SetCode(delegated, types.AddressToDelegation(target))
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := newTestMessage()
+			msg.To = &tt.to
+			msg.Value = tt.value
+			msg.GasLimit = gasLimit
+
+			var (
+				sender          *state.StateDB
+				refunds         []txGasEvent
+				settlementCount int
+			)
+			tracer := &tracing.Hooks{
+				OnEnter: func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) {
+					sender.SetBalance(testSender, new(big.Int), 0)
+				},
+				OnGasChangeV2: func(prior, next tracing.Gas, reason tracing.GasChangeReason) {
+					switch reason {
+					case tracing.GasChangeTxRecipientRefund:
+						refunds = append(refunds, txGasEvent{
+							old: prior.Regular, new: next.Regular,
+							oldState: prior.State, newState: next.State,
+							reason: reason,
+						})
+					case tracing.GasChangeTxRefunds:
+						settlementCount++
+					}
+				},
+			}
+			res, gp, statedb := applyEIP2780Message(t, func(db *state.StateDB) {
+				sender = db
+				if tt.setup != nil {
+					tt.setup(db)
+				}
+			}, msg, tracer)
+			if !errors.Is(res.Err, vm.ErrInsufficientBalance) {
+				t.Fatalf("execution error = %v, want %v", res.Err, vm.ErrInsufficientBalance)
+			}
+			cost, err := IntrinsicGas(nil, nil, nil, testSender, msg.To, uint256.MustFromBig(msg.Value), config.Rules(common.Big1), params.CostPerStateByte)
+			if err != nil {
+				t.Fatalf("IntrinsicGas: %v", err)
+			}
+			if gp.cumulativeRegular != cost.RegularGas || gp.cumulativeState != cost.StateGas {
+				t.Errorf("gas = regular %d state %d, want regular %d state %d",
+					gp.cumulativeRegular, gp.cumulativeState, cost.RegularGas, cost.StateGas)
+			}
+			if nonce := statedb.GetNonce(testSender); nonce != 1 {
+				t.Errorf("sender nonce = %d, want 1", nonce)
+			}
+			if got := statedb.Empty(tt.to); got != tt.wantEmpty {
+				t.Errorf("recipient empty = %v, want %v", got, tt.wantEmpty)
+			}
+			want := txGasEvent{
+				old:      gasLimit - cost.RegularGas - tt.charge,
+				new:      gasLimit - cost.RegularGas,
+				oldState: cost.StateGas,
+				newState: cost.StateGas,
+				reason:   tracing.GasChangeTxRecipientRefund,
+			}
+			checkTxGasEvents(t, "recipient refund", refunds, []txGasEvent{want})
+			if settlementCount > 1 {
+				t.Errorf("GasChangeTxRefunds events = %d, want at most 1", settlementCount)
+			}
+		})
+	}
 }
 
 // TestGasPoolReceiptGasSplit pins the EIP-7778 split: after Amsterdam the

@@ -118,7 +118,8 @@ type (
 	// FaultHook is invoked when an error occurs during the execution of an opcode.
 	FaultHook = func(pc uint64, op byte, gas, cost uint64, scope OpContext, depth int, err error)
 
-	// GasChangeHook is invoked when the gas changes.
+	// GasChangeHook is invoked when the gas changes. It receives a scalar
+	// projection (see ScalarGas); register GasChangeHookV2 for both dimensions.
 	GasChangeHook = func(old, new uint64, reason GasChangeReason)
 
 	// GasChangeHookV2 is invoked when any gas dimension changes, including the
@@ -239,8 +240,26 @@ func (h *Hooks) HasGasHook() bool {
 	return h != nil && (h.OnGasChangeV2 != nil || h.OnGasChange != nil)
 }
 
+// ScalarGas projects a gas vector to the scalar reported to V1 tracers.
+// Under Amsterdam transaction-level events report Regular + State so their
+// scalar balances account for the state-gas dimension, while frame events
+// keep reporting regular gas only. Tracers that need both dimensions must
+// register OnGasChangeV2.
+func ScalarGas(g Gas, reason GasChangeReason) uint64 {
+	switch reason {
+	case GasChangeTxInitialBalance, GasChangeTxIntrinsicGas,
+		GasChangeTxRefunds, GasChangeTxLeftOverReturned, GasChangeTxDataFloor,
+		GasChangeTxRuntimeGas, GasChangeTxFailedExecution,
+		GasChangeTxRecipientRefund, GasChangeTxRefundAccountCreation,
+		GasChangeRefundAuthorization:
+		return g.Regular + g.State
+	default:
+		return g.Regular
+	}
+}
+
 // EmitGasChange dispatches a gas change, preferring the V2 hook and falling
-// back to the V1 hook with the regular dimension only. Only one is invoked.
+// back to the V1 hook with the scalar projection. Only one is invoked.
 func (h *Hooks) EmitGasChange(old, new Gas, reason GasChangeReason) {
 	if h == nil || reason == GasChangeIgnored {
 		return
@@ -250,7 +269,7 @@ func (h *Hooks) EmitGasChange(old, new Gas, reason GasChangeReason) {
 		return
 	}
 	if h.OnGasChange != nil {
-		h.OnGasChange(old.Regular, new.Regular, reason)
+		h.OnGasChange(ScalarGas(old, reason), ScalarGas(new, reason), reason)
 	}
 }
 
@@ -384,7 +403,8 @@ const (
 	GasChangeTxDataFloor GasChangeReason = 19
 
 	// GasChangeRefundAccountCreation represents the cancellation of a
-	// pre-charged account-creation cost when no account is created.
+	// pre-charged account-creation cost when no account is created inside a
+	// frame.
 	GasChangeRefundAccountCreation GasChangeReason = 20
 
 	// GasChangeTxRuntimeGas is the gas charged for the state-dependent costs of
@@ -415,6 +435,16 @@ const (
 	// Unlike GasChangeCallFailedExecution it is emitted after the top-level
 	// frame has exited, during transaction settlement.
 	GasChangeTxFailedExecution GasChangeReason = 27
+
+	// GasChangeTxRecipientRefund is the cancellation of the EIP-2780 recipient
+	// charge when the top-level transfer is rejected before dispatch because a
+	// frame callback invalidated the sender's balance. It is emitted before
+	// settlement, separately from GasChangeTxRefunds.
+	GasChangeTxRecipientRefund GasChangeReason = 28
+
+	// GasChangeTxRefundAccountCreation is the transaction-boundary cancellation
+	// of the top-level account-creation charge when no account is created.
+	GasChangeTxRefundAccountCreation GasChangeReason = 29
 
 	// GasChangeIgnored is a special value that can be used to indicate that the gas change should be ignored as
 	// it will be "manually" tracked by a direct emit of the gas change event.
