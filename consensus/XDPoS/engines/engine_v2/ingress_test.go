@@ -16,9 +16,13 @@ import (
 )
 
 // TestVerifyMsgSignature_MarksUnrecoverableSignature checks that a signature
-// no key can be recovered from carries ErrUnrecoverableSignature, which the
-// eth handler disconnects a peer for, and that a high-S signature does not:
-// a node without the low-S check relays one honestly.
+// the format check rejects carries ErrUnrecoverableSignature, which the eth
+// handler disconnects a peer for, and that one an honest node may relay does
+// not: a high S (a node without the low-S check accepts it) or recovery ids 4
+// to 7 (the pure-Go backend recovers them). An r that recovers no key fails
+// Ecrecover in every build, so no node relays it, but it passes the format
+// check and is rejected as ErrInvalidSignature too: only the format check
+// decides a disconnect.
 func TestVerifyMsgSignature_MarksUnrecoverableSignature(t *testing.T) {
 	x := &XDPoS_v2{}
 	msg := common.HexToHash("0xabc2")
@@ -33,13 +37,27 @@ func TestVerifyMsgSignature_MarksUnrecoverableSignature(t *testing.T) {
 	assert.False(t, verified)
 	assert.ErrorIs(t, err, utils.ErrUnrecoverableSignature, "wrong length")
 
-	// The pure-Go backend recovers a key from recovery ids 4 to 7 and the cgo
-	// one does not, so the format check refuses them in every build.
+	// A recovery id above 7 is refused by every backend.
+	over := signMsg(t, k, msg)
+	over[64] = 8
+	verified, _, err = x.verifyMsgSignature(msg, over, masternodes)
+	assert.False(t, verified)
+	assert.ErrorIs(t, err, utils.ErrUnrecoverableSignature, "recovery id 8")
+
+	// The pure-Go backend recovers the signer from recovery ids 4 to 7 and
+	// the cgo one does not, so a pure-Go node relays such a vote honestly: it
+	// never costs the sender its connection. A cgo build rejects it, a
+	// pure-Go one accepts it, as before.
 	bumped := signMsg(t, k, msg)
 	bumped[64] += 4
 	verified, _, err = x.verifyMsgSignature(msg, bumped, masternodes)
-	assert.False(t, verified)
-	assert.ErrorIs(t, err, utils.ErrUnrecoverableSignature, "recovery id 4")
+	assert.NotErrorIs(t, err, utils.ErrUnrecoverableSignature, "recovery id 4")
+	if err != nil {
+		assert.False(t, verified)
+		assert.ErrorIs(t, err, utils.ErrInvalidSignature, "recovery id 4, cgo build")
+	} else {
+		assert.True(t, verified, "recovery id 4, pure-Go build")
+	}
 
 	_, _, err = x.verifyMsgSignature(msg, flipSignature(signMsg(t, k, msg)), masternodes)
 	assert.ErrorIs(t, err, utils.ErrInvalidSignature)
@@ -77,9 +95,10 @@ func TestWarnThrottle(t *testing.T) {
 }
 
 // TestRecoverUniqueSigners_MarksUnrecoverableSignature checks that a
-// certificate carrying a signature no key recovers from fails with
+// certificate carrying a signature every build rejects fails with
 // ErrUnrecoverableSignature, so the eth handler disconnects the syncInfo's
-// sender, and that a high-S one still does not.
+// sender, and that a high-S one, recovery ids 4 to 7, or an r that recovers no
+// key still does not.
 func TestRecoverUniqueSigners_MarksUnrecoverableSignature(t *testing.T) {
 	msg := common.HexToHash("0xabc3")
 	k, _ := crypto.GenerateKey()
@@ -88,10 +107,20 @@ func TestRecoverUniqueSigners_MarksUnrecoverableSignature(t *testing.T) {
 	_, _, err := RecoverUniqueSigners(msg, []types.Signature{good, make(types.Signature, 65)})
 	assert.ErrorIs(t, err, utils.ErrUnrecoverableSignature)
 
+	over := append(types.Signature(nil), good...)
+	over[64] = 8
+	_, _, err = RecoverUniqueSigners(msg, []types.Signature{good, over})
+	assert.ErrorIs(t, err, utils.ErrUnrecoverableSignature, "recovery id 8")
+
+	// Recovery ids 4 to 7: rejected by a cgo build, recovered to the same
+	// signer by a pure-Go one, never grounds to disconnect.
 	bumped := append(types.Signature(nil), good...)
 	bumped[64] += 4
 	_, _, err = RecoverUniqueSigners(msg, []types.Signature{good, bumped})
-	assert.ErrorIs(t, err, utils.ErrUnrecoverableSignature, "recovery id 4")
+	assert.NotErrorIs(t, err, utils.ErrUnrecoverableSignature, "recovery id 4")
+	if err != nil {
+		assert.ErrorIs(t, err, utils.ErrInvalidSignature, "recovery id 4, cgo build")
+	}
 
 	_, _, err = RecoverUniqueSigners(msg, []types.Signature{good, flipSignature(good)})
 	assert.ErrorIs(t, err, utils.ErrInvalidSignature)

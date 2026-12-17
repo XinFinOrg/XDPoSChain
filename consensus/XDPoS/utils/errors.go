@@ -97,12 +97,12 @@ var (
 	ErrNotItsTurn                    = errors.New("not validator's turn to mine this block")
 
 	// ErrUnrecoverableSignature marks a signature CheckSignatureFormat
-	// rejects, which every node of every build refuses before recovery. Every
-	// node verifies a vote, a timeout or a syncInfo's certificates before
-	// relaying them, so a peer that sends one is at fault, not relaying
-	// another's. A
+	// rejects, which every build of every version refuses. Every node
+	// verifies a vote, a timeout or a syncInfo's certificates before relaying
+	// them, so a peer that sends one is at fault, not relaying another's. A
 	// signature that passes the check but still fails recovery is reported as
-	// ErrInvalidSignature instead, since backends may differ on it.
+	// ErrInvalidSignature instead, since backends differ on some of those:
+	// recovery ids 4 to 7 recover in the pure-Go backend only.
 	ErrUnrecoverableSignature = errors.New("unrecoverable signature")
 
 	// ErrSignerNotMasternode marks a certificate signature that recovers to

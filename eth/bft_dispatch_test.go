@@ -258,9 +258,18 @@ func TestBFTDispatcherPenalizesReconnect(t *testing.T) {
 	<-running
 
 	bad := fmt.Errorf("[Vote] verify: %w", utils.ErrUnrecoverableSignature)
-	d.submit(bftVoteLane, first, 0, func() error { return bad })
-	d.submit(bftVoteLane, second, 0, func() error { return bad })
-	d.submit(bftVoteLane, second, 0, func() error { return bad })
+	// The second connection's first job waits until both of its jobs are
+	// queued; otherwise the free worker could finish it first, the
+	// connection's state would be forgotten, and its second job would earn a
+	// fresh penalty.
+	bothQueued := make(chan struct{})
+	submitted := d.submit(bftVoteLane, first, 0, func() error { return bad }) &&
+		d.submit(bftVoteLane, second, 0, func() error { <-bothQueued; return bad }) &&
+		d.submit(bftVoteLane, second, 0, func() error { return bad })
+	close(bothQueued)
+	if !submitted {
+		t.Fatal("a job was refused below the bounds")
+	}
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {

@@ -11,18 +11,26 @@ import (
 
 var secp256k1N = crypto.S256().Params().N
 
+// maxRecoveryID is the largest recovery id any crypto.Ecrecover backend
+// accepts: the pure-Go one passes v+27 to RecoverCompact, which takes 27 to 34.
+const maxRecoveryID = 7
+
 // CheckSignatureFormat reports, wrapped in ErrUnrecoverableSignature, a
-// signature outside the canonical format: one that is not 65 bytes, has a
-// recovery id of 4 or more, or has r or s outside [1, N). It runs before
-// crypto.Ecrecover so that every build rejects the same signatures: the cgo
-// backend refuses recovery ids 4 to 7, but the pure-Go one accepts them and
-// recovers the key of v & 3. A high s is in range: the low-S rule is a
-// separate check.
+// signature that every build of every version rejects: one that is not 65
+// bytes, has a recovery id above 7, or has r or s outside [1, N). Only these
+// may cost a peer its connection, since no node relays one.
+//
+// Recovery ids 4 to 7 pass: the cgo backend refuses them, but the pure-Go one
+// recovers the key of v & 3, so a pure-Go node, patched or not, verifies and
+// relays such a signature honestly. They are left to crypto.Ecrecover, as
+// before, so block validation is unchanged in each build, and a cgo node
+// rejects them as ErrInvalidSignature, without a disconnect. A high s is in
+// range too: the low-S rule is a separate check.
 func CheckSignatureFormat(sig []byte) error {
 	if len(sig) != crypto.SignatureLength {
 		return fmt.Errorf("%w: length %d", ErrUnrecoverableSignature, len(sig))
 	}
-	if v := sig[crypto.RecoveryIDOffset]; v >= 4 {
+	if v := sig[crypto.RecoveryIDOffset]; v > maxRecoveryID {
 		return fmt.Errorf("%w: recovery id %d", ErrUnrecoverableSignature, v)
 	}
 	r := new(big.Int).SetBytes(sig[:32])

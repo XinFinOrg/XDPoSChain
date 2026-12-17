@@ -191,7 +191,7 @@ func TestBlockWithQCOverRelayCapImports(t *testing.T) {
 	for len(keys) < limit+1 {
 		keys = append(keys, acc1Key)
 	}
-	block := CreateBlock(blockchain, config, currentBlock, 906, 6, "0x111000000000000000000000000000000123", signer, signFn, nil, keys, "")
+	block := CreateBlock(blockchain, blockchain.Config(), currentBlock, 906, 6, "0x111000000000000000000000000000000123", signer, signFn, nil, keys, "")
 
 	var extra types.ExtraFields_v2
 	assert.NoError(t, utils.DecodeBytesExtraFields(block.Extra(), &extra))
@@ -203,6 +203,9 @@ func TestBlockWithQCOverRelayCapImports(t *testing.T) {
 	assert.False(t, verified, "not relayed over the cap")
 	assert.NoError(t, err)
 
+	// InsertBlock does not verify the header, so check it here: verifyQC on a
+	// block header must not apply the relay cap.
+	assert.NoError(t, blockchain.Engine().VerifyHeader(blockchain, block.Header(), true), "the header, QC included, still verifies")
 	assert.NoError(t, blockchain.InsertBlock(block), "the block still imports")
 	assert.Equal(t, block.Hash(), blockchain.CurrentBlock().Hash())
 }
