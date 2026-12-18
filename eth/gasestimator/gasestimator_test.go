@@ -321,10 +321,25 @@ func TestEstimateUnboundedHighTerminates(t *testing.T) {
 	var (
 		from = common.HexToAddress("0x1001")
 		to   = common.HexToAddress("0x1002")
+		// Reverts unless gasleft() exceeds 2^23. Amsterdam caps the regular
+		// budget at params.MaxTxGas (2^24 = 16,777,216), so the threshold has
+		// to stay below that cap while still sitting high enough that the
+		// binary search has to raise the low bound.
+		gasSensitive = []byte{
+			0x67, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, // PUSH8 2^23
+			0x5a,       // GAS
+			0x11,       // GT
+			0x60, 0x13, // PUSH1 0x13
+			0x57,                   // JUMPI
+			0x60, 0x00, 0x60, 0x00, // PUSH1 0, PUSH1 0
+			0xfd, // REVERT
+			0x5b, // JUMPDEST
+			0x00, // STOP
+		}
 		// Reverts unless gasleft() exceeds 2^63. The search only walks the low
 		// bound past math.MaxUint64/2 with a contract that rejects such high
-		// limits.
-		gasSensitive = []byte{
+		// limits, so this case has to run without the Amsterdam regular-gas cap.
+		overflowBoundary = []byte{
 			0x67, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // PUSH8 2^63
 			0x5a,       // GAS
 			0x11,       // GT
@@ -339,18 +354,25 @@ func TestEstimateUnboundedHighTerminates(t *testing.T) {
 	// Amsterdam is active here, so the initial high bound is not clamped to
 	// the EIP-7825 cap and stays at the explicitly requested gas limit.
 	config := params.TestChainConfig.Clone()
+	// The pre-Amsterdam rules keep the regular-gas cap out of the way, so the
+	// search reaches the overflow boundary the guard protects.
+	preAmsterdam := params.TestChainConfig.Clone()
+	preAmsterdam.OsakaBlock = nil
+	preAmsterdam.AmsterdamBlock = nil
 
 	for _, tt := range []struct {
-		name string
-		code []byte
-		min  uint64
+		name   string
+		config *params.ChainConfig
+		code   []byte
+		min    uint64
 	}{
-		{"transfer", nil, 0},
-		{"gas-sensitive", gasSensitive, 1 << 63},
+		{"transfer", config, nil, 0},
+		{"gas-sensitive", config, gasSensitive, 1 << 23},
+		{"overflow boundary", preAmsterdam, overflowBoundary, 1 << 63},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			genesis := &core.Genesis{
-				Config: config,
+				Config: tt.config,
 				Alloc: types.GenesisAlloc{
 					from: {Balance: big.NewInt(params.Ether)},
 					to:   {Code: tt.code},
@@ -363,7 +385,10 @@ func TestEstimateUnboundedHighTerminates(t *testing.T) {
 				t.Fatalf("failed to create state db: %v", err)
 			}
 			header := types.CopyHeader(block.Header())
-			header.GasLimit = 8_000_000
+			// Amsterdam reserves the transaction gas limit in the state dimension
+			// as well, so the block limit must stay above the threshold the
+			// contract demands from gasleft().
+			header.GasLimit = 1 << 33
 
 			// Zero fee fields keep the balance and base fee recaps from lowering the
 			// high bound; the estimation then starts its binary search at MaxUint64.
@@ -378,7 +403,7 @@ func TestEstimateUnboundedHighTerminates(t *testing.T) {
 				SkipTransactionChecks: true,
 			}
 			opts := &Options{
-				Config: config,
+				Config: tt.config,
 				Chain:  &testChainContext{engine: ethash.NewFaker()},
 				Header: header,
 				State:  stateDB,
@@ -404,5 +429,88 @@ func TestEstimateUnboundedHighTerminates(t *testing.T) {
 				t.Fatal("Estimate did not terminate with an unbounded high gas limit")
 			}
 		})
+	}
+}
+
+// cancellingChainContext cancels the estimation context on the nth header
+// lookup. A header lookup happens once per execution of the BLOCKHASH
+// instruction, which gives the test a deterministic hook between the initial
+// high-bound run and the binary search.
+type cancellingChainContext struct {
+	engine consensus.Engine
+	cancel context.CancelFunc
+	at     int
+	calls  int
+}
+
+func (c *cancellingChainContext) Engine() consensus.Engine {
+	return c.engine
+}
+
+func (c *cancellingChainContext) GetHeader(common.Hash, uint64) *types.Header {
+	c.calls++
+	if c.calls == c.at {
+		c.cancel()
+	}
+	return nil
+}
+
+// TestEstimateCancelledDuringBinarySearch checks that a context cancelled after
+// the initial high-bound execution is reported as an error instead of being
+// mistaken for a successful run, which would return a bogus low estimate.
+func TestEstimateCancelledDuringBinarySearch(t *testing.T) {
+	t.Parallel()
+
+	var (
+		from = common.HexToAddress("0x1001")
+		to   = common.HexToAddress("0x1002")
+		// PUSH1 0x00 BLOCKHASH POP STOP: one header lookup, then halt.
+		code = []byte{0x60, 0x00, 0x40, 0x50, 0x00}
+	)
+	genesis := &core.Genesis{
+		Config: params.MergedTestChainConfig,
+		Alloc: types.GenesisAlloc{
+			from: {Balance: big.NewInt(params.Ether)},
+			to:   {Code: code},
+		},
+	}
+	db := rawdb.NewMemoryDatabase()
+	block := genesis.MustCommit(db)
+
+	stateDB, err := state.New(block.Root(), state.NewDatabase(db))
+	if err != nil {
+		t.Fatalf("failed to create state db: %v", err)
+	}
+	header := types.CopyHeader(block.Header())
+	// BLOCKHASH(0) only reaches the chain context when the reference block is
+	// more than one block ahead, so the estimate runs at number 3.
+	header.Number = big.NewInt(3)
+	header.GasLimit = 50_000_000
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	chain := &cancellingChainContext{engine: ethash.NewFaker(), cancel: cancel, at: 2}
+	opts := &Options{
+		Config: params.MergedTestChainConfig,
+		Chain:  chain,
+		Header: header,
+		State:  stateDB,
+	}
+	msg := &core.Message{
+		From:      from,
+		To:        &to,
+		Value:     new(big.Int),
+		GasLimit:  header.GasLimit,
+		GasPrice:  new(big.Int),
+		GasFeeCap: new(big.Int),
+		GasTipCap: new(big.Int),
+	}
+	_, _, err = Estimate(ctx, msg, opts, 0)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want %v", err, context.Canceled)
+	}
+	if chain.calls < 2 {
+		t.Fatalf("header lookups = %d, want at least 2 (binary search not reached)", chain.calls)
 	}
 }

@@ -147,6 +147,8 @@ func TestForEachChainConfigForkBlockCoversStandardAndXDCForks(t *testing.T) {
 		"TIPUpgradePenaltyBlock",
 		"TIPEpochHalvingBlock",
 		"TIPProportionalRewardBlock",
+		"TIPFoundationWalletBlock",
+		"TIPValidatorOrderBlock",
 	}
 
 	if !reflect.DeepEqual(got, want) {
@@ -1470,6 +1472,7 @@ func TestForEachChainConfigForkOrderSpecialCaseRuleCoversSpecialCaseConstraints(
 		{before: "Gas50xBlock", after: "Gas2500xBlock"},
 		{before: "Gas50xBlock", after: "TIPXDCXMinerDisableBlock"},
 		{before: "TIPFixedRewardBlock", after: "TIPProportionalRewardBlock"},
+		{before: "TIPProportionalRewardBlock", after: "TIPFoundationWalletBlock"},
 		{before: "EIP1559Block", after: "TIPBaseFeeBurnBlock"},
 		{before: "TIPTRC21FeeBlock", after: "TIPBaseFeeBurnBlock"},
 		{before: "Gas50xBlock", after: "TIPBaseFeeBurnBlock"},

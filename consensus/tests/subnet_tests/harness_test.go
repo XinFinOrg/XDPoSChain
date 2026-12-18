@@ -411,21 +411,20 @@ func (h *subnetHarness) buildBlock(parent *types.Block, opts blockOpts) *types.B
 	var (
 		txs      []*types.Transaction
 		receipts []*types.Receipt
-		usedGas  = new(uint64)
 	)
 	if opts.txs != nil {
 		txs = opts.txs(header)
-		gp := new(core.GasPool).AddGas(header.GasLimit)
+		gp := core.NewGasPool(header.GasLimit)
 		for i, tx := range txs {
 			statedb.SetTxContext(tx.Hash(), i)
 			evm := vm.NewEVM(blockCtx, statedb, nil, h.config, vm.Config{})
-			receipt, _, _, err := core.ApplyTransaction(nil, evm, gp, statedb, header, tx, usedGas)
+			receipt, _, _, err := core.ApplyTransaction(nil, evm, gp, statedb, header, tx)
 			if err != nil {
 				h.t.Fatalf("apply tx: %v", err)
 			}
 			receipts = append(receipts, receipt)
 		}
-		header.GasUsed = *usedGas
+		header.GasUsed = gp.Used()
 	}
 	if opts.mutate != nil {
 		opts.mutate(header)

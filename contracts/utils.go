@@ -51,6 +51,13 @@ type RewardLog struct {
 	Reward *big.Int `json:"reward"`
 }
 
+// txGasRandomize is the gas limit of the randomize transactions a validator
+// sends. EIP-8037 charges 97,920 state gas per new storage slot: the first
+// setSecret writes two slots (measured 222,191 gas under Amsterdam) and
+// setOpening writes one (118,505), so the 200,000 limit used since 2018 no
+// longer covers setSecret.
+const txGasRandomize uint64 = 1_000_000
+
 var TxSignMu sync.RWMutex
 
 // SignTxPool is the part of the txpool that CreateTransactionSign may use;
@@ -196,7 +203,7 @@ func BuildTxSecretRandomize(nonce uint64, randomizeAddr common.Address, epocNumb
 		encryptSecret := Encrypt(randomizeKey, new(big.Int).SetInt64(secret).String())
 		inputData = append(inputData, common.LeftPadBytes([]byte(encryptSecret), int(sizeOfArray))...)
 	}
-	tx := types.NewTransaction(nonce, randomizeAddr, big.NewInt(0), 200000, big.NewInt(0), inputData)
+	tx := types.NewTransaction(nonce, randomizeAddr, big.NewInt(0), txGasRandomize, big.NewInt(0), inputData)
 
 	return tx, nil
 }
@@ -205,7 +212,7 @@ func BuildTxSecretRandomize(nonce uint64, randomizeAddr common.Address, epocNumb
 func BuildTxOpeningRandomize(nonce uint64, randomizeAddr common.Address, randomizeKey []byte) (*types.Transaction, error) {
 	data := common.Hex2Bytes(common.HexSetOpening)
 	inputData := append(data, randomizeKey...)
-	tx := types.NewTransaction(nonce, randomizeAddr, big.NewInt(0), 200000, big.NewInt(0), inputData)
+	tx := types.NewTransaction(nonce, randomizeAddr, big.NewInt(0), txGasRandomize, big.NewInt(0), inputData)
 
 	return tx, nil
 }

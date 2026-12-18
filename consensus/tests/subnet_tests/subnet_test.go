@@ -435,7 +435,10 @@ func TestSubnetMasternodeCap(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("capped masternodes = %v, want %v", got, want)
 	}
-	standby := h.engine.EngineV2.GetStandbynodes(h.bc, sw)
+	standby, err := h.engine.EngineV2.GetStandbynodes(h.bc, sw)
+	if err != nil {
+		t.Fatalf("GetStandbynodes: %v", err)
+	}
 	wantStandby := h.addrs(h.nodes[3:])
 	if !slices.Equal(standby, wantStandby) {
 		t.Fatalf("standbynodes = %v, want %v", standby, wantStandby)

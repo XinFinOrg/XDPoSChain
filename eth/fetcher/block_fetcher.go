@@ -495,6 +495,12 @@ func (f *BlockFetcher) loop() {
 				f.forgetHash(hash)
 			}
 		}
+		// Clean up expired body retrievals; queued blocks are left to the import path
+		for hash, announce := range f.completing {
+			if f.queued[hash] == nil && time.Since(announce.time) > fetchTimeout {
+				f.forgetHash(hash)
+			}
+		}
 		// Import any queued blocks that could potentially fit
 		height := f.chainHeight()
 		for !f.queue.Empty() {
@@ -552,8 +558,14 @@ func (f *BlockFetcher) loop() {
 			if _, ok := f.fetching[notification.hash]; ok {
 				break
 			}
-			if _, ok := f.completing[notification.hash]; ok {
-				break
+			if announce, ok := f.completing[notification.hash]; ok {
+				// Expiry runs only at the top of the loop, so an idle loop can still
+				// hold a body request that timed out. Expire it here rather than drop
+				// the announcement; queued blocks stay with the import path.
+				if f.queued[notification.hash] != nil || time.Since(announce.time) <= fetchTimeout {
+					break
+				}
+				f.forgetHash(notification.hash)
 			}
 			f.announces[notification.origin] = count
 			f.announced[notification.hash] = append(f.announced[notification.hash], notification)
@@ -728,6 +740,10 @@ func (f *BlockFetcher) loop() {
 
 							complete = append(complete, block)
 							f.completing[hash] = announce
+							// The header request is done: drop its fetching entry so the
+							// fetching sweep cannot expire this queued block's completing
+							// entry. Its announce slot was already released at fetch time.
+							delete(f.fetching, hash)
 							continue
 						}
 						// Otherwise add to the list of blocks needing completion
@@ -1770,32 +1786,10 @@ func (f *BlockFetcher) forgetHash(hash common.Hash) {
 			f.announceChangeHook(hash, false)
 		}
 	}
-	// Remove any pending fetches and decrement the DOS counters
-	if announce := f.fetching[hash]; announce != nil {
-		f.announces[announce.origin]--
-		if f.announces[announce.origin] <= 0 {
-			delete(f.announces, announce.origin)
-		}
-		delete(f.fetching, hash)
-	}
-
-	// Remove any pending completion requests and decrement the DOS counters
-	for _, announce := range f.fetched[hash] {
-		f.announces[announce.origin]--
-		if f.announces[announce.origin] <= 0 {
-			delete(f.announces, announce.origin)
-		}
-	}
+	// Remove later stages; the DOS counter was already released above (XDC-32)
+	delete(f.fetching, hash)
 	delete(f.fetched, hash)
-
-	// Remove any pending completions and decrement the DOS counters
-	if announce := f.completing[hash]; announce != nil {
-		f.announces[announce.origin]--
-		if f.announces[announce.origin] <= 0 {
-			delete(f.announces, announce.origin)
-		}
-		delete(f.completing, hash)
-	}
+	delete(f.completing, hash)
 }
 
 // forgetBlock removes all traces of a queued block from the fetcher's internal

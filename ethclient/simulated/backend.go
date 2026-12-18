@@ -216,8 +216,6 @@ func newXDCSimulatedBackend(alloc types.GenesisAlloc, gasLimit uint64, chainConf
 	backend.filterSystem = filters.NewFilterSystem(filterBackend, filters.Config{})
 	backend.events = filters.NewEventSystem(backend.filterSystem, false)
 
-	blockchain.Client = backend
-
 	header := backend.blockchain.CurrentBlock()
 	block := backend.blockchain.GetBlock(header.Hash(), header.Number.Uint64())
 
@@ -270,6 +268,12 @@ func newEthashSimulatedBackendWithConfig(alloc types.GenesisAlloc, gasLimit uint
 func (b *Backend) Close() error {
 	b.closeOnce.Do(func() {
 		b.blockchain.Stop()
+		// The chain's engine owns background threads of its own. Close it before
+		// the stack can short-circuit, so the ethash-style backends (stack == nil)
+		// get the same treatment as node-hosted ones.
+		if err := b.blockchain.Engine().Close(); err != nil {
+			b.closeErr = errors.Join(b.closeErr, err)
+		}
 		if b.stack == nil {
 			return
 		}
@@ -277,7 +281,7 @@ func (b *Backend) Close() error {
 			b.testHookBeforeStackClose()
 		}
 		if err := b.stack.Close(); err != nil && !errors.Is(err, node.ErrNodeStopped) {
-			b.closeErr = err
+			b.closeErr = errors.Join(b.closeErr, err)
 		}
 	})
 	return b.closeErr
@@ -1106,7 +1110,7 @@ func (b *Backend) callContract(ctx context.Context, call ethereum.CallMsg, block
 	// Create a new environment which holds all relevant information
 	// about the transaction and calling mechanisms.
 	evm := vm.NewEVM(evmContext, stateDB, nil, b.config, vm.Config{NoBaseFee: true})
-	gaspool := new(core.GasPool).AddGas(gomath.MaxUint64)
+	gaspool := core.NewGasPool(gomath.MaxUint64)
 	return core.ApplyMessage(evm, msg, gaspool, common.Address{})
 }
 

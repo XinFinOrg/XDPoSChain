@@ -132,9 +132,9 @@ _Avoid_: eth version, protocol version
 _See_: [ADR-0004](docs/adr/0004-split-eth-wire-layer-into-protocols-eth.md)
 
 **request id**:
-The `uint64` a `xdc166` request carries and the responder echoes back on the reply. It is transported only: nothing pairs a response with its request by id, so one in-flight request per kind per peer remains the rule, as on `xdc165` and older.
+The `uint64` a `xdc166` request carries and the responder echoes back on the reply.
 _Avoid_: correlation id, nonce, sequence number
-_See_: [eth/protocols/eth/protocol.go:214](eth/protocols/eth/protocol.go)
+_See_: [eth/protocols/eth/dispatcher.go](eth/protocols/eth/dispatcher.go)
 
 **BFT message**:
 One of the three consensus messages the eth capability carries: vote, timeout, and sync info.

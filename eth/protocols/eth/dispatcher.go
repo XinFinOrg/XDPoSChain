@@ -65,10 +65,9 @@ var (
 // owns the request timeout: when it stops waiting it must call Close, which
 // removes the pending entry and is the request's terminal outcome.
 //
-// The sink must be owned by this request alone: the dispatcher decides whether
-// the consumer took a response by draining the sink when the request is closed,
-// so a channel shared with another request would let it steal that request's
-// response.
+// A buffered sink must be owned by this request alone: Close drains it, so
+// sharing one could steal another request's response. An unbuffered sink may be
+// shared because a completed send means the consumer already took the response.
 //
 // Once the response has been handed over on the sink, the consumer owns it: it
 // must deliver the handler verdict on Response.Done. Close cannot replace that
@@ -151,6 +150,20 @@ type cancel struct {
 	fail chan error
 }
 
+// responseLimit returns how many items the peer may answer with, or -1 when
+// unbounded. Bodies and receipts are bounded because hashing them costs trie
+// work on data the queue may discard; headers are cheap and the queue enforces
+// the skeleton length itself.
+func (r *Request) responseLimit() int {
+	switch data := r.data.(type) {
+	case *GetBlockBodiesPacket166:
+		return len(data.GetBlockBodiesPacket)
+	case *GetReceiptsPacket166:
+		return len(data.GetReceiptsPacket)
+	}
+	return -1
+}
+
 // Response is a reply packet to a previously created request. It is delivered
 // on the channel assigned by the requester subsystem and contains the original
 // request embedded to allow uniquely matching it caller side.
@@ -161,6 +174,7 @@ type Response struct {
 
 	Req  *Request      // Original request to cross-reference with
 	Res  interface{}   // Remote response for the request query
+	Meta interface{}   // Metadata generated locally on the receiver thread
 	Time time.Duration // Time it took for the request to be served
 	Done chan error    // Mandatory verdict channel once the consumer takes the response
 
@@ -205,7 +219,7 @@ func (p *Peer) dispatchRequest(req *Request) error {
 
 // dispatchResponse fulfils a pending request and delivers it to the requested
 // sink.
-func (p *Peer) dispatchResponse(res *Response) error {
+func (p *Peer) dispatchResponse(res *Response, metadata func(*Request) interface{}) error {
 	resOp := &response{
 		res:  res,
 		fail: make(chan error, 1),
@@ -228,6 +242,10 @@ func (p *Peer) dispatchResponse(res *Response) error {
 			}
 		case <-p.term:
 			return errDisconnected
+		}
+		// Generate metadata on the receiver thread before the sink can observe it
+		if metadata != nil {
+			res.Meta = metadata(res.Req)
 		}
 		// Signal the test hook once the dispatcher's acceptance is observed and
 		// the delivery select below is next.
@@ -255,17 +273,17 @@ func (p *Peer) dispatchResponse(res *Response) error {
 				case err := <-res.Done:
 					return err
 				case <-res.Req.cancel:
-					// A non-blocking receive arbitrates ownership atomically: a
-					// drained response means the consumer never took it, so drop
-					// it and release the reader. An empty or closed sink means
-					// the consumer already took the response and owns the
-					// verdict, so wait for it instead of returning nil.
-					select {
-					case _, ok := <-res.Req.sink:
-						if ok {
-							return nil
+					// Only a buffered sink can still hold an untaken response; an
+					// unbuffered send completed because the consumer received it,
+					// so draining could steal another request's response.
+					if cap(res.Req.sink) > 0 {
+						select {
+						case _, ok := <-res.Req.sink:
+							if ok {
+								return nil
+							}
+						default:
 						}
-					default:
 					}
 					select {
 					case err := <-res.Done:

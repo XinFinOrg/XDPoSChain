@@ -121,12 +121,16 @@ func New(chainConfig *params.ChainConfig, db ethdb.Database) (*XDPoS, error) {
 	}, nil
 }
 
-// Stop stops the consensus engine:
-//   - close chanel MinePeriodCh
-//   - close chanel NewRoundCh
-func (x *XDPoS) Stop() {
-	close(x.MinePeriodCh)
-	close(x.NewRoundCh)
+// Close stops the background threads of the consensus engine. The miner
+// channels are deliberately left open: a closed channel would panic the next
+// sender, and no signal is sent after this point.
+func (x *XDPoS) Close() error {
+	// New and NewFaker always set EngineV2; an adaptor built as a bare literal
+	// has no background thread to stop.
+	if x.EngineV2 == nil {
+		return nil
+	}
+	return x.EngineV2.Close()
 }
 
 // NewFaker creates an XDPoS consensus engine with a full fake scheme that
@@ -472,12 +476,12 @@ func (x *XDPoS) GetMasternodesFromCheckpointHeader(checkpointHeader *types.Heade
 // GetStandbynodes returns the standby pool for the epoch of the given (epoch
 // switch) header: stake-sorted and already filtered of that epoch's
 // masternodes and penalties. V1 has no standby tier, so it returns empty.
-func (x *XDPoS) GetStandbynodes(chain consensus.ChainReader, header *types.Header) []common.Address {
+func (x *XDPoS) GetStandbynodes(chain consensus.ChainReader, header *types.Header) ([]common.Address, error) {
 	switch x.config.BlockConsensusVersion(header.Number) {
 	case params.ConsensusEngineVersion2:
 		return x.EngineV2.GetStandbynodes(chain, header)
 	default: // Default "v1"
-		return []common.Address{}
+		return []common.Address{}, nil
 	}
 }
 

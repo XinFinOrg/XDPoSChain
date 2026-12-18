@@ -21,6 +21,11 @@ func TestConfigApi(t *testing.T) {
 	bc := backends.NewXDCSimulatedBackend(types.GenesisAlloc{
 		voterAddr: {Balance: new(big.Int).SetUint64(10000000000)},
 	}, 10000000, params.TestXDPoSMockChainConfig)
+	defer func() {
+		if err := bc.Close(); err != nil {
+			t.Errorf("closing the simulated backend: %v", err)
+		}
+	}()
 
 	engine := bc.BlockChain().Engine().(*XDPoS.XDPoS)
 

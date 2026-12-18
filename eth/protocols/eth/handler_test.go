@@ -457,6 +457,34 @@ func testGetBlockHeaders(t *testing.T, protocol uint) {
 			&GetBlockHeadersPacket{Origin: HashOrNumber{Number: chain.CurrentBlock().Number.Uint64()}, Amount: 1},
 			[]common.Hash{chain.CurrentBlock().Hash()},
 		},
+		// Check a corner case where skipping causes overflow with reverse=false
+		{
+			&GetBlockHeadersPacket{Origin: HashOrNumber{Number: 1}, Amount: 2, Reverse: false, Skip: math.MaxUint64 - 1},
+			[]common.Hash{
+				chain.GetBlockByNumber(1).Hash(),
+			},
+		},
+		// Check a corner case where skipping causes overflow with reverse=true
+		{
+			&GetBlockHeadersPacket{Origin: HashOrNumber{Number: 1}, Amount: 2, Reverse: true, Skip: math.MaxUint64 - 1},
+			[]common.Hash{
+				chain.GetBlockByNumber(1).Hash(),
+			},
+		},
+		// Check another corner case where skipping causes overflow with reverse=false
+		{
+			&GetBlockHeadersPacket{Origin: HashOrNumber{Number: 1}, Amount: 2, Reverse: false, Skip: math.MaxUint64},
+			[]common.Hash{
+				chain.GetBlockByNumber(1).Hash(),
+			},
+		},
+		// Check another corner case where skipping causes overflow with reverse=true
+		{
+			&GetBlockHeadersPacket{Origin: HashOrNumber{Number: 1}, Amount: 2, Reverse: true, Skip: math.MaxUint64},
+			[]common.Hash{
+				chain.GetBlockByNumber(1).Hash(),
+			},
+		},
 		// Ensure protocol limits are honored
 		{
 			&GetBlockHeadersPacket{Origin: HashOrNumber{Number: chain.CurrentBlock().Number.Uint64() - 1}, Amount: limit + 10, Reverse: true},
@@ -620,6 +648,50 @@ func testGetBlockHeaders(t *testing.T, protocol uint) {
 			t.Fatalf("dispatched %d headers, want %d", len(*packet), len(headers))
 		}
 		ackAndCheckNoBackendPacket(t, peer, backend, res, recorder)
+	}
+}
+
+// TestGetBlockHeadersNumberSkipOverflow covers the number-mode advance paths
+// when Skip + 1 wraps: the reply must stop at the origin instead of repeating
+// it (reverse) or resuming from a block the peer never asked for (forward).
+func TestGetBlockHeadersNumberSkipOverflow(t *testing.T) {
+	backend := newTestBackend(t, 512+15, nil)
+
+	tests := []struct {
+		name  string
+		query GetBlockHeadersPacket
+		want  []uint64
+	}{
+		{
+			// Skip + 1 wraps to zero: the old guard let every step through and
+			// the same origin was served up to the reply cap.
+			name:  "reverse skip MaxUint64 stops at the origin",
+			query: GetBlockHeadersPacket{Origin: HashOrNumber{Number: 1}, Amount: 192, Reverse: true, Skip: math.MaxUint64},
+			want:  []uint64{1},
+		},
+		{
+			name:  "forward skip MaxUint64 stops at the origin",
+			query: GetBlockHeadersPacket{Origin: HashOrNumber{Number: 1}, Amount: 2, Skip: math.MaxUint64},
+			want:  []uint64{1},
+		},
+		{
+			// Skip + 1 is MaxUint64, so the forward step wraps to genesis.
+			name:  "forward skip MaxUint64-1 does not wrap",
+			query: GetBlockHeadersPacket{Origin: HashOrNumber{Number: 1}, Amount: 2, Skip: math.MaxUint64 - 1},
+			want:  []uint64{1},
+		},
+	}
+	for _, tt := range tests {
+		// Number-mode queries never consult the peer, so passing nil is safe and
+		// keeps a mismatch a plain assertion failure instead of a pipe desync.
+		headers := serviceBlockHeaders(backend, &tt.query, nil)
+		got := make([]uint64, len(headers))
+		for i, header := range headers {
+			got[i] = header.Number.Uint64()
+		}
+		if !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s: served numbers %v, want %v", tt.name, got, tt.want)
+		}
 	}
 }
 
@@ -978,13 +1050,13 @@ func testGetNodeData(t *testing.T, protocol uint) {
 		switch i {
 		case 0:
 			// In block 1, the test bank sends account #1 some ether.
-			tx, _ := types.SignTx(types.NewTransaction(block.TxNonce(testBank), acc1Addr, new(big.Int).SetUint64(1_000_000_000_000_000_000), params.TxGas, fee, nil), signer, testBankKey)
+			tx, _ := types.SignTx(types.NewTransaction(block.TxNonce(testBank), acc1Addr, new(big.Int).SetUint64(1_000_000_000_000_000_000), 1_000_000, fee, nil), signer, testBankKey)
 			block.AddTx(tx)
 		case 1:
 			// In block 2, the test bank sends some more ether to account #1.
 			// acc1Addr passes it on to account #2.
-			tx1, _ := types.SignTx(types.NewTransaction(block.TxNonce(testBank), acc1Addr, new(big.Int).SetUint64(1_000_000_000_000_000_000), params.TxGas, fee, nil), signer, testBankKey)
-			tx2, _ := types.SignTx(types.NewTransaction(block.TxNonce(acc1Addr), acc2Addr, new(big.Int).SetUint64(1_000_000_000_000_000_000), params.TxGas, fee, nil), signer, acc1Key)
+			tx1, _ := types.SignTx(types.NewTransaction(block.TxNonce(testBank), acc1Addr, new(big.Int).SetUint64(1_000_000_000_000_000_000), 1_000_000, fee, nil), signer, testBankKey)
+			tx2, _ := types.SignTx(types.NewTransaction(block.TxNonce(acc1Addr), acc2Addr, new(big.Int).SetUint64(1_000_000_000_000_000_000), 1_000_000, fee, nil), signer, acc1Key)
 			block.AddTx(tx1)
 			block.AddTx(tx2)
 		case 2:
@@ -1115,7 +1187,7 @@ func TestGetNodeDataLookupBudget(t *testing.T) {
 		if fee == nil {
 			fee = big.NewInt(params.InitialBaseFee)
 		}
-		tx, _ := types.SignTx(types.NewTransaction(block.TxNonce(testBank), testBank, big.NewInt(1), params.TxGas, fee, nil), signer, testBankKey)
+		tx, _ := types.SignTx(types.NewTransaction(block.TxNonce(testBank), testBank, big.NewInt(1), 1_000_000, fee, nil), signer, testBankKey)
 		block.AddTx(tx)
 	}
 	backend := newTestBackend(t, 512+15, generator)
@@ -1191,13 +1263,13 @@ func testGetReceipt(t *testing.T, protocol uint) {
 		switch i {
 		case 0:
 			// In block 1, the test bank sends account #1 some ether.
-			tx, _ := types.SignTx(types.NewTransaction(block.TxNonce(testBank), acc1Addr, new(big.Int).SetUint64(1_000_000_000_000_000_000), params.TxGas, fee, nil), signer, testBankKey)
+			tx, _ := types.SignTx(types.NewTransaction(block.TxNonce(testBank), acc1Addr, new(big.Int).SetUint64(1_000_000_000_000_000_000), 1_000_000, fee, nil), signer, testBankKey)
 			block.AddTx(tx)
 		case 1:
 			// In block 2, the test bank sends some more ether to account #1.
 			// acc1Addr passes it on to account #2.
-			tx1, _ := types.SignTx(types.NewTransaction(block.TxNonce(testBank), acc1Addr, new(big.Int).SetUint64(1_000_000_000_000_000_000), params.TxGas, fee, nil), signer, testBankKey)
-			tx2, _ := types.SignTx(types.NewTransaction(block.TxNonce(acc1Addr), acc2Addr, new(big.Int).SetUint64(1_000_000_000_000_000_000), params.TxGas, fee, nil), signer, acc1Key)
+			tx1, _ := types.SignTx(types.NewTransaction(block.TxNonce(testBank), acc1Addr, new(big.Int).SetUint64(1_000_000_000_000_000_000), 1_000_000, fee, nil), signer, testBankKey)
+			tx2, _ := types.SignTx(types.NewTransaction(block.TxNonce(acc1Addr), acc2Addr, new(big.Int).SetUint64(1_000_000_000_000_000_000), 1_000_000, fee, nil), signer, acc1Key)
 			block.AddTx(tx1)
 			block.AddTx(tx2)
 		case 2:

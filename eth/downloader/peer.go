@@ -229,7 +229,8 @@ func (p *peerConnection) FetchBodies(request *fetchRequest) error {
 		}
 		p.waitResponse(req, resCh, func(res *eth.Response) dataPack {
 			txs, uncles := res.Res.(*eth.BlockBodiesPacket).Unpack()
-			return &bodyPack{p.id, txs, uncles}
+			hashsets := res.Meta.([][]common.Hash)
+			return &bodyPack{p.id, txs, uncles, hashsets[0], hashsets[1]}
 		}, cancel)
 	}()
 	return nil
@@ -262,7 +263,7 @@ func (p *peerConnection) FetchReceipts(request *fetchRequest) error {
 			return
 		}
 		p.waitResponse(req, resCh, func(res *eth.Response) dataPack {
-			return &receiptPack{p.id, [][]*types.Receipt(*res.Res.(*eth.ReceiptsPacket))}
+			return &receiptPack{p.id, [][]*types.Receipt(*res.Res.(*eth.ReceiptsPacket)), res.Meta.([]common.Hash)}
 		}, cancel)
 	}()
 	return nil
@@ -330,7 +331,7 @@ func (p *peerConnection) requestHeadersByNumber(origin uint64, amount int, skip 
 
 // packHeaders converts a xdc/166 header response into a downloader packet.
 func (p *peerConnection) packHeaders(res *eth.Response) dataPack {
-	return &headerPack{p.id, []*types.Header(*res.Res.(*eth.BlockHeadersPacket))}
+	return &headerPack{p.id, []*types.Header(*res.Res.(*eth.BlockHeadersPacket)), res.Meta.([]common.Hash)}
 }
 
 // waitResponse bridges one xdc/166 request sink into the downloader. A
@@ -417,12 +418,28 @@ func (p *peerConnection) SetNodeDataIdle(delivered int, deliveryTime time.Time) 
 	p.setIdle(deliveryTime.Sub(p.stateStarted), delivered, &p.stateThroughput, &p.stateIdle)
 }
 
+func (p *peerConnection) UpdateHeaderRate(delivered int, elapsed time.Duration) {
+	p.updateThroughput(elapsed, delivered, &p.headerThroughput)
+}
+
+func (p *peerConnection) UpdateBodyRate(delivered int, elapsed time.Duration) {
+	p.updateThroughput(elapsed, delivered, &p.blockThroughput)
+}
+
+func (p *peerConnection) UpdateReceiptRate(delivered int, elapsed time.Duration) {
+	p.updateThroughput(elapsed, delivered, &p.receiptThroughput)
+}
+
 // setIdle sets the peer to idle, allowing it to execute new retrieval requests.
 // Its estimated retrieval throughput is updated with that measured just now.
 func (p *peerConnection) setIdle(elapsed time.Duration, delivered int, throughput *float64, idle *int32) {
 	// Irrelevant of the scaling, make sure the peer ends up idle
 	defer atomic.StoreInt32(idle, 0)
 
+	p.updateThroughput(elapsed, delivered, throughput)
+}
+
+func (p *peerConnection) updateThroughput(elapsed time.Duration, delivered int, throughput *float64) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
@@ -508,12 +525,18 @@ func (p *peerConnection) Lacks(hash common.Hash) bool {
 	return ok
 }
 
+type peeringEvent struct {
+	peer *peerConnection
+	join bool
+}
+
 // peerSet represents the collection of active peer participating in the chain
 // download procedure.
 type peerSet struct {
 	peers        map[string]*peerConnection
 	newPeerFeed  event.Feed
 	peerDropFeed event.Feed
+	events       event.Feed
 	lock         sync.RWMutex
 }
 
@@ -532,6 +555,10 @@ func (ps *peerSet) SubscribeNewPeers(ch chan<- *peerConnection) event.Subscripti
 // SubscribePeerDrops subscribes to peer departure events.
 func (ps *peerSet) SubscribePeerDrops(ch chan<- *peerConnection) event.Subscription {
 	return ps.peerDropFeed.Subscribe(ch)
+}
+
+func (ps *peerSet) SubscribeEvents(ch chan<- *peeringEvent) event.Subscription {
+	return ps.events.Subscribe(ch)
 }
 
 // Reset iterates over the current peer set, and resets each of the known peers
@@ -581,6 +608,7 @@ func (ps *peerSet) Register(p *peerConnection) error {
 	ps.lock.Unlock()
 
 	ps.newPeerFeed.Send(p)
+	ps.events.Send(&peeringEvent{peer: p, join: true})
 	return nil
 }
 
@@ -597,6 +625,7 @@ func (ps *peerSet) Unregister(id string) error {
 	ps.lock.Unlock()
 
 	ps.peerDropFeed.Send(p)
+	ps.events.Send(&peeringEvent{peer: p, join: false})
 	return nil
 }
 
@@ -624,6 +653,21 @@ func (ps *peerSet) AllPeers() []*peerConnection {
 	list := make([]*peerConnection, 0, len(ps.peers))
 	for _, p := range ps.peers {
 		list = append(list, p)
+	}
+	return list
+}
+
+// ConcurrentPeers returns only xdc/166 peers; older protocols have no request
+// ids and reply on the shared legacy delivery channels.
+func (ps *peerSet) ConcurrentPeers() []*peerConnection {
+	ps.lock.RLock()
+	defer ps.lock.RUnlock()
+
+	list := make([]*peerConnection, 0, len(ps.peers))
+	for _, p := range ps.peers {
+		if p.version >= eth.XDC166 {
+			list = append(list, p)
+		}
 	}
 	return list
 }
@@ -708,8 +752,9 @@ func (ps *peerSet) idlePeers(minProtocol, maxProtocol uint, idleCheck func(*peer
 	return sortPeers.p, total
 }
 
-// medianRTT returns the median RTT of the peerset, considering only the tuning
-// peers if there are more peers available.
+// medianRTT returns the RTT estimate the QoS tuner targets: the RTT at index
+// sqrt(n) of the sorted peer list (rttMaxEstimate with no peers, the peer's own
+// RTT with a single one), clamped into the rttMinEstimate/rttMaxEstimate range.
 func (ps *peerSet) medianRTT() time.Duration {
 	// Gather all the currnetly measured round trip times
 	ps.lock.RLock()
@@ -723,11 +768,15 @@ func (ps *peerSet) medianRTT() time.Duration {
 	}
 	sort.Float64s(rtts)
 
-	median := rttMaxEstimate
-	if qosTuningPeers <= len(rtts) {
-		median = time.Duration(rtts[qosTuningPeers/2]) // Median of our tuning peers
-	} else if len(rtts) > 0 {
-		median = time.Duration(rtts[len(rtts)/2]) // Median of our connected peers (maintain even like this some baseline qos)
+	var median time.Duration
+	switch len(rtts) {
+	case 0:
+		median = rttMaxEstimate
+	case 1:
+		median = time.Duration(rtts[0])
+	default:
+		idx := int(math.Sqrt(float64(len(rtts))))
+		median = time.Duration(rtts[idx])
 	}
 	// Restrict the RTT into some QoS defaults, irrelevant of true RTT
 	if median < rttMinEstimate {
@@ -756,6 +805,24 @@ func (ps *peerThroughputSort) Less(i, j int) bool {
 }
 
 func (ps *peerThroughputSort) Swap(i, j int) {
+	ps.p[i], ps.p[j] = ps.p[j], ps.p[i]
+	ps.tp[i], ps.tp[j] = ps.tp[j], ps.tp[i]
+}
+
+type peerCapacitySort struct {
+	p  []*peerConnection
+	tp []int
+}
+
+func (ps *peerCapacitySort) Len() int {
+	return len(ps.p)
+}
+
+func (ps *peerCapacitySort) Less(i, j int) bool {
+	return ps.tp[i] > ps.tp[j]
+}
+
+func (ps *peerCapacitySort) Swap(i, j int) {
 	ps.p[i], ps.p[j] = ps.p[j], ps.p[i]
 	ps.tp[i], ps.tp[j] = ps.tp[j], ps.tp[i]
 }
