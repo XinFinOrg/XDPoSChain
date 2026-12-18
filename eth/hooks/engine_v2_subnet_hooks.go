@@ -44,9 +44,9 @@ import (
 //  2. The penalties published in the current epoch's epoch switch header are
 //     carried over to the next epoch.
 //  3. A penalized node comes back if it sent a signing transaction for one of
-//     the MergeSignRange blocks among the last RangeReturnSigner blocks,
-//     scanning upwards so a signing transaction only counts for a block seen
-//     before it.
+//     the MergeSignRange blocks among the last RangeReturnSigner blocks of the
+//     walk, scanning upwards so a signing transaction only counts for a block
+//     seen before it.
 //  4. The result is deduplicated and sorted by EIP-55 hex address.
 func newSubnetPenaltyHook(adaptor *XDPoS.XDPoS) func(consensus.ChainReader, *big.Int, common.Hash, []common.Address) ([]common.Address, error) {
 	return func(chain consensus.ChainReader, number *big.Int, parentHash common.Hash, _ []common.Address) ([]common.Address, error) {
@@ -113,9 +113,11 @@ func newSubnetPenaltyHook(adaptor *XDPoS.XDPoS) func(consensus.ChainReader, *big
 		// Comeback: scan the walked blocks upwards from the start of the range
 		// only if there is at least one penalized node to clear.
 		//
-		// Both `gapNumber - RangeReturnSigner + 1` and scanning only the
-		// 1-epoch `blockNumbers` slice walked above preserve exact subnet
-		// comeback boundary semantics (MergeSignRange=15, RangeReturnSigner=150).
+		// The scan covers only the blocks walked above (one epoch, back to the
+		// previous gap block), filtered to the last RangeReturnSigner blocks, as
+		// in the legacy subnet and mainnet v2 hooks. When Epoch is shorter than
+		// RangeReturnSigner, the window is therefore the walked epoch, not the
+		// full RangeReturnSigner blocks.
 		if len(penalties) > 0 {
 			startRange := uint64(1)
 			if gapNumber+1 > common.RangeReturnSigner {
