@@ -36,6 +36,7 @@ func validModernSubnetConfig() *ChainConfig {
 	cfg.TIPProportionalRewardBlock = nil
 	cfg.TIPEpochHalvingBlock = nil
 	cfg.TIPNoHalvingMNRewardBlock = big.NewInt(0)
+	cfg.TIPSigningBlock = big.NewInt(0)
 	cfg.XDPoS.IsSubnet = true
 	cfg.XDPoS.NetworkName = "test-subnet"
 	cfg.XDPoS.Denom = "SUB"
@@ -78,6 +79,7 @@ func TestSubnetConfigValidation(t *testing.T) {
 		{"switchEpoch nonzero", func(c *ChainConfig) { c.XDPoS.V2.SwitchEpoch = 1 }, ErrInvalidSubnetConfig},
 		{"gap zero", func(c *ChainConfig) { c.XDPoS.Gap = 0 }, ErrInvalidEpochGap},
 		{"epoch minus gap is 1", func(c *ChainConfig) { c.XDPoS.Epoch, c.XDPoS.Gap = 3, 2 }, ErrInvalidSubnetConfig},
+		{"tip signing nil", func(c *ChainConfig) { c.TIPSigningBlock = nil }, ErrInvalidSubnetConfig},
 		{"no halving nil", func(c *ChainConfig) { c.TIPNoHalvingMNRewardBlock = nil }, ErrInvalidSubnetConfig},
 		{"no halving nonzero", func(c *ChainConfig) {
 			c.TIPNoHalvingMNRewardBlock = big.NewInt(1)
@@ -120,6 +122,21 @@ func TestSubnetConfigValidation(t *testing.T) {
 				t.Fatalf("want %v, got %v", tc.wantErr, err)
 			}
 		})
+	}
+}
+
+// TestSubnetConfigRequiresTIPSigningAtGenesis checks the subnet rule itself for
+// a TIPSigning block past genesis, which the fork order check alone does not
+// reject once every later fork is moved past it too.
+func TestSubnetConfigRequiresTIPSigningAtGenesis(t *testing.T) {
+	cfg := validSubnetConfig()
+	cfg.TIPSigningBlock = big.NewInt(100)
+	if err := cfg.checkSubnetConfig(); !errors.Is(err, ErrInvalidSubnetConfig) {
+		t.Fatalf("TIPSigningBlock 100: want %v, got %v", ErrInvalidSubnetConfig, err)
+	}
+	cfg.TIPSigningBlock = big.NewInt(0)
+	if err := cfg.checkSubnetConfig(); err != nil {
+		t.Fatalf("TIPSigningBlock 0: unexpected error %v", err)
 	}
 }
 

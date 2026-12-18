@@ -42,6 +42,10 @@ func (c *ChainConfig) IsSubnet() bool {
 //   - Modern EVM forks (EIP-1559, TIPBaseFeeBurn, Cancun, Prague, Osaka,
 //     Amsterdam) are permitted and validated by checkConfigForkOrder, because
 //     unified subnets use the standard XDPoS mainnet header RLP/JSON layout.
+//   - TIPSigning is active from genesis (TIPSigningBlock is 0), as on legacy
+//     subnets: every signing transaction counts, whatever its receipt, so the
+//     penalty and reward hooks never depend on receipts or on which entry the
+//     signing-tx cache holds.
 //   - The masternode reward is the flat legacy one: no halving
 //     (TIPNoHalvingMNRewardBlock is 0) and none of the tiered reward forks.
 //   - Every v2 config caps the masternodes (maxMasternodes > 0), which the
@@ -62,6 +66,9 @@ func (c *ChainConfig) checkSubnetConfig() error {
 	}
 	if x.Epoch <= x.Gap+1 {
 		return fmt.Errorf("%w: XDPoS.Epoch (%d) - XDPoS.Gap (%d) must be at least 2, so the first gap block has at least one mined block before it", ErrInvalidSubnetConfig, x.Epoch, x.Gap)
+	}
+	if c.TIPSigningBlock == nil || c.TIPSigningBlock.Sign() != 0 {
+		return fmt.Errorf("%w: TIPSigningBlock must be 0, the subnet counts every signing transaction from genesis", ErrInvalidSubnetConfig)
 	}
 	if c.TIPNoHalvingMNRewardBlock == nil || c.TIPNoHalvingMNRewardBlock.Sign() != 0 {
 		return fmt.Errorf("%w: TIPNoHalvingMNRewardBlock must be 0, the subnet reward does not halve", ErrInvalidSubnetConfig)

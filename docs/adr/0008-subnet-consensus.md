@@ -46,6 +46,9 @@ preserved when `EIP1559Block == 0`. `params.checkSubnetConfig` enforces:
   mined before the first penalty walk;
 - modern EVM forks (`EIP-1559`, `TIPBaseFeeBurn`, `Cancun`, `Prague`, `Osaka`,
   `Amsterdam`) are allowed and validated by standard `checkConfigForkOrder`;
+- `TIPSigningBlock == 0`, as legacy subnets hardcode it: every signing
+  transaction counts from genesis, so the penalty and reward hooks never read
+  receipts or depend on the signing-tx cache;
 - flat legacy masternode rewards (`TIPNoHalvingMNRewardBlock == 0`, tiered
   reward and epoch-halving forks unset);
 - positive `MaxMasternodes` on every v2 runtime config.

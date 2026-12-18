@@ -26,14 +26,9 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
-	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
 )
-
-type receiptReader interface {
-	GetReceiptsByHash(common.Hash) types.Receipts
-}
 
 // newSubnetPenaltyHook returns the subnet HookPenalty. The engine calls it when
 // it derives the snapshot of a gap block, with number the gap block and
@@ -53,7 +48,7 @@ type receiptReader interface {
 //     scanning upwards so a signing transaction only counts for a block seen
 //     before it.
 //  4. The result is deduplicated and sorted by EIP-55 hex address.
-func newSubnetPenaltyHook(adaptor *XDPoS.XDPoS, bc *core.BlockChain) func(consensus.ChainReader, *big.Int, common.Hash, []common.Address) ([]common.Address, error) {
+func newSubnetPenaltyHook(adaptor *XDPoS.XDPoS) func(consensus.ChainReader, *big.Int, common.Hash, []common.Address) ([]common.Address, error) {
 	return func(chain consensus.ChainReader, number *big.Int, parentHash common.Hash, _ []common.Address) ([]common.Address, error) {
 		start := time.Now()
 		epoch := chain.Config().XDPoS.Epoch
@@ -135,39 +130,16 @@ func newSubnetPenaltyHook(adaptor *XDPoS.XDPoS, bc *core.BlockChain) func(consen
 				if blockNumber%common.MergeSignRange == 0 {
 					signedBlocks[blockHash] = struct{}{}
 				}
-				// Before TIPSigning only signing transactions with a successful
-				// receipt count. The cache cannot tell: other readers fill it with
-				// every signing transaction of the block, so such a block is always
-				// read from its receipts and never from the cache.
-				preTIPSigning := !chain.Config().IsTIPSigning(new(big.Int).SetUint64(blockNumber))
-				var (
-					signingTxs []*types.Transaction
-					ok         bool
-				)
-				if !preTIPSigning {
-					signingTxs, ok = adaptor.GetCachedSigningTxs(blockHash)
-				}
+				// TIPSigning is active from genesis on a subnet (checkSubnetConfig),
+				// so every signing transaction counts and the cache is never
+				// receipt-filtered.
+				signingTxs, ok := adaptor.GetCachedSigningTxs(blockHash)
 				if !ok {
 					block := chain.GetBlock(blockHash, blockNumber)
 					if block == nil {
 						return nil, fmt.Errorf("%w: subnet penalty: missing block %d (%s)", consensus.ErrGapSnapshotUnavailable, blockNumber, blockHash.Hex())
 					}
-					// If an unexecuted fork block has transactions but no stored
-					// receipts yet, fail locally without caching an empty exclusion set.
-					if preTIPSigning {
-						var receipts types.Receipts
-						if rr, ok := chain.(receiptReader); ok {
-							receipts = rr.GetReceiptsByHash(blockHash)
-						} else if bc != nil {
-							receipts = bc.GetReceiptsByHash(blockHash)
-						}
-						if len(block.Transactions()) > 0 && len(receipts) != len(block.Transactions()) {
-							return nil, fmt.Errorf("%w: subnet penalty: missing receipts for block %d (%s)", consensus.ErrGapSnapshotUnavailable, blockNumber, blockHash.Hex())
-						}
-						signingTxs = adaptor.CacheNoneTIPSigningTxs(block.Header(), block.Transactions(), receipts)
-					} else {
-						signingTxs = adaptor.CacheSigningTxs(blockHash, block.Transactions())
-					}
+					signingTxs = adaptor.CacheSigningTxs(blockHash, block.Transactions())
 				}
 				for _, tx := range signingTxs {
 					if _, ok := signedBlocks[signedBlockHash(tx)]; !ok {

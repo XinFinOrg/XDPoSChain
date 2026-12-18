@@ -33,6 +33,9 @@ Localnet defaults):
 - `XDPoS.v2.switchBlock` must be `0` and `XDPoS.v2.switchEpoch` must be `0`.
 - `1 <= XDPoS.gap <= XDPoS.epoch - 2` (so the first gap block is at height
   `>= 2`, leaving at least block 1 mined before the first penalty walk).
+- `tipSigningBlock` must be `0`: as on legacy subnets, every signing
+  transaction counts from genesis, whatever its receipt. A genesis that omits
+  it is rejected, because an unset fork block means the fork never activates.
 - `TIPNoHalvingMNRewardBlock` must be `0`; `TIPFixedRewardBlock`,
   `TIPProportionalRewardBlock`, and `TIPEpochHalvingBlock` must be unset.
 - Every `XDPoS.v2.allConfigs[round].maxMasternodes` must be positive.
@@ -102,8 +105,8 @@ unified mainnet headers must apply the following contract:
 
 ### 4. `Subnet-Deployment` Generator & `subnet-stats-service`
 
-- **`Subnet-Deployment`:** emit `"isSubnet": true` in `config.XDPoS` with
-  modern EVM fork blocks (`eip1559Block`, `tipBaseFeeBurnBlock`, `cancunBlock`,
+- **`Subnet-Deployment`:** emit `"isSubnet": true` in `config.XDPoS` and
+  `"tipSigningBlock": 0` in `config`, with modern EVM fork blocks (`eip1559Block`, `tipBaseFeeBurnBlock`, `cancunBlock`,
   `pragueBlock`, `osakaBlock`, `amsterdamBlock`) set to `0` (or desired
   heights), and pass `ENABLE_RPC=true` / `ENABLE_WS=true` explicitly in Docker
   Compose templates for nodes that serve RPC.

@@ -3344,7 +3344,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 	// every header passed: those are this import's results, and running again would repeat it.
 	verificationDone := false
 	if num := chain[0].NumberU64(); num > 0 {
-		if parent := bc.GetHeader(chain[0].ParentHash(), num-1); bc.ancestorNeedsRebuild(parent) {
+		if parent := bc.GetHeader(chain[0].ParentHash(), num-1); parent != nil && !bc.HasState(parent.Root) {
 			if probeErr := bc.verifyAgainstCanonicalChain(verifier, headers, seals); probeErr != nil {
 				before := bc.CurrentBlock()
 				headTd, tdErr := bc.headTd(before)
@@ -4179,35 +4179,6 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ve
 	return it.index, events, logs, nil
 }
 
-// ancestorNeedsRebuild reports whether a stored ancestor header lacks execution
-// artifacts required to verify a descendant: normally its state trie root, plus
-// stored receipts on a subnet. A subnet gap snapshot reads the receipts of the
-// pre-TIPSigning blocks up to two epochs below the first block of the batch that
-// it serves, so an unexecuted non-canonical sidechain block within that reach of
-// the TIPSigning fork is rebuilt even if its state root resolves through another
-// block. This includes post-TIPSigning blocks, so the walk does not stop at one of
-// them and leave unexecuted pre-TIPSigning blocks below it.
-func (bc *BlockChain) ancestorNeedsRebuild(h *types.Header) bool {
-	if h == nil {
-		return false
-	}
-	if !bc.HasState(h.Root) {
-		return true
-	}
-	if !bc.chainConfig.IsSubnet() || h.Number.Sign() <= 0 {
-		return false
-	}
-	number := h.Number.Uint64()
-	reach := 2 * bc.chainConfig.XDPoS.Epoch
-	floor := uint64(0)
-	if number > reach {
-		floor = number - reach
-	}
-	return !bc.chainConfig.IsTIPSigning(new(big.Int).SetUint64(floor)) &&
-		!bc.HasExecutedBlock(h.Hash(), number) &&
-		bc.GetCanonicalHash(number) != h.Hash()
-}
-
 // reimportPrunedAncestors re-executes from and the stored ancestors behind it that carry no
 // state, so that a block on top of the rebuilt range has a state to be verified and executed
 // against.
@@ -4238,7 +4209,7 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header, localTd, exter
 	if from == nil {
 		return nil, nil, localConditionf("segment has no stored ancestor")
 	}
-	if !bc.ancestorNeedsRebuild(from) {
+	if bc.HasState(from.Root) {
 		return nil, nil, nil
 	}
 	if localTd == nil || externTd == nil || localTd.Cmp(externTd) > 0 {
@@ -4250,7 +4221,7 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header, localTd, exter
 		numbers []uint64
 	)
 	parent := from
-	for parent != nil && bc.ancestorNeedsRebuild(parent) {
+	for parent != nil && !bc.HasState(parent.Root) {
 		hashes = append(hashes, parent.Hash())
 		numbers = append(numbers, parent.Number.Uint64())
 
