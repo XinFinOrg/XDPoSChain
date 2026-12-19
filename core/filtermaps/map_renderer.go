@@ -80,12 +80,16 @@ func (r *renderedMap) firstBlock() uint64 {
 // the latest existing rendered map then indexedView is updated to targetView,
 // otherwise it is checked that the rendered range is consistent with both
 // views.
-func (f *FilterMaps) renderMapsBefore(renderBefore uint32) (*mapRenderer, error) {
-	nextMap, startBlock, startLvPtr, err := f.lastCanonicalMapBoundaryBefore(renderBefore)
+func (f *FilterMaps) renderMapsBefore(renderBefore uint32, stop func() bool) (*mapRenderer, error) {
+	nextMap, startBlock, startLvPtr, err := f.lastCanonicalMapBoundaryBefore(renderBefore, stop)
 	if err != nil {
 		return nil, err
 	}
-	if snapshot := f.lastCanonicalSnapshotOfMap(nextMap); snapshot != nil {
+	snapshot, err := f.lastCanonicalSnapshotOfMap(nextMap, stop)
+	if err != nil {
+		return nil, err
+	}
+	if snapshot != nil {
 		return f.renderMapsFromSnapshot(snapshot)
 	}
 	if nextMap >= renderBefore {
@@ -140,17 +144,31 @@ func (f *FilterMaps) renderMapsFromMapBoundary(firstMap, renderBefore uint32, st
 
 // lastCanonicalSnapshotOfMap returns the latest cached snapshot of the given map
 // that is also consistent with the current targetView.
-func (f *FilterMaps) lastCanonicalSnapshotOfMap(mapIndex uint32) *renderedMap {
+func (f *FilterMaps) lastCanonicalSnapshotOfMap(mapIndex uint32, stop func() bool) (*renderedMap, error) {
 	var best *renderedMap
 	for _, blockNumber := range f.renderSnapshots.Keys() {
-		if cp, _ := f.renderSnapshots.Get(blockNumber); cp != nil && blockNumber < f.indexedRange.blocks.AfterLast() &&
-			blockNumber <= f.indexedView.HeadNumber() && f.indexedView.BlockId(blockNumber) == cp.lastBlockId &&
-			blockNumber <= f.targetView.HeadNumber() && f.targetView.BlockId(blockNumber) == cp.lastBlockId &&
-			cp.mapIndex == mapIndex && (best == nil || blockNumber > best.lastBlock) {
+		cp, _ := f.renderSnapshots.Get(blockNumber)
+		if cp == nil || blockNumber >= f.indexedRange.blocks.AfterLast() ||
+			blockNumber > f.indexedView.HeadNumber() || blockNumber > f.targetView.HeadNumber() {
+			continue
+		}
+		indexedId, ok := f.indexedView.blockHashWhile(blockNumber, stop)
+		if !ok {
+			return nil, errIndexerStopped
+		}
+		if indexedId != cp.lastBlockId {
+			continue
+		}
+		targetId, ok := f.targetView.blockHashWhile(blockNumber, stop)
+		if !ok {
+			return nil, errIndexerStopped
+		}
+		if targetId == cp.lastBlockId && cp.mapIndex == mapIndex &&
+			(best == nil || blockNumber > best.lastBlock) {
 			best = cp
 		}
 	}
-	return best
+	return best, nil
 }
 
 // lastCanonicalMapBoundaryBefore returns the latest map boundary before the
@@ -159,7 +177,7 @@ func (f *FilterMaps) lastCanonicalSnapshotOfMap(mapIndex uint32) *renderedMap {
 // or the boundary of a currently rendered map.
 // Along with the next map index where the rendering can be started, the number
 // and starting log value pointer of the last block is also returned.
-func (f *FilterMaps) lastCanonicalMapBoundaryBefore(renderBefore uint32) (nextMap uint32, startBlock, startLvPtr uint64, err error) {
+func (f *FilterMaps) lastCanonicalMapBoundaryBefore(renderBefore uint32, stop func() bool) (nextMap uint32, startBlock, startLvPtr uint64, err error) {
 	if !f.indexedRange.initialized {
 		return 0, 0, 0, nil
 	}
@@ -180,7 +198,15 @@ func (f *FilterMaps) lastCanonicalMapBoundaryBefore(renderBefore uint32) (nextMa
 			return 0, 0, 0, fmt.Errorf("failed to retrieve last block of reverse iterated map %d: %v", mapIndex, err)
 		}
 		if (f.indexedRange.headIndexed && mapIndex >= f.indexedRange.maps.Last()) ||
-			lastBlock >= f.targetView.HeadNumber() || lastBlockId != f.targetView.BlockId(lastBlock) {
+			lastBlock >= f.targetView.HeadNumber() {
+			searchBefore = mapIndex + 1
+			continue
+		}
+		blockId, ok := f.targetView.blockHashWhile(lastBlock, stop)
+		if !ok {
+			return 0, 0, 0, errIndexerStopped
+		}
+		if lastBlockId != blockId {
 			searchBefore = mapIndex + 1
 			continue
 		}

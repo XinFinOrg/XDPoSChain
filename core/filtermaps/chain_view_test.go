@@ -56,8 +56,8 @@ func testBlockHash(tag byte, number uint64) common.Hash {
 }
 
 // TestChainViewBlockHashPinnedAncestry checks that a height below the cached
-// section resolves from the view's own parent headers, unaffected by canonical
-// chain changes and without reading canonical hashes for that height.
+// section resolves to the view's parent ancestry when the cached tail is no
+// longer canonical.
 func TestChainViewBlockHashPinnedAncestry(t *testing.T) {
 	const head = uint64(20)
 	chain := &reorgTestChain{
@@ -92,11 +92,44 @@ func TestChainViewBlockHashPinnedAncestry(t *testing.T) {
 	if got := view.BlockHash(5); got != chainA[5] {
 		t.Fatalf("BlockHash(5) = %x, want pinned %x", got, chainA[5])
 	}
-	if chain.canonicalCalls != 0 {
-		t.Fatalf("deep block hash lookup read %d canonical hashes, want 0", chain.canonicalCalls)
+	if chain.canonicalCalls == 0 {
+		t.Fatal("reorg fallback did not recheck canonical chain")
 	}
-	if want := int(head - 5 + 1); len(view.hashes) != want {
+	if want := int(head - 4 + 1); len(view.hashes) != want {
 		t.Fatalf("deep block hash lookup cached %d hashes, want %d", len(view.hashes), want)
+	}
+}
+
+// TestChainViewBlockHashCanonicalFastPath checks that a stable canonical tail
+// resolves deep heights with canonical hash lookups without caching ancestors.
+func TestChainViewBlockHashCanonicalFastPath(t *testing.T) {
+	const head = uint64(20)
+	chain := &reorgTestChain{
+		canonical: make(map[uint64]common.Hash),
+		headers:   make(map[common.Hash]*types.Header),
+	}
+	for n := uint64(0); n <= head; n++ {
+		hash := testBlockHash(0xa, n)
+		var parent common.Hash
+		if n > 0 {
+			parent = testBlockHash(0xa, n-1)
+		}
+		chain.headers[hash] = &types.Header{ParentHash: parent}
+		chain.canonical[n] = hash
+	}
+	view := NewChainView(chain, head, chain.canonical[head])
+	if view == nil {
+		t.Fatal("failed to create chain view")
+	}
+	chain.canonicalCalls = 0
+	if got := view.BlockHash(5); got != chain.canonical[5] {
+		t.Fatalf("BlockHash(5) = %x, want %x", got, chain.canonical[5])
+	}
+	if chain.canonicalCalls != 2 {
+		t.Fatalf("deep block hash lookup read %d canonical hashes, want 2", chain.canonicalCalls)
+	}
+	if len(view.hashes) != 1 {
+		t.Fatalf("deep block hash lookup cached %d hashes, want 1", len(view.hashes))
 	}
 }
 
@@ -121,17 +154,20 @@ func TestChainViewBlockHashInterrupt(t *testing.T) {
 	if view == nil {
 		t.Fatal("failed to create chain view")
 	}
+	for n := uint64(5); n <= head; n++ {
+		chain.canonical[n] = testBlockHash(0xc, n)
+	}
 	calls := 0
 	if _, ok := view.blockHashWhile(2, func() bool {
 		calls++
-		return calls > 2
+		return calls > 3
 	}); ok {
 		t.Fatal("interrupted walk completed")
 	}
 	if len(view.hashes) != 3 {
 		t.Fatalf("interrupted walk cached %d hashes, want 3", len(view.hashes))
 	}
-	if got := view.BlockHash(2); got != chain.canonical[2] {
-		t.Fatalf("resumed BlockHash(2) = %x, want %x", got, chain.canonical[2])
+	if got := view.BlockHash(2); got != testBlockHash(0xa, 2) {
+		t.Fatalf("resumed BlockHash(2) = %x, want %x", got, testBlockHash(0xa, 2))
 	}
 }

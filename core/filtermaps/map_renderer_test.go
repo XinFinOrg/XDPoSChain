@@ -17,6 +17,7 @@
 package filtermaps
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -83,7 +84,7 @@ func TestLastCanonicalMapBoundaryBeforeRetry(t *testing.T) {
 	fm.targetView = view
 	fm.indexLock.Unlock()
 
-	nextMap, startBlock, lvPtr, err := fm.lastCanonicalMapBoundaryBefore(rejectedMap + 2)
+	nextMap, startBlock, lvPtr, err := fm.lastCanonicalMapBoundaryBefore(rejectedMap+2, nil)
 	if err != nil {
 		t.Fatalf("lastCanonicalMapBoundaryBefore error: %v", err)
 	}
@@ -99,6 +100,9 @@ func TestLastCanonicalMapBoundaryBeforeRetry(t *testing.T) {
 	}
 	if lvPtr != wantLvPtr {
 		t.Fatalf("startLvPtr = %d, want %d", lvPtr, wantLvPtr)
+	}
+	if _, _, _, err := fm.lastCanonicalMapBoundaryBefore(rejectedMap+2, func() bool { return true }); !errors.Is(err, errIndexerStopped) {
+		t.Fatalf("stopped boundary selection error = %v, want %v", err, errIndexerStopped)
 	}
 }
 
