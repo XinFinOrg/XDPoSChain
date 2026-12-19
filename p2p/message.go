@@ -45,6 +45,11 @@ type Msg struct {
 	meterCap  Cap    // Protocol name and version for egress metering
 	meterCode uint64 // Message within protocol for egress metering
 	meterSize uint32 // Compressed message size for ingress metering
+
+	// WriteTimeout, when positive, is the deadline for this write. Zero keeps
+	// the transport's default frame write timeout. The transport never waits
+	// longer than that default.
+	WriteTimeout time.Duration
 }
 
 // Decode parses the RLP content of a message into
@@ -93,11 +98,17 @@ type MsgReadWriter interface {
 // Send writes an RLP-encoded message with the given code.
 // data should encode as an RLP list.
 func Send(w MsgWriter, msgcode uint64, data interface{}) error {
+	return SendWithWriteTimeout(w, msgcode, data, 0)
+}
+
+// SendWithWriteTimeout writes an RLP-encoded message and asks the transport to
+// give up on the write after timeout. A zero timeout keeps the transport default.
+func SendWithWriteTimeout(w MsgWriter, msgcode uint64, data any, timeout time.Duration) error {
 	size, r, err := rlp.EncodeToReader(data)
 	if err != nil {
 		return err
 	}
-	return w.WriteMsg(Msg{Code: msgcode, Size: uint32(size), Payload: r})
+	return w.WriteMsg(Msg{Code: msgcode, Size: uint32(size), Payload: r, WriteTimeout: timeout})
 }
 
 // SendItems writes an RLP with the given code and data elements.

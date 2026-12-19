@@ -346,56 +346,73 @@ func newFetcherProposedBlockHandler(pm *handler, handleProposedBlock func(*types
 	}
 }
 
-// claimRemoval returns the peer when this caller won the exclusive right to
-// remove it, or nil when it is already gone or another caller claimed it.
-func (pm *handler) claimRemoval(id string) *peer {
-	peer := pm.peers.Peer(id)
-	if peer == nil {
-		return nil
-	}
+// claimConn reports whether this caller won the exclusive right to remove p. It
+// fails when p is no longer the connection registered under its ID or another
+// caller already claimed it. A broadcast snapshot can outlive its connection, so
+// a new one may already be registered once the server has freed the node ID;
+// handle's defer runs inside the old protocol goroutine and still sees p or an
+// empty entry.
+func (pm *handler) claimConn(p *peer) bool {
 	// Claim the removal exactly once; concurrent callers become no-ops.
-	if !peer.markRemoved() {
-		return nil
-	}
-	return peer
+	return pm.peers.Peer(p.ID()) == p && p.markRemoved()
 }
 
-// doUnregister removes a peer from the downloader, tx fetcher and peer set. The
-// caller must have claimed the removal with claimRemoval.
-func (pm *handler) doUnregister(id string) {
+// doUnregister removes p from the downloader, tx fetcher and peer set. The
+// caller must have claimed the removal with claimConn.
+func (pm *handler) doUnregister(p *peer) {
+	id := p.ID()
 	log.Debug("Removing Ethereum peer", "peer", id)
 
+	// A connection leaves the peer set only through a removal that wins
+	// markRemoved, and the caller just won it for p. So p still holds its ID in
+	// the set, no other connection can register under that ID until p is
+	// unregistered below, and the ID-keyed cleanups here can only reach p. Keep
+	// them ahead of the peer set unregister.
 	pm.downloader.UnregisterPeer(id)
 	pm.txFetcher.Drop(id)
 
-	// Unregister cannot fail: the caller claimed the removal while the peer was
-	// still in the set, and no other path unregisters it.
-	if err := pm.peers.Unregister(id); err != nil {
+	// Unregister cannot fail by the same argument; it removes only p.
+	if err := pm.peers.UnregisterConn(p); err != nil {
 		log.Debug("Peer removal failed", "peer", id, "err", err)
 	}
 }
 
-// unregisterPeer removes a peer without disconnecting it. The handler calls it
-// on exit; the p2p layer closes the connection once the protocol handler
-// returns, whether the return value is nil or an error.
-func (pm *handler) unregisterPeer(id string) {
-	if pm.claimRemoval(id) == nil {
-		return
+// unregisterConn removes p without disconnecting it. The handler calls it on
+// exit; the p2p layer closes the connection once the protocol handler returns,
+// whether the return value is nil or an error.
+func (pm *handler) unregisterConn(p *peer) {
+	if pm.claimConn(p) {
+		pm.doUnregister(p)
 	}
-	pm.doUnregister(id)
 }
 
-// removePeer disconnects a peer and unregisters it. geth's removePeer only
-// requests disconnection; here the BFT broadcast paths need the peer gone from
-// the set immediately, so both happen in one call.
-func (pm *handler) removePeer(id string) {
-	peer := pm.claimRemoval(id)
-	if peer == nil {
+// unregisterPeer removes whichever connection is currently registered under id,
+// without disconnecting it.
+func (pm *handler) unregisterPeer(id string) {
+	if peer := pm.peers.Peer(id); peer != nil {
+		pm.unregisterConn(peer)
+	}
+}
+
+// removeConn disconnects p and unregisters it. geth's removePeer only requests
+// disconnection; here the BFT broadcast paths need the peer gone from the set
+// immediately, so both happen in one call.
+func (pm *handler) removeConn(p *peer) {
+	if !pm.claimConn(p) {
 		return
 	}
-	pm.doUnregister(id)
+	pm.doUnregister(p)
 	// Hard disconnect at the networking layer
-	peer.Peer.Disconnect(p2p.DiscUselessPeer)
+	p.Peer.Disconnect(p2p.DiscUselessPeer)
+}
+
+// removePeer disconnects and unregisters whichever connection is currently
+// registered under id. Callers that hold a specific connection use removeConn
+// instead.
+func (pm *handler) removePeer(id string) {
+	if peer := pm.peers.Peer(id); peer != nil {
+		pm.removeConn(peer)
+	}
 }
 
 // removePeerIfCurrent claims removal only if the peer is still the connection
@@ -405,11 +422,7 @@ func (pm *handler) removePeerIfCurrent(id string, expected downloader.Peer) {
 	if peer == nil || expected == nil || downloader.Peer(peer) != expected {
 		return
 	}
-	if !peer.markRemoved() {
-		return
-	}
-	pm.doUnregister(id)
-	peer.Peer.Disconnect(p2p.DiscUselessPeer)
+	pm.removeConn(peer)
 }
 
 // registerDownloaderPeer registers the peer with the downloader, undoing the
@@ -531,7 +544,9 @@ func (pm *handler) handle(p *peer, handler ethproto.Handler) error {
 		p.Log().Error("Ethereum peer registration failed", "err", err)
 		return err
 	}
-	defer pm.unregisterPeer(p.ID())
+	// Unregister this connection only: the p2p layer disconnects once handle
+	// returns, and a newer connection under the same ID must stay registered.
+	defer pm.unregisterConn(p)
 
 	// Register the peer in the downloader. If the downloader considers it banned, we disconnect
 	if err := pm.registerDownloaderPeer(p); err != nil {
@@ -562,9 +577,10 @@ func (pm *handler) BroadcastBlock(block *types.Block, propagate bool) {
 			log.Error("Propagating dangling block", "number", block.Number(), "hash", hash)
 			return
 		}
-		// Send the block to a subset of our peers
+		// Queue the block on each peer. The per-peer writer performs the send, so
+		// one peer that stops reading cannot delay the rest.
 		for _, peer := range peers {
-			peer.SendNewBlock(block, td)
+			peer.AsyncSendNewBlock(block, td)
 		}
 		log.Trace("Propagated block", "hash", hash, "recipients", len(peers), "duration", common.PrettyDuration(time.Since(block.ReceivedAt)))
 		return
@@ -572,7 +588,7 @@ func (pm *handler) BroadcastBlock(block *types.Block, propagate bool) {
 	// Otherwise if the block is indeed in out own chain, announce it
 	if pm.chain.HasBlock(hash, block.NumberU64()) {
 		for _, peer := range peers {
-			peer.SendNewBlockHashes([]common.Hash{hash}, []uint64{block.NumberU64()})
+			peer.AsyncSendNewBlockHash(block)
 		}
 		log.Trace("Announced block", "hash", hash, "recipients", len(peers), "duration", common.PrettyDuration(time.Since(block.ReceivedAt)))
 	}
@@ -632,11 +648,13 @@ func (pm *handler) BroadcastVote(vote *types.Vote) {
 	peers := pm.peers.PeersWithoutVote(hash)
 	if len(peers) > 0 {
 		for _, peer := range peers {
-			err := peer.SendVote(vote)
-			if err != nil {
-				log.Debug("[BroadcastVote] Fail to broadcast vote message", "peerId", peer.ID(), "version", peer.Version(), "blockNum", vote.ProposedBlockInfo.Number, "err", err)
-				pm.removePeer(peer.ID())
+			if peer.AsyncSendVote(vote) {
+				continue
 			}
+			// The queue is full or the peer is shutting down: it is not reading
+			// as fast as consensus produces messages, so drop it.
+			log.Debug("[BroadcastVote] peer fell behind, dropping", "peerId", peer.ID(), "version", peer.Version(), "blockNum", vote.ProposedBlockInfo.Number)
+			pm.removeConn(peer)
 		}
 		log.Trace("Propagated Vote", "vote hash", vote.Hash(), "voted block hash", vote.ProposedBlockInfo.Hash.Hex(), "number", vote.ProposedBlockInfo.Number, "round", vote.ProposedBlockInfo.Round, "recipients", len(peers))
 	}
@@ -649,11 +667,11 @@ func (pm *handler) BroadcastTimeout(timeout *types.Timeout) {
 	peers := pm.peers.PeersWithoutTimeout(hash)
 	if len(peers) > 0 {
 		for _, peer := range peers {
-			err := peer.SendTimeout(timeout)
-			if err != nil {
-				log.Debug("[BroadcastTimeout] Fail to broadcast timeout message, remove peer", "peerId", peer.ID(), "version", peer.Version(), "timeout", timeout, "err", err)
-				pm.removePeer(peer.ID())
+			if peer.AsyncSendTimeout(timeout) {
+				continue
 			}
+			log.Debug("[BroadcastTimeout] peer fell behind, dropping", "peerId", peer.ID(), "version", peer.Version(), "round", timeout.Round)
+			pm.removeConn(peer)
 		}
 		log.Trace("Propagated Timeout", "hash", hash, "recipients", len(peers))
 	}
@@ -666,11 +684,11 @@ func (pm *handler) BroadcastSyncInfo(syncInfo *types.SyncInfo) {
 	peers := pm.peers.PeersWithoutSyncInfo(hash)
 	if len(peers) > 0 {
 		for _, peer := range peers {
-			err := peer.SendSyncInfo(syncInfo)
-			if err != nil {
-				log.Debug("[BroadcastSyncInfo] Fail to broadcast syncInfo message, remove peer", "peerId", peer.ID(), "version", peer.Version(), "syncInfo", syncInfo, "err", err)
-				pm.removePeer(peer.ID())
+			if peer.AsyncSendSyncInfo(syncInfo) {
+				continue
 			}
+			log.Debug("[BroadcastSyncInfo] peer fell behind, dropping", "peerId", peer.ID(), "version", peer.Version())
+			pm.removeConn(peer)
 		}
 		log.Trace("Propagated SyncInfo", "hash", hash, "recipients", len(peers))
 	}
