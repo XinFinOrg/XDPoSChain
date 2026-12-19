@@ -26,7 +26,13 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
 	"github.com/XinFinOrg/XDPoSChain/contracts"
+	randomizecontract "github.com/XinFinOrg/XDPoSChain/contracts/randomize/contract"
+	"github.com/XinFinOrg/XDPoSChain/core"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
+	"github.com/XinFinOrg/XDPoSChain/core/state"
+	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
@@ -83,6 +89,7 @@ func TestSendTxRandomizeSecretAndOpening(t *testing.T) {
 	legacyConfig := *params.AllEthashProtocolChanges
 	futureForkBlock := big.NewInt(1_000_000_000)
 	legacyConfig.EIP1559Block = new(big.Int).Set(futureForkBlock)
+	legacyConfig.TIPBaseFeeBurnBlock = new(big.Int).Set(futureForkBlock)
 	legacyConfig.CancunBlock = new(big.Int).Set(futureForkBlock)
 	legacyConfig.PragueBlock = new(big.Int).Set(futureForkBlock)
 	legacyConfig.OsakaBlock = new(big.Int).Set(futureForkBlock)
@@ -167,5 +174,65 @@ func TestSendTxRandomizeSecretAndOpening(t *testing.T) {
 			}
 		}
 		backend.Commit()
+	}
+}
+
+// TestBuildTxSecretRandomizeAmsterdam executes the production randomize
+// secret transaction under Amsterdam: EIP-8037 charges 97,920 state gas per
+// new storage slot and the first setSecret writes two (array length and
+// element), so the 2018-era 200,000 gas limit is no longer enough.
+func TestBuildTxSecretRandomizeAmsterdam(t *testing.T) {
+	config := params.TestXDPoSMockChainConfig.Clone()
+	config.AmsterdamBlock = big.NewInt(0)
+
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+	if err != nil {
+		t.Fatalf("can't open state: %v", err)
+	}
+	sender := acc1Addr
+	statedb.SetBalance(sender, new(big.Int).Mul(big.NewInt(1e18), big.NewInt(1000)), tracing.BalanceChangeUnspecified)
+
+	var (
+		block  = big.NewInt(800) // setSecret only accepts 800 <= number%900 < 850
+		author = common.Address{}
+		header = &types.Header{Number: block, Difficulty: new(big.Int), GasLimit: 30_000_000, BaseFee: new(big.Int)}
+	)
+	newEVM := func() *vm.EVM {
+		return vm.NewEVM(core.NewEVMBlockContext(header, nil, &author), statedb, nil, config, vm.Config{NoBaseFee: true})
+	}
+	// Deploy the randomize contract: EIP-8037 also charges state gas for the
+	// 822 bytes of deployed code.
+	bin := hexutil.MustDecode(randomizecontract.XDCRandomizeMetaData.Bin)
+	createMsg := &core.Message{
+		From: sender, Nonce: 0, Value: new(big.Int), GasLimit: 20_000_000,
+		GasPrice: new(big.Int), GasFeeCap: new(big.Int), GasTipCap: new(big.Int),
+		Data: bin, SkipNonceChecks: true, SkipTransactionChecks: true,
+	}
+	res, err := core.ApplyMessage(newEVM(), createMsg, core.NewGasPool(createMsg.GasLimit), author)
+	if err != nil || res.Err != nil {
+		t.Fatalf("deploy failed: err=%v vmerr=%v", err, res.Err)
+	}
+	randomizeAddr := crypto.CreateAddress(sender, 0)
+	if len(statedb.GetCode(randomizeAddr)) == 0 {
+		t.Fatalf("no code deployed at %s", randomizeAddr.Hex())
+	}
+	tx, err := contracts.BuildTxSecretRandomize(1, randomizeAddr, 12, contracts.RandStringByte(32))
+	if err != nil {
+		t.Fatalf("can't build randomize secret tx: %v", err)
+	}
+	msg := &core.Message{
+		From: sender, To: &randomizeAddr, Nonce: 1, Value: new(big.Int), GasLimit: tx.Gas(),
+		GasPrice: new(big.Int), GasFeeCap: new(big.Int), GasTipCap: new(big.Int),
+		Data: tx.Data(), SkipNonceChecks: true, SkipTransactionChecks: true,
+	}
+	res, err = core.ApplyMessage(newEVM(), msg, core.NewGasPool(msg.GasLimit), author)
+	if err != nil {
+		t.Fatalf("apply setSecret: %v", err)
+	}
+	if res.Err != nil {
+		t.Fatalf("setSecret failed under Amsterdam: %v", res.Err)
+	}
+	if res.UsedGas <= 200_000 {
+		t.Fatalf("setSecret used %d gas, want more than the old 200,000 limit", res.UsedGas)
 	}
 }

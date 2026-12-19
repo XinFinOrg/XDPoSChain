@@ -19,6 +19,7 @@ package runtime
 import (
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
+	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
 func NewEnv(cfg *Config) *vm.EVM {
@@ -27,16 +28,17 @@ func NewEnv(cfg *Config) *vm.EVM {
 		GasPrice: cfg.GasPrice,
 	}
 	blockContext := vm.BlockContext{
-		CanTransfer: core.CanTransfer,
-		Transfer:    core.Transfer,
-		GetHash:     cfg.GetHashFn,
-		Coinbase:    cfg.Coinbase,
-		BlockNumber: cfg.BlockNumber,
-		Time:        cfg.Time,
-		Difficulty:  cfg.Difficulty,
-		GasLimit:    cfg.GasLimit,
-		BaseFee:     cfg.BaseFee,
-		Random:      cfg.Random,
+		CanTransfer:      core.CanTransfer,
+		Transfer:         core.Transfer,
+		GetHash:          cfg.GetHashFn,
+		Coinbase:         cfg.Coinbase,
+		BlockNumber:      cfg.BlockNumber,
+		Time:             cfg.Time,
+		Difficulty:       cfg.Difficulty,
+		GasLimit:         cfg.GasLimit,
+		BaseFee:          cfg.BaseFee,
+		Random:           cfg.Random,
+		CostPerStateByte: params.CostPerStateByte,
 	}
 	// EIP-7843: a slot is a block on this chain, so the block number is the slot
 	// number; a missing block number leaves the slot number at zero.

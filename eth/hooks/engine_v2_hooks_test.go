@@ -1,12 +1,57 @@
 package hooks
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/core"
+	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
+
+type fakeReceiptsReader map[common.Hash]types.Receipts
+
+func (r fakeReceiptsReader) GetReceiptsByHash(hash common.Hash) types.Receipts {
+	return r[hash]
+}
+
+// TestBlockBurnUsesReceiptGas pins that the epoch burn follows the gas the
+// transactions paid for, which the receipts keep. Before Amsterdam the header
+// already records that gas, so the receipts are not loaded; from Amsterdam on
+// they are required and must fail when missing, so two nodes with different
+// receipt availability cannot record different burn totals.
+func TestBlockBurnUsesReceiptGas(t *testing.T) {
+	header := &types.Header{Number: big.NewInt(1), GasUsed: 130_000, BaseFee: big.NewInt(12)}
+	receipts := fakeReceiptsReader{
+		header.Hash(): {
+			{GasUsed: 50_000},
+			{GasUsed: 50_000},
+		},
+	}
+	if have, err := blockBurn(false, header, receipts); err != nil || have.Cmp(new(big.Int).Mul(big.NewInt(12), big.NewInt(130_000))) != 0 {
+		t.Fatalf("pre-Amsterdam burn from header: have %v, err %v, want %v", have, err, new(big.Int).Mul(big.NewInt(12), big.NewInt(130_000)))
+	}
+	if have, err := blockBurn(false, header, nil); err != nil || have.Cmp(new(big.Int).Mul(big.NewInt(12), big.NewInt(130_000))) != 0 {
+		t.Fatalf("pre-Amsterdam header burn: have %v, err %v, want %v", have, err, new(big.Int).Mul(big.NewInt(12), big.NewInt(130_000)))
+	}
+	if have, err := blockBurn(false, header, fakeReceiptsReader{}); err != nil || have.Cmp(new(big.Int).Mul(big.NewInt(12), big.NewInt(130_000))) != 0 {
+		t.Fatalf("pre-Amsterdam burn without stored receipts: have %v, err %v, want %v", have, err, new(big.Int).Mul(big.NewInt(12), big.NewInt(130_000)))
+	}
+	// A missing receipt store is this node's own condition: the block may be
+	// valid, so the failure must stay local instead of being classified as a
+	// bad block.
+	if _, err := blockBurn(true, header, nil); !errors.Is(err, core.ErrLocalInsertCondition) {
+		t.Fatalf("Amsterdam burn without a receipt reader: err %v, want %v", err, core.ErrLocalInsertCondition)
+	}
+	if _, err := blockBurn(true, header, fakeReceiptsReader{}); !errors.Is(err, core.ErrLocalInsertCondition) {
+		t.Fatalf("Amsterdam burn without stored receipts: err %v, want %v", err, core.ErrLocalInsertCondition)
+	}
+	if have, err := blockBurn(true, header, receipts); err != nil || have.Cmp(new(big.Int).Mul(big.NewInt(12), big.NewInt(100_000))) != 0 {
+		t.Fatalf("Amsterdam burn from receipts: have %v, err %v, want %v", have, err, new(big.Int).Mul(big.NewInt(12), big.NewInt(100_000)))
+	}
+}
 
 // TestResolvePreUpgradeLimitPenaltyEpochUsesHistoricalValue tests the
 // pre-upgrade path stays pinned to the historical V2 constant.

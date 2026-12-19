@@ -32,7 +32,7 @@ const (
 	XDC100 = 100
 	XDC164 = 164 // eth64
 	XDC165 = 165 // eth65
-	XDC166 = 166 // xdc166, request ids echoed back but not matched yet
+	XDC166 = 166 // eth66
 )
 
 // ProtocolName is the official short name of the protocol used during capability
@@ -211,17 +211,6 @@ func (p *GetBlockHeadersPacket) Name() string { return "GetBlockHeaders" }
 // Kind implements Packet.
 func (p *GetBlockHeadersPacket) Kind() byte { return GetBlockHeadersMsg }
 
-// Request ids over xdc/166 (the *66 wrappers below).
-//
-// A request carries a uint64 id that the responder echoes back verbatim on the
-// reply. Nothing matches a response to its request by id: the requester only
-// generates it, the responder only copies it, and both sides hand the embedded
-// legacy packet to the code that used to serve the unversioned pair. Responses
-// are therefore still paired by arrival order, so the xdc/165 rule of one
-// in-flight request per kind per peer stays in force on xdc/166. A second
-// concurrent request of the same kind would produce two replies the caller
-// cannot tell apart; that half arrives with the dispatcher (geth #23576).
-//
 // GetBlockHeadersPacket166 is the network packet for the block header query over
 // xdc/166. The xdc/166 handlers dispatch on the message code and unwrap the
 // embedded legacy packet.
@@ -351,6 +340,18 @@ func (p BlockBodiesPacket) sanityCheck() error {
 		}
 	}
 	return nil
+}
+
+// Unpack splits the bodies into transaction and uncle sets.
+func (p *BlockBodiesPacket) Unpack() ([][]*types.Transaction, [][]*types.Header) {
+	var (
+		txset    = make([][]*types.Transaction, len(*p))
+		uncleset = make([][]*types.Header, len(*p))
+	)
+	for i, body := range *p {
+		txset[i], uncleset[i] = body.Transactions, body.Uncles
+	}
+	return txset, uncleset
 }
 
 // BlockBodiesPacket166 is the network packet for block content distribution over

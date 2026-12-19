@@ -245,6 +245,16 @@ func newTestRawPeer(version uint, id enode.ID, rw p2p.MsgReadWriter, getPooledTx
 
 // newTestPeer creates a new peer registered at the given handler.
 func newTestPeer(name string, version int, pm *handler, shake bool) (*testPeer, <-chan error) {
+	return newTestPeerWithPipe(name, version, pm, shake, false)
+}
+
+// newTestPeerPipe creates a new peer whose network pipe is closed by Disconnect,
+// so tests can observe whether the peer was disconnected.
+func newTestPeerPipe(name string, version int, pm *handler, shake bool) (*testPeer, <-chan error) {
+	return newTestPeerWithPipe(name, version, pm, shake, true)
+}
+
+func newTestPeerWithPipe(name string, version int, pm *handler, shake bool, observable bool) (*testPeer, <-chan error) {
 	// Create a message pipe to communicate through
 	app, net := p2p.MsgPipe()
 
@@ -252,8 +262,14 @@ func newTestPeer(name string, version int, pm *handler, shake bool) (*testPeer, 
 	var id enode.ID
 	rand.Read(id[:])
 
+	var wire *p2p.Peer
+	if observable {
+		wire = p2p.NewPeerPipe(id, name, nil, net)
+	} else {
+		wire = p2p.NewPeer(id, name, nil)
+	}
 	peer := &peer{
-		Peer: ethproto.NewPeer(uint(version), p2p.NewPeer(id, name, nil), net, pm.txpool.Get),
+		Peer: ethproto.NewPeer(uint(version), wire, net, pm.txpool.Get),
 	}
 
 	// Start the peer on a new thread

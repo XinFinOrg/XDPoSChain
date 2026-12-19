@@ -17,6 +17,7 @@
 package downloader
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/big"
@@ -32,6 +33,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
+	"github.com/XinFinOrg/XDPoSChain/trie"
 )
 
 // makeChain creates a chain of n blocks starting at and including parent.
@@ -84,6 +86,14 @@ func (chain *chainData) headers() []*types.Header {
 	return hdrs
 }
 
+func headersToHashes(headers []*types.Header) []common.Hash {
+	hashes := make([]common.Hash, len(headers))
+	for i, header := range headers {
+		hashes[i] = header.Hash()
+	}
+	return hashes
+}
+
 func (chain *chainData) Len() int {
 	return len(chain.blocks)
 }
@@ -107,7 +117,8 @@ func TestBasics(t *testing.T) {
 	}
 
 	// Schedule a batch of headers
-	q.Schedule(chain.headers(), 1)
+	headers := chain.headers()
+	q.Schedule(headers, headersToHashes(headers), 1)
 	if q.Idle() {
 		t.Errorf("queue should not be idle")
 	}
@@ -177,7 +188,8 @@ func TestEmptyBlocks(t *testing.T) {
 
 	q.Prepare(1, FastSync)
 	// Schedule a batch of headers
-	q.Schedule(emptyChain.headers(), 1)
+	headers := emptyChain.headers()
+	q.Schedule(headers, headersToHashes(headers), 1)
 	if q.Idle() {
 		t.Errorf("queue should not be idle")
 	}
@@ -250,10 +262,11 @@ func XTestDelivery(t *testing.T) {
 		for {
 			//fmt.Printf("getting headers from %d\n", c)
 			hdrs := world.headers(c)
+			hashes := headersToHashes(hdrs)
 			l := len(hdrs)
 			//fmt.Printf("scheduling %d headers, first %d last %d\n",
 			//	l, hdrs[0].Number.Uint64(), hdrs[len(hdrs)-1].Number.Uint64())
-			q.Schedule(hdrs, uint64(c))
+			q.Schedule(hdrs, hashes, uint64(c))
 			c += l
 		}
 	})
@@ -284,7 +297,18 @@ func XTestDelivery(t *testing.T) {
 					uncles = append(uncles, emptyList)
 				}
 				time.Sleep(100 * time.Millisecond)
-				_, err := q.DeliverBodies(peer.id, txs, uncles)
+				var (
+					txHashes    = make([]common.Hash, len(txs))
+					uncleHashes = make([]common.Hash, len(uncles))
+				)
+				hasher := trie.NewStackTrie(nil)
+				for i, txList := range txs {
+					txHashes[i] = types.DeriveSha(types.Transactions(txList), hasher)
+				}
+				for i, uncleList := range uncles {
+					uncleHashes[i] = types.CalcUncleHash(uncleList)
+				}
+				_, err := q.DeliverBodies(peer.id, txs, txHashes, uncles, uncleHashes)
 				if err != nil {
 					fmt.Printf("delivered %d bodies %v\n", len(txs), err)
 				}
@@ -304,7 +328,12 @@ func XTestDelivery(t *testing.T) {
 				for _, hdr := range f.Headers {
 					rcs = append(rcs, world.getReceipts(hdr.Number.Uint64()))
 				}
-				_, err := q.DeliverReceipts(peer.id, rcs)
+				hasher := trie.NewStackTrie(nil)
+				hashes := make([]common.Hash, len(rcs))
+				for i, receipt := range rcs {
+					hashes[i] = types.DeriveSha(types.Receipts(receipt), hasher)
+				}
+				_, err := q.DeliverReceipts(peer.id, rcs, hashes)
 				if err != nil {
 					fmt.Printf("delivered %d receipts %v\n", len(rcs), err)
 				}
@@ -405,4 +434,437 @@ func (n *network) headers(from int) []*types.Header {
 		}
 	}
 	return hdrs
+}
+
+func TestExpirePeerRequeuesTasks(t *testing.T) {
+	q := newQueue(10, 10)
+	q.Prepare(1, FastSync)
+	headers := chain.headers()
+	q.Schedule(headers, headersToHashes(headers), 1)
+
+	// Empty-body blocks are dropped from the task queue during the first
+	// reservation, so pin the counts relative to the post-reservation state.
+	before := q.PendingBlocks()
+
+	peer := dummyPeer("peer-1")
+	req, _, _ := q.ReserveBodies(peer, 5)
+	if req == nil || len(req.Headers) == 0 {
+		t.Fatal("failed to reserve bodies")
+	}
+	after := q.PendingBlocks()
+	if got, exp := before-after, len(req.Headers); got < exp {
+		t.Fatalf("reservation consumed %d tasks, want at least %d", got, exp)
+	}
+	if fails := q.ExpireBodiesPeer(peer.id); fails != len(req.Headers) {
+		t.Fatalf("expiry reported %d failed items, want %d", fails, len(req.Headers))
+	}
+	if got := q.PendingBlocks(); got != after+len(req.Headers) {
+		t.Fatalf("pending bodies after expiry = %d, want %d", got, after+len(req.Headers))
+	}
+	if q.InFlightBlocks() {
+		t.Fatal("expired reservation still in flight")
+	}
+	if fails := q.ExpireBodiesPeer(peer.id); fails != 0 {
+		t.Fatalf("missing reservation reported %d failed items, want 0", fails)
+	}
+}
+
+func TestExpireHeaderPeerRequeuesSkeleton(t *testing.T) {
+	q := newQueue(10, 10)
+	q.ScheduleSkeleton(1, []*types.Header{chain.blocks[0].Header()})
+	if got := q.PendingHeaders(); got != 1 {
+		t.Fatalf("pending headers = %d, want 1", got)
+	}
+	peer := dummyPeer("peer-1")
+	req := q.ReserveHeaders(peer, 1)
+	if req == nil || req.From != 1 {
+		t.Fatalf("failed to reserve skeleton task: %+v", req)
+	}
+	if fails := q.ExpireHeadersPeer(peer.id); fails != 0 {
+		t.Fatalf("header expiry reported %d failed items, want 0", fails)
+	}
+	if q.InFlightHeaders() {
+		t.Fatal("expired header reservation still in flight")
+	}
+	if got := q.PendingHeaders(); got != 1 {
+		t.Fatalf("pending headers after expiry = %d, want 1", got)
+	}
+}
+
+func TestRevokeHeadersRequeuesSkeleton(t *testing.T) {
+	q := newQueue(10, 10)
+	q.ScheduleSkeleton(1, []*types.Header{chain.blocks[0].Header()})
+
+	peer := dummyPeer("peer-1")
+	if req := q.ReserveHeaders(peer, 1); req == nil {
+		t.Fatal("failed to reserve skeleton task")
+	}
+	q.Revoke(peer.id)
+	if q.InFlightHeaders() {
+		t.Fatal("revoked header reservation still in flight")
+	}
+	if got := q.PendingHeaders(); got != 1 {
+		t.Fatalf("pending headers after revoke = %d, want 1", got)
+	}
+}
+
+func reserveBodyBatch(t *testing.T, headers []*types.Header) (*queue, *peerConnection, *fetchRequest, [][]*types.Transaction, []common.Hash, [][]*types.Header, []common.Hash) {
+	t.Helper()
+
+	q := newQueue(10, 10)
+	q.Prepare(1, FastSync)
+	q.Schedule(headers, headersToHashes(headers), 1)
+
+	peer := dummyPeer("peer-1")
+	req, _, _ := q.ReserveBodies(peer, len(headers))
+	if req == nil {
+		t.Fatal("failed to reserve bodies")
+	}
+	var (
+		txs         = make([][]*types.Transaction, len(req.Headers))
+		txHashes    = make([]common.Hash, len(req.Headers))
+		uncles      = make([][]*types.Header, len(req.Headers))
+		uncleHashes = make([]common.Hash, len(req.Headers))
+	)
+	hasher := trie.NewStackTrie(nil)
+	for i, header := range req.Headers {
+		block := chain.blocks[header.Number.Uint64()-1]
+		txs[i], uncles[i] = block.Transactions(), block.Uncles()
+		txHashes[i] = types.DeriveSha(types.Transactions(txs[i]), hasher)
+		uncleHashes[i] = types.CalcUncleHash(uncles[i])
+	}
+	return q, peer, req, txs, txHashes, uncles, uncleHashes
+}
+
+func TestPendingRequest(t *testing.T) {
+	headers := chain.headers()[:8]
+	q, peer, req, _, _, _, _ := reserveBodyBatch(t, headers)
+
+	if got := q.PendingRequest(peer.id, bodyType); got != len(req.Headers) {
+		t.Fatalf("pending body count = %d, want %d", got, len(req.Headers))
+	}
+	if got := q.PendingRequest(peer.id, receiptType); got != -1 {
+		t.Fatalf("pending receipt count = %d, want -1", got)
+	}
+	if got := q.PendingRequest("unknown", bodyType); got != -1 {
+		t.Fatalf("unknown peer count = %d, want -1", got)
+	}
+}
+
+func TestScheduleUsesPrecomputedHashes(t *testing.T) {
+	q := newQueue(10, 10)
+	q.Prepare(1, FullSync)
+
+	headers := chain.headers()[:1]
+	wrong := common.Hash{0xff}
+	if inserts := q.Schedule(headers, []common.Hash{wrong}, 1); len(inserts) != 1 {
+		t.Fatalf("scheduled %d headers, want 1", len(inserts))
+	}
+	if _, ok := q.blockTaskPool[wrong]; !ok {
+		t.Fatal("precomputed hash not used as the task key")
+	}
+	if _, ok := q.blockTaskPool[headers[0].Hash()]; ok {
+		t.Fatal("header rehashed instead of using the precomputed hash")
+	}
+}
+
+func TestDeliverHeadersPrecomputedHashes(t *testing.T) {
+	q := newQueue(10, 10)
+
+	blocks, _ := makeChain(MaxHeaderFetch, 0, testGenesis, false)
+	headers := make([]*types.Header, len(blocks))
+	for i, block := range blocks {
+		headers[i] = block.Header()
+	}
+	q.ScheduleSkeleton(1, []*types.Header{headers[len(headers)-1]})
+
+	peer := dummyPeer("peer-1")
+	if req := q.ReserveHeaders(peer, 1); req == nil {
+		t.Fatal("failed to reserve skeleton fill")
+	}
+	hashes := headersToHashes(headers)
+	room := make(chan *headerTask, 1)
+
+	accepted, err := q.DeliverHeaders(peer.id, headers, hashes, room)
+	if err != nil || accepted != len(headers) {
+		t.Fatalf("delivery failed: accepted %d, err %v", accepted, err)
+	}
+	task := <-room
+	if len(task.hashes) != len(headers) {
+		t.Fatalf("task hash count mismatch: have %d, want %d", len(task.hashes), len(headers))
+	}
+	for i, header := range headers {
+		if have, want := task.hashes[i], header.Hash(); have != want {
+			t.Fatalf("header %d hash mismatch: have %x, want %x", i, have, want)
+		}
+	}
+	filled, filledHashes, proced := q.RetrieveHeaders()
+	if proced != len(headers) || len(filled) != len(headers) || len(filledHashes) != len(headers) {
+		t.Fatalf("retrieved %d/%d/%d items, want %d", len(filled), len(filledHashes), proced, len(headers))
+	}
+	for i, header := range headers {
+		if filledHashes[i] != header.Hash() {
+			t.Fatalf("retrieved header %d hash mismatch", i)
+		}
+	}
+}
+
+func TestDeliverHeadersRejectsWrongHash(t *testing.T) {
+	q := newQueue(10, 10)
+
+	blocks, _ := makeChain(MaxHeaderFetch, 0, testGenesis, false)
+	headers := make([]*types.Header, len(blocks))
+	for i, block := range blocks {
+		headers[i] = block.Header()
+	}
+	q.ScheduleSkeleton(1, []*types.Header{headers[len(headers)-1]})
+
+	peer := dummyPeer("peer-1")
+	if req := q.ReserveHeaders(peer, 1); req == nil {
+		t.Fatal("failed to reserve skeleton fill")
+	}
+	hashes := headersToHashes(headers)
+	hashes[len(hashes)-1] = common.Hash{0xff}
+
+	accepted, err := q.DeliverHeaders(peer.id, headers, hashes, make(chan *headerTask, 1))
+	if err == nil {
+		t.Fatal("delivery with mismatching hash accepted")
+	}
+	if accepted != 0 {
+		t.Fatalf("accepted %d headers with mismatching hash, want 0", accepted)
+	}
+}
+
+func TestDeliverHeadersRejectsShortHashes(t *testing.T) {
+	q := newQueue(10, 10)
+
+	blocks, _ := makeChain(MaxHeaderFetch, 0, testGenesis, false)
+	headers := make([]*types.Header, len(blocks))
+	for i, block := range blocks {
+		headers[i] = block.Header()
+	}
+	q.ScheduleSkeleton(1, []*types.Header{headers[len(headers)-1]})
+
+	peer := dummyPeer("peer-1")
+	if req := q.ReserveHeaders(peer, 1); req == nil {
+		t.Fatal("failed to reserve skeleton fill")
+	}
+	hashes := headersToHashes(headers)[:len(headers)-1]
+
+	accepted, err := q.DeliverHeaders(peer.id, headers, hashes, make(chan *headerTask, 1))
+	if err == nil {
+		t.Fatal("delivery with short hash slice accepted")
+	}
+	if accepted != 0 {
+		t.Fatalf("accepted %d headers with short hash slice, want 0", accepted)
+	}
+}
+
+func TestDeliverHeadersRejectsOverlong(t *testing.T) {
+	q := newQueue(10, 10)
+
+	blocks, _ := makeChain(MaxHeaderFetch+1, 0, testGenesis, false)
+	headers := make([]*types.Header, len(blocks))
+	for i, block := range blocks {
+		headers[i] = block.Header()
+	}
+	q.ScheduleSkeleton(1, []*types.Header{headers[MaxHeaderFetch]})
+
+	peer := dummyPeer("peer-1")
+	if req := q.ReserveHeaders(peer, 1); req == nil {
+		t.Fatal("failed to reserve skeleton fill")
+	}
+	accepted, err := q.DeliverHeaders(peer.id, headers, headersToHashes(headers), make(chan *headerTask, 1))
+	if err == nil {
+		t.Fatal("delivery with excess headers accepted")
+	}
+	if accepted != 0 {
+		t.Fatalf("accepted %d headers with excess headers, want 0", accepted)
+	}
+}
+
+func TestDeliverBodiesPrecomputedHashes(t *testing.T) {
+	headers := chain.headers()[:8]
+	q, peer, req, txs, txHashes, uncles, uncleHashes := reserveBodyBatch(t, headers)
+
+	for i, header := range req.Headers {
+		if txHashes[i] != header.TxHash || uncleHashes[i] != header.UncleHash {
+			t.Fatalf("block %d hash mismatch", header.Number)
+		}
+	}
+	accepted, err := q.DeliverBodies(peer.id, txs, txHashes, uncles, uncleHashes)
+	if err != nil || accepted != len(req.Headers) {
+		t.Fatalf("delivery failed: accepted %d/%d, err %v", accepted, len(req.Headers), err)
+	}
+}
+
+func TestDeliverBodiesRejectsWrongHashes(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(txHashes []common.Hash, uncleHashes []common.Hash)
+	}{
+		{"tx", func(txHashes []common.Hash, _ []common.Hash) { txHashes[0] = common.Hash{0xff} }},
+		{"uncle", func(_ []common.Hash, uncleHashes []common.Hash) { uncleHashes[0] = common.Hash{0xff} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := chain.headers()[:8]
+			q, peer, _, txs, txHashes, uncles, uncleHashes := reserveBodyBatch(t, headers)
+			tc.mutate(txHashes, uncleHashes)
+
+			accepted, err := q.DeliverBodies(peer.id, txs, txHashes, uncles, uncleHashes)
+			if !errors.Is(err, errInvalidBody) {
+				t.Fatalf("delivery error = %v, want %v", err, errInvalidBody)
+			}
+			if accepted != 0 {
+				t.Fatalf("accepted %d bodies with a bad hash, want 0", accepted)
+			}
+		})
+	}
+}
+
+func TestDeliverReceiptsPrecomputedHashes(t *testing.T) {
+	blocks, receipts := makeChain(8, 0, testGenesis, false)
+	headers := make([]*types.Header, len(blocks))
+	for i, block := range blocks {
+		headers[i] = block.Header()
+	}
+
+	q := newQueue(10, 10)
+	q.Prepare(1, FastSync)
+	q.Schedule(headers, headersToHashes(headers), 1)
+
+	peer := dummyPeer("peer-1")
+	req, _, _ := q.ReserveReceipts(peer, len(headers))
+	if req == nil {
+		t.Fatal("failed to reserve receipts")
+	}
+	var (
+		rcs      = make([][]*types.Receipt, len(req.Headers))
+		hashList = make([]common.Hash, len(req.Headers))
+		hasher   = trie.NewStackTrie(nil)
+	)
+	for i, header := range req.Headers {
+		rcs[i] = receipts[header.Number.Uint64()-1]
+		hashList[i] = types.DeriveSha(types.Receipts(rcs[i]), hasher)
+		if hashList[i] != header.ReceiptHash {
+			t.Fatalf("block %d receipt hash mismatch", header.Number)
+		}
+	}
+	accepted, err := q.DeliverReceipts(peer.id, rcs, hashList)
+	if err != nil || accepted != len(req.Headers) {
+		t.Fatalf("delivery failed: accepted %d/%d, err %v", accepted, len(req.Headers), err)
+	}
+}
+
+func TestDeliverReceiptsRejectsWrongHash(t *testing.T) {
+	blocks, receipts := makeChain(8, 0, testGenesis, false)
+	headers := make([]*types.Header, len(blocks))
+	for i, block := range blocks {
+		headers[i] = block.Header()
+	}
+
+	q := newQueue(10, 10)
+	q.Prepare(1, FastSync)
+	q.Schedule(headers, headersToHashes(headers), 1)
+
+	peer := dummyPeer("peer-1")
+	req, _, _ := q.ReserveReceipts(peer, len(headers))
+	if req == nil {
+		t.Fatal("failed to reserve receipts")
+	}
+	var (
+		rcs      = make([][]*types.Receipt, len(req.Headers))
+		hashList = make([]common.Hash, len(req.Headers))
+		hasher   = trie.NewStackTrie(nil)
+	)
+	for i, header := range req.Headers {
+		rcs[i] = receipts[header.Number.Uint64()-1]
+		hashList[i] = types.DeriveSha(types.Receipts(rcs[i]), hasher)
+	}
+	hashList[0] = common.Hash{0xff}
+
+	accepted, err := q.DeliverReceipts(peer.id, rcs, hashList)
+	if !errors.Is(err, errInvalidReceipt) {
+		t.Fatalf("delivery error = %v, want %v", err, errInvalidReceipt)
+	}
+	if accepted != 0 {
+		t.Fatalf("accepted %d receipts with a bad hash, want 0", accepted)
+	}
+}
+
+func TestDeliverBodiesTruncatedHashes(t *testing.T) {
+	headers := chain.headers()[:8]
+	q, peer, req, txs, txHashes, uncles, uncleHashes := reserveBodyBatch(t, headers)
+
+	txs = append(txs, txs[len(txs)-1], txs[len(txs)-1])
+	uncles = append(uncles, uncles[len(uncles)-1], uncles[len(uncles)-1])
+
+	cut := len(req.Headers) - 2
+	accepted, err := q.DeliverBodies(peer.id, txs, txHashes[:cut], uncles, uncleHashes[:cut])
+	if err != nil {
+		t.Fatalf("truncated delivery failed: %v", err)
+	}
+	if accepted != cut {
+		t.Fatalf("accepted %d bodies, want %d", accepted, cut)
+	}
+	if pending, want := q.PendingBlocks(), len(req.Headers)-cut; pending != want {
+		t.Fatalf("requeued %d headers, want %d", pending, want)
+	}
+}
+
+func TestDeliverBodiesTruncatedUncleHashes(t *testing.T) {
+	headers := chain.headers()[:8]
+	q, peer, req, txs, txHashes, uncles, uncleHashes := reserveBodyBatch(t, headers)
+
+	cut := len(req.Headers) - 2
+	accepted, err := q.DeliverBodies(peer.id, txs, txHashes, uncles, uncleHashes[:cut])
+	if err != nil {
+		t.Fatalf("truncated delivery failed: %v", err)
+	}
+	if accepted != cut {
+		t.Fatalf("accepted %d bodies, want %d", accepted, cut)
+	}
+	if pending, want := q.PendingBlocks(), len(req.Headers)-cut; pending != want {
+		t.Fatalf("requeued %d headers, want %d", pending, want)
+	}
+}
+
+func TestDeliverReceiptsTruncatedHashes(t *testing.T) {
+	blocks, receipts := makeChain(8, 0, testGenesis, false)
+	headers := make([]*types.Header, len(blocks))
+	for i, block := range blocks {
+		headers[i] = block.Header()
+	}
+
+	q := newQueue(10, 10)
+	q.Prepare(1, FastSync)
+	q.Schedule(headers, headersToHashes(headers), 1)
+
+	peer := dummyPeer("peer-1")
+	req, _, _ := q.ReserveReceipts(peer, len(headers))
+	if req == nil {
+		t.Fatal("failed to reserve receipts")
+	}
+	var (
+		rcs      = make([][]*types.Receipt, len(req.Headers))
+		hashList = make([]common.Hash, len(req.Headers))
+		hasher   = trie.NewStackTrie(nil)
+	)
+	for i, header := range req.Headers {
+		rcs[i] = receipts[header.Number.Uint64()-1]
+		hashList[i] = types.DeriveSha(types.Receipts(rcs[i]), hasher)
+	}
+	rcs = append(rcs, rcs[len(rcs)-1], rcs[len(rcs)-1])
+
+	cut := len(req.Headers) - 2
+	accepted, err := q.DeliverReceipts(peer.id, rcs, hashList[:cut])
+	if err != nil {
+		t.Fatalf("truncated delivery failed: %v", err)
+	}
+	if accepted != cut {
+		t.Fatalf("accepted %d receipts, want %d", accepted, cut)
+	}
+	if pending, want := q.PendingReceipts(), len(req.Headers)-cut; pending != want {
+		t.Fatalf("requeued %d headers, want %d", pending, want)
+	}
 }

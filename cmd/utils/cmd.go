@@ -108,6 +108,12 @@ func FormatChainConfigError(err error) string {
 	if !errors.Is(err, params.ErrMissingForkSwitch) {
 		return message
 	}
+	// A burn-fork rejection must not reach the migration hint below: the hint
+	// advises the legacy backfill the rejection exists to prevent, and the
+	// params sentinel keeps the guard valid when the wording changes.
+	if errors.Is(err, params.ErrBaseFeeBurnScheduled) {
+		return message
+	}
 	for _, field := range []string{
 		"TIPTRC21FeeBlock",
 		"Gas50xBlock",

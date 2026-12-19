@@ -18,6 +18,7 @@ package eth
 
 import (
 	"encoding/json"
+	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
@@ -252,15 +253,22 @@ func serviceBlockHeaders(backend Backend, query *GetBlockHeadersPacket, peer *Pe
 			}
 		case query.Reverse:
 			// Number based traversal towards the genesis block
-			if query.Origin.Number >= query.Skip+1 {
-				query.Origin.Number -= query.Skip + 1
-			} else {
+			current := query.Origin.Number
+			ancestor := current - (query.Skip + 1)
+			if ancestor >= current { // check for underflow
 				unknown = true
+			} else {
+				query.Origin.Number = ancestor
 			}
 
 		case !query.Reverse:
-			// Number based traversal towards the leaf block
-			query.Origin.Number += query.Skip + 1
+			current := query.Origin.Number
+			next := current + query.Skip + 1
+			if next <= current { // check for overflow
+				unknown = true
+			} else {
+				query.Origin.Number = next
+			}
 		}
 	}
 	return headers
@@ -281,10 +289,23 @@ func handleBlockHeaders66(backend Backend, msg p2p.Msg, peer *Peer) error {
 	if err := msg.Decode(&res); err != nil {
 		return errResp(ErrDecode, "msg %v: %v", msg, err)
 	}
-	// Unwrap the embedded legacy packet: the backend type switch only
-	// recognizes legacy types, so delivering the wrapper would silently drop
-	// the response.
-	return backend.Handle(peer, &res.BlockHeadersPacket, msg.Size)
+	// The xdc/166 reply no longer reaches the node layer's Handle, so keep the
+	// legacy header hardening on this path before the response is dispatched.
+	if err := types.SanityCheckHeaders([]*types.Header(res.BlockHeadersPacket)); err != nil {
+		return err
+	}
+	metadata := func(*Request) interface{} {
+		hashes := make([]common.Hash, len(res.BlockHeadersPacket))
+		for i, header := range res.BlockHeadersPacket {
+			hashes[i] = header.Hash()
+		}
+		return hashes
+	}
+	return peer.dispatchResponse(&Response{
+		id:   res.RequestId,
+		code: BlockHeadersMsg,
+		Res:  &res.BlockHeadersPacket,
+	}, metadata)
 }
 
 func handleGetBlockBodies(backend Backend, msg p2p.Msg, peer *Peer) error {
@@ -346,8 +367,29 @@ func handleBlockBodies66(backend Backend, msg p2p.Msg, peer *Peer) error {
 	if err := res.BlockBodiesPacket.sanityCheck(); err != nil {
 		return err
 	}
-	// Unwrap the embedded legacy packet (see handleBlockHeaders66).
-	return backend.Handle(peer, &res.BlockBodiesPacket, msg.Size)
+	metadata := func(req *Request) interface{} {
+		// Hash only the prefix the request can cover: the queue ignores anything
+		// past the reservation, so an overlong reply must not force hashing.
+		limit := len(res.BlockBodiesPacket)
+		if n := req.responseLimit(); n >= 0 && n < limit {
+			limit = n
+		}
+		var (
+			txsHashes   = make([]common.Hash, limit)
+			uncleHashes = make([]common.Hash, limit)
+		)
+		hasher := trie.NewStackTrie(nil)
+		for i, body := range res.BlockBodiesPacket[:limit] {
+			txsHashes[i] = types.DeriveSha(types.Transactions(body.Transactions), hasher)
+			uncleHashes[i] = types.CalcUncleHash(body.Uncles)
+		}
+		return [][]common.Hash{txsHashes, uncleHashes}
+	}
+	return peer.dispatchResponse(&Response{
+		id:   res.RequestId,
+		code: BlockBodiesMsg,
+		Res:  &res.BlockBodiesPacket,
+	}, metadata)
 }
 
 func handleGetNodeData(backend Backend, msg p2p.Msg, peer *Peer) error {
@@ -407,8 +449,11 @@ func handleNodeData66(backend Backend, msg p2p.Msg, peer *Peer) error {
 	if err := msg.Decode(&res); err != nil {
 		return errResp(ErrDecode, "msg %v: %v", msg, err)
 	}
-	// Unwrap the embedded legacy packet (see handleBlockHeaders66).
-	return backend.Handle(peer, &res.NodeDataPacket, msg.Size)
+	return peer.dispatchResponse(&Response{
+		id:   res.RequestId,
+		code: NodeDataMsg,
+		Res:  &res.NodeDataPacket,
+	}, nil)
 }
 
 func handleGetReceipts(backend Backend, msg p2p.Msg, peer *Peer) error {
@@ -470,8 +515,24 @@ func handleReceipts66(backend Backend, msg p2p.Msg, peer *Peer) error {
 	if err := msg.Decode(&res); err != nil {
 		return errResp(ErrDecode, "msg %v: %v", msg, err)
 	}
-	// Unwrap the embedded legacy packet (see handleBlockHeaders66).
-	return backend.Handle(peer, &res.ReceiptsPacket, msg.Size)
+	metadata := func(req *Request) interface{} {
+		// See handleBlockBodies66: only hash what the request can cover
+		limit := len(res.ReceiptsPacket)
+		if n := req.responseLimit(); n >= 0 && n < limit {
+			limit = n
+		}
+		hasher := trie.NewStackTrie(nil)
+		hashes := make([]common.Hash, limit)
+		for i, receipt := range res.ReceiptsPacket[:limit] {
+			hashes[i] = types.DeriveSha(types.Receipts(receipt), hasher)
+		}
+		return hashes
+	}
+	return peer.dispatchResponse(&Response{
+		id:   res.RequestId,
+		code: ReceiptsMsg,
+		Res:  &res.ReceiptsPacket,
+	}, metadata)
 }
 
 func handleNewBlockHashes(backend Backend, msg p2p.Msg, peer *Peer) error {
@@ -628,7 +689,10 @@ func handlePooledTransactions66(backend Backend, msg p2p.Msg, peer *Peer) error 
 	if err := res.PooledTransactionsPacket.sanityCheck(); err != nil {
 		return errResp(ErrDecode, "%v", err)
 	}
-	// Unwrap the embedded legacy packet (see handleBlockHeaders66).
+	// RequestTxs keeps its error-only signature and does not register a
+	// pending dispatcher id, so the reply must stay on the node-layer path.
+	// Only fulfil the tracker entry created when the request was sent.
+	requestTracker.Fulfil(peer.id, peer.conn, peer.version, PooledTransactionsMsg, res.RequestId, time.Now())
 	return backend.Handle(peer, &res.PooledTransactionsPacket, msg.Size)
 }
 

@@ -184,7 +184,7 @@ func TestShouldNotCommitIfRoundsNotContinousFor3Rounds(t *testing.T) {
 
 func TestProposedBlockMessageHandlerSuccessfullyGenerateVote(t *testing.T) {
 	t.Parallel()
-	blockchain, _, currentBlock, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, nil)
+	blockchain, _, currentBlock, signer, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, nil)
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
 
 	// Set current round to 5
@@ -203,6 +203,12 @@ func TestProposedBlockMessageHandlerSuccessfullyGenerateVote(t *testing.T) {
 
 	voteMsg := expectVote(t, engineV2.BroadcastCh, 5*time.Second)
 	assert.Equal(t, currentBlock.Hash(), voteMsg.ProposedBlockInfo.Hash)
+	// The own vote is pooled under the signing key, so it takes its per-round slot.
+	pooled := engineV2.ReceivedVotes()[voteMsg.PoolKey()]
+	assert.Equal(t, 1, len(pooled))
+	for _, obj := range pooled {
+		assert.Equal(t, signer, obj.GetSigner())
+	}
 
 	round, _, highestQC, _, _, _ := engineV2.GetPropertiesFaker()
 	// Shoud trigger setNewRound
@@ -842,4 +848,31 @@ func skippedProposedBlockCount(t *testing.T) int64 {
 		t.Fatal("consensus/skipped-proposed-block is not registered in the metrics registry")
 	}
 	return counter.Snapshot().Count()
+}
+
+// TestProposedBlockHandlerSkipsVoteWhenSignerSlotTaken covers a node whose
+// signer already holds its round's vote slot, as when another node runs the
+// same key. The handler must not broadcast a second vote for the round, which
+// would be equivocation, and must return nil: an error reaches the fetcher,
+// which then does not relay the block.
+func TestProposedBlockHandlerSkipsVoteWhenSignerSlotTaken(t *testing.T) {
+	t.Parallel()
+	// Block 901 is the first v2 block, with round 1.
+	blockchain, _, currentBlock, signer, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 901, params.TestXDPoSMockChainConfig, nil)
+	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+
+	// This signer's vote for another round-1 block is already pooled.
+	other := &types.Vote{
+		ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0xaa}, Round: types.Round(1), Number: big.NewInt(901)},
+		Signature:         []byte{1},
+		GapNumber:         450,
+	}
+	other.SetSigner(signer)
+	_ = engineV2.VoteHandler(blockchain, other) // pooled before the block lookup fails
+	assert.Equal(t, 1, engineV2.GetVotePoolSizeFaker(other))
+	drainBroadcast(engineV2.BroadcastCh)
+
+	assert.Nil(t, engineV2.ProposedBlockHandler(blockchain, currentBlock.Header()))
+	expectNoVote(t, engineV2.BroadcastCh, 300*time.Millisecond)
+	assert.Equal(t, 1, engineV2.GetVotePoolSizeFaker(other), "the pooled vote stays")
 }

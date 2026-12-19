@@ -126,6 +126,7 @@ func TestCloneChainConfigDeepCopiesMigratedForkBlocks(t *testing.T) {
 		TIPXDCXLendingBlock:         big.NewInt(60),
 		TIPXDCXCancellationFeeBlock: big.NewInt(70),
 		TIPTRC21FeeBlock:            big.NewInt(75),
+		TIPBaseFeeBurnBlock:         big.NewInt(76),
 		Gas50xBlock:                 big.NewInt(77),
 		Gas2500xBlock:               big.NewInt(78),
 		BerlinBlock:                 big.NewInt(80),
@@ -144,6 +145,8 @@ func TestCloneChainConfigDeepCopiesMigratedForkBlocks(t *testing.T) {
 		TIPUpgradePenaltyBlock:      big.NewInt(200),
 		TIPEpochHalvingBlock:        big.NewInt(210),
 		TIPProportionalRewardBlock:  big.NewInt(220),
+		TIPFoundationWalletBlock:    big.NewInt(230),
+		TIPValidatorOrderBlock:      big.NewInt(240),
 	}
 	clone := original.Clone()
 	if clone == nil {
@@ -473,13 +476,39 @@ func TestGenesisConfigConflictMatchesCoreSentinel(t *testing.T) {
 		"delete chaindata",
 		"reinitialize with the intended genesis",
 		"--allow-builtin-config-override",
-		"using the matching explicit genesis",
 	} {
 		if !strings.Contains(message, want) {
 			t.Fatalf("expected conflict message %q to contain %q", message, want)
 		}
 	}
+	if strings.Contains(message, "using the matching explicit genesis") {
+		t.Fatalf("expected the custom-override conflict to drop the unreachable explicit-genesis advice, have %q", message)
+	}
+}
 
+func TestStoredDriftConflictNamesTheRealRemediations(t *testing.T) {
+	err := builtInStoredDriftConflictError(params.TestnetGenesisHash)
+	if !errors.Is(err, errGenesisConfigConflict) {
+		t.Fatalf("unexpected conflict classification: have %v want %v", err, errGenesisConfigConflict)
+	}
+	message := err.Error()
+	for _, want := range []string{
+		"--chain-config-mismatch-policy=update-config-only",
+		"rewind-and-update",
+		`rawdb key "ethereum-config-" followed by the 32 raw hash bytes`,
+		"back up the data directory",
+		"--allow-builtin-config-override does not apply",
+	} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("expected stored-drift message %q to contain %q", message, want)
+		}
+	}
+	if strings.Contains(message, "ethereum-config-0x") {
+		t.Fatalf("expected the stored-drift message to stop naming a non-literal hex key, have %q", message)
+	}
+}
+
+func TestResolveProvidedChainConfigConflictMatchesCoreSentinel(t *testing.T) {
 	_, resolveErr := resolveProvidedChainConfig(params.MainnetGenesisHash, &params.ChainConfig{
 		ChainID:        big.NewInt(7777),
 		HomesteadBlock: big.NewInt(1),
@@ -539,16 +568,47 @@ func TestDecideBuiltInChainConfigAction(t *testing.T) {
 				candidateMatchesBuiltIn: true,
 				allowStoredDriftRepair:  true,
 			},
+			want: builtInChainConfigAction{canonicalizeToBuiltIn: true, persistCanonical: true},
+		},
+		{
+			name: "genesis-only repair stays in memory under ignore-mismatch",
+			facts: builtInChainConfigFacts{
+				hasBuiltInConfig:        true,
+				storedMatchesBuiltIn:    false,
+				candidateMatchesBuiltIn: true,
+				allowStoredDriftRepair:  true,
+				driftPolicy:             builtInDriftAdoptInMemory,
+			},
 			want: builtInChainConfigAction{canonicalizeToBuiltIn: true},
 		},
 		{
-			name: "stored drift after fork is conflict",
+			name: "stored drift after fork is conflict without a policy",
 			facts: builtInChainConfigFacts{
 				hasBuiltInConfig:        true,
 				storedMatchesBuiltIn:    false,
 				candidateMatchesBuiltIn: true,
 			},
 			want: builtInChainConfigAction{terminalError: startup.ErrGenesisConfigConflict},
+		},
+		{
+			name: "stored drift after fork is adopted with the policy",
+			facts: builtInChainConfigFacts{
+				hasBuiltInConfig:        true,
+				storedMatchesBuiltIn:    false,
+				candidateMatchesBuiltIn: true,
+				driftPolicy:             builtInDriftAdopt,
+			},
+			want: builtInChainConfigAction{canonicalizeToBuiltIn: true, persistCanonical: true},
+		},
+		{
+			name: "stored drift after fork stays in memory under ignore-mismatch",
+			facts: builtInChainConfigFacts{
+				hasBuiltInConfig:        true,
+				storedMatchesBuiltIn:    false,
+				candidateMatchesBuiltIn: true,
+				driftPolicy:             builtInDriftAdoptInMemory,
+			},
+			want: builtInChainConfigAction{canonicalizeToBuiltIn: true},
 		},
 		{
 			name: "candidate drift is conflict",
@@ -560,12 +620,23 @@ func TestDecideBuiltInChainConfigAction(t *testing.T) {
 			want: builtInChainConfigAction{terminalError: startup.ErrGenesisConfigConflict},
 		},
 		{
+			name: "candidate drift stays a conflict even with an adopting policy",
+			facts: builtInChainConfigFacts{
+				hasBuiltInConfig:        true,
+				storedMatchesBuiltIn:    false,
+				candidateMatchesBuiltIn: false,
+				driftPolicy:             builtInDriftAdopt,
+			},
+			want: builtInChainConfigAction{terminalError: startup.ErrGenesisConfigConflict},
+		},
+		{
 			name: "trusted override bypasses built-in canonicalization",
 			facts: builtInChainConfigFacts{
 				hasBuiltInConfig:        true,
 				trustedOverride:         true,
 				storedMatchesBuiltIn:    false,
 				candidateMatchesBuiltIn: false,
+				driftPolicy:             builtInDriftAdopt,
 			},
 			want: builtInChainConfigAction{},
 		},
@@ -574,8 +645,32 @@ func TestDecideBuiltInChainConfigAction(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			got := decideBuiltInChainConfigAction(test.facts)
-			if got.canonicalizeToBuiltIn != test.want.canonicalizeToBuiltIn || !errors.Is(got.terminalError, test.want.terminalError) {
+			if got.canonicalizeToBuiltIn != test.want.canonicalizeToBuiltIn || got.persistCanonical != test.want.persistCanonical || !errors.Is(got.terminalError, test.want.terminalError) {
 				t.Fatalf("unexpected built-in chain-config action:\n%#v\nwant:\n%#v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestBuiltInDriftPolicyFor(t *testing.T) {
+	tests := []struct {
+		name   string
+		policy ChainConfigMismatchPolicy
+		want   builtInDriftPolicy
+	}{
+		{name: "empty defaults to reject", policy: "", want: builtInDriftReject},
+		{name: "exit", policy: MismatchExit, want: builtInDriftReject},
+		{name: "update-config-only", policy: MismatchUpdateConfigOnly, want: builtInDriftAdopt},
+		{name: "rewind-and-update", policy: MismatchRewindAndUpdate, want: builtInDriftAdopt},
+		{name: "ignore-mismatch", policy: MismatchIgnoreMismatch, want: builtInDriftAdoptInMemory},
+		{name: "padded ignore-mismatch", policy: " ignore-mismatch ", want: builtInDriftAdoptInMemory},
+		{name: "padded update-config-only", policy: "\tupdate-config-only\n", want: builtInDriftAdopt},
+		{name: "unknown stays reject", policy: "not-a-policy", want: builtInDriftReject},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := builtInDriftPolicyFor(test.policy); got != test.want {
+				t.Fatalf("unexpected drift policy: have %d want %d", got, test.want)
 			}
 		})
 	}
@@ -747,4 +842,112 @@ func TestIsConsensusOptionalTestChainRejectsLargeChainIDOverflow(t *testing.T) {
 	if isConsensusOptionalTestChain(largeChainID) {
 		t.Fatalf("expected large chain ID %v to not be treated as a consensus-optional test chain", largeChainID)
 	}
+}
+
+func TestResolveProvidedCustomBaseFeeBurnRequiresExplicitXDCFields(t *testing.T) {
+	base := params.LocalnetChainConfig.Clone()
+	base.ChainID = big.NewInt(9999)
+	base.TIPBaseFeeBurnBlock = big.NewInt(300)
+
+	required := []string{
+		"tipTRC21FeeBlock",
+		"gas50xBlock",
+		"trc21IssuerSMC",
+		"xdcxListingSMC",
+		"relayerRegistrationSMC",
+		"lendingRegistrationSMC",
+	}
+	decode := func(t *testing.T, mutate func(map[string]json.RawMessage)) *params.ChainConfig {
+		t.Helper()
+		raw, err := json.Marshal(base)
+		if err != nil {
+			t.Fatalf("failed to marshal base config: %v", err)
+		}
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &object); err != nil {
+			t.Fatalf("failed to inspect base config: %v", err)
+		}
+		if mutate != nil {
+			mutate(object)
+		}
+		raw, err = json.Marshal(object)
+		if err != nil {
+			t.Fatalf("failed to marshal mutated config: %v", err)
+		}
+		var cfg params.ChainConfig
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatalf("failed to decode mutated config: %v", err)
+		}
+		return &cfg
+	}
+
+	t.Run("omitted mandatory fields are rejected", func(t *testing.T) {
+		cfg := decode(t, func(object map[string]json.RawMessage) {
+			for _, key := range required {
+				delete(object, key)
+			}
+		})
+		resolved, err := resolveProvidedChainConfig(common.Hash{}, cfg, builtInChainConfigMustMatch)
+		if !errors.Is(err, params.ErrMissingForkSwitch) {
+			t.Fatalf("unexpected error: have %v want %v", err, params.ErrMissingForkSwitch)
+		}
+		if !strings.Contains(err.Error(), "tipTRC21FeeBlock") {
+			t.Fatalf("expected the error to name tipTRC21FeeBlock, have %v", err)
+		}
+		if resolved != nil {
+			t.Fatalf("expected no resolved config, have %v", resolved)
+		}
+	})
+
+	t.Run("omitted system contract address is rejected", func(t *testing.T) {
+		cfg := decode(t, func(object map[string]json.RawMessage) {
+			delete(object, "trc21IssuerSMC")
+		})
+		resolved, err := resolveProvidedChainConfig(common.Hash{}, cfg, builtInChainConfigMustMatch)
+		if !errors.Is(err, params.ErrMissingForkSwitch) {
+			t.Fatalf("unexpected error: have %v want %v", err, params.ErrMissingForkSwitch)
+		}
+		if !strings.Contains(err.Error(), "trc21IssuerSMC") {
+			t.Fatalf("expected the error to name trc21IssuerSMC, have %v", err)
+		}
+		if resolved != nil {
+			t.Fatalf("expected no resolved config, have %v", resolved)
+		}
+	})
+
+	t.Run("explicit mandatory fields resolve", func(t *testing.T) {
+		cfg := decode(t, nil)
+		resolved, err := resolveProvidedChainConfig(common.Hash{}, cfg, builtInChainConfigMustMatch)
+		if err != nil {
+			t.Fatalf("unexpected resolve error: %v", err)
+		}
+		if resolved == nil || resolved.TIPBaseFeeBurnBlock == nil || resolved.TIPBaseFeeBurnBlock.Cmp(big.NewInt(300)) != 0 {
+			t.Fatalf("expected the resolved config to keep TIPBaseFeeBurnBlock 300, have %v", resolved)
+		}
+		if err := resolved.CheckConfigForkOrder(); err != nil {
+			t.Fatalf("expected the resolved config to validate, have %v", err)
+		}
+	})
+
+	t.Run("legacy config without burn still backfills", func(t *testing.T) {
+		cfg := decode(t, func(object map[string]json.RawMessage) {
+			delete(object, "tipBaseFeeBurnBlock")
+			for _, key := range required {
+				delete(object, key)
+			}
+		})
+		resolved, err := resolveProvidedChainConfig(common.Hash{}, cfg, builtInChainConfigMustMatch)
+		if err != nil {
+			t.Fatalf("unexpected resolve error: %v", err)
+		}
+		if resolved.TIPBaseFeeBurnBlock != nil {
+			t.Fatalf("expected burn to stay disabled, have %v", resolved.TIPBaseFeeBurnBlock)
+		}
+		if resolved.TIPTRC21FeeBlock == nil || resolved.Gas50xBlock == nil {
+			t.Fatalf("expected legacy mandatory fields to be backfilled, have trc21=%v gas50x=%v", resolved.TIPTRC21FeeBlock, resolved.Gas50xBlock)
+		}
+		if err := resolved.CheckConfigForkOrder(); err != nil {
+			t.Fatalf("expected the legacy config to validate, have %v", err)
+		}
+	})
 }

@@ -77,6 +77,7 @@ func getCommonBackend() *backends.SimulatedBackend {
 	legacyConfig.TIPXDCXMinerDisableBlock = new(big.Int).Set(futureForkBlock)
 	legacyConfig.TIPXDCXReceiverDisableBlock = new(big.Int).Set(futureForkBlock)
 	legacyConfig.EIP1559Block = new(big.Int).Set(futureForkBlock)
+	legacyConfig.TIPBaseFeeBurnBlock = new(big.Int).Set(futureForkBlock)
 	legacyConfig.CancunBlock = new(big.Int).Set(futureForkBlock)
 	legacyConfig.PragueBlock = new(big.Int).Set(futureForkBlock)
 	legacyConfig.OsakaBlock = new(big.Int).Set(futureForkBlock)

@@ -30,6 +30,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/params/forks"
+	"github.com/XinFinOrg/XDPoSChain/rpc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -386,6 +387,28 @@ func TestAPIGetConfig_BeforeXDPoSV2Switch(t *testing.T) {
 	require.Equal(t, uint64(1500), resp.Last.ActivationBlock)
 }
 
+func TestAPIGetConfigReportsBaseFeeBurnFork(t *testing.T) {
+	before := newConfigChainMockWithCurrent(1500)
+	before.config.TIPBaseFeeBurnBlock = big.NewInt(1600)
+
+	resp, err := (&API{chain: before}).GetConfig(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, resp.Current)
+	require.NotContains(t, resp.Current.ActiveForks, forks.TIPBaseFeeBurn.String())
+	require.NotNil(t, resp.Next)
+	require.Equal(t, uint64(1600), resp.Next.ActivationBlock)
+	require.Contains(t, resp.Next.ActiveForks, forks.TIPBaseFeeBurn.String())
+
+	at := newConfigChainMockWithCurrent(1600)
+	at.config.TIPBaseFeeBurnBlock = big.NewInt(1600)
+
+	resp, err = (&API{chain: at}).GetConfig(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, resp.Current)
+	require.Equal(t, uint64(1600), resp.Current.ActivationBlock)
+	require.Contains(t, resp.Current.ActiveForks, forks.TIPBaseFeeBurn.String())
+}
+
 // TestGetSigningTxCountByEpochGenesis pins the answer for the one epoch switch block that has no
 // preceding epoch. Genesis passes the epoch-switch guard of the v1 engine, since block 0 opens
 // epoch 0, and the walk used to underflow on it: the header it looked for was the one at 2^64-1,
@@ -407,4 +430,46 @@ func TestGetSigningTxCountByEpochGenesis(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	require.Empty(t, got)
+}
+
+// TestMasternodesStatusJSONError pins the RPC encoding of MasternodesStatus.Error: a Go error
+// value encodes as {} and loses the message, so it must be a string, and omitted on success.
+func TestMasternodesStatusJSONError(t *testing.T) {
+	b, err := json.Marshal(MasternodesStatus{Error: "gap snapshot is unavailable"})
+	require.NoError(t, err)
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(b, &decoded))
+	require.Equal(t, "gap snapshot is unavailable", decoded["Error"])
+
+	b, err = json.Marshal(MasternodesStatus{Number: 1})
+	require.NoError(t, err)
+	decoded = nil
+	require.NoError(t, json.Unmarshal(b, &decoded))
+	require.NotContains(t, decoded, "Error")
+}
+
+func TestGetMasternodesByNumberErrors(t *testing.T) {
+	api := &API{chain: newConfigChainMockWithCurrent(1500)}
+
+	pending := rpc.PendingBlockNumber
+	status := api.GetMasternodesByNumber(&pending)
+	require.Equal(t, "invalid block number -1", status.Error)
+
+	missing := rpc.BlockNumber(7)
+	status = api.GetMasternodesByNumber(&missing)
+	require.Equal(t, "can not get header by number 7", status.Error)
+}
+
+// TestGetStandbynodesV1 pins that V1 blocks, genesis included, have no standby tier: the
+// answer is an empty pool and no error, without consulting any snapshot.
+func TestGetStandbynodesV1(t *testing.T) {
+	cfg := &params.XDPoSConfig{Epoch: 900, V2: &params.V2{SwitchBlock: big.NewInt(1500)}}
+	x := &XDPoS{config: cfg}
+	chain := newConfigChainMockWithCurrent(1000)
+	for _, header := range []*types.Header{chain.genesis, chain.current} {
+		pool, err := x.GetStandbynodes(chain, header)
+		require.NoError(t, err)
+		require.NotNil(t, pool)
+		require.Empty(t, pool)
+	}
 }

@@ -573,6 +573,14 @@ func TestNewBlockChainRepairsMissingHeadStateConsistently(t *testing.T) {
 	if got := rawdb.ReadHeadBlockHash(db); got != repaired.Hash() {
 		t.Fatalf("unexpected repaired persisted head block: have %s want %s", got.Hex(), repaired.Hash().Hex())
 	}
+	// The canonical assignment of the rolled-back block goes with the markers;
+	// otherwise RPC keeps serving it by number after the restart.
+	if got := rawdb.ReadCanonicalHash(db, repaired.NumberU64()+1); got != (common.Hash{}) {
+		t.Fatalf("canonical assignment above repaired head kept: %s", got)
+	}
+	if got := reopened.GetBlockByNumber(repaired.NumberU64() + 1); got != nil {
+		t.Fatalf("block #%d above repaired head still served", got.NumberU64())
+	}
 }
 
 // TestNewBlockChainRepairsMissingHeadStateRespectsRollbackTarget ensures
@@ -2264,6 +2272,7 @@ func setXinFinForksToFuture(cfg *params.ChainConfig, future *big.Int) {
 	cfg.TIPXDCXMinerDisableBlock = set()
 	cfg.TIPXDCXReceiverDisableBlock = set()
 	cfg.EIP1559Block = set()
+	cfg.TIPBaseFeeBurnBlock = set()
 	cfg.CancunBlock = set()
 	cfg.PragueBlock = set()
 	cfg.OsakaBlock = set()
@@ -2786,7 +2795,7 @@ func TestTransientStorageReset(t *testing.T) {
 		tx, _ := types.SignNewTx(key, signer, &types.LegacyTx{
 			Nonce:    nonce,
 			GasPrice: new(big.Int).Set(fee),
-			Gas:      100000,
+			Gas:      1_000_000,
 			Data:     initCode,
 		})
 		nonce++
@@ -2795,7 +2804,7 @@ func TestTransientStorageReset(t *testing.T) {
 		tx, _ = types.SignNewTx(key, signer, &types.LegacyTx{
 			Nonce:    nonce,
 			GasPrice: new(big.Int).Set(fee),
-			Gas:      100000,
+			Gas:      1_000_000,
 			To:       &destAddress,
 		})
 		b.AddTxWithVMConfig(tx, vmConfig)
@@ -3174,6 +3183,51 @@ func TestGetResultBlockReportsMissingLocalTd(t *testing.T) {
 
 	if _, _, _, err := chain.getResultBlock(fork[0], false, false); !errors.Is(err, ErrLocalInsertCondition) {
 		t.Fatalf("unexpected error: have %v want %v", err, ErrLocalInsertCondition)
+	}
+}
+
+// TestGetResultBlockReportsMissingAncestorBody covers the walk that gathers the stateless
+// ancestors of a competing block. A body missing from that ancestry used to hand a nil
+// block to HasFullState, which crashed the node; it is a fault of this node's database,
+// so it has to be reported as a local condition and leave the head where it is.
+func TestGetResultBlockReportsMissingAncestorBody(t *testing.T) {
+	t.Parallel()
+
+	chain, blocks, engine, genDb := newMissingTdChain(t, 4, 3) // head at #3, #4 is unknown
+	head := chain.CurrentBlock()
+
+	// Two stateless side blocks over #2, stored with the head's total difficulty so that
+	// the competitor on top of them outweighs the head.
+	side, _ := GenerateChain(params.TestChainConfig, blocks[1], engine, genDb, 2, func(i int, b *BlockGen) {
+		// A different coinbase keeps the side blocks from reproducing canonical children.
+		b.SetCoinbase(common.Address{2})
+	})
+	competitor, _ := GenerateChain(params.TestChainConfig, side[1], engine, genDb, 1, nil)
+	localTd := chain.GetTd(head.Hash(), head.Number.Uint64())
+	if localTd == nil {
+		t.Fatal("precondition: the head's total difficulty is not readable")
+	}
+	for _, b := range side {
+		if err := chain.writeBlockWithoutState(b, localTd); err != nil {
+			t.Fatalf("failed to store side block #%d: %v", b.NumberU64(), err)
+		}
+	}
+
+	// The lower side block loses its body, the way a corrupt or partially pruned database
+	// loses one, and the caches must not answer for it either.
+	rawdb.DeleteBody(chain.ChainDb(), side[0].Hash(), side[0].NumberU64())
+	chain.blockCache.Purge()
+	chain.bodyCache.Purge()
+	chain.bodyRLPCache.Purge()
+	if chain.GetBlock(side[0].Hash(), side[0].NumberU64()) != nil {
+		t.Fatal("precondition: the lower side block is still readable")
+	}
+
+	if _, _, _, err := chain.getResultBlock(competitor[0], false, false); !errors.Is(err, ErrLocalInsertCondition) {
+		t.Fatalf("unexpected error: have %v want %v", err, ErrLocalInsertCondition)
+	}
+	if h := chain.CurrentBlock(); h.Hash() != head.Hash() {
+		t.Fatalf("unexpected head: have #%d want the unchanged #%d", h.Number.Uint64(), head.Number.Uint64())
 	}
 }
 

@@ -269,7 +269,8 @@ func (m *MetaData) GetAbi() (*abi.ABI, error) {
 // WaitAccepted waits for a tx to become available on the backend, checking the pool of
 // pending transactions in addition to the blockchain. A backend that also supports
 // receipt lookups reports a mined transaction through its receipt, which counts as
-// acceptance too. It stops waiting when the context is canceled.
+// acceptance too. On cancellation the error wraps the last lookup error, if any;
+// callers must use errors.Is to match the context error.
 func WaitAccepted(ctx context.Context, b ContractBackend, tx *types.Transaction) error {
 	return bind2.WaitAccepted(ctx, b, tx.Hash())
 }

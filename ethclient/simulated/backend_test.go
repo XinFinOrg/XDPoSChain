@@ -64,7 +64,7 @@ var expectedReturn = []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 func simTestBackend(testAddr common.Address) *Backend {
 	return New(
 		types.GenesisAlloc{
-			testAddr: {Balance: big.NewInt(10000000000000000)},
+			testAddr: {Balance: big.NewInt(1_000_000_000_000_000_000)},
 		}, 10000000,
 	)
 }
@@ -162,7 +162,7 @@ func TestNewSimulatedBackend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bal.Cmp(big.NewInt(10000000000000000)) != 0 {
+	if bal.Cmp(big.NewInt(1_000_000_000_000_000_000)) != 0 {
 		t.Fatalf("unexpected balance %v", bal)
 	}
 }
@@ -233,7 +233,7 @@ func TestBalanceAt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bal.Cmp(big.NewInt(10000000000000000)) != 0 {
+	if bal.Cmp(big.NewInt(1_000_000_000_000_000_000)) != 0 {
 		t.Fatalf("unexpected balance %v", bal)
 	}
 }
@@ -471,7 +471,10 @@ func TestEstimateGasWithPrice(t *testing.T) {
 	}
 	for i, c := range cases {
 		got, err := sim.EstimateGas(context.Background(), c)
-		if err != nil || got != 21000 {
+		// T16-c moves the account-creation state charge out of EVM.Call, so a
+		// top-level value transfer to an empty recipient costs only the
+		// regular 21,000 gas until the T18 runtime charge lands.
+		if err != nil || got != 21_000 {
 			t.Fatalf("case %d failed, gas=%d err=%v", i, got, err)
 		}
 	}
@@ -759,7 +762,7 @@ func TestPendingCallContractWithZeroTRC21Issuer(t *testing.T) {
 		ChainID: big.NewInt(1338),
 		Ethash:  new(params.EthashConfig),
 	}
-	sim := New(types.GenesisAlloc{testAddr: {Balance: big.NewInt(10000000000000000)}}, 10000000, config)
+	sim := New(types.GenesisAlloc{testAddr: {Balance: big.NewInt(1_000_000_000_000_000_000)}}, 10000000, config)
 	defer sim.Close()
 
 	ctx := context.Background()

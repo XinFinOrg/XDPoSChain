@@ -12,9 +12,21 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/metrics"
 )
+
+// votedRoundUnavailable counts the votes this node did not cast because its
+// highest voted round could not be read at startup or recorded before signing.
+// Either way the node keeps relaying blocks, so this counter is the alert target.
+var votedRoundUnavailable = metrics.NewRegisteredCounter("consensus/voted-round-unavailable", nil)
+
+// votedRoundUnknownMsg tells the operator that the node will not vote and how
+// to recover.
+const votedRoundUnknownMsg = "The highest voted round on disk cannot be read: this node keeps syncing and relaying blocks but will not vote. " +
+	"To recover, restart it once with --set-head (for example --set-head -1), which clears the record; see docs/upgrade.md"
 
 // Once Hot stuff voting rule has verified, this node can then send vote
 func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.BlockInfo) error {
@@ -23,6 +35,16 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
 	// Third step: Construct the vote struct with the above signature & blockinfo struct
 	// Forth step: Send the vote to broadcast channel
 
+	// The round recorded by an earlier run could not be read, so this node
+	// cannot tell whether it already voted in this round. Refuse to vote.
+	// Return nil: the fetcher treats a handler error as an import failure and
+	// would stop relaying the block.
+	if x.votedRoundErr != nil {
+		votedRoundUnavailable.Inc(1)
+		log.Error(votedRoundUnknownMsg, "round", x.currentRound, "BlockInfoHash", blockInfo.Hash, "err", x.votedRoundErr)
+		return nil
+	}
+
 	epochSwitchInfo, err := x.getEpochSwitchInfo(chainReader, nil, blockInfo.Hash)
 	if err != nil {
 		log.Error("getEpochSwitchInfo when sending out Vote", "BlockInfoHash", blockInfo.Hash, "Error", err)
@@ -30,7 +52,22 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
 	}
 	epochSwitchNumber := epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()
 	gapNumber, _ := x.config.GapBlockNumber(epochSwitchNumber)
-	signedHash, err := x.signSignature(types.VoteSigHash(&types.VoteForSign{
+	// Record the round before signing: a node that restarts after this point
+	// loads it and refuses to vote in the same round again. The record
+	// survives a process restart; it is not synced to disk, so a power loss
+	// may still lose it. If it cannot be recorded, do not vote, but return
+	// nil: the fetcher treats a handler error as an import failure and would
+	// stop relaying the block over a local disk problem.
+	if err := rawdb.WriteXdposV2HighestVotedRound(x.db, uint64(x.currentRound)); err != nil {
+		votedRoundUnavailable.Inc(1)
+		log.Error("Failed to record the voted round, not voting", "round", x.currentRound, "BlockInfoHash", blockInfo.Hash, "Error", err)
+		return nil
+	}
+	// Advance the in-memory round together with the record, so that memory
+	// and disk agree. If signing then fails, this node forfeits its vote in
+	// this round: it will not try again until the next round.
+	x.highestVotedRound = x.currentRound
+	signer, signedHash, err := x.signSignature(types.VoteSigHash(&types.VoteForSign{
 		ProposedBlockInfo: blockInfo,
 		GapNumber:         gapNumber,
 	}))
@@ -39,14 +76,24 @@ func (x *XDPoS_v2) sendVote(chainReader consensus.ChainReader, blockInfo *types.
 		return err
 	}
 
-	x.highestVotedRound = x.currentRound
 	voteMsg := &types.Vote{
 		ProposedBlockInfo: blockInfo,
 		Signature:         signedHash,
 		GapNumber:         gapNumber,
 	}
+	// Pool the own vote under its signer, as a network vote is, so it takes
+	// its per-round slot and verifyVotes need not recover it.
+	voteMsg.SetSigner(signer)
 
 	err = x.voteHandler(chainReader, voteMsg)
+	if errors.Is(err, utils.ErrDuplicatePoolSigner) {
+		// This signer already holds the round's vote slot, from another node
+		// running the same key. Broadcasting a second vote for the round would
+		// be equivocation, so skip it. Return nil: an error here reaches the
+		// fetcher, which would then not relay the block.
+		log.Warn("sendVote skipped: this signer already voted in the round", "round", blockInfo.Round, "BlockInfoHash", blockInfo.Hash, "signer", signer.Hex())
+		return nil
+	}
 	if err != nil {
 		log.Error("sendVote error", "BlockInfoHash", blockInfo.Hash, "Error", err)
 		return err
@@ -70,13 +117,15 @@ func (x *XDPoS_v2) voteHandler(chain consensus.ChainReader, voteMsg *types.Vote)
 		x.votePoolCollectionTime = time.Now()
 	}
 
-	// Collect vote
-	numberOfVotesInPool, pooledVotes := x.votePool.Add(voteMsg)
+	// One signer occupies one slot per round, so signature variants and votes
+	// for other blocks cannot grow the pool.
+	numberOfVotesInPool, pooledVotes, added := x.votePool.Add(voteMsg)
+	if !added {
+		log.Debug("[voteHandler] duplicate signer, vote not pooled", "signer", voteMsg.GetSigner().Hex(), "proposedBlockInfoRound", voteMsg.ProposedBlockInfo.Round, "proposedBlockInfoHash", voteMsg.ProposedBlockInfo.Hash.Hex())
+		return utils.ErrDuplicatePoolSigner
+	}
 	log.Trace("[voteHandler] New vote", "signer", voteMsg.GetSigner().Hex(), "proposedBlockInfoRound", voteMsg.ProposedBlockInfo.Round, "proposedBlockInfoNumber", voteMsg.ProposedBlockInfo.Number.Uint64(), "proposedBlockInfoHash", voteMsg.ProposedBlockInfo.Hash.Hex())
 	log.Debug("[voteHandler] collect votes", "number", numberOfVotesInPool)
-
-	go x.ForensicsProcessor.DetectEquivocationInVotePool(voteMsg, x.votePool)
-	go x.ForensicsProcessor.ProcessVoteEquivocation(chain, x, voteMsg)
 
 	epochInfo, err := x.getEpochSwitchInfo(chain, nil, voteMsg.ProposedBlockInfo.Hash)
 	if err != nil {
@@ -171,31 +220,15 @@ Function that will be called by votePool when it reached threshold.
 In the engine v2, we will need to generate and process QC
 */
 func (x *XDPoS_v2) onVotePoolThresholdReached(chain consensus.ChainReader, pooledVotes map[common.Hash]utils.PoolObj, currentVoteMsg utils.PoolObj, proposedBlockHeader *types.Header) error {
-	// The signature list may contain empty entey. we only care the ones with values
-	var validSignatures []types.Signature
-	emptySigner := common.Address{}
-	for _, vote := range pooledVotes {
-		if vote.GetSigner() != emptySigner {
-			validSignatures = append(validSignatures, vote.(*types.Vote).Signature)
-		}
-	}
-
 	epochInfo, err := x.getEpochSwitchInfo(chain, nil, currentVoteMsg.(*types.Vote).ProposedBlockInfo.Hash)
 	if err != nil {
 		log.Error("[voteHandler] Error when getting epoch switch Info", "error", err)
 		return errors.New("fail on voteHandler due to failure in getting epoch switch info")
 	}
 
-	// verify and deduplicate; drop invalid/duplicate votes rather than bail,
-	// so a single byzantine sender cannot stall QC generation for a round
-	signedVoteObj := types.VoteSigHash(&types.VoteForSign{
-		ProposedBlockInfo: currentVoteMsg.(*types.Vote).ProposedBlockInfo,
-		GapNumber:         currentVoteMsg.(*types.Vote).GapNumber,
-	})
-	validSignatures, _, duplicates, err := x.verifyAllSignatures(signedVoteObj, validSignatures, epochInfo.Masternodes)
-	if err != nil {
-		log.Warn("[onVotePoolThresholdReached] some vote signatures failed verification, continuing with valid subset", "error", err)
-	}
+	// One signature per masternode, taken from the signer recovered when each
+	// vote was admitted: the pool is not verified again on every insert.
+	validSignatures, _, duplicates := pooledSignatures(pooledVotes, epochInfo.Masternodes)
 	if len(duplicates) > 0 {
 		log.Warn("[onVotePoolThresholdReached] duplicate signers in vote pool, dropping duplicates", "duplicates", duplicates)
 	}

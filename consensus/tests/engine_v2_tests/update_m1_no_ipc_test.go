@@ -14,10 +14,10 @@ import (
 
 // The next-epoch masternode snapshot must not need the node's own IPC endpoint.
 // The v2 gap-block refresh used to read the candidates from the state but fetch
-// every candidate cap from the voting contract over IPC, so a node without an
-// IPC endpoint (for instance one started with --ipcdisable) failed the refresh
-// on every gap block and the call sites turn that failure into log.Crit. The set
-// is now derived from the state of the gap block itself, before the chain
+// every candidate cap from the voting contract over IPC, so a node started with
+// --ipcdisable failed the refresh on every gap block and the call sites turn
+// that failure into log.Crit. The chain now carries no IPC client at all, and
+// the set is derived from the state of the gap block itself, before the chain
 // markers of that block are written.
 //
 // The gap block is built here rather than taken from the fixture so that the
@@ -27,11 +27,10 @@ import (
 // set back in the exact reverse of that order. No fixture stake distribution is
 // relied on, and a derivation that read the stakes as zeros cannot produce it.
 //
-// The endpoint is dropped before the gap block is written, so what is pinned is
-// the crossing itself: the derivation runs inside writeBlockWithState, on the
-// state that block just executed, before the head is advanced to it. A
-// derivation that still fetched the stakes over IPC would fail there instead of
-// producing the set, and the block would not be imported at all.
+// What is pinned is the crossing itself: the derivation runs inside
+// writeBlockWithState, on the state that block just executed, before the head is
+// advanced to it, so a derivation that read the stakes anywhere but that state
+// could not produce the ordered set asserted below.
 func TestNextEpochSnapshotDoesNotNeedAnIPCEndpoint(t *testing.T) {
 	t.Parallel()
 	config := params.TestXDPoSMockChainConfig
@@ -48,12 +47,6 @@ func TestNextEpochSnapshotDoesNotNeedAnIPCEndpoint(t *testing.T) {
 	for i, candidate := range candidates {
 		expected[len(candidates)-1-i] = candidate
 	}
-
-	// PrepareXDCTestBlockChainForV2Engine injects a client into the chain. Drop
-	// it and the endpoint to model a node that has no IPC at all, before the gap
-	// block is written, so the refresh below runs on a node that has none.
-	blockchain.Client = nil
-	blockchain.IPCEndpoint = ""
 
 	// Insert the gap block, which is where the derivation runs. It is written
 	// with the state above, so the state the derivation reads carries those

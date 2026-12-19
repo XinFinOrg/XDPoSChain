@@ -52,7 +52,7 @@ var (
 	testEmpty    = common.HexToAddress("0xeeee")
 	testSlot     = common.HexToHash("0xdeadbeef")
 	testValue    = crypto.Keccak256Hash(testSlot[:])
-	testBalance  = big.NewInt(2e15)
+	testBalance  = big.NewInt(1e18)
 )
 
 // pendingTxTimeout bounds the wait for a subscription notification. The node
@@ -138,15 +138,15 @@ func generateTestChain(t *testing.T) (*core.Genesis, []*types.Block, []common.Ha
 		g.SetExtra([]byte("test"))
 
 		// Address 0x01 is the ecrecover precompile, so this "transfer" runs it
-		// and costs EcrecoverGas on top of the intrinsic gas. With exactly
-		// params.TxGas the message ran out of gas and every generated
-		// transaction landed as a failure - which the trace tests then traced.
+		// and costs EcrecoverGas on top of the intrinsic gas. Amsterdam also
+		// charges the account-creation state gas for the empty recipient, so
+		// the limit has to cover both dimensions.
 		to := common.BytesToAddress([]byte{byte(i + 1)})
 		tx := types.NewTx(&types.LegacyTx{
 			Nonce:    uint64(i),
 			To:       &to,
 			Value:    big.NewInt(int64(2*i + 1)),
-			Gas:      3 * params.TxGas,
+			Gas:      1_000_000,
 			GasPrice: big.NewInt(params.InitialBaseFee),
 			Data:     nil,
 		})
@@ -234,7 +234,7 @@ func testAccessList(t *testing.T, client *rpc.Client) {
 			msg: ethereum.CallMsg{
 				From:     testAddr,
 				To:       &common.Address{},
-				Gas:      21000,
+				Gas:      1_000_000,
 				GasPrice: baseFee,
 				Value:    big.NewInt(1),
 			},
@@ -245,12 +245,12 @@ func testAccessList(t *testing.T, client *rpc.Client) {
 			msg: ethereum.CallMsg{
 				From:     testAddr,
 				To:       nil,
-				Gas:      100000,
+				Gas:      1_000_000,
 				GasPrice: baseFee,
 				Value:    big.NewInt(1),
 				Data:     common.FromHex("0x608060806080608155fd"),
 			},
-			wantGas:   51826,
+			wantGas:   34726,
 			wantVMErr: "execution reverted",
 			wantAL: `[
   {
@@ -265,7 +265,7 @@ func testAccessList(t *testing.T, client *rpc.Client) {
 			msg: ethereum.CallMsg{
 				From:     testAddr,
 				To:       &common.Address{},
-				Gas:      21000,
+				Gas:      1_000_000,
 				GasPrice: big.NewInt(1), // less than baseFee
 				Value:    big.NewInt(1),
 			},
@@ -275,7 +275,7 @@ func testAccessList(t *testing.T, client *rpc.Client) {
 			msg: ethereum.CallMsg{
 				From:  testAddr,
 				To:    &common.Address{},
-				Gas:   21000,
+				Gas:   1_000_000,
 				Value: big.NewInt(1),
 			},
 			wantGas: 21000,
@@ -390,7 +390,7 @@ func testSubscribePendingTransactions(t *testing.T, client *rpc.Client) {
 		t.Fatal(err)
 	}
 	// Create transaction
-	tx := types.NewTransaction(nonce, common.Address{1}, big.NewInt(1), 22000, baseFee, nil)
+	tx := types.NewTransaction(nonce, common.Address{1}, big.NewInt(1), 1_000_000, baseFee, nil)
 	signer := types.LatestSignerForChainID(chainID)
 	signature, err := crypto.Sign(signer.Hash(tx).Bytes(), testKey)
 	if err != nil {
@@ -440,7 +440,7 @@ func testCallContract(t *testing.T, client *rpc.Client) {
 	msg := ethereum.CallMsg{
 		From:     testAddr,
 		To:       &common.Address{},
-		Gas:      100000,
+		Gas:      1_000_000,
 		GasPrice: baseFee,
 		Value:    big.NewInt(1),
 	}
@@ -489,7 +489,8 @@ func testTraceTransactions(t *testing.T, client *rpc.Client, txHashes []common.H
 			if failed, _ := result["failed"].(bool); failed {
 				t.Fatalf("trace of %s reports a failed transaction", txHash)
 			}
-			// Intrinsic gas plus the ecrecover call the fixture makes.
+			// Intrinsic gas and the ecrecover call the fixture makes. T16-c
+			// removed the account-creation state charge from EVM.Call.
 			gas, ok := result["gas"].(float64)
 			if want := params.TxGas + params.EcrecoverGas; !ok || uint64(gas) != want {
 				t.Fatalf("trace of %s reports gas %v, want %d", txHash, result["gas"], want)
@@ -670,7 +671,7 @@ func testTraceCallWithCallTracer(t *testing.T, client *rpc.Client) {
 	msg := ethereum.CallMsg{
 		From:     testAddr,
 		To:       &common.Address{},
-		Gas:      21000,
+		Gas:      1_000_000,
 		GasPrice: baseFee,
 		Value:    big.NewInt(1),
 	}
