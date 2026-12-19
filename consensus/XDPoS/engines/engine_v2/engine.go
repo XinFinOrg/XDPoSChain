@@ -57,7 +57,7 @@ type XDPoS_v2 struct {
 
 	signer   common.Address  // Ethereum address of the signing key
 	signFn   clique.SignerFn // Signer function to authorize hashes with
-	lock     sync.RWMutex    // Protects the signer fields
+	lock     sync.RWMutex    // Protects BFT state (currentRound, certificates, init, rewards)
 	signLock sync.RWMutex    // Protects the signer fields
 
 	BroadcastCh  chan interface{}
@@ -79,8 +79,9 @@ type XDPoS_v2 struct {
 	// by setNewRound. Protected by lock.
 	futureTimeouts     map[futureTimeoutKey]*types.Timeout
 	futureTimeoutRound types.Round
-	// relayRound mirrors currentRound for RelayVote and RelayTimeout, which
-	// run without lock. voteRelay and timeoutRelay hold what they relayed.
+	// relayRound mirrors currentRound for VerifyVoteMessage, VerifyTimeoutMessage,
+	// RelayVote, and RelayTimeout, which run without lock so relaying never stalls
+	// behind x.lock. voteRelay and timeoutRelay hold what they relayed.
 	relayRound            atomic.Uint64
 	voteRelay             relaySeen
 	timeoutRelay          relaySeen
@@ -778,7 +779,7 @@ func (x *XDPoS_v2) UpdateMasternodes(chain consensus.ChainReader, header *types.
 
 	err := StoreSnapshot(snap, x.db)
 	if err != nil {
-		log.Error("[UpdateMasternodes] Error while store snapshot", "hash", header.Hash(), "currentRound", x.currentRound, "error", err)
+		log.Error("[UpdateMasternodes] Error while store snapshot", "hash", header.Hash(), "currentRound", x.CurrentRound(), "error", err)
 		return err
 	}
 	x.snapshots.Add(snap.Hash, snap)
@@ -847,8 +848,13 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 		3. Broadcast(Not part of consensus)
 	*/
 
-	if (x.highestQuorumCert.ProposedBlockInfo.Round >= syncInfo.HighestQuorumCert.ProposedBlockInfo.Round) && (x.highestTimeoutCert.Round >= syncInfo.HighestTimeoutCert.Round) {
-		log.Debug("[VerifySyncInfoMessage] Round from incoming syncInfo message is no longer qualified", "Highest QC Round", x.highestQuorumCert.ProposedBlockInfo.Round, "Incoming SyncInfo QC Round", syncInfo.HighestQuorumCert.ProposedBlockInfo.Round, "highestTimeoutCert Round", x.highestTimeoutCert.Round, "Incoming syncInfo TC Round", syncInfo.HighestTimeoutCert.Round)
+	x.lock.RLock()
+	highestQCRound := x.highestQuorumCert.ProposedBlockInfo.Round
+	highestTCRound := x.highestTimeoutCert.Round
+	x.lock.RUnlock()
+
+	if (highestQCRound >= syncInfo.HighestQuorumCert.ProposedBlockInfo.Round) && (highestTCRound >= syncInfo.HighestTimeoutCert.Round) {
+		log.Debug("[VerifySyncInfoMessage] Round from incoming syncInfo message is no longer qualified", "Highest QC Round", highestQCRound, "Incoming SyncInfo QC Round", syncInfo.HighestQuorumCert.ProposedBlockInfo.Round, "highestTimeoutCert Round", highestTCRound, "Incoming syncInfo TC Round", syncInfo.HighestTimeoutCert.Round)
 		return false, nil
 	}
 
@@ -934,8 +940,9 @@ func (x *XDPoS_v2) VerifyVoteMessage(chain consensus.ChainReader, vote *types.Vo
 	if vote == nil || vote.ProposedBlockInfo == nil || vote.ProposedBlockInfo.Number == nil {
 		return false, nil
 	}
-	if vote.ProposedBlockInfo.Round < x.currentRound {
-		log.Debug("[VerifyVoteMessage] Disqualified vote message as the proposed round does not match currentRound", "voteHash", vote.Hash(), "voteProposedBlockInfoRound", vote.ProposedBlockInfo.Round, "currentRound", x.currentRound)
+	currentRound := types.Round(x.relayRound.Load())
+	if vote.ProposedBlockInfo.Round < currentRound {
+		log.Debug("[VerifyVoteMessage] Disqualified vote message as the proposed round does not match currentRound", "voteHash", vote.Hash(), "voteProposedBlockInfoRound", vote.ProposedBlockInfo.Round, "currentRound", currentRound)
 		return false, nil
 	}
 
@@ -986,8 +993,9 @@ func (x *XDPoS_v2) VoteHandler(chain consensus.ChainReader, voteMsg *types.Vote)
 		3. Broadcast(Not part of consensus)
 */
 func (x *XDPoS_v2) VerifyTimeoutMessage(chain consensus.ChainReader, timeoutMsg *types.Timeout) (bool, error) {
-	if timeoutMsg.Round < x.currentRound {
-		log.Debug("[VerifyTimeoutMessage] Disqualified timeout message as the proposed round does not match currentRound", "timeoutHash", timeoutMsg.Hash(), "timeoutRound", timeoutMsg.Round, "currentRound", x.currentRound)
+	currentRound := types.Round(x.relayRound.Load())
+	if timeoutMsg.Round < currentRound {
+		log.Debug("[VerifyTimeoutMessage] Disqualified timeout message as the proposed round does not match currentRound", "timeoutHash", timeoutMsg.Hash(), "timeoutRound", timeoutMsg.Round, "currentRound", currentRound)
 		return false, nil
 	}
 	snap, err := x.getSnapshot(chain, timeoutMsg.GapNumber, true)
@@ -1558,9 +1566,14 @@ func (x *XDPoS_v2) CurrentRound() types.Round {
 }
 
 func (x *XDPoS_v2) FindParentBlockToAssign(chain consensus.ChainReader) *types.Block {
-	parent := chain.GetBlock(x.highestQuorumCert.ProposedBlockInfo.Hash, x.highestQuorumCert.ProposedBlockInfo.Number.Uint64())
+	x.lock.RLock()
+	hash := x.highestQuorumCert.ProposedBlockInfo.Hash
+	number := x.highestQuorumCert.ProposedBlockInfo.Number.Uint64()
+	x.lock.RUnlock()
+
+	parent := chain.GetBlock(hash, number)
 	if parent == nil {
-		log.Warn("[FindParentBlockToAssign] Can not find parent block from highestQC proposedBlockInfo", "x.highestQuorumCert.ProposedBlockInfo.Hash", x.highestQuorumCert.ProposedBlockInfo.Hash, "x.highestQuorumCert.ProposedBlockInfo.Number", x.highestQuorumCert.ProposedBlockInfo.Number.Uint64())
+		log.Warn("[FindParentBlockToAssign] Can not find parent block from highestQC proposedBlockInfo", "x.highestQuorumCert.ProposedBlockInfo.Hash", hash, "x.highestQuorumCert.ProposedBlockInfo.Number", number)
 	}
 	return parent
 }
