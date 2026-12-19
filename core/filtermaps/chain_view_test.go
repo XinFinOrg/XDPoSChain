@@ -29,6 +29,7 @@ type reorgTestChain struct {
 	canonical      map[uint64]common.Hash
 	headers        map[common.Hash]*types.Header
 	canonicalCalls int
+	canonicalHook  func(number uint64, hash common.Hash)
 }
 
 func (c *reorgTestChain) GetHeader(hash common.Hash, number uint64) *types.Header {
@@ -37,7 +38,11 @@ func (c *reorgTestChain) GetHeader(hash common.Hash, number uint64) *types.Heade
 
 func (c *reorgTestChain) GetCanonicalHash(number uint64) common.Hash {
 	c.canonicalCalls++
-	return c.canonical[number]
+	hash := c.canonical[number]
+	if c.canonicalHook != nil {
+		c.canonicalHook(number, hash)
+	}
+	return hash
 }
 
 func (c *reorgTestChain) GetReceiptsByHash(hash common.Hash) types.Receipts {
@@ -97,6 +102,81 @@ func TestChainViewBlockHashPinnedAncestry(t *testing.T) {
 	}
 	if want := int(head - 4 + 1); len(view.hashes) != want {
 		t.Fatalf("deep block hash lookup cached %d hashes, want %d", len(view.hashes), want)
+	}
+}
+
+// TestChainViewBlockHashRetryPinnedAncestry checks that after a tail mismatch
+// the retry resolves from pinned parent headers rather than reading canonical
+// hashes again.
+func TestChainViewBlockHashRetryPinnedAncestry(t *testing.T) {
+	const head = uint64(20)
+	chain := &reorgTestChain{
+		canonical: make(map[uint64]common.Hash),
+		headers:   make(map[common.Hash]*types.Header),
+	}
+	chainA := make(map[uint64]common.Hash)
+	chainB := make(map[uint64]common.Hash)
+	chainC := make(map[uint64]common.Hash)
+	chainD := make(map[uint64]common.Hash)
+	for n := uint64(0); n <= head; n++ {
+		hashA := testBlockHash(0xa, n)
+		var parent common.Hash
+		if n > 0 {
+			parent = testBlockHash(0xa, n-1)
+		}
+		chain.headers[hashA] = &types.Header{ParentHash: parent}
+		chainA[n] = hashA
+		if n <= 10 {
+			chainB[n] = hashA
+		} else {
+			chainB[n] = testBlockHash(0xb, n)
+		}
+		if n <= 4 {
+			chainC[n] = hashA
+		} else {
+			chainC[n] = testBlockHash(0xc, n)
+		}
+		if n <= 10 {
+			chainD[n] = hashA
+		} else {
+			chainD[n] = testBlockHash(0xd, n)
+		}
+		chain.canonical[n] = hashA
+	}
+	view := NewChainView(chain, head, chainA[head])
+	if view == nil {
+		t.Fatal("failed to create chain view")
+	}
+	setCanonical := func(hashes map[uint64]common.Hash) {
+		for n, hash := range hashes {
+			chain.canonical[n] = hash
+		}
+	}
+	state := "A"
+	chain.canonicalHook = func(number uint64, hash common.Hash) {
+		switch state {
+		case "A":
+			if number == 5 {
+				setCanonical(chainB)
+				state = "B"
+			}
+		case "B":
+			if number == 10 && hash == chainA[10] {
+				setCanonical(chainC)
+				state = "C"
+			}
+		case "C":
+			if number == 5 {
+				setCanonical(chainD)
+				state = "D"
+			}
+		}
+	}
+	if got := view.BlockHash(5); got != chainA[5] {
+		t.Fatalf("BlockHash(5) = %x, want pinned %x", got, chainA[5])
+	}
+	if state != "C" {
+		t.Fatalf("retry read canonical hash after reorg, state = %s", state)
 	}
 }
 
