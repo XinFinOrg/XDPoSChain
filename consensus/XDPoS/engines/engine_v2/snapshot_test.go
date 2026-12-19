@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1055,6 +1056,658 @@ func TestReportBootstrapSnapshotLoad(t *testing.T) {
 
 		if !logs.contains("cannot read the stored bootstrap snapshot, rewriting it") {
 			t.Fatalf("a read failure was not reported: %v", logs.messages())
+		}
+	})
+}
+
+// branchTestChain serves headers by (hash, number) across multiple competing
+// branches and counts any canonical GetHeaderByNumber calls so tests can assert
+// strict parent-hash resolution.
+type branchTestChain struct {
+	byHash                 map[common.Hash]*types.Header
+	canonical              map[uint64]*types.Header
+	head                   *types.Header
+	getHeaderByNumberCalls int
+}
+
+func newBranchTestChain() *branchTestChain {
+	return &branchTestChain{
+		byHash:    make(map[common.Hash]*types.Header),
+		canonical: make(map[uint64]*types.Header),
+	}
+}
+
+func (c *branchTestChain) addHeader(h *types.Header, setCanonical bool) {
+	c.byHash[h.Hash()] = h
+	if setCanonical {
+		c.canonical[h.Number.Uint64()] = h
+		if c.head == nil || h.Number.Uint64() >= c.head.Number.Uint64() {
+			c.head = h
+		}
+	}
+}
+
+func (c *branchTestChain) Config() *params.ChainConfig  { return nil }
+func (c *branchTestChain) CurrentHeader() *types.Header { return c.head }
+func (c *branchTestChain) GetHeaderByNumber(number uint64) *types.Header {
+	c.getHeaderByNumberCalls++
+	return c.canonical[number]
+}
+func (c *branchTestChain) GetHeader(hash common.Hash, number uint64) *types.Header {
+	h := c.byHash[hash]
+	if h == nil || h.Number == nil || h.Number.Uint64() != number {
+		return nil
+	}
+	return h
+}
+func (c *branchTestChain) GetHeaderByHash(hash common.Hash) *types.Header { return c.byHash[hash] }
+func (c *branchTestChain) GetBlock(common.Hash, uint64) *types.Block      { return nil }
+
+// buildBranch appends headers from start..end chained onto parentHash.
+// extraFor can customize Extra at specific heights (e.g. switchBlock).
+func buildBranch(chain *branchTestChain, parentHash common.Hash, start, end uint64, tag string, setCanonical bool, extraFor func(uint64) []byte) (tip *types.Header, byNum map[uint64]*types.Header) {
+	byNum = make(map[uint64]*types.Header, end-start+1)
+	prev := parentHash
+	for n := start; n <= end; n++ {
+		var extra []byte
+		if extraFor != nil {
+			extra = extraFor(n)
+		}
+		if extra == nil {
+			extra = []byte(fmt.Sprintf("%s-%d", tag, n))
+		}
+		h := &types.Header{
+			ParentHash: prev,
+			Number:     new(big.Int).SetUint64(n),
+			Extra:      extra,
+		}
+		chain.addHeader(h, setCanonical)
+		byNum[n] = h
+		prev = h.Hash()
+		tip = h
+	}
+	return tip, byNum
+}
+
+// TestGetSignersFromSnapshotWalksParentHash verifies that XDPoS_v2 resolves
+// candidate snapshots strictly by walking parent hashes from the supplied
+// header, never reading canonical headers via GetHeaderByNumber.
+func TestGetSignersFromSnapshotWalksParentHash(t *testing.T) {
+	t.Parallel()
+
+	alice := common.HexToAddress("0xa1")
+	bob := common.HexToAddress("0xb0")
+
+	t.Run("divergent branches at same height resolve own gap snapshots", func(t *testing.T) {
+		t.Parallel()
+		db := rawdb.NewMemoryDatabase()
+		x := newRepairEngine(db) // Epoch=900, Gap=450, SwitchBlock=900
+		chain := newBranchTestChain()
+
+		// Shared trunk 0..449; diverge before gap block 450 so both branches
+		// reach height 950 (which maps to gap block 450) with distinct gap hashes.
+		trunkTip, _ := buildBranch(chain, common.Hash{}, 0, 449, "trunk", true, nil)
+		tipA, branchA := buildBranch(chain, trunkTip.Hash(), 450, 950, "branchA", true, nil)
+		tipB, branchB := buildBranch(chain, trunkTip.Hash(), 450, 950, "branchB", false, nil)
+
+		gapA := branchA[450]
+		gapB := branchB[450]
+		if gapA.Hash() == gapB.Hash() {
+			t.Fatal("test setup error: divergent gap headers have identical hash")
+		}
+		if err := StoreSnapshot(NewSnapshot(450, gapA.Hash(), []common.Address{alice}), db); err != nil {
+			t.Fatalf("store snapshot A: %v", err)
+		}
+		if err := StoreSnapshot(NewSnapshot(450, gapB.Hash(), []common.Address{bob}), db); err != nil {
+			t.Fatalf("store snapshot B: %v", err)
+		}
+
+		// With branch A canonical, tipA resolves [alice] and non-canonical tipB resolves [bob].
+		gotA, err := x.GetSignersFromSnapshot(chain, tipA)
+		if err != nil {
+			t.Fatalf("GetSignersFromSnapshot(tipA) = %v", err)
+		}
+		if len(gotA) != 1 || gotA[0] != alice {
+			t.Fatalf("tipA signers = %v, want [%s]", gotA, alice.Hex())
+		}
+
+		gotB, err := x.GetSignersFromSnapshot(chain, tipB)
+		if err != nil {
+			t.Fatalf("GetSignersFromSnapshot(tipB) = %v", err)
+		}
+		if len(gotB) != 1 || gotB[0] != bob {
+			t.Fatalf("tipB signers = %v, want [%s]", gotB, bob.Hex())
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("GetHeaderByNumber called %d times, want 0", chain.getHeaderByNumberCalls)
+		}
+
+		// Flip canonical chain to branch B and purge cache: both branches must
+		// still resolve deterministically to their own snapshots.
+		for n := uint64(450); n <= 950; n++ {
+			chain.canonical[n] = branchB[n]
+		}
+		x.snapshots.Purge()
+
+		gotA, err = x.GetSignersFromSnapshot(chain, tipA)
+		if err != nil {
+			t.Fatalf("after flip GetSignersFromSnapshot(tipA) = %v", err)
+		}
+		if len(gotA) != 1 || gotA[0] != alice {
+			t.Fatalf("after flip tipA signers = %v, want [%s]", gotA, alice.Hex())
+		}
+		gotB, err = x.GetSignersFromSnapshot(chain, tipB)
+		if err != nil {
+			t.Fatalf("after flip GetSignersFromSnapshot(tipB) = %v", err)
+		}
+		if len(gotB) != 1 || gotB[0] != bob {
+			t.Fatalf("after flip tipB signers = %v, want [%s]", gotB, bob.Hex())
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("after flip GetHeaderByNumber called %d times, want 0", chain.getHeaderByNumberCalls)
+		}
+	})
+
+	t.Run("header at gapBlockNum requires no parent walk", func(t *testing.T) {
+		t.Parallel()
+		db := rawdb.NewMemoryDatabase()
+		x := newBootstrapEngine(db) // SwitchBlock=0, GapBlockNumber(0)==0
+		chain := newBranchTestChain()
+
+		genesis := &types.Header{Number: big.NewInt(0), Extra: bootstrapExtra([]common.Address{alice})}
+		if err := StoreSnapshot(NewSnapshot(0, genesis.Hash(), []common.Address{alice}), db); err != nil {
+			t.Fatalf("store snapshot: %v", err)
+		}
+
+		// Even with an empty chain reader, header.Number == gapBlockNum == 0
+		// must resolve directly from header without walking parents.
+		got, err := x.GetSignersFromSnapshot(chain, genesis)
+		if err != nil {
+			t.Fatalf("GetSignersFromSnapshot(genesis) = %v", err)
+		}
+		if len(got) != 1 || got[0] != alice {
+			t.Fatalf("genesis signers = %v, want [%s]", got, alice.Hex())
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("GetHeaderByNumber called %d times, want 0", chain.getHeaderByNumberCalls)
+		}
+	})
+
+	t.Run("missing ancestor returns ErrUnknownAncestor even when canonical has height", func(t *testing.T) {
+		t.Parallel()
+		db := rawdb.NewMemoryDatabase()
+		x := newRepairEngine(db)
+		chain := newBranchTestChain()
+
+		// Populate canonical chain completely, including snapshot at canonical gap 450.
+		_, canon := buildBranch(chain, common.Hash{}, 0, 910, "canon", true, nil)
+		if err := StoreSnapshot(NewSnapshot(450, canon[450].Hash(), []common.Address{alice}), db); err != nil {
+			t.Fatalf("store canonical snapshot: %v", err)
+		}
+
+		// Build a side branch whose ancestor at 905 is missing from byHash.
+		orphanTip := &types.Header{
+			ParentHash: common.HexToHash("0xdeadbeef"),
+			Number:     big.NewInt(910),
+			Extra:      []byte("orphan"),
+		}
+		_, err := x.GetSignersFromSnapshot(chain, orphanTip)
+		if !errors.Is(err, consensus.ErrUnknownAncestor) {
+			t.Fatalf("GetSignersFromSnapshot(orphanTip) = %v, want %v", err, consensus.ErrUnknownAncestor)
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("GetHeaderByNumber called %d times, want 0", chain.getHeaderByNumberCalls)
+		}
+	})
+
+	t.Run("unset epoch returns config error and nil header fails cleanly", func(t *testing.T) {
+		t.Parallel()
+		x := newRepairEngine(rawdb.NewMemoryDatabase())
+		chain := newBranchTestChain()
+
+		if _, err := x.GetSignersFromSnapshot(chain, nil); err == nil {
+			t.Fatal("GetSignersFromSnapshot(nil) = nil, want error")
+		}
+		if _, err := x.GetSignersFromSnapshot(chain, &types.Header{}); err == nil {
+			t.Fatal("GetSignersFromSnapshot(nil Number) = nil, want error")
+		}
+
+		x.config.Epoch = 0
+		_, err := x.GetSignersFromSnapshot(chain, &types.Header{Number: big.NewInt(910)})
+		if err == nil || !strings.Contains(err.Error(), "XDPoS.Epoch is unset") {
+			t.Fatalf("unset epoch err = %v, want unset-epoch error", err)
+		}
+		if errors.Is(err, consensus.ErrGapSnapshotUnavailable) || errors.Is(err, consensus.ErrUnknownAncestor) {
+			t.Fatalf("config error must not wrap consensus sentinels: %v", err)
+		}
+	})
+
+	t.Run("bootstrap rebuild uses walked switchHeader, never canonical GetHeaderByNumber", func(t *testing.T) {
+		t.Parallel()
+		db := rawdb.NewMemoryDatabase()
+		x := newRepairEngine(db) // Epoch=900, Gap=450, SwitchBlock=900
+		chain := newBranchTestChain()
+
+		trunkTip, _ := buildBranch(chain, common.Hash{}, 0, 449, "trunk", true, nil)
+		// Canonical branch B has bob in its switch header at 900.
+		_, _ = buildBranch(chain, trunkTip.Hash(), 450, 910, "canonB", true, func(n uint64) []byte {
+			if n == 900 {
+				return bootstrapExtra([]common.Address{bob})
+			}
+			return nil
+		})
+		// Non-canonical branch A has alice in its switch header at 900, and NO stored snapshot at 450.
+		tipA, branchA := buildBranch(chain, trunkTip.Hash(), 450, 910, "sideA", false, func(n uint64) []byte {
+			if n == 900 {
+				return bootstrapExtra([]common.Address{alice})
+			}
+			return nil
+		})
+
+		gotA, err := x.GetSignersFromSnapshot(chain, tipA)
+		if err != nil {
+			t.Fatalf("bootstrap rebuild on side branch = %v", err)
+		}
+		if len(gotA) != 1 || gotA[0] != alice {
+			t.Fatalf("side branch bootstrap signers = %v, want [%s] (not canonical [%s])", gotA, alice.Hex(), bob.Hex())
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("GetHeaderByNumber called %d times, want 0", chain.getHeaderByNumberCalls)
+		}
+
+		// When the walked header is below switchBlock (so switchHeader was not
+		// traversed), bootstrap rebuild must NOT fall back to canonical GetHeaderByNumber(900).
+		x2 := newRepairEngine(rawdb.NewMemoryDatabase())
+		x2.config.V2.SwitchBlock = big.NewInt(900)
+		// Build a branch with SwitchBlock=900 where gap block 450 has no stored snapshot
+		// and query at height 899 (before switchBlock 900).
+		// GapBlockNumber(899) == 0; to hit gapBlockNum == 450 == lastGapNum(900) without
+		// passing switchBlock, use an unaligned switchBlock = 1350 (lastGapNum = 450) and query 950.
+		x2.config.V2.SwitchBlock = big.NewInt(1350)
+		_, err = x2.GetSignersFromSnapshot(chain, branchA[905])
+		if !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+			t.Fatalf("below unaligned switchBlock without stored snapshot = %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("GetHeaderByNumber called %d times on fallback path, want 0", chain.getHeaderByNumberCalls)
+		}
+	})
+}
+
+// statefulBranchTestChain extends branchTestChain with StateAt so unit tests
+// can exercise read-only sidechain gap snapshot derivation without a full
+// core.BlockChain.
+type statefulBranchTestChain struct {
+	*branchTestChain
+	states     map[common.Hash]*state.StateDB
+	stateErr   error
+	stateCalls int
+}
+
+func (c *statefulBranchTestChain) StateAt(root common.Hash) (*state.StateDB, error) {
+	c.stateCalls++
+	if c.stateErr != nil {
+		return nil, c.stateErr
+	}
+	if statedb, ok := c.states[root]; ok {
+		return statedb, nil
+	}
+	return nil, fmt.Errorf("missing state root %s", root.Hex())
+}
+
+// TestGetSignersFromSnapshotDerivesUnstoredSidechainSnapshotReadOnly verifies
+// that read-only parent-hash lookups (getSnapshotForHeader) derive unstored
+// post-switch sidechain gap snapshots via StateAt + BuildSnapshotFromState
+// without writing to x.db or x.snapshots, while never silently bypassing
+// corrupt/unusable stored snapshots or database probe failures.
+func TestGetSignersFromSnapshotDerivesUnstoredSidechainSnapshotReadOnly(t *testing.T) {
+	t.Parallel()
+
+	alice := common.HexToAddress("0xa11ce")
+	bob := common.HexToAddress("0xb0b00")
+	charlie := common.HexToAddress("0xc4a71")
+	sideGapRoot := common.HexToHash("0x51de000000000000000000000000000000000000000000000000000000001350")
+
+	// newFixture builds Epoch=900, Gap=450, SwitchBlock=900 with a shared trunk
+	// 0..1349 and two branches diverging at post-switch gap block 1350 up to
+	// height 1810 (GapBlockNumber(1810) == 1350 > SwitchBlock).
+	newFixture := func(t *testing.T, sideState *state.StateDB) (*XDPoS_v2, ethdb.Database, *statefulBranchTestChain, *types.Header, *types.Header, *types.Header) {
+		t.Helper()
+		db := rawdb.NewMemoryDatabase()
+		x := newRepairEngine(db)
+		base := newBranchTestChain()
+
+		trunkTip, _ := buildBranch(base, common.Hash{}, 0, 1349, "trunk", true, nil)
+		canonTip, canonBranch := buildBranch(base, trunkTip.Hash(), 1350, 1810, "canon", true, nil)
+
+		// Build sidechain gap block 1350 with a distinct state root so StateAt
+		// distinguishes it from the canonical branch.
+		sideGap := &types.Header{
+			ParentHash: trunkTip.Hash(),
+			Number:     big.NewInt(1350),
+			Root:       sideGapRoot,
+			Extra:      []byte("side-1350"),
+		}
+		base.addHeader(sideGap, false)
+		sideTip, _ := buildBranch(base, sideGap.Hash(), 1351, 1810, "side", false, nil)
+
+		if err := StoreSnapshot(NewSnapshot(1350, canonBranch[1350].Hash(), []common.Address{alice}), db); err != nil {
+			t.Fatalf("store canonical snapshot: %v", err)
+		}
+
+		chain := &statefulBranchTestChain{
+			branchTestChain: base,
+			states:          map[common.Hash]*state.StateDB{sideGapRoot: sideState},
+		}
+		return x, db, chain, canonTip, sideTip, sideGap
+	}
+
+	t.Run("derives unstored post-switch gap snapshot without mutating db or cache", func(t *testing.T) {
+		t.Parallel()
+		sideState := newCandidateState(t,
+			[]common.Address{bob, charlie},
+			[]*big.Int{big.NewInt(10), big.NewInt(30)},
+		)
+		x, db, chain, canonTip, sideTip, sideGap := newFixture(t, sideState)
+
+		gotSide, err := x.GetSignersFromSnapshot(chain, sideTip)
+		if err != nil {
+			t.Fatalf("GetSignersFromSnapshot(sideTip) = %v", err)
+		}
+		wantSide := []common.Address{charlie, bob} // sorted by stake descending
+		if !slices.Equal(gotSide, wantSide) {
+			t.Fatalf("sideTip signers = %v, want %v", gotSide, wantSide)
+		}
+		if chain.stateCalls != 1 {
+			t.Fatalf("stateCalls = %d, want 1", chain.stateCalls)
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("GetHeaderByNumber called %d times, want 0", chain.getHeaderByNumberCalls)
+		}
+		if has, err := rawdb.HasXdposV2Snapshot(db, sideGap.Hash()); err != nil || has {
+			t.Fatalf("read-only derivation wrote sidechain snapshot to db: has=%v err=%v", has, err)
+		}
+		if cached, ok := x.snapshots.Get(sideGap.Hash()); ok || cached != nil {
+			t.Fatalf("read-only derivation cached sidechain snapshot in memory: ok=%v snap=%+v", ok, cached)
+		}
+
+		// Canonical branch still resolves its own stored snapshot cleanly.
+		gotCanon, err := x.GetSignersFromSnapshot(chain, canonTip)
+		if err != nil {
+			t.Fatalf("GetSignersFromSnapshot(canonTip) = %v", err)
+		}
+		if !slices.Equal(gotCanon, []common.Address{alice}) {
+			t.Fatalf("canonTip signers = %v, want [%s]", gotCanon, alice.Hex())
+		}
+	})
+
+	t.Run("corrupt stored snapshot is never bypassed by state derivation", func(t *testing.T) {
+		t.Parallel()
+		sideState := newCandidateState(t, []common.Address{bob}, []*big.Int{big.NewInt(10)})
+		x, db, chain, _, sideTip, sideGap := newFixture(t, sideState)
+
+		if err := rawdb.WriteXdposV2Snapshot(db, sideGap.Hash(), []byte("corrupt-snapshot-blob")); err != nil {
+			t.Fatalf("write corrupt snapshot: %v", err)
+		}
+
+		_, err := x.GetSignersFromSnapshot(chain, sideTip)
+		if !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+			t.Fatalf("GetSignersFromSnapshot(sideTip) = %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
+		}
+		if !errors.Is(err, errUnusableSnapshot) {
+			t.Fatalf("GetSignersFromSnapshot(sideTip) = %v, want wrapped %v", err, errUnusableSnapshot)
+		}
+		if chain.stateCalls != 0 {
+			t.Fatalf("stateCalls = %d, want 0 (corrupt stored snapshot must not fall back to StateAt)", chain.stateCalls)
+		}
+		if cached, ok := x.snapshots.Get(sideGap.Hash()); ok || cached != nil {
+			t.Fatalf("corrupt stored snapshot must not populate cache: ok=%v snap=%+v", ok, cached)
+		}
+	})
+
+	t.Run("empty stored snapshot is never bypassed by state derivation", func(t *testing.T) {
+		t.Parallel()
+		sideState := newCandidateState(t, []common.Address{bob}, []*big.Int{big.NewInt(10)})
+		x, db, chain, _, sideTip, sideGap := newFixture(t, sideState)
+
+		storeRawSnapshot(t, db, 1350, sideGap.Hash())
+
+		_, err := x.GetSignersFromSnapshot(chain, sideTip)
+		if !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+			t.Fatalf("GetSignersFromSnapshot(sideTip) = %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
+		}
+		if !errors.Is(err, errUnusableSnapshot) {
+			t.Fatalf("GetSignersFromSnapshot(sideTip) = %v, want wrapped %v", err, errUnusableSnapshot)
+		}
+		if chain.stateCalls != 0 {
+			t.Fatalf("stateCalls = %d, want 0 (empty stored snapshot must not fall back to StateAt)", chain.stateCalls)
+		}
+		if cached, ok := x.snapshots.Get(sideGap.Hash()); ok || cached != nil {
+			t.Fatalf("empty stored snapshot must not populate cache: ok=%v snap=%+v", ok, cached)
+		}
+	})
+
+	t.Run("DB Has probe error is never bypassed by state derivation", func(t *testing.T) {
+		t.Parallel()
+		sideState := newCandidateState(t, []common.Address{bob}, []*big.Int{big.NewInt(10)})
+		x, db, chain, _, sideTip, _ := newFixture(t, sideState)
+		x.db = &failingHasDB{Database: db}
+
+		_, err := x.GetSignersFromSnapshot(chain, sideTip)
+		if !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+			t.Fatalf("GetSignersFromSnapshot(sideTip) = %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
+		}
+		if chain.stateCalls != 0 {
+			t.Fatalf("stateCalls = %d, want 0 (failed Has probe must not fall back to StateAt)", chain.stateCalls)
+		}
+	})
+
+	t.Run("StateAt failure and empty state return ErrGapSnapshotUnavailable without mutating db or cache", func(t *testing.T) {
+		t.Parallel()
+		// StateAt error case.
+		x1, db1, chain1, _, sideTip1, sideGap1 := newFixture(t, nil)
+		chain1.stateErr = errors.New("pruned trie node")
+
+		_, err := x1.GetSignersFromSnapshot(chain1, sideTip1)
+		if !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+			t.Fatalf("StateAt error: got %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
+		}
+		if chain1.stateCalls != 1 {
+			t.Fatalf("StateAt error: stateCalls = %d, want 1", chain1.stateCalls)
+		}
+		if has, err := rawdb.HasXdposV2Snapshot(db1, sideGap1.Hash()); err != nil || has {
+			t.Fatalf("StateAt error mutated db: has=%v err=%v", has, err)
+		}
+		if cached, ok := x1.snapshots.Get(sideGap1.Hash()); ok || cached != nil {
+			t.Fatalf("StateAt error mutated cache: ok=%v snap=%+v", ok, cached)
+		}
+
+		// Empty candidate state case (BuildSnapshotFromState -> ErrNoCandidates).
+		x2, db2, chain2, _, sideTip2, sideGap2 := newFixture(t, newCandidateState(t, nil, nil))
+
+		_, err = x2.GetSignersFromSnapshot(chain2, sideTip2)
+		if !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+			t.Fatalf("empty state: got %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
+		}
+		if chain2.stateCalls != 1 {
+			t.Fatalf("empty state: stateCalls = %d, want 1", chain2.stateCalls)
+		}
+		if has, err := rawdb.HasXdposV2Snapshot(db2, sideGap2.Hash()); err != nil || has {
+			t.Fatalf("empty state mutated db: has=%v err=%v", has, err)
+		}
+		if cached, ok := x2.snapshots.Get(sideGap2.Hash()); ok || cached != nil {
+			t.Fatalf("empty state mutated cache: ok=%v snap=%+v", ok, cached)
+		}
+	})
+}
+
+// TestGetSignersFromSnapshotIsolatesSharedBootstrapGapHash verifies that when
+// competing branches share the same V2 bootstrap gapBlockHash but diverge
+// before SwitchBlock with different switch-header masternode lists, read-only
+// parent-hash lookups resolve each branch strictly from its own walked
+// switchHeader in BOTH validation orders without reading or mutating shared
+// x.db or x.snapshots.
+func TestGetSignersFromSnapshotIsolatesSharedBootstrapGapHash(t *testing.T) {
+	t.Parallel()
+
+	alice := common.HexToAddress("0xa11ce")
+	bob := common.HexToAddress("0xb0b00")
+
+	newSharedBootstrapFixture := func(t *testing.T) (
+		x *XDPoS_v2,
+		db ethdb.Database,
+		chain *branchTestChain,
+		sharedGapHash common.Hash,
+		tipA *types.Header,
+		tipB *types.Header,
+	) {
+		t.Helper()
+		db = rawdb.NewMemoryDatabase()
+		x = &XDPoS_v2{
+			config: &params.XDPoSConfig{
+				Epoch: 10,
+				Gap:   5,
+				V2: &params.V2{
+					SwitchBlock: big.NewInt(10), // GapBlockNumber(10) == GapBlockNumber(11) == 5
+				},
+			},
+			db:        db,
+			snapshots: lru.NewCache[common.Hash, *SnapshotV2](utils.InMemorySnapshots),
+		}
+		chain = newBranchTestChain()
+
+		// Shared trunk 0..8 includes the shared bootstrap gap block 5.
+		trunkTip, trunk := buildBranch(chain, common.Hash{}, 0, 8, "trunk", true, nil)
+		sharedGapHash = trunk[5].Hash()
+
+		// Branch A (canonical): 9A -> 10A (switch header with [alice]) -> 11A.
+		tipA, _ = buildBranch(chain, trunkTip.Hash(), 9, 11, "branchA", true, func(n uint64) []byte {
+			if n == 10 {
+				return bootstrapExtra([]common.Address{alice})
+			}
+			return nil
+		})
+		// Branch B (sidechain): 9B -> 10B (switch header with [bob]) -> 11B.
+		tipB, _ = buildBranch(chain, trunkTip.Hash(), 9, 11, "branchB", false, func(n uint64) []byte {
+			if n == 10 {
+				return bootstrapExtra([]common.Address{bob})
+			}
+			return nil
+		})
+		return x, db, chain, sharedGapHash, tipA, tipB
+	}
+
+	t.Run("sidechain B first then canonical A", func(t *testing.T) {
+		t.Parallel()
+		x, db, chain, sharedGapHash, tipA, tipB := newSharedBootstrapFixture(t)
+
+		gotB, err := x.GetSignersFromSnapshot(chain, tipB)
+		if err != nil {
+			t.Fatalf("GetSignersFromSnapshot(tipB) = %v", err)
+		}
+		if !slices.Equal(gotB, []common.Address{bob}) {
+			t.Fatalf("tipB signers = %v, want [%s]", gotB, bob.Hex())
+		}
+		if has, err := rawdb.HasXdposV2Snapshot(db, sharedGapHash); err != nil || has {
+			t.Fatalf("sidechain B bootstrap lookup wrote to db: has=%v err=%v", has, err)
+		}
+		if cached, ok := x.snapshots.Get(sharedGapHash); ok || cached != nil {
+			t.Fatalf("sidechain B bootstrap lookup wrote to cache: ok=%v snap=%+v", ok, cached)
+		}
+
+		gotA, err := x.GetSignersFromSnapshot(chain, tipA)
+		if err != nil {
+			t.Fatalf("GetSignersFromSnapshot(tipA) = %v", err)
+		}
+		if !slices.Equal(gotA, []common.Address{alice}) {
+			t.Fatalf("tipA signers = %v, want [%s]", gotA, alice.Hex())
+		}
+		if has, err := rawdb.HasXdposV2Snapshot(db, sharedGapHash); err != nil || has {
+			t.Fatalf("canonical A read-only bootstrap lookup wrote to db: has=%v err=%v", has, err)
+		}
+		if cached, ok := x.snapshots.Get(sharedGapHash); ok || cached != nil {
+			t.Fatalf("canonical A read-only bootstrap lookup wrote to cache: ok=%v snap=%+v", ok, cached)
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("GetHeaderByNumber called %d times, want 0", chain.getHeaderByNumberCalls)
+		}
+	})
+
+	t.Run("canonical A persisted and cached first then sidechain B", func(t *testing.T) {
+		t.Parallel()
+		x, db, chain, sharedGapHash, tipA, tipB := newSharedBootstrapFixture(t)
+
+		// Populate canonical A's bootstrap snapshot into BOTH x.db and x.snapshots
+		// via the canonical getSnapshot path (mirroring normal startup / initial()).
+		canonSnap, err := x.getSnapshot(chain, 5, true)
+		if err != nil {
+			t.Fatalf("canonical getSnapshot(5) = %v", err)
+		}
+		if !slices.Equal(canonSnap.NextEpochCandidates, []common.Address{alice}) {
+			t.Fatalf("canonical snapshot candidates = %v, want [%s]", canonSnap.NextEpochCandidates, alice.Hex())
+		}
+		assertSnapshotStored(t, db, sharedGapHash, []common.Address{alice})
+		beforeBlob := storedSnapshotBlob(t, db, sharedGapHash)
+		if cached, ok := x.snapshots.Get(sharedGapHash); !ok || !slices.Equal(cached.NextEpochCandidates, []common.Address{alice}) {
+			t.Fatalf("expected canonical snapshot cached before sidechain lookup, got ok=%v snap=%+v", ok, cached)
+		}
+		chain.getHeaderByNumberCalls = 0
+
+		// Validate canonical A first via parent-hash path.
+		gotA, err := x.GetSignersFromSnapshot(chain, tipA)
+		if err != nil {
+			t.Fatalf("GetSignersFromSnapshot(tipA) = %v", err)
+		}
+		if !slices.Equal(gotA, []common.Address{alice}) {
+			t.Fatalf("tipA signers = %v, want [%s]", gotA, alice.Hex())
+		}
+
+		// Now validate sidechain B: it MUST ignore the cached & persisted [alice]
+		// under sharedGapHash and return [bob] from its own walked switch header 10B.
+		gotB, err := x.GetSignersFromSnapshot(chain, tipB)
+		if err != nil {
+			t.Fatalf("GetSignersFromSnapshot(tipB) = %v", err)
+		}
+		if !slices.Equal(gotB, []common.Address{bob}) {
+			t.Fatalf("tipB signers = %v, want [%s] (poisoned by canonical cache/db)", gotB, bob.Hex())
+		}
+
+		// Verify x.db and x.snapshots still hold canonical A's [alice] untouched.
+		if afterBlob := storedSnapshotBlob(t, db, sharedGapHash); !bytes.Equal(beforeBlob, afterBlob) {
+			t.Fatalf("sidechain B mutated stored bootstrap snapshot in db")
+		}
+		if cached, ok := x.snapshots.Get(sharedGapHash); !ok || !slices.Equal(cached.NextEpochCandidates, []common.Address{alice}) {
+			t.Fatalf("sidechain B mutated cached bootstrap snapshot: ok=%v snap=%+v", ok, cached)
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("GetHeaderByNumber called %d times, want 0", chain.getHeaderByNumberCalls)
+		}
+
+		// Purge memory cache so only x.db holds [alice] and verify sidechain B still
+		// resolves [bob] without loading or mutating x.snapshots / x.db.
+		x.snapshots.Purge()
+		gotB, err = x.GetSignersFromSnapshot(chain, tipB)
+		if err != nil {
+			t.Fatalf("after cache purge GetSignersFromSnapshot(tipB) = %v", err)
+		}
+		if !slices.Equal(gotB, []common.Address{bob}) {
+			t.Fatalf("after cache purge tipB signers = %v, want [%s]", gotB, bob.Hex())
+		}
+		if cached, ok := x.snapshots.Get(sharedGapHash); ok || cached != nil {
+			t.Fatalf("sidechain B populated empty cache: ok=%v snap=%+v", ok, cached)
+		}
+		if afterBlob := storedSnapshotBlob(t, db, sharedGapHash); !bytes.Equal(beforeBlob, afterBlob) {
+			t.Fatalf("sidechain B mutated stored bootstrap snapshot after cache purge")
+		}
+		gotA, err = x.GetSignersFromSnapshot(chain, tipA)
+		if err != nil {
+			t.Fatalf("after cache purge GetSignersFromSnapshot(tipA) = %v", err)
+		}
+		if !slices.Equal(gotA, []common.Address{alice}) {
+			t.Fatalf("after cache purge tipA signers = %v, want [%s]", gotA, alice.Hex())
+		}
+		if chain.getHeaderByNumberCalls != 0 {
+			t.Fatalf("after cache purge GetHeaderByNumber called %d times, want 0", chain.getHeaderByNumberCalls)
 		}
 	})
 }

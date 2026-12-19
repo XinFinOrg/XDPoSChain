@@ -334,6 +334,18 @@
     "xdcSpecific": true
   },
   {
+    "name": "TIPRandomizeDisableBlock",
+    "jsonKey": "tipRandomizeDisableBlock",
+    "backfillSet": "builtin",
+    "xdcSpecific": true
+  },
+  {
+    "name": "TIPSignTxRulesBlock",
+    "jsonKey": "tipSignTxRulesBlock",
+    "backfillSet": "builtin",
+    "xdcSpecific": true
+  },
+  {
     "kind": "address",
     "name": "TRC21IssuerSMC",
     "jsonKey": "trc21IssuerSMC",
