@@ -276,7 +276,7 @@ func TestUDPv5_findnodeHandling(t *testing.T) {
 
 	// This request gets all the distance-253 nodes.
 	test.packetIn(&v5wire.Findnode{ReqID: []byte{4}, Distances: []uint{253}})
-	test.expectNodes([]byte{4}, 1, nodes253)
+	test.expectNodes([]byte{4}, 2, nodes253)
 
 	// This request gets all the distance-249 nodes and some more at 248 because
 	// the bucket at 249 is not full.
@@ -636,6 +636,22 @@ func TestUDPv5_talkHandling(t *testing.T) {
 			t.Errorf("handler was called for wrong protocol: %q", recvMessage)
 		}
 	})
+
+	// Check that empty response is returned for protocols with a nil handler.
+	test.udp.RegisterTalkHandler("nil", nil)
+	test.packetIn(&v5wire.TalkRequest{
+		ReqID:    []byte("3"),
+		Protocol: "nil",
+		Message:  []byte("test request"),
+	})
+	test.waitPacketOut(func(p *v5wire.TalkResponse, addr *net.UDPAddr, _ v5wire.Nonce) {
+		if !bytes.Equal(p.ReqID, []byte("3")) {
+			t.Error("wrong request ID in response:", p.ReqID)
+		}
+		if string(p.Message) != "" {
+			t.Errorf("wrong talk response message: %q", p.Message)
+		}
+	})
 }
 
 // This test checks that outgoing TALKREQ calls work.
@@ -679,6 +695,137 @@ func TestUDPv5_talkRequest(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+
+	// Also check requesting without ENR.
+	go func() {
+		_, err := test.udp.TalkRequestToID(remote.ID(), test.remoteaddr, "test", []byte("test request 2"))
+		done <- err
+	}()
+	test.waitPacketOut(func(p *v5wire.TalkRequest, addr *net.UDPAddr, _ v5wire.Nonce) {
+		if p.Protocol != "test" {
+			t.Errorf("wrong protocol ID in talk request: %q", p.Protocol)
+		}
+		if string(p.Message) != "test request 2" {
+			t.Errorf("wrong message talk request: %q", p.Message)
+		}
+		test.packetInFrom(test.remotekey, test.remoteaddr, &v5wire.TalkResponse{
+			ReqID:   p.ReqID,
+			Message: []byte("test response 2"),
+		})
+	})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// This test checks that shutdown does not block on a call with a queued error.
+func TestUDPv5_closePendingCallError(t *testing.T) {
+	testshort.Skip(t)
+	t.Parallel()
+
+	test := newUDPV5Test(t)
+	defer test.close()
+
+	remote := test.getNode(test.remotekey, test.remoteaddr).Node()
+	call := test.udp.callToID(remote.ID(), test.remoteaddr, v5wire.TalkResponseMsg, &v5wire.TalkRequest{
+		Protocol: "test",
+		Message:  []byte("test request"),
+	})
+	test.waitPacketOut(func(p *v5wire.TalkRequest, addr *net.UDPAddr, nonce v5wire.Nonce) {
+		test.packetIn(&v5wire.Whoareyou{Nonce: nonce})
+	})
+
+	// The call has no ENR, so handleWhoareyou queues an error in call.err.
+	// Closing must complete even though the error is not consumed.
+	closed := make(chan struct{})
+	go func() {
+		test.udp.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		<-call.err // Unblock dispatch's shutdown send.
+		<-closed
+		t.Fatal("Close blocked on a call with a pending error")
+	}
+}
+
+// This test checks that a blocked TALKREQ handler does not stall packet dispatch.
+func TestUDPv5_talkHandlerDoesNotBlockDispatch(t *testing.T) {
+	testshort.Skip(t)
+	t.Parallel()
+
+	test := newUDPV5Test(t)
+	defer test.close()
+
+	// Register a handler that blocks until the test releases it.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	test.udp.RegisterTalkHandler("blocked", func(id enode.ID, addr *net.UDPAddr, message []byte) []byte {
+		close(started)
+		<-release
+		return []byte("test response")
+	})
+	released := false
+	releaseHandler := func() {
+		if !released {
+			released = true
+			close(release)
+		}
+	}
+	defer releaseHandler()
+
+	// Start the blocked request without waiting for the handler to finish.
+	talkDone := make(chan struct{})
+	go func() {
+		test.packetIn(&v5wire.TalkRequest{
+			ReqID:    []byte("blocked"),
+			Protocol: "blocked",
+			Message:  []byte("test request"),
+		})
+		close(talkDone)
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("talk handler did not start")
+	}
+	select {
+	case <-talkDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dispatch blocked while starting talk handler")
+	}
+
+	// While the handler is blocked, another peer's PING must still be answered.
+	otherKey := newkey()
+	otherAddr := &net.UDPAddr{IP: net.IP{10, 0, 1, 100}, Port: 30304}
+	pingDone := make(chan struct{})
+	go func() {
+		test.packetInFrom(otherKey, otherAddr, &v5wire.Ping{ReqID: []byte("ping")})
+		close(pingDone)
+	}()
+	select {
+	case <-pingDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dispatch blocked by talk handler")
+	}
+	test.waitPacketOut(func(p *v5wire.Pong, addr *net.UDPAddr, _ v5wire.Nonce) {
+		if !bytes.Equal(p.ReqID, []byte("ping")) {
+			t.Errorf("wrong request ID in PONG: %q", p.ReqID)
+		}
+	})
+
+	// The handler can complete and send its response after being released.
+	releaseHandler()
+	test.waitPacketOut(func(p *v5wire.TalkResponse, addr *net.UDPAddr, _ v5wire.Nonce) {
+		if !bytes.Equal(p.ReqID, []byte("blocked")) {
+			t.Errorf("wrong request ID in TALKRESP: %q", p.ReqID)
+		}
+		if string(p.Message) != "test response" {
+			t.Errorf("wrong talk response message: %q", p.Message)
+		}
+	})
 }
 
 // This test checks that lookupDistances works.
@@ -1026,7 +1173,11 @@ func TestUDPv5_verifyResponseNodeNetRestrict(t *testing.T) {
 	udp := startLocalhostV5(t, Config{NetRestrict: restrict})
 	defer udp.Close()
 
-	call := &callV5{node: udp.Self()}
+	call := &callV5{
+		id:   udp.Self().ID(),
+		addr: &net.UDPAddr{IP: udp.Self().IP(), Port: udp.Self().UDP()},
+		node: udp.Self(),
+	}
 	for _, tt := range []struct {
 		ip      net.IP
 		wantErr bool
