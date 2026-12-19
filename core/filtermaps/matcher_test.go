@@ -565,6 +565,45 @@ func TestMatcherCloseCancelsPendingSync(t *testing.T) {
 	}
 }
 
+// TestMatcherCloseWakesQueueCleanup checks that closing a matcher drops its
+// admitted sync request even while the sync gate is closed.
+func TestMatcherCloseWakesQueueCleanup(t *testing.T) {
+	f := &FilterMaps{
+		closeCh:           make(chan struct{}),
+		disabledCh:        make(chan struct{}),
+		waitIdleCh:        make(chan chan bool),
+		targetCh:          make(chan targetUpdate, 1),
+		blockProcessingCh: make(chan bool, 1),
+		matcherSyncCh:     make(chan *matcherSyncRequest),
+		matcherCloseCh:    make(chan struct{}, 1),
+		matchers:          make(map[*FilterMapsMatcherBackend]struct{}),
+	}
+	mb := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
+	f.matchers[mb] = struct{}{}
+	f.matcherSyncRequests = []*matcherSyncRequest{{
+		fm:      mb,
+		ctx:     context.Background(),
+		replyCh: make(chan SyncRange),
+	}}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.processSingleEvent(true)
+		f.processSingleEvent(false)
+	}()
+	time.Sleep(10 * time.Millisecond)
+	mb.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not wake matcher sync queue cleanup")
+	}
+	if len(f.matcherSyncRequests) != 0 {
+		t.Fatalf("closed matcher request remained queued: %d pending", len(f.matcherSyncRequests))
+	}
+}
+
 // TestMatcherSyncIndexReturnsOnStop checks that Stop wakes a pending
 // SyncLogIndex call without relying on context cancellation.
 func TestMatcherSyncIndexReturnsOnStop(t *testing.T) {

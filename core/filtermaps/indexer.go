@@ -204,7 +204,7 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 	ready := !f.hasTempRange && equalViews(f.indexedView, f.targetView)
 	var pending []*matcherSyncRequest
 	for _, req := range f.matcherSyncRequests {
-		if req.ctx.Err() != nil {
+		if req.ctx.Err() != nil || req.fm.isClosed() {
 			continue
 		}
 		if ready {
@@ -220,6 +220,7 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 			f.setTarget(target)
 		case req := <-f.matcherSyncCh:
 			f.matcherSyncRequests = append(f.matcherSyncRequests, req)
+		case <-f.matcherCloseCh:
 		case f.blockProcessing = <-f.blockProcessingCh:
 		case <-f.closeCh:
 			f.stop = true
@@ -241,6 +242,7 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 			f.setTarget(target)
 		case req := <-f.matcherSyncCh:
 			f.matcherSyncRequests = append(f.matcherSyncRequests, req)
+		case <-f.matcherCloseCh:
 		case f.blockProcessing = <-f.blockProcessingCh:
 		case <-f.closeCh:
 			f.stop = true

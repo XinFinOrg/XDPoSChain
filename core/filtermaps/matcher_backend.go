@@ -73,13 +73,26 @@ func (fm *FilterMapsMatcherBackend) GetParams() *Params {
 // any SyncLogIndex calls are cancelled.
 // Close implements MatcherBackend.
 func (fm *FilterMapsMatcherBackend) Close() {
-	if fm.closedCh != nil {
-		fm.closeOnce.Do(func() { close(fm.closedCh) })
-	}
+	fm.closeOnce.Do(func() {
+		close(fm.closedCh)
+		select {
+		case fm.f.matcherCloseCh <- struct{}{}:
+		default:
+		}
+	})
 	fm.f.matchersLock.Lock()
 	defer fm.f.matchersLock.Unlock()
 
 	delete(fm.f.matchers, fm)
+}
+
+func (fm *FilterMapsMatcherBackend) isClosed() bool {
+	select {
+	case <-fm.closedCh:
+		return true
+	default:
+		return false
+	}
 }
 
 // GetFilterMapRows returns the given row of the given map. An empty row may be

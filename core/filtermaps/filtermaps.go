@@ -133,6 +133,7 @@ type FilterMaps struct {
 	blockProcessingCh     chan bool
 	blockProcessing       bool
 	matcherSyncCh         chan *matcherSyncRequest
+	matcherCloseCh        chan struct{}
 	waitIdleCh            chan chan bool
 	tailRenderer          *mapRenderer
 
@@ -268,6 +269,7 @@ func NewFilterMaps(db ethdb.KeyValueStore, initView *ChainView, historyCutoff, f
 		historyCutoff:       historyCutoff,
 		finalBlock:          finalBlock,
 		matcherSyncCh:       make(chan *matcherSyncRequest),
+		matcherCloseCh:      make(chan struct{}, 1),
 		matchers:            make(map[*FilterMapsMatcherBackend]struct{}),
 		filterMapCache:      lru.NewCache[uint32, filterMap](cachedFilterMaps),
 		lastBlockCache:      lru.NewCache[uint32, lastBlockOfMap](cachedLastBlocks),
