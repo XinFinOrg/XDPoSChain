@@ -165,7 +165,8 @@ type handler struct {
 	knownVotes     *lru.Cache[common.Hash, struct{}]
 	knownSyncInfos *lru.Cache[common.Hash, struct{}]
 	knownTimeouts  *lru.Cache[common.Hash, struct{}]
-	bftQueue       *bftQueue // BFT messages received while synchronising
+	bftQueue       *bftQueue      // BFT messages received while synchronising
+	bftDispatch    *bftDispatcher // runs inbound BFT messages on bounded workers
 }
 
 // handlerConfig configures a chain handler. It is a named struct rather than a
@@ -210,6 +211,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 		knownTimeouts:  lru.NewCache[common.Hash, struct{}](ethproto.MaxKnownTimeout),
 		bftQueue:       newBFTQueue(),
 	}
+	manager.bftDispatch = newBFTDispatcher(bftVoteLaneConfig, bftSyncInfoLaneConfig, maxQueuedBFTMsgs, manager.removePeerConn)
 	// Figure out whether to allow fast sync or not
 	mode := config.Sync
 	if mode == downloader.FastSync && config.Chain.CurrentBlock().Number.Sign() > 0 {
@@ -412,6 +414,21 @@ func (pm *handler) removePeerIfCurrent(id string, expected downloader.Peer) {
 	peer.Peer.Disconnect(p2p.DiscUselessPeer)
 }
 
+// removePeerConn removes the peer only if conn is still its connection, so a
+// verdict on a message from an earlier connection does not drop a reconnect
+// that reused the id.
+func (pm *handler) removePeerConn(id string, conn *ethproto.Peer) {
+	peer := pm.peers.Peer(id)
+	if peer == nil || peer.Peer != conn {
+		return
+	}
+	if !peer.markRemoved() {
+		return
+	}
+	pm.doUnregister(id)
+	peer.Peer.Disconnect(p2p.DiscUselessPeer)
+}
+
 // registerDownloaderPeer registers the peer with the downloader, undoing the
 // registration if the peer's removal was claimed in the meantime; otherwise a
 // stale entry would block a reconnect of the same node id. Returns
@@ -450,6 +467,9 @@ func (pm *handler) Start(maxPeers int) {
 	pm.minedBlockSub = pm.eventMux.Subscribe(core.NewMinedBlockEvent{})
 	go pm.minedBroadcastLoop()
 
+	// verify and handle inbound votes, timeouts and syncInfos
+	pm.bftDispatch.start(pm.quitSync)
+
 	// start sync handlers
 	go pm.syncer()
 
@@ -484,6 +504,12 @@ func (pm *handler) Stop() {
 
 	// Wait for all peer handler goroutines and the loops to come down.
 	pm.wg.Wait()
+
+	// Wait for the BFT workers too: a job still verifying a message uses the
+	// engine and the chain database, which the caller closes once Stop
+	// returns. The caller stops the blockchain before calling Stop, so a job
+	// may still be running while that stop is in progress.
+	pm.bftDispatch.wait()
 
 	log.Info("Ethereum protocol stopped")
 }
