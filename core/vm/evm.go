@@ -129,6 +129,14 @@ type EVM struct {
 
 	readOnly   bool   // Whether to throw on stateful modifications
 	returnData []byte // Last CALL's return data for subsequent reuse
+
+	topFrameCode *topFrameCode // Code selection pinned for the next top-level Call
+}
+
+type topFrameCode struct {
+	address common.Address
+	code    []byte
+	err     error
 }
 
 // NewEVM constructs an EVM instance with the supplied block context, state
@@ -222,15 +230,46 @@ func (evm *EVM) SetPrecompiles(precompiles PrecompiledContracts) {
 	evm.precompiles = precompiles
 }
 
+// IsPrecompile reports whether addr is in the EVM's effective precompile set,
+// including any overrides installed with SetPrecompiles.
+func (evm *EVM) IsPrecompile(addr common.Address) bool {
+	_, ok := evm.precompile(addr)
+	return ok
+}
+
+// PrecompileAddresses returns the addresses in the EVM's effective precompile
+// set, including any overrides installed with SetPrecompiles.
+func (evm *EVM) PrecompileAddresses() []common.Address {
+	addresses := make([]common.Address, 0, len(evm.precompiles))
+	for addr := range evm.precompiles {
+		addresses = append(addresses, addr)
+	}
+	return addresses
+}
+
 // SetJumpDestCache configures the analysis cache.
 func (evm *EVM) SetJumpDestCache(jumpDests JumpDestCache) {
 	evm.jumpDests = jumpDests
+}
+
+// SetTopFrameCode pins the code selection used to dispatch the next top-level
+// Call to addr. The selection is consumed by Call and does not affect nested
+// calls or opcode reads.
+func (evm *EVM) SetTopFrameCode(addr common.Address, code []byte, err error) {
+	evm.topFrameCode = &topFrameCode{address: addr, code: code, err: err}
+}
+
+type invocationStateResetter interface {
+	ResetInvocationState()
 }
 
 // SetTxContext updates the EVM with a new transaction context.
 // This is not threadsafe and should only be done very cautiously.
 func (evm *EVM) SetTxContext(txCtx TxContext) {
 	evm.TxContext = txCtx
+	if resetter, ok := evm.StateDB.(invocationStateResetter); ok {
+		resetter.ResetInvocationState()
+	}
 }
 
 // Cancel cancels any running EVM operation. This may be called concurrently and
@@ -249,6 +288,13 @@ func (evm *EVM) Cancelled() bool {
 // the necessary steps to create accounts and reverses the state in case of an
 // execution error or failed value transfer.
 func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, gas GasBudget, value *uint256.Int) (ret []byte, result GasBudget, err error) {
+	var pinned *topFrameCode
+	if evm.depth == 0 && evm.topFrameCode != nil {
+		if evm.topFrameCode.address == addr {
+			pinned = evm.topFrameCode
+		}
+		evm.topFrameCode = nil
+	}
 	// Capture the tracer start/end events in debug mode
 	if evm.Config.Tracer != nil {
 		evm.captureBegin(evm.depth, CALL, caller, addr, input, gas, value.ToBig())
@@ -264,11 +310,18 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 	if value.Sign() != 0 && !evm.Context.CanTransfer(evm.StateDB, caller, value) {
 		return nil, gas, ErrInsufficientBalance
 	}
+	if pinned != nil && pinned.err != nil {
+		exitGas := gas.Exit(pinned.err)
+		if evm.Config.Tracer.HasGasHook() {
+			evm.Config.Tracer.EmitGasChange(gas.AsTracing(), exitGas.AsTracing(), tracing.GasChangeCallFailedExecution)
+		}
+		return nil, exitGas, pinned.err
+	}
 	snapshot := evm.StateDB.Snapshot()
 	p, isPrecompile := evm.precompile(addr)
 
 	if !evm.StateDB.Exist(addr) {
-		if !isPrecompile && evm.chainRules.IsEIP158 && value.Sign() == 0 {
+		if !isPrecompile && evm.chainRules.IsEIP158 && value.Sign() == 0 && (pinned == nil || len(pinned.code) == 0) {
 			// Calling a non-existing account, don't do anything.
 			return nil, gas, nil
 		}
@@ -280,15 +333,33 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 		ret, gas, err = RunPrecompiledContract(evm, p, input, gas, evm.Config.Tracer)
 	} else {
 		// Initialise a new contract and set the code that is to be used by the EVM.
-		code := evm.resolveCode(addr)
-		if len(code) == 0 {
-			ret, err = nil, nil // gas is unchanged
+		var (
+			code []byte
+			hash common.Hash
+		)
+		if pinned != nil {
+			code, hash, err = evm.resolvePinnedCode(pinned.code)
+		} else if evm.depth == 0 && evm.chainRules.IsAmsterdam {
+			code, err = evm.resolveCodeChecked(addr)
+			if err == nil && len(code) != 0 {
+				hash = evm.resolveCodeHash(addr)
+			}
 		} else {
-			// The contract is a scoped environment for this execution context only.
-			contract := NewContract(caller, addr, value, gas, evm.jumpDests)
-			contract.SetCallCode(evm.resolveCodeHash(addr), code)
-			ret, err = evm.Run(contract, input, false)
-			gas = contract.Gas
+			code = evm.resolveCode(addr)
+			if len(code) != 0 {
+				hash = evm.resolveCodeHash(addr)
+			}
+		}
+		if err == nil {
+			if len(code) == 0 {
+				ret, err = nil, nil // gas is unchanged
+			} else {
+				// The contract is a scoped environment for this execution context only.
+				contract := NewContract(caller, addr, value, gas, evm.jumpDests)
+				contract.SetCallCode(hash, code)
+				ret, err = evm.Run(contract, input, false)
+				gas = contract.Gas
+			}
 		}
 	}
 	// Calculate the remaining gas at the end of frame
@@ -625,17 +696,43 @@ func (evm *EVM) Create2(caller common.Address, code []byte, gas GasBudget, endow
 	return evm.create(caller, code, gas, endowment, contractAddr, CREATE2)
 }
 
+// resolvePinnedCode resolves the top-frame code from a pinned recipient code
+// selection, following a delegation designator after Prague, and returns the
+// hash matching the resolved bytes.
+func (evm *EVM) resolvePinnedCode(code []byte) ([]byte, common.Hash, error) {
+	code, err := evm.followDelegation(code, evm.StateDB.PeekCode)
+	if err != nil {
+		return nil, common.Hash{}, err
+	}
+	return code, crypto.Keccak256Hash(code), nil
+}
+
+func (evm *EVM) resolveCodeChecked(addr common.Address) ([]byte, error) {
+	code, err := evm.StateDB.PeekCode(addr)
+	if err != nil {
+		return nil, err
+	}
+	return evm.followDelegation(code, evm.StateDB.PeekCode)
+}
+
+// followDelegation follows a delegation designator after Prague.
+func (evm *EVM) followDelegation(code []byte, loadCode func(common.Address) ([]byte, error)) ([]byte, error) {
+	if evm.chainRules.IsPrague {
+		if target, ok := types.ParseDelegation(code); ok {
+			// Note we only follow one level of delegation.
+			return loadCode(target)
+		}
+	}
+	return code, nil
+}
+
 // resolveCode returns the code associated with the provided account. After
 // Prague, it can also resolve code pointed to by a delegation designator.
 func (evm *EVM) resolveCode(addr common.Address) []byte {
 	code := evm.StateDB.GetCode(addr)
-	if !evm.chainRules.IsPrague {
-		return code
-	}
-	if target, ok := types.ParseDelegation(code); ok {
-		// Note we only follow one level of delegation.
-		return evm.StateDB.GetCode(target)
-	}
+	code, _ = evm.followDelegation(code, func(addr common.Address) ([]byte, error) {
+		return evm.StateDB.GetCode(addr), nil
+	})
 	return code
 }
 
@@ -682,6 +779,29 @@ func (evm *EVM) captureEnd(depth int, startGas GasBudget, leftOverGas GasBudget,
 	if tracer.OnExit != nil {
 		tracer.OnExit(depth, ret, startGas.RegularGas-leftOverGas.RegularGas, VMErrorFromErr(err), reverted)
 	}
+}
+
+// CaptureTopFrameHalt emits a balanced top-level frame for a transaction that
+// halts before the EVM enters its first call, e.g. when a pre-execution runtime
+// charge cannot be paid. The frame is entered with entryGas and exits with
+// exitGas, so live tracers always see one top-level OnEnter/OnExit pair.
+func (evm *EVM) CaptureTopFrameHalt(typ OpCode, from common.Address, to common.Address, input []byte, entryGas, exitGas GasBudget, value *big.Int, err error) {
+	if evm.Config.Tracer == nil {
+		return
+	}
+	evm.captureBegin(0, typ, from, to, input, entryGas, value)
+	// Compare tracing balances; usage counters can differ even when balances match.
+	if evm.Config.Tracer.HasGasHook() {
+		// Report the state rollback separately from the regular-gas burn.
+		rolledBack := tracing.Gas{Regular: entryGas.RegularGas, State: exitGas.StateGas}
+		if prior := entryGas.AsTracing(); prior != rolledBack {
+			evm.Config.Tracer.EmitGasChange(prior, rolledBack, tracing.GasChangeRefundRevertedState)
+		}
+		if rolledBack.Regular != exitGas.RegularGas {
+			evm.Config.Tracer.EmitGasChange(rolledBack, exitGas.AsTracing(), tracing.GasChangeCallFailedExecution)
+		}
+	}
+	evm.captureEnd(0, entryGas, exitGas, nil, err)
 }
 
 // GetVMContext provides context about the block being executed as well as state

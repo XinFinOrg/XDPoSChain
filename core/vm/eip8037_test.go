@@ -21,6 +21,7 @@
 package vm
 
 import (
+	"errors"
 	"math"
 	"math/big"
 	"math/rand"
@@ -870,10 +871,41 @@ func TestHaltFrameTerminalState(t *testing.T) {
 		callCode(freshAddr, 1, nil),    // new-account charge
 		[]byte{0xfe},                   // this frame halts
 	)
-	initial := NewGasBudget(2_000_000, 300_000)
-	_, res, err := run8037(t, top, initial, new(uint256.Int), haltFrameChildren)
-	if err == nil || err == ErrExecutionReverted {
-		t.Fatalf("err = %v, want exceptional halt", err)
+	type frameExit struct {
+		depth    int
+		invalid  bool
+		reverted bool
+	}
+	var exits []frameExit
+	config := Config{Tracer: &tracing.Hooks{
+		OnExit: func(depth int, _ []byte, _ uint64, err error, reverted bool) {
+			var invalid *ErrInvalidOpCode
+			exits = append(exits, frameExit{depth: depth, invalid: errors.As(err, &invalid), reverted: reverted})
+		},
+	}}
+	// The halting child burns the GAS-forwarded budget, so the top frame needs
+	// enough gas left after it to pay the new-account charge and reach INVALID.
+	initial := NewGasBudget(50_000_000, 300_000)
+	_, res, err := run8037WithConfig(t, config, top, initial, new(uint256.Int), haltFrameChildren)
+	var invalid *ErrInvalidOpCode
+	if !errors.As(err, &invalid) {
+		t.Fatalf("err = %v, want an invalid opcode", err)
+	}
+	// grandchild, success child, halting child, new-account call, top frame.
+	want := []frameExit{
+		{depth: 2},
+		{depth: 1},
+		{depth: 1, invalid: true, reverted: true},
+		{depth: 1},
+		{depth: 0, invalid: true, reverted: true},
+	}
+	if len(exits) != len(want) {
+		t.Fatalf("exits = %v, want %v", exits, want)
+	}
+	for i := range exits {
+		if exits[i] != want[i] {
+			t.Errorf("exit %d = %v, want %v", i, exits[i], want[i])
+		}
 	}
 	assertHalted(t, initial, res)
 }
@@ -887,7 +919,11 @@ func TestHaltFrameTerminalStateFuzz(t *testing.T) {
 		steps := [][]byte{
 			sstore(byte(1+rng.Intn(20)), 1),
 			callCode(haltOKChild, 0, nil),
-			callCode(haltBadChild, 0, nil),
+			// Bound the halting child's gas so repeated descendants cannot drain
+			// the top frame's budget before its own terminating INVALID.
+			// PUSH3 0x020000: enough for the sentry, the SSTORE and a full
+			// state spill, so the child reaches its own INVALID.
+			callCodeWithGasPush(haltBadChild, []byte{0x62, 0x02, 0x00, 0x00}, 0, nil),
 			callCode(freshAddr, 1, nil),
 		}
 		var code []byte
@@ -897,8 +933,9 @@ func TestHaltFrameTerminalStateFuzz(t *testing.T) {
 		code = append(code, 0xfe) // halt
 		initial := NewGasBudget(3_000_000, uint64(rng.Intn(400_000)))
 		_, res, err := run8037(t, code, initial, new(uint256.Int), haltFrameChildren)
-		if err == nil || err == ErrExecutionReverted {
-			t.Fatalf("trial %d: err = %v, want halt", trial, err)
+		var invalid *ErrInvalidOpCode
+		if !errors.As(err, &invalid) {
+			t.Fatalf("trial %d: err = %v, want an invalid opcode", trial, err)
 		}
 		assertHalted(t, initial, res)
 	}

@@ -17,10 +17,69 @@
 package runtime
 
 import (
+	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core"
+	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
+
+// invocationStateDB pins storage originals to the start of an Amsterdam
+// runtime invocation.
+type invocationStateDB struct {
+	vm.StateDB
+	slots map[storageSlot]invocationSlot
+}
+
+type storageSlot struct {
+	address common.Address
+	key     common.Hash
+}
+
+type invocationSlot struct {
+	original common.Hash
+	current  common.Hash
+}
+
+func newInvocationStateDB(db vm.StateDB) *invocationStateDB {
+	return &invocationStateDB{StateDB: db, slots: make(map[storageSlot]invocationSlot)}
+}
+
+// ResetInvocationState starts a new invocation storage-original scope.
+func (db *invocationStateDB) ResetInvocationState() {
+	clear(db.slots)
+}
+
+func (db *invocationStateDB) Prepare(rules params.Rules, sender, coinbase common.Address, dest *common.Address, precompiles []common.Address, txAccesses types.AccessList) {
+	db.ResetInvocationState()
+	db.StateDB.Prepare(rules, sender, coinbase, dest, precompiles, txAccesses)
+}
+
+func (db *invocationStateDB) GetStateAndCommittedState(address common.Address, key common.Hash) (common.Hash, common.Hash) {
+	current := db.StateDB.GetState(address, key)
+	slot := storageSlot{address, key}
+	entry, ok := db.slots[slot]
+	if !ok || current != entry.current {
+		// Pin the first value this invocation observes, or treat a write that
+		// bypassed the EVM wrapper (an embedder callback) as the new baseline
+		// so the invocation cannot refund state gas it never charged.
+		entry = invocationSlot{original: current, current: current}
+		db.slots[slot] = entry
+	}
+	return current, entry.original
+}
+
+func (db *invocationStateDB) SetState(address common.Address, key, value common.Hash) common.Hash {
+	previous := db.StateDB.SetState(address, key, value)
+	slot := storageSlot{address, key}
+	entry, ok := db.slots[slot]
+	if !ok {
+		entry = invocationSlot{original: previous}
+	}
+	entry.current = value
+	db.slots[slot] = entry
+	return previous
+}
 
 func NewEnv(cfg *Config) *vm.EVM {
 	txContext := vm.TxContext{
@@ -46,7 +105,14 @@ func NewEnv(cfg *Config) *vm.EVM {
 		blockContext.SlotNum = cfg.BlockNumber.Uint64()
 	}
 
-	evm := vm.NewEVM(blockContext, cfg.State, nil, cfg.ChainConfig, cfg.EVMConfig)
+	var statedb vm.StateDB
+	if cfg.State != nil {
+		statedb = cfg.State
+		if cfg.ChainConfig.Rules(cfg.BlockNumber).IsAmsterdam {
+			statedb = newInvocationStateDB(cfg.State)
+		}
+	}
+	evm := vm.NewEVM(blockContext, statedb, nil, cfg.ChainConfig, cfg.EVMConfig)
 	evm.SetTxContext(txContext)
 	return evm
 }

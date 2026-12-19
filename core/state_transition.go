@@ -21,11 +21,13 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/holiman/uint256"
 )
@@ -366,6 +368,23 @@ type stateTransition struct {
 	gasRemaining vm.GasBudget
 	state        vm.StateDB
 	evm          *vm.EVM
+
+	// pendingAuthChanges records the EIP-7702 nonce and code writes applied
+	// before the first frame. A runtime-charge rollback reverts the StateDB
+	// snapshot directly, which emits no trace hooks, so these records let the
+	// transaction emit the matching inverse events itself.
+	pendingAuthChanges []authStateChange
+}
+
+// authStateChange is one EIP-7702 nonce or code write applied in the
+// pre-execution phase.
+type authStateChange struct {
+	authority   common.Address
+	prevNonce   uint64
+	newNonce    uint64
+	codeChanged bool
+	prevCode    []byte
+	newCode     []byte
 }
 
 // newStateTransition initialises and returns a new state transition object.
@@ -429,12 +448,8 @@ func (st *stateTransition) buyGas() error {
 		return err
 	}
 
-	// After Amsterdam we limit the regular gas to 16M, the data gas to the transaction limit
-	limit := st.msg.GasLimit
-	if isAmsterdam {
-		limit = min(st.msg.GasLimit, params.MaxTxGas)
-	}
-	st.gasRemaining = vm.NewGasBudget(limit, st.msg.GasLimit-limit)
+	// After Amsterdam we limit the regular gas to 16M, the data gas to the transaction limit.
+	st.gasRemaining = vm.NewTxGasBudget(st.msg.GasLimit, isAmsterdam)
 
 	if st.evm.Config.Tracer.HasGasHook() {
 		st.evm.Config.Tracer.EmitGasChange(tracing.Gas{}, st.gasRemaining.AsTracing(), tracing.GasChangeTxInitialBalance)
@@ -603,7 +618,11 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 	// Execute the preparatory steps for state transition which includes:
 	// - prepare accessList(post-berlin)
 	// - reset transient storage(EIP-1153)
-	st.state.Prepare(rules, msg.From, st.evm.Context.Coinbase, msg.To, vm.ActivePrecompiles(rules), msg.AccessList)
+	precompiles := vm.ActivePrecompiles(rules)
+	if rules.IsAmsterdam {
+		precompiles = st.evm.PrecompileAddresses()
+	}
+	st.state.Prepare(rules, msg.From, st.evm.Context.Coinbase, msg.To, precompiles, msg.AccessList)
 
 	// Execute the top-most frame
 	var (
@@ -619,33 +638,107 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 		}
 		// Execute the transaction's creation.
 		ret, _, result, creation, vmerr = st.evm.Create(msg.From, msg.Data, st.gasRemaining.ForwardAll(), value)
-		st.gasRemaining.Absorb(result)
+		st.gasRemaining.AbsorbTransaction(result)
 
 		// If the contract creation failed, or the destination was pre-existing,
 		// refund the account-creation state gas pre-charged in IntrinsicGas.
 		// Like upstream #35173, the tx-level refund emits no gas-change event:
 		// there is no Contract frame here, unlike the opcode refund paths.
 		if rules.IsAmsterdam && !creation {
-			st.gasRemaining.RefundState(params.AccountCreationSize * st.evm.Context.CostPerStateByte)
+			st.gasRemaining.RefundStateToReservoir(params.AccountCreationSize * st.evm.Context.CostPerStateByte)
 		}
 	} else {
 		// Increment the nonce for the next transaction.
 		st.state.SetNonce(msg.From, st.state.GetNonce(msg.From)+1, tracing.NonceChangeEoACall)
 
-		// Apply EIP-7702 authorizations.
-		st.applyAuthorizations(rules, msg.SetCodeAuthorizations)
-
-		// Perform convenience warming of sender's delegation target. Although the
-		// sender is already warmed in Prepare(..), it's possible a delegation to
-		// the account was deployed during this transaction. To handle correctly,
-		// simply wait until the final state of delegations is determined before
-		// performing the resolution and warming.
-		if addr, ok := types.ParseDelegation(st.state.GetCode(*msg.To)); ok {
-			st.state.AddAddressToAccessList(addr)
+		// Snapshot before authorizations so an uncovered recipient charge can roll them back.
+		var preExecSnapshot int
+		if rules.IsAmsterdam {
+			preExecSnapshot = st.state.Snapshot()
 		}
-		// Execute the transaction's call.
-		ret, result, vmerr = st.evm.Call(msg.From, st.to(), msg.Data, st.gasRemaining.ForwardAll(), value)
-		st.gasRemaining.Absorb(result)
+
+		// Apply EIP-7702 authorizations.
+		authPrior := st.gasRemaining
+		st.applyAuthorizations(rules, msg.SetCodeAuthorizations)
+		// Report the authorization refund before the recipient charge it funds.
+		if rules.IsAmsterdam && st.evm.Config.Tracer.HasGasHook() {
+			if prior, next := authPrior.AsTracing(), st.gasRemaining.AsTracing(); prior != next {
+				st.evm.Config.Tracer.EmitGasChange(prior, next, tracing.GasChangeRefundAuthorization)
+			}
+		}
+
+		// EIP-2780: charge the transaction recipient before entering the frame.
+		var (
+			charge        vm.CallRecipientCharge
+			executeCall   = true
+			preCharge     vm.GasBudget
+			recipient     = *msg.To
+			isPrecompile  bool
+			target        common.Address
+			delegated     bool
+			recipientCode []byte
+			pinned        bool
+		)
+		if rules.IsAmsterdam {
+			preCharge = st.gasRemaining
+			isPrecompile = st.evm.IsPrecompile(recipient)
+			if rules.IsPrague && !isPrecompile {
+				code := st.state.GetCode(recipient)
+				// Only a callback can mutate the recipient code between pricing and
+				// dispatch; ordinary calls keep the stored code hash path.
+				if st.evm.Config.Tracer != nil && st.evm.Config.Tracer.OnEnter != nil {
+					recipientCode = slices.Clone(code)
+					pinned = true
+					code = recipientCode
+				}
+				target, delegated = types.ParseDelegation(code)
+			}
+			var covered bool
+			charge, covered = vm.ChargeCallRecipient(rules, st.evm.Config.Tracer, &st.gasRemaining, vm.CallRecipientFacts{
+				CreateAccount:    !value.IsZero() && st.state.Empty(recipient),
+				CostPerStateByte: st.evm.Context.CostPerStateByte,
+				IsPrecompile:     isPrecompile,
+				Delegated:        delegated,
+				WarmTarget:       delegated && st.state.AddressInAccessList(target),
+			})
+			if !covered {
+				st.state.RevertToSnapshot(preExecSnapshot)
+				st.revertAuthChanges()
+				vmerr = vm.ErrOutOfGas
+				vm.HaltTopFrame(st.evm, &st.gasRemaining, vm.CALL, msg.From, recipient, msg.Data, value.ToBig(), vmerr)
+				executeCall = false
+			}
+		}
+		if executeCall {
+			// Warm the recipient's final delegation target after the pre-execution phase.
+			if rules.IsAmsterdam && rules.IsPrague {
+				if delegated {
+					st.state.AddAddressToAccessList(target)
+				}
+				if pinned {
+					st.evm.SetTopFrameCode(recipient, recipientCode, nil)
+				}
+			} else if !rules.IsAmsterdam || !st.evm.IsPrecompile(recipient) {
+				if addr, ok := types.ParseDelegation(st.state.GetCode(recipient)); ok {
+					st.state.AddAddressToAccessList(addr)
+				}
+			}
+			// Execute the transaction's call.
+			to := st.to()
+			ret, result, vmerr = st.evm.Call(msg.From, to, msg.Data, st.gasRemaining.ForwardAll(), value)
+			st.gasRemaining.AbsorbTransaction(result)
+			// Preserve returned gas when a callback invalidates the
+			// pre-checked transfer balance; otherwise settle the halt.
+			if rules.IsAmsterdam && vmerr == vm.ErrInsufficientBalance {
+				prior := st.gasRemaining
+				st.gasRemaining = preCharge
+				if st.evm.Config.Tracer.HasGasHook() && prior.AsTracing() != st.gasRemaining.AsTracing() {
+					st.evm.Config.Tracer.EmitGasChange(prior.AsTracing(), st.gasRemaining.AsTracing(), tracing.GasChangeTxRecipientRefund)
+				}
+			} else {
+				vm.SettleTopFrameCall(rules, st.evm.Config.Tracer, &st.gasRemaining, charge, st.state, to, vmerr)
+			}
+		}
 	}
 
 	// Settle down the gas usage and refund the ETH back if any remaining
@@ -735,7 +828,8 @@ func (st *stateTransition) validateAuthorization(auth *types.SetCodeAuthorizatio
 // charge so that, per authority:
 //
 //   - the account portion (AccountCreationSize × CPSB) is charged at most
-//     once, and only when the account did not exist before the tx
+//     once, and is retained when the authority is EIP-161-empty at application
+//     time, even if the account existed before the transaction
 //
 //   - the delegation-indicator portion (AuthorizationCreationSize × CPSB) is
 //     charged at most once, and only when the authority ends the tx delegated
@@ -744,19 +838,22 @@ func (st *stateTransition) applyAuthorization(rules params.Rules, auth *types.Se
 	authority, err := st.validateAuthorization(auth)
 	if err != nil {
 		if rules.IsAmsterdam {
-			st.gasRemaining.RefundState((params.AccountCreationSize + params.AuthorizationCreationSize) * st.evm.Context.CostPerStateByte)
+			st.gasRemaining.RefundStateToReservoir((params.AccountCreationSize + params.AuthorizationCreationSize) * st.evm.Context.CostPerStateByte)
 		}
 		return err
 	}
-	prevDelegation, curDelegated := types.ParseDelegation(st.state.GetCode(authority))
+	prevCode := st.state.GetCode(authority)
+	prevDelegation, curDelegated := types.ParseDelegation(prevCode)
 
 	if !rules.IsAmsterdam {
 		if st.state.Exist(authority) {
 			st.state.AddRefund(params.CallNewAccountGas - params.TxAuthTupleGas)
 		}
 	} else {
-		if st.state.Exist(authority) {
-			st.gasRemaining.RefundState(params.AccountCreationSize * st.evm.Context.CostPerStateByte)
+		// An EIP-161-empty authority is created by the authorization, so only a
+		// non-empty one skips the account-creation state charge.
+		if !st.state.Empty(authority) {
+			st.gasRemaining.RefundStateToReservoir(params.AccountCreationSize * st.evm.Context.CostPerStateByte)
 		}
 		authBase := params.AuthorizationCreationSize * st.evm.Context.CostPerStateByte
 
@@ -767,36 +864,105 @@ func (st *stateTransition) applyAuthorization(rules params.Rules, auth *types.Se
 		}
 		if auth.Address == (common.Address{}) {
 			// Clearing writes no indicator, refill this auth's state charge.
-			st.gasRemaining.RefundState(authBase)
+			st.gasRemaining.RefundStateToReservoir(authBase)
 
 			// The indicator was created by an earlier auth within the same
 			// transaction, refill the state charge as it's no longer justified.
 			if curDelegated && !preDelegated {
-				st.gasRemaining.RefundState(authBase)
+				st.gasRemaining.RefundStateToReservoir(authBase)
 			}
 		} else if curDelegated || preDelegated {
 			// The 23-byte slot is already occupied, overwriting it writes no
 			// new bytes, refill the state charge.
-			st.gasRemaining.RefundState(authBase)
+			st.gasRemaining.RefundStateToReservoir(authBase)
 		}
 	}
 
 	// Update nonce and account code.
+	change := authStateChange{
+		authority: authority,
+		prevNonce: auth.Nonce,
+		newNonce:  auth.Nonce + 1,
+	}
 	st.state.SetNonce(authority, auth.Nonce+1, tracing.NonceChangeAuthorization)
 
 	// Delegation to zero address means clear.
 	if auth.Address == (common.Address{}) {
 		if curDelegated {
+			change.codeChanged = true
+			change.prevCode = prevCode
 			st.state.SetCode(authority, nil)
 		}
+		st.trackAuthChange(rules, change)
 		return nil
 	}
 
 	// Install delegation to auth.Address if the delegation changed
 	if !curDelegated || auth.Address != prevDelegation {
-		st.state.SetCode(authority, types.AddressToDelegation(auth.Address))
+		newCode := types.AddressToDelegation(auth.Address)
+		change.codeChanged = true
+		change.prevCode = prevCode
+		change.newCode = newCode
+		st.state.SetCode(authority, newCode)
+	}
+	st.trackAuthChange(rules, change)
+	return nil
+}
+
+// stateHookPublisher is implemented by the StateDB wrapper that publishes
+// state-change hooks. A pre-execution rollback must emit its inverse events to
+// the same publisher that emitted the forward events, and emit none at all
+// when the state is not wrapped.
+type stateHookPublisher interface {
+	StateHooks() *tracing.Hooks
+}
+
+// stateHooks returns the hooks the execution StateDB publishes state changes
+// to, or nil when it publishes none.
+func (st *stateTransition) stateHooks() *tracing.Hooks {
+	if publisher, ok := st.state.(stateHookPublisher); ok {
+		return publisher.StateHooks()
 	}
 	return nil
+}
+
+// trackAuthChange records an applied authorization change when the pre-execution
+// phase can be rolled back and the StateDB publishes state-change hooks.
+func (st *stateTransition) trackAuthChange(rules params.Rules, change authStateChange) {
+	if !rules.IsAmsterdam {
+		return
+	}
+	hooks := st.stateHooks()
+	if hooks == nil || (hooks.OnNonceChangeV2 == nil && hooks.OnNonceChange == nil && (!change.codeChanged || hooks.OnCodeChange == nil)) {
+		return
+	}
+	st.pendingAuthChanges = append(st.pendingAuthChanges, change)
+}
+
+// revertAuthChanges emits the inverse trace events for the authorization
+// changes a rolled-back pre-execution phase applied. The StateDB snapshot
+// revert removes the state but emits no hooks of its own.
+func (st *stateTransition) revertAuthChanges() {
+	hooks := st.stateHooks()
+	if hooks == nil || len(st.pendingAuthChanges) == 0 {
+		return
+	}
+	for i := len(st.pendingAuthChanges) - 1; i >= 0; i-- {
+		change := st.pendingAuthChanges[i]
+		if change.codeChanged && hooks.OnCodeChange != nil {
+			hooks.OnCodeChange(
+				change.authority,
+				crypto.Keccak256Hash(change.newCode), change.newCode,
+				crypto.Keccak256Hash(change.prevCode), change.prevCode,
+			)
+		}
+		if hooks.OnNonceChangeV2 != nil {
+			hooks.OnNonceChangeV2(change.authority, change.newNonce, change.prevNonce, tracing.NonceChangeRevert)
+		} else if hooks.OnNonceChange != nil {
+			hooks.OnNonceChange(change.authority, change.newNonce, change.prevNonce)
+		}
+	}
+	st.pendingAuthChanges = nil
 }
 
 // applyAuthorizations applies the EIP-7702 authorizations of a transaction.
@@ -845,8 +1011,12 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 
 	// EIP-3529: tx_gas_refund = min(tx_gas_used_before_refund/5, refund_counter).
 	refund := st.calcRefund(gasUsedBeforeRefund)
+	left := st.gasRemaining.AsTracing()
 	if st.evm.Config.Tracer.HasGasHook() {
-		st.evm.Config.Tracer.EmitGasChange(tracing.Gas{Regular: gasLeft}, tracing.Gas{Regular: gasLeft + refund}, tracing.GasChangeTxRefunds)
+		refunded := left
+		refunded.Regular += refund
+		st.evm.Config.Tracer.EmitGasChange(left, refunded, tracing.GasChangeTxRefunds)
+		left = refunded
 	}
 	gasLeft += refund
 	gasUsed = gasUsedBeforeRefund - refund
@@ -856,7 +1026,12 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 	if rules.IsPrague && gasUsed < floorDataGas {
 		diff := floorDataGas - gasUsed
 		if st.evm.Config.Tracer.HasGasHook() {
-			st.evm.Config.Tracer.EmitGasChange(tracing.Gas{Regular: gasLeft}, tracing.Gas{Regular: gasLeft - diff}, tracing.GasChangeTxDataFloor)
+			floored := left
+			deducted := min(diff, floored.Regular)
+			floored.Regular -= deducted
+			floored.State -= diff - deducted
+			st.evm.Config.Tracer.EmitGasChange(left, floored, tracing.GasChangeTxDataFloor)
+			left = floored
 		}
 		gasLeft -= diff
 		gasUsed = floorDataGas
@@ -880,7 +1055,7 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 			st.state.AddBalance(st.from(), refund, tracing.BalanceIncreaseGasReturn)
 		}
 		if st.evm.Config.Tracer.HasGasHook() {
-			st.evm.Config.Tracer.EmitGasChange(tracing.Gas{Regular: gasLeft}, tracing.Gas{}, tracing.GasChangeTxLeftOverReturned)
+			st.evm.Config.Tracer.EmitGasChange(left, tracing.Gas{}, tracing.GasChangeTxLeftOverReturned)
 		}
 	}
 	return gasUsed, peakUsed, nil

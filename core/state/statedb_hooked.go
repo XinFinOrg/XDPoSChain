@@ -44,6 +44,10 @@ func NewHookedState(stateDb *StateDB, hooks *tracing.Hooks) *hookedStateDB {
 	return s
 }
 
+func (s *hookedStateDB) StateHooks() *tracing.Hooks {
+	return s.hooks
+}
+
 func (s *hookedStateDB) CreateAccount(addr common.Address) {
 	s.inner.CreateAccount(addr)
 }
@@ -66,6 +70,10 @@ func (s *hookedStateDB) GetCodeHash(addr common.Address) common.Hash {
 
 func (s *hookedStateDB) GetCode(addr common.Address) []byte {
 	return s.inner.GetCode(addr)
+}
+
+func (s *hookedStateDB) PeekCode(addr common.Address) ([]byte, error) {
+	return s.inner.PeekCode(addr)
 }
 
 func (s *hookedStateDB) GetCodeSize(addr common.Address) int {

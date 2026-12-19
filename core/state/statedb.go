@@ -407,6 +407,16 @@ func (s *StateDB) GetCode(addr common.Address) []byte {
 	return nil
 }
 
+// PeekCode loads the code at addr without latching a code-loading error on
+// StateDB; an account-read error still latches through getStateObject.
+func (s *StateDB) PeekCode(addr common.Address) ([]byte, error) {
+	stateObject := s.getStateObject(addr)
+	if stateObject != nil {
+		return stateObject.peekCode()
+	}
+	return nil, nil
+}
+
 func (s *StateDB) GetCodeSize(addr common.Address) int {
 	stateObject := s.getStateObject(addr)
 	if stateObject != nil {
@@ -1368,9 +1378,10 @@ func (s *StateDB) Commit(block uint64, deleteEmptyObjects bool) (common.Hash, er
 // - Add coinbase to access list (EIP-3651)
 // - Reset transient storage (EIP-1153)
 func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, dst *common.Address, precompiles []common.Address, list types.AccessList) {
-	if rules.IsEIP1559 {
+	if rules.IsEIP1559 || rules.IsAmsterdam {
 		// Clear out any leftover from previous executions
 		al := newAccessList()
+		s.journal.accessListReset(s.accessList)
 		s.accessList = al
 
 		al.AddAddress(sender)

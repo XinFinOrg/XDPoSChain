@@ -18,6 +18,7 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -27,7 +28,9 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/params"
+	"github.com/holiman/uint256"
 )
 
 // txGasEvent is one transaction-level gas change as a tracer observes it: the
@@ -209,6 +212,187 @@ func TestTxGasChangeStream(t *testing.T) {
 				checkTxGasEvents(t, "V2", run(true), tc.want[fork.enable])
 			})
 		}
+	}
+}
+
+// TestTxGasChangeStreamStateLeftover pins that settlement reports a state-gas
+// balance in the state dimension for V2, while V1 keeps the scalar total. A
+// wrong-chain-ID authorization refunds its state-gas prepayment into the
+// reservoir, and the top-level halt burns only regular gas, so the leftover
+// returned to the sender is state gas.
+func TestTxGasChangeStreamStateLeftover(t *testing.T) {
+	config := eip8037CreateConfig()
+	authKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+	auth, err := types.SignSetCode(authKey, types.SetCodeAuthorization{
+		ChainID: *uint256.NewInt(config.ChainID.Uint64() + 1),
+		Address: common.HexToAddress("0x00000000000000000000000000000000000000d1"),
+		Nonce:   0,
+	})
+	if err != nil {
+		t.Fatalf("failed to sign authorization: %v", err)
+	}
+	halt := common.HexToAddress("0x00000000000000000000000000000000000000d2")
+	run := func(v2Only bool) []txGasEvent {
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+		if err != nil {
+			t.Fatalf("failed to open state: %v", err)
+		}
+		statedb.SetCode(halt, []byte{byte(vm.INVALID)})
+
+		var events []txGasEvent
+		hooks := &tracing.Hooks{}
+		if v2Only {
+			hooks.OnGasChangeV2 = func(old, new tracing.Gas, reason tracing.GasChangeReason) {
+				switch reason {
+				case tracing.GasChangeTxRefunds, tracing.GasChangeTxDataFloor, tracing.GasChangeTxLeftOverReturned:
+					events = append(events, txGasEvent{old.Regular, new.Regular, old.State, new.State, reason})
+				}
+			}
+		} else {
+			hooks.OnGasChange = func(old, new uint64, reason tracing.GasChangeReason) {
+				switch reason {
+				case tracing.GasChangeTxRefunds, tracing.GasChangeTxDataFloor, tracing.GasChangeTxLeftOverReturned:
+					events = append(events, txGasEvent{old: old, new: new, reason: reason})
+				}
+			}
+		}
+		header := &types.Header{
+			Number:     common.Big1,
+			Difficulty: new(big.Int),
+			GasLimit:   8_000_000,
+			BaseFee:    new(big.Int),
+		}
+		author := common.Address{}
+		evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, config, vm.Config{NoBaseFee: true, Tracer: hooks})
+
+		const gasLimit = 1_000_000
+		msg := newTestMessage()
+		msg.To = &halt
+		msg.GasLimit = gasLimit
+		msg.SetCodeAuthorizations = []types.SetCodeAuthorization{auth}
+		if _, err := ApplyMessage(evm, msg, NewGasPool(gasLimit), common.Address{}); err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+		return events
+	}
+	authRefund := uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
+	wantV2 := []txGasEvent{
+		{oldState: authRefund, newState: authRefund, reason: tracing.GasChangeTxRefunds},
+		{oldState: authRefund, reason: tracing.GasChangeTxLeftOverReturned},
+	}
+	checkTxGasEvents(t, "V2 settlement", run(true), wantV2)
+	wantV1 := []txGasEvent{
+		txev(authRefund, authRefund, tracing.GasChangeTxRefunds),
+		txev(authRefund, 0, tracing.GasChangeTxLeftOverReturned),
+	}
+	checkTxGasEvents(t, "V1 settlement", run(false), wantV1)
+}
+
+// TestTopFrameInsufficientBalanceRefundsRecipientCharge pins that a transfer
+// rejected after OnEnter, once the sender can no longer pay, returns the
+// untouched frame budget and undoes the EIP-2780 recipient charge while keeping
+// the intrinsic cost and the transaction nonce.
+func TestTopFrameInsufficientBalanceRefundsRecipientCharge(t *testing.T) {
+	config := eip8037CreateConfig()
+	const gasLimit = 300_000
+	var (
+		fresh     = common.HexToAddress("0x00000000000000000000000000000000000000f1")
+		delegated = common.HexToAddress("0x00000000000000000000000000000000000000f2")
+		target    = common.HexToAddress("0x00000000000000000000000000000000000000f3")
+		creation  = uint64(params.AccountCreationSize * params.CostPerStateByte)
+	)
+	tests := []struct {
+		name      string
+		to        common.Address
+		value     *big.Int
+		charge    uint64
+		wantEmpty bool
+		setup     func(*state.StateDB)
+	}{
+		{
+			name:      "creation charge",
+			to:        fresh,
+			value:     big.NewInt(1),
+			charge:    creation,
+			wantEmpty: true,
+		},
+		{
+			name:   "delegation charge",
+			to:     delegated,
+			value:  big.NewInt(1),
+			charge: params.ColdAccountAccessAmsterdam,
+			setup: func(db *state.StateDB) {
+				db.SetCode(delegated, types.AddressToDelegation(target))
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := newTestMessage()
+			msg.To = &tt.to
+			msg.Value = tt.value
+			msg.GasLimit = gasLimit
+
+			var (
+				sender          *state.StateDB
+				refunds         []txGasEvent
+				settlementCount int
+			)
+			tracer := &tracing.Hooks{
+				OnEnter: func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) {
+					sender.SetBalance(testSender, new(big.Int), 0)
+				},
+				OnGasChangeV2: func(prior, next tracing.Gas, reason tracing.GasChangeReason) {
+					switch reason {
+					case tracing.GasChangeTxRecipientRefund:
+						refunds = append(refunds, txGasEvent{
+							old: prior.Regular, new: next.Regular,
+							oldState: prior.State, newState: next.State,
+							reason: reason,
+						})
+					case tracing.GasChangeTxRefunds:
+						settlementCount++
+					}
+				},
+			}
+			res, gp, statedb := applyEIP2780Message(t, func(db *state.StateDB) {
+				sender = db
+				if tt.setup != nil {
+					tt.setup(db)
+				}
+			}, msg, tracer)
+			if !errors.Is(res.Err, vm.ErrInsufficientBalance) {
+				t.Fatalf("execution error = %v, want %v", res.Err, vm.ErrInsufficientBalance)
+			}
+			cost, err := IntrinsicGas(nil, nil, nil, testSender, msg.To, uint256.MustFromBig(msg.Value), config.Rules(common.Big1), params.CostPerStateByte)
+			if err != nil {
+				t.Fatalf("IntrinsicGas: %v", err)
+			}
+			if gp.cumulativeRegular != cost.RegularGas || gp.cumulativeState != cost.StateGas {
+				t.Errorf("gas = regular %d state %d, want regular %d state %d",
+					gp.cumulativeRegular, gp.cumulativeState, cost.RegularGas, cost.StateGas)
+			}
+			if nonce := statedb.GetNonce(testSender); nonce != 1 {
+				t.Errorf("sender nonce = %d, want 1", nonce)
+			}
+			if got := statedb.Empty(tt.to); got != tt.wantEmpty {
+				t.Errorf("recipient empty = %v, want %v", got, tt.wantEmpty)
+			}
+			want := txGasEvent{
+				old:      gasLimit - cost.RegularGas - tt.charge,
+				new:      gasLimit - cost.RegularGas,
+				oldState: cost.StateGas,
+				newState: cost.StateGas,
+				reason:   tracing.GasChangeTxRecipientRefund,
+			}
+			checkTxGasEvents(t, "recipient refund", refunds, []txGasEvent{want})
+			if settlementCount > 1 {
+				t.Errorf("GasChangeTxRefunds events = %d, want at most 1", settlementCount)
+			}
+		})
 	}
 }
 

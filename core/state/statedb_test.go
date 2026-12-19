@@ -803,6 +803,41 @@ func TestTouchDelete(t *testing.T) {
 	}
 }
 
+// TestPrepareAccessListResetRevert pins that replacing the access list in
+// Prepare is journaled, so reverting an outer snapshot replays the earlier
+// slot entries against the list they were added to instead of panicking.
+func TestPrepareAccessListResetRevert(t *testing.T) {
+	statedb, err := New(types.EmptyRootHash, NewDatabaseForTesting())
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	var (
+		rules     = params.Rules{IsAmsterdam: true}
+		sender    = common.HexToAddress("0x01")
+		coinbase  = common.HexToAddress("0x02")
+		recipient = common.HexToAddress("0x03")
+		slot      = common.HexToHash("0x04")
+	)
+	outer := statedb.Snapshot()
+	statedb.Prepare(rules, sender, coinbase, &recipient, nil, nil)
+	statedb.AddSlotToAccessList(recipient, slot)
+	if _, ok := statedb.SlotInAccessList(recipient, slot); !ok {
+		t.Fatal("first invocation did not warm the recipient slot")
+	}
+	// A second invocation replaces the access list without EIP-1559.
+	statedb.Prepare(rules, sender, coinbase, &recipient, nil, nil)
+	if _, ok := statedb.SlotInAccessList(recipient, slot); ok {
+		t.Fatal("second invocation inherited the earlier slot warmth")
+	}
+	statedb.RevertToSnapshot(outer)
+	if statedb.AddressInAccessList(sender) || statedb.AddressInAccessList(recipient) {
+		t.Fatal("outer snapshot did not restore the pre-call access list")
+	}
+	if _, slotPresent := statedb.SlotInAccessList(recipient, slot); slotPresent {
+		t.Fatal("outer snapshot did not remove the earlier slot")
+	}
+}
+
 // TestStateDBAccessList tests state db access list.
 func TestStateDBAccessList(t *testing.T) {
 	// Some helpers
