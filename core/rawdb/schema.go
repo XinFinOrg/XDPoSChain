@@ -55,6 +55,12 @@ var (
 	// fastTrieProgressKey tracks the number of trie entries imported during fast sync.
 	fastTrieProgressKey = []byte("TrieSync")
 
+	// fastSyncEpochAnchorKey tracks the pivot of a fast sync whose hash the
+	// operator pinned: 8-byte block number, then the 32-byte header hash.
+	// Epoch-switch headers at or below that pivot are authenticated by the hash
+	// chain rather than by a gap snapshot fast sync never downloaded.
+	fastSyncEpochAnchorKey = []byte("FastSyncEpochAnchor")
+
 	// badBlockKey tracks the list of bad blocks seen by local
 	badBlockKey = []byte("InvalidBlock")
 

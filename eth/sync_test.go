@@ -28,13 +28,20 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
+	"github.com/XinFinOrg/XDPoSChain/consensus/ethash"
 	"github.com/XinFinOrg/XDPoSChain/core"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/eth/downloader"
+	"github.com/XinFinOrg/XDPoSChain/eth/ethconfig"
 	ethproto "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
+	"github.com/XinFinOrg/XDPoSChain/event"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/p2p"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
+	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
 // lockedBuffer is a concurrency-safe log capture buffer. The handler
@@ -488,6 +495,68 @@ func testFastSyncDisabling(t *testing.T, protocol int) {
 	}
 }
 
+// Tests that a fast sync refused for lack of a pinned pivot switches the node to
+// full sync instead of retrying the same refusal with every peer, and that any
+// other failure leaves fast sync on.
+func TestStopUntrustedFastSync(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FastSync, 0, nil, nil)
+	defer pm.Stop()
+
+	pm.stopUntrustedFastSync(fmt.Errorf("sync failed: %w", downloader.ErrFastSyncUntrustedEpochSwitch))
+	if atomic.LoadUint32(&pm.snapSync) != 0 {
+		t.Fatalf("fast sync still enabled after a refusal for an unpinned pivot")
+	}
+
+	other, _ := newTestHandlerMust(t, downloader.FastSync, 0, nil, nil)
+	defer other.Stop()
+	other.stopUntrustedFastSync(fmt.Errorf("sync failed: %w", core.ErrInsertionInterrupted))
+	if atomic.LoadUint32(&other.snapSync) != 1 {
+		t.Fatalf("an unrelated sync failure disabled fast sync")
+	}
+}
+
+// Tests syncMode with a genesis header while the chain's snap head is ahead.
+// The handler is a full sync of 8 blocks, so its executed head is block 8; the
+// zero header stands in for the genesis head an interrupted fast sync keeps
+// until the pivot commits. That pair selects fast sync. A recorded refusal
+// stays on full sync, including when snapSync is set again afterwards. An
+// unrelated failure still recovers.
+func TestSyncModeAfterUntrustedFastSyncRefusal(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 8, nil, nil)
+	defer pm.Stop()
+	genesis := &types.Header{Number: new(big.Int)}
+
+	if mode := pm.syncMode(genesis); mode != downloader.FastSync {
+		t.Fatalf("snap-head recovery mode = %v, want fast sync", mode)
+	}
+	if atomic.LoadUint32(&pm.snapSync) != 1 {
+		t.Fatalf("snap-head recovery left fast sync disabled")
+	}
+
+	pm.stopUntrustedFastSync(fmt.Errorf("sync failed: %w", downloader.ErrFastSyncUntrustedEpochSwitch))
+	if mode := pm.syncMode(genesis); mode != downloader.FullSync {
+		t.Fatalf("mode after an unpinned-pivot refusal = %v, want full sync", mode)
+	}
+	if atomic.LoadUint32(&pm.snapSync) != 0 {
+		t.Fatalf("fast sync re-enabled after an unpinned-pivot refusal")
+	}
+
+	atomic.StoreUint32(&pm.snapSync, 1)
+	if mode := pm.syncMode(genesis); mode != downloader.FullSync {
+		t.Fatalf("mode after snapSync was set again = %v, want full sync", mode)
+	}
+	if atomic.LoadUint32(&pm.snapSync) != 0 {
+		t.Fatalf("recorded refusal left snapSync set")
+	}
+
+	unrelated, _ := newTestHandlerMust(t, downloader.FullSync, 8, nil, nil)
+	defer unrelated.Stop()
+	unrelated.stopUntrustedFastSync(fmt.Errorf("sync failed: %w", core.ErrInsertionInterrupted))
+	if mode := unrelated.syncMode(genesis); mode != downloader.FastSync {
+		t.Fatalf("mode after an unrelated failure = %v, want fast sync", mode)
+	}
+}
+
 // Tests that a finished sync cycle is charged to the peer that served it only when
 // the downloader says the failure is the peer's to answer for: a cycle this node
 // ended itself - here an interrupted import - leaves the peer's backoff alone,
@@ -528,5 +597,131 @@ func TestHandleSyncResult(t *testing.T) {
 	pm.handleSyncResult(syncResult{peer: id}, backoff)
 	if backoff.blocked(id, time.Now()) || backoff.peers[id] != nil {
 		t.Fatalf("a successful cycle did not clear the peer's backoff")
+	}
+}
+
+// newSnapAheadHandler returns a handler for a chain whose executed head is the
+// genesis while snapBlocks blocks are stored above it without state, as an
+// interrupted fast sync leaves them. With xdpos set, the blockchain's config
+// runs XDPoS, which is the config the downloader's refusal reads. The chain
+// still makes and verifies blocks with ethash. The handler gets an XDPoS faker
+// only for its BFT wiring.
+func newSnapAheadHandler(t *testing.T, xdpos bool, snapBlocks int) *handler {
+	t.Helper()
+	config := params.TestChainConfig
+	if xdpos {
+		config = params.TestXDPoSMockChainConfig
+	}
+	var (
+		db     = rawdb.NewMemoryDatabase()
+		engine = ethash.NewFaker()
+		gspec  = &core.Genesis{Config: config, Alloc: types.GenesisAlloc{testBank: {Balance: big.NewInt(1000000000)}}}
+	)
+	if xdpos {
+		// An XDPoS genesis names its signers: vanity, one address, empty seal.
+		gspec.ExtraData = append(append(make([]byte, 32), testBank.Bytes()...), make([]byte, 65)...)
+	}
+	genesis := gspec.MustCommit(db)
+	blockchain, err := core.NewBlockChain(db, nil, gspec, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	// The blocks are generated against a separate copy of the genesis state, so
+	// none of their state reaches this node's database.
+	genDb := rawdb.NewMemoryDatabase()
+	gspec.MustCommit(genDb)
+	blocks, receipts := core.GenerateChain(config, genesis, engine, genDb, snapBlocks, nil)
+	headers := make([]*types.Header, len(blocks))
+	for i, block := range blocks {
+		headers[i] = block.Header()
+	}
+	if _, err := blockchain.InsertHeaderChain(headers, 1); err != nil {
+		t.Fatalf("InsertHeaderChain: %v", err)
+	}
+	if _, err := blockchain.InsertReceiptChain(blocks, receipts); err != nil {
+		t.Fatalf("InsertReceiptChain: %v", err)
+	}
+	var handlerEngine consensus.Engine = engine
+	if xdpos {
+		faker := XDPoS.NewFaker(db, config)
+		t.Cleanup(func() { faker.Close() })
+		handlerEngine = faker
+	}
+	pm, err := newHandler(&handlerConfig{
+		Database:    db,
+		Chain:       blockchain,
+		TxPool:      &testTxPool{pool: make(map[common.Hash]*types.Transaction)},
+		Network:     ethconfig.Defaults.NetworkId,
+		Sync:        downloader.FastSync,
+		EventMux:    new(event.TypeMux),
+		ChainConfig: config,
+		Engine:      handlerEngine,
+	})
+	if err != nil {
+		t.Fatalf("newHandler: %v", err)
+	}
+	pm.Start(1000)
+	t.Cleanup(pm.Stop)
+	if head := blockchain.CurrentBlock().Number.Uint64(); head != 0 {
+		t.Fatalf("executed head = %d, want the genesis", head)
+	}
+	if snap := blockchain.CurrentSnapBlock().Number.Uint64(); snap != uint64(snapBlocks) {
+		t.Fatalf("snap head = %d, want %d", snap, snapBlocks)
+	}
+	return pm
+}
+
+// TestSyncModeRefusesUnpinnedXDPoSBeforeSnapGates covers stale snap data left by an
+// interrupted unpinned fast sync on XDPoS. The refusal and cleanup must happen
+// when the mode is chosen. Otherwise a snap branch heavier than every peer
+// makes synchronise skip the sync, and the downloader never refuses or rewinds.
+// That holds whether fast sync was configured or would only be resumed from the
+// snap head, as after a restart with full sync configured.
+func TestSyncModeRefusesUnpinnedXDPoSBeforeSnapGates(t *testing.T) {
+	for _, configured := range []bool{true, false} {
+		t.Run(fmt.Sprintf("snapSync=%v", configured), func(t *testing.T) {
+			pm := newSnapAheadHandler(t, true, 20)
+			if !configured {
+				atomic.StoreUint32(&pm.snapSync, 0)
+			}
+			if mode := pm.syncMode(pm.chain.CurrentBlock()); mode != downloader.FullSync {
+				t.Fatalf("mode = %v, want full sync", mode)
+			}
+			if !pm.fastSyncRefused.Load() || atomic.LoadUint32(&pm.snapSync) != 0 {
+				t.Fatalf("refusal not recorded: refused %v, snapSync %d", pm.fastSyncRefused.Load(), atomic.LoadUint32(&pm.snapSync))
+			}
+			if snap := pm.chain.CurrentSnapBlock().Number.Uint64(); snap != 0 {
+				t.Fatalf("snap head = %d after the refusal, want the genesis", snap)
+			}
+			// With the snap data gone, a peer just above the genesis is heavier
+			// than this node again, and synchronise reaches the downloader.
+			if mode := pm.syncMode(pm.chain.CurrentBlock()); mode != downloader.FullSync {
+				t.Fatalf("mode on the next cycle = %v, want full sync", mode)
+			}
+		})
+	}
+}
+
+// TestSyncModeKeepsPinnedOrNonXDPoSFastSync checks that the early refusal leaves
+// fast sync alone where it is allowed: on XDPoS with a pinned pivot hash, and on
+// a chain without XDPoS. Both resume from the snap head as before.
+func TestSyncModeKeepsPinnedOrNonXDPoSFastSync(t *testing.T) {
+	pinned := newSnapAheadHandler(t, true, 20)
+	pivot := pinned.chain.GetHeaderByNumber(10)
+	pinned.downloader.SetPivotBlock(10, pivot.Hash(), pivot.Root)
+
+	plain := newSnapAheadHandler(t, false, 20)
+
+	for name, pm := range map[string]*handler{"pinned XDPoS": pinned, "no XDPoS": plain} {
+		atomic.StoreUint32(&pm.snapSync, 0)
+		if mode := pm.syncMode(pm.chain.CurrentBlock()); mode != downloader.FastSync {
+			t.Fatalf("%s: mode = %v, want the snap-head fast sync", name, mode)
+		}
+		if pm.fastSyncRefused.Load() {
+			t.Fatalf("%s: fast sync refused", name)
+		}
+		if snap := pm.chain.CurrentSnapBlock().Number.Uint64(); snap != 20 {
+			t.Fatalf("%s: snap head = %d, want 20 kept", name, snap)
+		}
 	}
 }

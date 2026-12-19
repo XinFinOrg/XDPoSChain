@@ -18,6 +18,7 @@ package downloader
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -85,30 +86,29 @@ func testFastSyncGapPivotResumesAfterInterruption(t *testing.T, protocol uint) {
 	}
 	assertOwnChain(t, tester, chainLen)
 
-	if has, err := rawdb.HasXdposV2Snapshot(tester.downloader.stateDB, gapHash); err != nil || !has {
-		t.Fatalf("gap pivot snapshot after resumed sync: has %v, err %v; want stored", has, err)
-	}
+	assertGapSnapshot(t, tester, 450, gapHash)
 }
 
-// TestFastSyncAutoPivotGapSnapshot guards the gap snapshots of a fast sync without a
-// configured pivot. The blocks below the automatically chosen pivot are never executed, so
-// unless fast sync derives the snapshot of the gap block below it from synced state, the
-// first epoch switch after the pivot stops on a missing snapshot.
+// TestFastSyncAutoPivotRefused guards a fast sync without a configured pivot on an
+// XDPoS chain. The blocks below the automatically chosen pivot are not fully verified,
+// so their validator lists, and the gap snapshots derived from the pivot's state, would
+// be the sync peer's. The sync is refused before anything is downloaded, and no gap
+// snapshot is derived. A cycle resumed over the blocks an interrupted one committed
+// drops them, so they cannot feed a later rebuild or keep the node in fast sync.
 //
 // Chain layout (Epoch=900, Gap=450, automatic pivot=600-1-64=535, gap pivot=[450]):
 //
-//	fresh:  the whole chain is fetched in this cycle
-//	resume: blocks 1-534 are already stored as fast blocks, so the cycle starts at the
-//	        pivot and gap block 450 has to be read back from the local chain
-func TestFastSyncAutoPivotGapSnapshot(t *testing.T) {
-	testFastSyncAutoPivotGapSnapshot(t, xdc100)
+//	fresh:  nothing is stored locally
+//	resume: blocks 1-534 are already stored as fast blocks, head block still genesis
+func TestFastSyncAutoPivotRefused(t *testing.T) {
+	testFastSyncAutoPivotRefused(t, xdc100)
 }
 
-func TestFastSyncAutoPivotGapSnapshot166(t *testing.T) {
-	testFastSyncAutoPivotGapSnapshot(t, xdc166)
+func TestFastSyncAutoPivotRefused166(t *testing.T) {
+	testFastSyncAutoPivotRefused(t, xdc166)
 }
 
-func testFastSyncAutoPivotGapSnapshot(t *testing.T, protocol uint) {
+func testFastSyncAutoPivotRefused(t *testing.T, protocol uint) {
 	t.Parallel()
 
 	for _, resume := range []bool{false, true} {
@@ -139,11 +139,22 @@ func testFastSyncAutoPivotGapSnapshot(t *testing.T, protocol uint) {
 				}
 			}
 			// No SetPivotBlock: the pivot is the downloader's own choice.
-			if err := tester.sync("peer", nil, FastSync); err != nil {
-				t.Fatalf("fast sync failed: %v", err)
+			err := tester.sync("peer", nil, FastSync)
+			if !errors.Is(err, ErrFastSyncUntrustedEpochSwitch) {
+				t.Fatalf("fast sync error = %v, want %v", err, ErrFastSyncUntrustedEpochSwitch)
 			}
-			assertOwnChain(t, tester, chainLen)
-			assertGapSnapshot(t, tester, 450, chain.headerm[chain.chain[450]].Hash())
+			assertOwnChain(t, tester, 1)
+			wantHeads := 0
+			if resume {
+				wantHeads = 1
+			}
+			if len(tester.setHeadCalls) != wantHeads {
+				t.Fatalf("SetHead calls = %v, want %d", tester.setHeadCalls, wantHeads)
+			}
+			gapHash := chain.headerm[chain.chain[450]].Hash()
+			if has, err := rawdb.HasXdposV2Snapshot(tester.downloader.stateDB, gapHash); err != nil || has {
+				t.Fatalf("gap snapshot after a refused sync: has %v, err %v; want none", has, err)
+			}
 		})
 	}
 }
