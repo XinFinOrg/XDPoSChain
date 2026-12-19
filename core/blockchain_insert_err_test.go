@@ -127,6 +127,13 @@ func TestClassifyInsertErr(t *testing.T) {
 			want: insertErrClass{local: true},
 		},
 		{
+			// Local, not a bad block, even under ErrFinalize: the reward and v2 penalty hooks
+			// fail inside Finalize when this node does not hold an earlier header or body.
+			name: "missing history block under finalize",
+			err:  fmt.Errorf("%w: %w", ErrFinalize, fmt.Errorf("%w: block 1", consensus.ErrMissingHistoryBlock)),
+			want: insertErrClass{local: true},
+		},
+		{
 			name: "a block the engine refused to finalize",
 			err:  ErrFinalize,
 			want: insertErrClass{badBlock: true},
@@ -223,6 +230,7 @@ func TestIsLocalInsertErrorIsTheLocalFlag(t *testing.T) {
 		{"an epoch gap block that is not canonical", consensus.ErrMissingCanonicalGapHeader, true},
 		{"a gap block snapshot this node cannot read", consensus.ErrGapSnapshotUnavailable, true},
 		{"an epoch penalty block this node does not hold", consensus.ErrMissingPenaltyBlock, true},
+		{"an earlier block the reward or penalty hooks need and this node does not hold", consensus.ErrMissingHistoryBlock, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -263,6 +271,7 @@ func TestDescribeLocalInsertFailure(t *testing.T) {
 		{"missing canonical gap header", consensus.ErrMissingCanonicalGapHeader, "the epoch gap block is not canonical"},
 		{"gap snapshot unavailable", consensus.ErrGapSnapshotUnavailable, "the epoch gap block snapshot is unavailable"},
 		{"missing penalty block", consensus.ErrMissingPenaltyBlock, "the epoch penalty block is unavailable"},
+		{"missing history block", consensus.ErrMissingHistoryBlock, "a history block is unavailable"},
 		{"interrupted import", ErrInsertionInterrupted, "interrupted during import"},
 		{"stopped chain", ErrChainStopped, "interrupted during import"},
 		// Not "interrupted during import": an inconsistent local chain is not a state a file or

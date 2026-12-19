@@ -589,7 +589,7 @@ func GetSigningTxCount(c *XDPoS.XDPoS, chain consensus.ChainReader, header *type
 			block := chain.GetBlock(h.Hash(), i)
 			if block == nil {
 				log.Error("[GetSigningTxCount] fail to get block", "number", i, "hash", h.Hash())
-				return nil, signSlots, burnedInOneEpoch, fmt.Errorf("fail to get block in GetSigningTxCount at number: %v, hash: %v", i, h.Hash())
+				return nil, signSlots, burnedInOneEpoch, fmt.Errorf("%w: fail to get block in GetSigningTxCount at number: %v, hash: %v", consensus.ErrMissingHistoryBlock, i, h.Hash())
 			}
 			signingTxs = c.CacheSigningTxs(h.Hash(), block.Transactions())
 		}

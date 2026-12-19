@@ -1494,7 +1494,9 @@ func (x *XDPoS_v2) GetMasternodesByHash(chain consensus.ChainReader, hash common
 // GetPreviousPenaltyByHash returns the penalties recorded at the epoch switch block `limit`
 // epochs before the epoch of hash. An epoch switch this node cannot resolve is reported as an
 // error: answering it with an empty list would read as "no one was penalised" and release
-// nodes that should stay in the penalty list.
+// nodes that should stay in the penalty list. An epoch the search finds no switch block for,
+// with every header it read present, keeps the empty list it always had: that answer is part
+// of the blocks already on chain.
 func (x *XDPoS_v2) GetPreviousPenaltyByHash(chain consensus.ChainReader, hash common.Hash, limit int) ([]common.Address, error) {
 	currentEpochSwitchInfo, err := x.getEpochSwitchInfo(chain, nil, hash)
 	if err != nil {
@@ -1510,6 +1512,10 @@ func (x *XDPoS_v2) GetPreviousPenaltyByHash(chain consensus.ChainReader, hash co
 		return []common.Address{}, nil
 	}
 	_, header, err := x.binarySearchBlockByEpochNumber(chain, epochNum-uint64(limit), currentEpochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()-x.config.Epoch*uint64(limit), currentEpochSwitchInfo.EpochSwitchParentBlockInfo.Number.Uint64())
+	if errors.Is(err, errNoEpochSwitchInSearch) {
+		log.Warn("[GetPreviousPenaltyByHash] no epoch switch block in epoch, no penalties", "epoch", epochNum-uint64(limit))
+		return []common.Address{}, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("find the epoch switch block of epoch %d: %w", epochNum-uint64(limit), err)
 	}

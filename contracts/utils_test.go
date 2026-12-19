@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"math/rand"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/accounts/abi/bind/backends"
 	"github.com/XinFinOrg/XDPoSChain/accounts/keystore"
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/contracts/blocksigner"
@@ -624,8 +626,12 @@ func TestGetRewardForCheckpointFailsOnMissingData(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			chain := &rewardReplayChain{config: config, current: checkpoint.Header(), headers: tt.headers, blocks: tt.blocks}
 			totalSigner := uint64(0)
-			if _, err := GetRewardForCheckpoint(engine, chain, checkpoint.Header(), 2, &totalSigner); err == nil {
+			_, err := GetRewardForCheckpoint(engine, chain, checkpoint.Header(), 2, &totalSigner)
+			if err == nil {
 				t.Fatal("GetRewardForCheckpoint succeeded with missing chain data")
+			}
+			if !errors.Is(err, consensus.ErrMissingHistoryBlock) {
+				t.Fatalf("err = %v, want %v", err, consensus.ErrMissingHistoryBlock)
 			}
 		})
 	}

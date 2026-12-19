@@ -321,7 +321,7 @@ func GetRewardForCheckpoint(c *XDPoS.XDPoS, chain consensus.ChainReader, header 
 		parentHash := header.ParentHash
 		header = chain.GetHeader(parentHash, i)
 		if header == nil {
-			return nil, fmt.Errorf("fail to get header in GetRewardForCheckpoint at number: %v, hash: %v", i, parentHash)
+			return nil, fmt.Errorf("%w: fail to get header in GetRewardForCheckpoint at number: %v, hash: %v", consensus.ErrMissingHistoryBlock, i, parentHash)
 		}
 		mapBlkHash[i] = header.Hash()
 		signingTxs, ok := c.GetCachedSigningTxs(header.Hash())
@@ -329,7 +329,7 @@ func GetRewardForCheckpoint(c *XDPoS.XDPoS, chain consensus.ChainReader, header 
 			log.Debug("Failed get from cached", "hash", header.Hash(), "number", i)
 			block := chain.GetBlock(header.Hash(), i)
 			if block == nil {
-				return nil, fmt.Errorf("fail to get block in GetRewardForCheckpoint at number: %v, hash: %v", i, header.Hash())
+				return nil, fmt.Errorf("%w: fail to get block in GetRewardForCheckpoint at number: %v, hash: %v", consensus.ErrMissingHistoryBlock, i, header.Hash())
 			}
 			txs := block.Transactions()
 			if !chain.Config().IsTIPSigning(header.Number) {
@@ -348,7 +348,7 @@ func GetRewardForCheckpoint(c *XDPoS.XDPoS, chain consensus.ChainReader, header 
 	parentHash := header.ParentHash
 	header = chain.GetHeader(parentHash, prevCheckpoint)
 	if header == nil {
-		return nil, fmt.Errorf("fail to get checkpoint header in GetRewardForCheckpoint at number: %v, hash: %v", prevCheckpoint, parentHash)
+		return nil, fmt.Errorf("%w: fail to get checkpoint header in GetRewardForCheckpoint at number: %v, hash: %v", consensus.ErrMissingHistoryBlock, prevCheckpoint, parentHash)
 	}
 	masternodes := c.GetMasternodesFromCheckpointHeader(header)
 

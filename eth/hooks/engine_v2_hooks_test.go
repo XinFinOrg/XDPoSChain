@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
@@ -163,7 +164,11 @@ func TestGetSigningTxCountFailsOnMissingBlock(t *testing.T) {
 		parent.Hash():  parent,
 	}}
 
-	if _, _, _, err := GetSigningTxCount(engine, chain, header, nil); err == nil {
+	_, _, _, err = GetSigningTxCount(engine, chain, header, nil)
+	if err == nil {
 		t.Fatal("GetSigningTxCount succeeded without the block body of the parent")
+	}
+	if !errors.Is(err, consensus.ErrMissingHistoryBlock) {
+		t.Fatalf("err = %v, want %v", err, consensus.ErrMissingHistoryBlock)
 	}
 }
