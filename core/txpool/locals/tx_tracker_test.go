@@ -825,3 +825,217 @@ func TestAddLocalTracksQueueAdmissionReject(t *testing.T) {
 		t.Fatalf("transaction must enter the pool once the queue drained")
 	}
 }
+
+// TestTxTrackerHoldsBackSweptRandomizeAfterFork verifies that a local zero-price
+// RandomizeSMC transaction admitted and tracked pre-fork is swept from the pool
+// when the chain crosses TIPRandomizeDisable and is held back by recheck rather
+// than re-injected in a loop, while BlockSigners remains exempt.
+func TestTxTrackerHoldsBackSweptRandomizeAfterFork(t *testing.T) {
+	const fork = 5
+	cfg := params.TestChainConfig.Clone()
+	cfg.TIPRandomizeDisableBlock = big.NewInt(fork)
+
+	gspec := &core.Genesis{
+		Config:  cfg,
+		Alloc:   types.GenesisAlloc{address: {Balance: new(big.Int).Set(funds)}},
+		BaseFee: big.NewInt(params.InitialBaseFee),
+	}
+	signer := types.LatestSigner(cfg)
+	// Generate empty blocks so address's on-chain nonce stays 0 across the fork.
+	_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 6, func(int, *core.BlockGen) {})
+
+	db := rawdb.NewMemoryDatabase()
+	chain, err := core.NewBlockChain(db, nil, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	legacyPool := legacypool.New(legacypool.DefaultConfig, chain)
+	pool, err := txpool.New(0, chain, []txpool.SubPool{legacyPool})
+	if err != nil {
+		t.Fatalf("failed to create txpool: %v", err)
+	}
+	defer pool.Close()
+
+	// Advance to head=3 so pending block is 4 (pre-fork).
+	if n, err := chain.InsertChain(blocks[:3]); err != nil {
+		t.Fatalf("failed to insert pre-fork block %d: %v", n, err)
+	}
+	if err := pool.Sync(); err != nil {
+		t.Fatalf("failed to sync txpool pre-fork: %v", err)
+	}
+	tracker := New("", time.Minute, cfg, pool)
+
+	zeroRand, err := types.SignTx(
+		types.NewTransaction(0, common.RandomizeSMCBinary, common.Big0, 100_000, common.Big0, nil),
+		signer, key,
+	)
+	if err != nil {
+		t.Fatalf("failed to sign zero-price randomize tx: %v", err)
+	}
+	if err := pool.Add([]*types.Transaction{zeroRand}, true)[0]; err != nil {
+		t.Fatalf("pre-fork zero-price randomize tx rejected: %v", err)
+	}
+	tracker.Track(zeroRand)
+	if !pool.Has(zeroRand.Hash()) {
+		t.Fatal("test setup: zero-price randomize tx not in pool pre-fork")
+	}
+
+	// Advance to head=4 so pending block is 5 == TIPRandomizeDisableBlock.
+	if n, err := chain.InsertChain(blocks[3:4]); err != nil {
+		t.Fatalf("failed to insert fork-crossing block %d: %v", n, err)
+	}
+	if err := pool.Sync(); err != nil {
+		t.Fatalf("failed to sync txpool post-fork: %v", err)
+	}
+	if pool.Has(zeroRand.Hash()) {
+		t.Fatal("zero-price randomize tx survived fork-crossing sweep")
+	}
+
+	// recheck must hold back the now-regular zero-price randomize tx instead of
+	// returning it for re-injection into the pool.
+	if resubmits := tracker.recheck(false); len(resubmits) != 0 {
+		t.Fatalf("recheck attempted to re-inject swept zero-price randomize tx post-fork: %v", resubmits)
+	}
+	tracker.mu.Lock()
+	trackedCount := len(tracker.all)
+	_, stillTracked := tracker.all[zeroRand.Hash()]
+	tracker.mu.Unlock()
+	if trackedCount != 1 || !stillTracked {
+		t.Fatalf("held-back randomize tx must stay tracked: count=%d stillTracked=%v", trackedCount, stillTracked)
+	}
+
+	// BlockSigners (0x89) remains special post-fork and must still be resubmitted.
+	signTx, err := types.SignTx(
+		types.NewTransaction(1, common.BlockSignersBinary, common.Big0, 100_000, common.Big0, nil),
+		signer, key,
+	)
+	if err != nil {
+		t.Fatalf("failed to sign BlockSigners tx: %v", err)
+	}
+	tracker.Track(signTx)
+	resubmits := tracker.recheck(false)
+	if len(resubmits) != 1 || resubmits[0].Hash() != signTx.Hash() {
+		t.Fatalf("post-fork recheck must resubmit only BlockSigners tx, got %v", resubmits)
+	}
+
+	// Rewinding back before the fork restores zeroRand's special exemption so
+	// recheck resumes resubmitting it alongside BlockSigners.
+	if err := chain.SetHead(3); err != nil {
+		t.Fatalf("failed to rewind head pre-fork: %v", err)
+	}
+	if err := pool.Sync(); err != nil {
+		t.Fatalf("failed to sync txpool after rewind: %v", err)
+	}
+	resubmits = tracker.recheck(false)
+	if len(resubmits) != 2 {
+		t.Fatalf("after rewind pre-fork, expected both randomize and BlockSigners resubmitted, got %d", len(resubmits))
+	}
+}
+
+// TestTxTrackerTrackAllRandomizeReplacementAcrossFork verifies that TxTracker
+// classifies RandomizeSMC transactions using the current PendingBlockNumber
+// snapshot: pre-fork a 0x90 tx replaces unconditionally (and cannot be replaced
+// by a regular tx), while post-fork it obeys regular price-bump rules.
+func TestTxTrackerTrackAllRandomizeReplacementAcrossFork(t *testing.T) {
+	const fork = 5
+	mkConfig := func() *params.ChainConfig {
+		cfg := params.TestChainConfig.Clone()
+		cfg.TIPRandomizeDisableBlock = big.NewInt(fork)
+		return cfg
+	}
+
+	t.Run("pre-fork randomize replaces unconditionally and resists regular replacement", func(t *testing.T) {
+		// head=3 -> pending block is 4 < fork (5).
+		env := newTestEnvWithConfig(t, 3, 0, "", mkConfig())
+		defer env.close()
+
+		nonce := env.nonce()
+		regular, err := types.SignTx(types.NewTransaction(nonce, common.Address{0x01}, big.NewInt(1000), params.TxGas, bumpedPrice(env.gasPrice()), nil), env.signer, key)
+		if err != nil {
+			t.Fatalf("failed to sign regular tx: %v", err)
+		}
+		randZero, err := types.SignTx(types.NewTransaction(nonce, common.RandomizeSMCBinary, common.Big0, 100_000, common.Big0, nil), env.signer, key)
+		if err != nil {
+			t.Fatalf("failed to sign randomize tx: %v", err)
+		}
+
+		// Regular first, then randomize: pre-fork randomize takes the nonce unconditionally.
+		env.tracker.TrackAll([]*types.Transaction{regular, randZero})
+		env.tracker.mu.Lock()
+		gotPre := env.tracker.byAddr[address].Get(nonce)
+		env.tracker.mu.Unlock()
+		if gotPre == nil || gotPre.Hash() != randZero.Hash() {
+			t.Fatalf("pre-fork randomize must replace dearer regular tx, got %v", gotPre)
+		}
+
+		// Dearer regular arriving after tracked pre-fork randomize must not evict it.
+		regularEvenHigher, err := types.SignTx(types.NewTransaction(nonce, common.Address{0x02}, big.NewInt(1000), params.TxGas, bumpedPrice(bumpedPrice(env.gasPrice())), nil), env.signer, key)
+		if err != nil {
+			t.Fatalf("failed to sign higher regular tx: %v", err)
+		}
+		env.tracker.TrackAll([]*types.Transaction{regularEvenHigher})
+		env.tracker.mu.Lock()
+		gotAfter := env.tracker.byAddr[address].Get(nonce)
+		env.tracker.mu.Unlock()
+		if gotAfter == nil || gotAfter.Hash() != randZero.Hash() {
+			t.Fatalf("regular tx must not replace pre-fork special randomize tx, got %v", gotAfter)
+		}
+	})
+
+	t.Run("post-fork randomize obeys regular price-bump rules", func(t *testing.T) {
+		// head=4 -> pending block is 5 == fork (5).
+		env := newTestEnvWithConfig(t, 4, 0, "", mkConfig())
+		defer env.close()
+
+		nonce := env.nonce()
+		basePrice := env.gasPrice()
+		higherPrice := bumpedPrice(basePrice)
+		highestPrice := bumpedPrice(higherPrice)
+
+		randBase, _ := types.SignTx(types.NewTransaction(nonce, common.RandomizeSMCBinary, common.Big0, 100_000, basePrice, []byte{0x01}), env.signer, key)
+		randSamePrice, _ := types.SignTx(types.NewTransaction(nonce, common.RandomizeSMCBinary, common.Big0, 100_000, basePrice, []byte{0x02}), env.signer, key)
+		randZero, _ := types.SignTx(types.NewTransaction(nonce, common.RandomizeSMCBinary, common.Big0, 100_000, common.Big0, []byte{0x03}), env.signer, key)
+		randBumped, _ := types.SignTx(types.NewTransaction(nonce, common.RandomizeSMCBinary, common.Big0, 100_000, higherPrice, []byte{0x04}), env.signer, key)
+		regularBumped, _ := types.SignTx(types.NewTransaction(nonce, common.Address{0x01}, big.NewInt(1000), params.TxGas, highestPrice, nil), env.signer, key)
+
+		// Same-price and zero-price randomize txs must NOT replace randBase post-fork.
+		env.tracker.TrackAll([]*types.Transaction{randBase, randSamePrice, randZero})
+		env.tracker.mu.Lock()
+		kept := env.tracker.byAddr[address].Get(nonce)
+		count := len(env.tracker.all)
+		env.tracker.mu.Unlock()
+		if count != 1 || kept == nil || kept.Hash() != randBase.Hash() {
+			t.Fatalf("post-fork non-bumped randomize tx must not replace tracked tx: count=%d kept=%v want=%v", count, kept, randBase.Hash())
+		}
+
+		// A price-bumped randomize tx DOES replace randBase.
+		env.tracker.TrackAll([]*types.Transaction{randBumped})
+		env.tracker.mu.Lock()
+		kept = env.tracker.byAddr[address].Get(nonce)
+		env.tracker.mu.Unlock()
+		if kept == nil || kept.Hash() != randBumped.Hash() {
+			t.Fatalf("post-fork price-bumped randomize tx must replace prior randomize tx: got %v want %v", kept, randBumped.Hash())
+		}
+
+		// A price-bumped regular tx DOES replace a post-fork randomize tx.
+		env.tracker.TrackAll([]*types.Transaction{regularBumped})
+		env.tracker.mu.Lock()
+		kept = env.tracker.byAddr[address].Get(nonce)
+		env.tracker.mu.Unlock()
+		if kept == nil || kept.Hash() != regularBumped.Hash() {
+			t.Fatalf("post-fork price-bumped regular tx must replace randomize tx: got %v want %v", kept, regularBumped.Hash())
+		}
+
+		// BlockSigners (0x89) still replaces unconditionally post-fork.
+		signZero, _ := types.SignTx(types.NewTransaction(nonce, common.BlockSignersBinary, common.Big0, 100_000, common.Big0, nil), env.signer, key)
+		env.tracker.TrackAll([]*types.Transaction{signZero})
+		env.tracker.mu.Lock()
+		kept = env.tracker.byAddr[address].Get(nonce)
+		env.tracker.mu.Unlock()
+		if kept == nil || kept.Hash() != signZero.Hash() {
+			t.Fatalf("post-fork BlockSigners must still replace unconditionally: got %v want %v", kept, signZero.Hash())
+		}
+	})
+}

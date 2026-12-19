@@ -259,7 +259,8 @@ var chainConfigForkOrderSpecialCaseRules = func() []chainConfigForkOrderSpecialC
 // them through chainConfigCompatibilityInsertionDefs.
 var chainConfigUnorderedForkFieldNames = func() map[string]struct{} {
 	fieldNames := map[string]struct{}{
-		"TIPValidatorOrderBlock": {},
+		"TIPValidatorOrderBlock":   {},
+		"TIPRandomizeDisableBlock": {},
 	}
 	for fieldName := range fieldNames {
 		if _, ok := chainConfigForkBlockFieldByName(fieldName); !ok {
@@ -380,6 +381,7 @@ var chainConfigCompatibilityInsertionDefs = []struct {
 	{after: "TIPProportionalRewardBlock", name: "TIPFoundationWalletBlock"},
 	{after: "EIP1559Block", name: "TIPBaseFeeBurnBlock"},
 	{after: "TIPFixedRewardBlock", name: "TIPValidatorOrderBlock"},
+	{after: "TIPFixedRewardBlock", name: "TIPRandomizeDisableBlock"},
 }
 
 var chainConfigCompatibilityFields = func() []chainConfigBigIntField {

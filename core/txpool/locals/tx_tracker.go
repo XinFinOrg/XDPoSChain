@@ -19,6 +19,7 @@ package locals
 
 import (
 	"cmp"
+	"math/big"
 	"slices"
 	"sync"
 	"time"
@@ -57,10 +58,11 @@ type TxTracker struct {
 	all    map[common.Hash]*types.Transaction       // All tracked transactions
 	byAddr map[common.Address]*legacypool.SortedMap // Transactions by address
 
-	journal   *journal       // Journal of local transaction to back up to disk
-	rejournal time.Duration  // How often to rotate journal
-	pool      *txpool.TxPool // The tx pool to interact with
-	signer    types.Signer
+	journal     *journal       // Journal of local transaction to back up to disk
+	rejournal   time.Duration  // How often to rotate journal
+	pool        *txpool.TxPool // The tx pool to interact with
+	chainConfig *params.ChainConfig
+	signer      types.Signer
 
 	shutdownCh chan struct{}
 	mu         sync.Mutex
@@ -70,11 +72,12 @@ type TxTracker struct {
 // New creates a new TxTracker
 func New(journalPath string, journalTime time.Duration, chainConfig *params.ChainConfig, next *txpool.TxPool) *TxTracker {
 	pool := &TxTracker{
-		all:        make(map[common.Hash]*types.Transaction),
-		byAddr:     make(map[common.Address]*legacypool.SortedMap),
-		signer:     types.LatestSigner(chainConfig),
-		shutdownCh: make(chan struct{}),
-		pool:       next,
+		all:         make(map[common.Hash]*types.Transaction),
+		byAddr:      make(map[common.Address]*legacypool.SortedMap),
+		chainConfig: chainConfig,
+		signer:      types.LatestSigner(chainConfig),
+		shutdownCh:  make(chan struct{}),
+		pool:        next,
 	}
 	if journalPath != "" {
 		pool.journal = newTxJournal(journalPath)
@@ -97,6 +100,13 @@ func (tracker *TxTracker) IsRetryableReject(err error) bool {
 func (tracker *TxTracker) TrackAll(txs []*types.Transaction) {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
+
+	// Snapshot the pending block height once so both sides of every
+	// replacement comparison in this call are classified against the same head.
+	var pendingNum *big.Int
+	if tracker.pool != nil {
+		pendingNum = tracker.pool.PendingBlockNumber()
+	}
 
 	for _, tx := range txs {
 		// If we're already tracking it, it's a no-op
@@ -162,9 +172,9 @@ func (tracker *TxTracker) TrackAll(txs []*types.Transaction) {
 				log.Debug("Ignoring tracked local transaction the pool superseded", "nonce", tx.Nonce(),
 					"kept", replaced.Hash(), "ignored", tx.Hash())
 				continue
-			case tx.IsSpecialTransaction():
+			case tx.IsSpecialTransaction(tracker.chainConfig, pendingNum):
 				// A special transaction always claims its nonce.
-			case replaced.IsSpecialTransaction():
+			case replaced.IsSpecialTransaction(tracker.chainConfig, pendingNum):
 				// A regular transaction must not evict a pending special one,
 				// however much dearer it is.
 				log.Debug("Ignoring tracked local transaction that would evict a special one", "nonce", tx.Nonce(),
@@ -202,9 +212,16 @@ func (tracker *TxTracker) recheck(journalCheck bool) []*types.Transaction {
 		numBelowFloor = 0
 		resubmits     []*types.Transaction
 	)
-	// Resolved once: it can only change on a chain head update, and a change
-	// mid-recheck would make the counters below inconsistent.
-	floor := tracker.pool.MinGasPrice()
+	// Resolved once: both the gas-price floor and special-transaction status
+	// are evaluated at the same pending block snapshot so a concurrent head
+	// update cannot make the counters or filtering inconsistent.
+	pendingNum := tracker.pool.PendingBlockNumber()
+	var floor *big.Int
+	if tracker.chainConfig != nil {
+		floor = params.GetMinGasPrice(pendingNum, tracker.chainConfig)
+	} else {
+		floor = tracker.pool.MinGasPrice()
+	}
 
 	for sender, txs := range tracker.byAddr {
 		// Wipe the stales
@@ -227,7 +244,7 @@ func (tracker *TxTracker) recheck(journalCheck bool) []*types.Transaction {
 			// reinstates them, and the pool does not bring back what it swept.
 			// They stay tracked, so recheck picks them up again on its own.
 			// Special transactions are exempt, exactly as during admission.
-			if !tx.IsSpecialTransaction() && tx.GasPriceIntCmp(floor) < 0 {
+			if !tx.IsSpecialTransaction(tracker.chainConfig, pendingNum) && (tx.GasPrice().Sign() == 0 || tx.GasPriceIntCmp(floor) < 0) {
 				numBelowFloor++
 				continue
 			}
