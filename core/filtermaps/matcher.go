@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -71,6 +72,9 @@ type SyncRange struct {
 // to that block range might be missing or incorrect.
 // Also note that the returned list may contain false positives.
 func GetPotentialMatches(ctx context.Context, backend MatcherBackend, firstBlock, lastBlock uint64, addresses []common.Address, topics [][]common.Hash) ([]*types.Log, error) {
+	if firstBlock > lastBlock {
+		return nil, fmt.Errorf("invalid block range: first block %d after last block %d", firstBlock, lastBlock)
+	}
 	params := backend.GetParams()
 	// find the log value index range to search
 	firstIndex, err := backend.GetBlockLvPointer(ctx, firstBlock)
@@ -81,9 +85,18 @@ func GetPotentialMatches(ctx context.Context, backend MatcherBackend, firstBlock
 	if err != nil {
 		return nil, fmt.Errorf("failed to retrieve log value pointer after last block %d: %w", lastBlock, err)
 	}
-	if lastIndex > 0 {
-		lastIndex--
+	// Clamping can make both endpoints resolve to the same pointer even for an
+	// ordered block range; such a range contains no indexed log values.
+	if lastIndex == firstIndex {
+		return nil, nil
 	}
+	if lastIndex < firstIndex {
+		// A concurrent rewind between the two pointer lookups can invert the
+		// endpoints; return an empty result and let SyncLogIndex validation
+		// exclude and re-process the range.
+		return nil, nil
+	}
+	lastIndex--
 
 	// build matcher according to the given filter criteria
 	matchers := make([]matcher, len(topics)+1)
@@ -111,6 +124,7 @@ func GetPotentialMatches(ctx context.Context, backend MatcherBackend, firstBlock
 	// matchers signal a match for consecutive log value indices.
 	matcher := newMatchSequence(params, matchers)
 
+	firstMap, lastMap := uint32(firstIndex>>params.logValuesPerMap), uint32(lastIndex>>params.logValuesPerMap)
 	m := &matcherEnv{
 		ctx:        ctx,
 		backend:    backend,
@@ -118,8 +132,8 @@ func GetPotentialMatches(ctx context.Context, backend MatcherBackend, firstBlock
 		matcher:    matcher,
 		firstIndex: firstIndex,
 		lastIndex:  lastIndex,
-		firstMap:   uint32(firstIndex >> params.logValuesPerMap),
-		lastMap:    uint32(lastIndex >> params.logValuesPerMap),
+		firstMap:   firstMap,
+		lastMap:    lastMap,
 	}
 
 	start := time.Now()
@@ -232,6 +246,9 @@ func (m *matcherEnv) processEpoch(epochIndex uint32) ([]*types.Log, error) {
 	}
 	if lm > m.lastMap {
 		lm = m.lastMap
+	}
+	if fm > lm {
+		return nil, fmt.Errorf("inverted map range %d > %d in epoch %d", fm, lm, epochIndex)
 	}
 	//
 	mapIndices := make([]uint32, lm+1-fm)
@@ -455,17 +472,7 @@ type matchAny []matcher
 // matchAnyInstance is an instance of matchAny.
 type matchAnyInstance struct {
 	matchAny
-	childInstances []matcherInstance
-	childResults   map[uint32]matchAnyResults
-}
-
-// matchAnyResults is used by matchAnyInstance to collect results from all
-// child matchers for a specific map index. Once all results has been received
-// a merged result is returned for the given map and this structure is discarded.
-type matchAnyResults struct {
-	matches  []potentialMatches
-	done     []bool
-	needMore int
+	mapIndices []uint32
 }
 
 // newInstance creates a new instance of matchAny.
@@ -473,73 +480,98 @@ func (m matchAny) newInstance(mapIndices []uint32) matcherInstance {
 	if len(m) == 1 {
 		return m[0].newInstance(mapIndices)
 	}
-	childResults := make(map[uint32]matchAnyResults)
-	for _, idx := range mapIndices {
-		childResults[idx] = matchAnyResults{
-			matches:  make([]potentialMatches, len(m)),
-			done:     make([]bool, len(m)),
-			needMore: len(m),
-		}
-	}
-	childInstances := make([]matcherInstance, len(m))
-	for i, matcher := range m {
-		childInstances[i] = matcher.newInstance(mapIndices)
-	}
 	return &matchAnyInstance{
-		matchAny:       m,
-		childInstances: childInstances,
-		childResults:   childResults,
+		matchAny:   m,
+		mapIndices: slices.Clone(mapIndices),
 	}
 }
 
 // getMatchesForLayer implements matcherInstance.
 func (m *matchAnyInstance) getMatchesForLayer(ctx context.Context, layerIndex uint32) (mergedResults []matcherResult, err error) {
+	if len(m.mapIndices) == 0 {
+		return nil, nil
+	}
 	if len(m.matchAny) == 0 {
 		// return "wild card" results (potentialMatches(nil) is interpreted as a
 		// potential match at every log value index of the map).
-		mergedResults = make([]matcherResult, len(m.childResults))
-		var i int
-		for mapIndex := range m.childResults {
+		mergedResults = make([]matcherResult, len(m.mapIndices))
+		for i, mapIndex := range m.mapIndices {
 			mergedResults[i] = matcherResult{mapIndex: mapIndex, matches: nil}
-			i++
 		}
+		m.mapIndices = nil
 		return mergedResults, nil
 	}
-	for i, childInstance := range m.childInstances {
-		results, err := childInstance.getMatchesForLayer(ctx, layerIndex)
-		if err != nil {
-			return nil, fmt.Errorf("failed to evaluate child matcher on layer %d: %w", layerIndex, err)
-		}
-		for _, result := range results {
-			mr, ok := m.childResults[result.mapIndex]
-			if !ok || mr.done[i] {
+
+	results := make(map[uint32]potentialMatches, len(m.mapIndices))
+	pending := slices.Clone(m.mapIndices)
+	for _, alt := range m.matchAny {
+		active := pending[:0]
+		for _, mapIndex := range pending {
+			if res, ok := results[mapIndex]; ok && res == nil {
 				continue
 			}
-			mr.done[i] = true
-			mr.matches[i] = result.matches
-			mr.needMore--
-			if mr.needMore == 0 || result.matches == nil {
-				mergedResults = append(mergedResults, matcherResult{
-					mapIndex: result.mapIndex,
-					matches:  mergeResults(mr.matches),
-				})
-				delete(m.childResults, result.mapIndex)
-			} else {
-				m.childResults[result.mapIndex] = mr
+			active = append(active, mapIndex)
+		}
+		pending = active
+		if len(pending) == 0 {
+			break
+		}
+		instance := alt.newInstance(pending)
+		seen := make(map[uint32]potentialMatches, len(pending))
+		for layer := layerIndex; len(seen) < len(pending); layer++ {
+			layerResults, err := instance.getMatchesForLayer(ctx, layer)
+			if err != nil {
+				return nil, fmt.Errorf("failed to evaluate child matcher on layer %d: %w", layer, err)
+			}
+			for _, result := range layerResults {
+				seen[result.mapIndex] = result.matches
+			}
+		}
+		for _, mapIndex := range pending {
+			matches, ok := seen[mapIndex]
+			if !ok {
+				continue
+			}
+			prev, hasPrev := results[mapIndex]
+			switch {
+			case !hasPrev:
+				results[mapIndex] = matches
+			case prev == nil || matches == nil:
+				results[mapIndex] = nil
+			default:
+				results[mapIndex] = mergeResults([]potentialMatches{prev, matches})
 			}
 		}
 	}
+	mergedResults = make([]matcherResult, 0, len(m.mapIndices))
+	for _, mapIndex := range m.mapIndices {
+		matches, ok := results[mapIndex]
+		if !ok {
+			return nil, fmt.Errorf("missing matcher result for map index %d", mapIndex)
+		}
+		mergedResults = append(mergedResults, matcherResult{mapIndex: mapIndex, matches: matches})
+	}
+	m.mapIndices = nil
 	return mergedResults, nil
 }
 
 // dropIndices implements matcherInstance.
 func (m *matchAnyInstance) dropIndices(dropIndices []uint32) {
-	for _, childInstance := range m.childInstances {
-		childInstance.dropIndices(dropIndices)
+	if len(m.mapIndices) == 0 || len(dropIndices) == 0 {
+		return
 	}
+	drop := make(map[uint32]struct{}, len(dropIndices))
 	for _, mapIndex := range dropIndices {
-		delete(m.childResults, mapIndex)
+		drop[mapIndex] = struct{}{}
 	}
+	var j int
+	for _, mapIndex := range m.mapIndices {
+		if _, ok := drop[mapIndex]; !ok {
+			m.mapIndices[j] = mapIndex
+			j++
+		}
+	}
+	m.mapIndices = m.mapIndices[:j]
 }
 
 // mergeResults merges multiple lists of matches into a single one, preserving

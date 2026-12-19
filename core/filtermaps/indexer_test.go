@@ -47,6 +47,44 @@ var testParams = Params{
 	logLayerDiff:       2,
 }
 
+// TestWaitIdleReplyDuringTailMaintenance checks that WaitIdle does not report
+// idle while tail unindexing or indexing is running.
+func TestWaitIdleReplyDuringTailMaintenance(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(10, 1, 1, 1, false)
+	head := ts.chain.CurrentBlock().Number.Uint64()
+	view := NewChainView(ts.chain, head, ts.chain.GetCanonicalHash(head))
+	if view == nil {
+		t.Fatal("failed to create chain view")
+	}
+	f := &FilterMaps{
+		closeCh:     make(chan struct{}),
+		waitIdleCh:  make(chan chan bool),
+		targetView:  view,
+		indexedView: view,
+		indexedRange: filterMapsRange{
+			initialized: true,
+			headIndexed: true,
+			blocks:      common.NewRange(uint64(0), head+1),
+		},
+		tailMaintenance: true,
+	}
+	reply := make(chan bool, 1)
+	go func() { f.waitIdleCh <- reply }()
+	f.processSingleEvent(true)
+	if <-reply {
+		t.Fatal("WaitIdle reported idle during tail maintenance")
+	}
+
+	f.tailMaintenance = false
+	go func() { f.waitIdleCh <- reply }()
+	f.processSingleEvent(true)
+	if !<-reply {
+		t.Fatal("WaitIdle did not report idle after tail maintenance")
+	}
+}
+
 func TestIndexerRandomRange(t *testing.T) {
 	ts := newTestSetup(t)
 	defer ts.close()
