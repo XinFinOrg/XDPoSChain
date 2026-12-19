@@ -585,3 +585,73 @@ func TestCreateTransactionSignRandomizeFollowsOnchainNonce(t *testing.T) {
 		t.Fatalf("secret tx used nonce %d, want on-chain nonce + 1 = 1", got)
 	}
 }
+
+// TestSpecialTxBuildersGasLimit checks that all special transaction builders
+// set gas to common.SpecialTxGasLimit and produce transactions accepted by
+// txpool.ValidateTransaction both before and after TIPSigning.
+func TestSpecialTxBuildersGasLimit(t *testing.T) {
+	t.Parallel()
+
+	if common.SpecialTxGasLimit != 1_000_000 {
+		t.Fatalf("common.SpecialTxGasLimit = %d, want 1000000", common.SpecialTxGasLimit)
+	}
+
+	secretTx, err := BuildTxSecretRandomize(1, common.RandomizeSMCBinary, 900, RandStringByte(32))
+	if err != nil {
+		t.Fatalf("BuildTxSecretRandomize returned error: %v", err)
+	}
+	openingTx, err := BuildTxOpeningRandomize(2, common.RandomizeSMCBinary, RandStringByte(32))
+	if err != nil {
+		t.Fatalf("BuildTxOpeningRandomize returned error: %v", err)
+	}
+	signTx := CreateTxSign(big.NewInt(1), common.HexToHash("0x1"), 0, common.BlockSignersBinary)
+
+	builders := []struct {
+		name string
+		tx   *types.Transaction
+	}{
+		{name: "CreateTxSign", tx: signTx},
+		{name: "BuildTxSecretRandomize", tx: secretTx},
+		{name: "BuildTxOpeningRandomize", tx: openingTx},
+	}
+
+	preSigning := params.TestChainConfig.Clone()
+	preSigning.TIPSigningBlock = nil
+	postSigning := params.TestChainConfig.Clone()
+	postSigning.TIPSigningBlock = big.NewInt(0)
+
+	configs := []struct {
+		name   string
+		config *params.ChainConfig
+	}{
+		{name: "before TIPSigning", config: preSigning},
+		{name: "after TIPSigning", config: postSigning},
+	}
+
+	for _, b := range builders {
+		t.Run(b.name, func(t *testing.T) {
+			if got := b.tx.Gas(); got != common.SpecialTxGasLimit {
+				t.Fatalf("%s gas = %d, want common.SpecialTxGasLimit (%d)", b.name, got, common.SpecialTxGasLimit)
+			}
+			for _, cfg := range configs {
+				t.Run(cfg.name, func(t *testing.T) {
+					signer := types.LatestSigner(cfg.config)
+					signed, err := types.SignTx(b.tx, signer, acc1Key)
+					if err != nil {
+						t.Fatalf("failed to sign %s tx: %v", b.name, err)
+					}
+					head := &types.Header{Number: big.NewInt(1), GasLimit: 8_000_000}
+					if err := txpool.ValidateTransaction(signed, head, signer, &txpool.ValidationOptions{
+						Config:    cfg.config,
+						Accept:    1 << types.LegacyTxType,
+						MaxSize:   signed.Size(),
+						MinTip:    big.NewInt(0),
+						NotSigner: func(common.Address) bool { return false },
+					}); err != nil {
+						t.Fatalf("ValidateTransaction(%s, %s) returned error: %v", b.name, cfg.name, err)
+					}
+				})
+			}
+		})
+	}
+}

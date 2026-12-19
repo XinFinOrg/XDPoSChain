@@ -18,6 +18,13 @@ const (
 	LimitThresholdNonceInQueue = 10
 	DefaultMinGasPrice         = 250000000
 	MergeSignRange             = 15
+
+	// SpecialTxGasLimit is the gas limit of the sign and randomize txs a node
+	// creates, and the txpool cap for EVM-routed special txs. EIP-8037 charges
+	// 97,920 state gas per new storage slot (setSecret uses 222,191 gas under
+	// Amsterdam), so the 2018-era 200,000 limit no longer covers setSecret.
+	SpecialTxGasLimit = uint64(1_000_000)
+
 	RangeReturnSigner          = 150
 	MinimunMinerBlockPerEpoch  = 1
 	BlocksPerYearTest          = uint64(200000)
