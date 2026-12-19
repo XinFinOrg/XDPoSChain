@@ -29,6 +29,7 @@ import (
 	"syscall"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
@@ -251,7 +252,18 @@ func ImportChain(chain *core.BlockChain, fn string) error {
 		// block). Reaching that tail takes a block dated ahead of this node's clock, which the
 		// file importers replaying historical blocks do not meet, so the branch is defensive; a
 		// batch that does land there reports "already imported" below, not an invalid block.
-		if failindex, err := chain.InsertChain(missing); err != nil {
+		for len(missing) > 0 {
+			failindex, err := chain.InsertChain(missing)
+			if err == nil {
+				break
+			}
+			// A batch spanning both a gap block and its epoch switch stops
+			// locally at the epoch switch after committing the gap block and
+			// its snapshot; advance past the committed prefix and continue.
+			if failindex > 0 && errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+				missing = missing[failindex:]
+				continue
+			}
 			// A local condition says nothing about the blocks in the file: blaming them would
 			// report this node's own state as a corrupt import. core owns the classification,
 			// so this importer and eth/api_admin cannot drift apart.

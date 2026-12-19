@@ -18,11 +18,13 @@ package eth
 
 import (
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 
+	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
@@ -137,7 +139,18 @@ func (api *AdminAPI) ImportChain(file string) (bool, error) {
 		// node's clock, which the file importers replaying historical blocks do not meet, so
 		// the branch is defensive; a batch that does land there reports "already imported"
 		// below, not a failed insert.
-		if _, err := api.eth.BlockChain().InsertChain(missing); err != nil {
+		for len(missing) > 0 {
+			failindex, err := api.eth.BlockChain().InsertChain(missing)
+			if err == nil {
+				break
+			}
+			// A batch spanning both a gap block and its epoch switch stops
+			// locally at the epoch switch after committing the gap block and
+			// its snapshot; advance past the committed prefix and continue.
+			if failindex > 0 && errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+				missing = missing[failindex:]
+				continue
+			}
 			// A local condition says nothing about the blocks in the file: blaming them would
 			// report this node's own state as a failed import. core owns the classification, so
 			// this importer and cmd/utils cannot drift apart.
