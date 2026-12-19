@@ -1526,28 +1526,35 @@ func (x *XDPoS_v2) GetMasternodesByHash(chain consensus.ChainReader, hash common
 	return epochSwitchInfo.Masternodes
 }
 
-// Given hash, get master node from the epoch switch block of the previous `limit` epoch
-func (x *XDPoS_v2) GetPreviousPenaltyByHash(chain consensus.ChainReader, hash common.Hash, limit int) []common.Address {
+// GetPreviousPenaltyByHash returns the penalties recorded at the epoch switch block `limit`
+// epochs before the epoch of hash. An epoch switch this node cannot resolve is reported as an
+// error: answering it with an empty list would read as "no one was penalised" and release
+// nodes that should stay in the penalty list. An epoch the search finds no switch block for,
+// with every header it read present, keeps the empty list it always had: that answer is part
+// of the blocks already on chain.
+func (x *XDPoS_v2) GetPreviousPenaltyByHash(chain consensus.ChainReader, hash common.Hash, limit int) ([]common.Address, error) {
 	currentEpochSwitchInfo, err := x.getEpochSwitchInfo(chain, nil, hash)
 	if err != nil {
-		log.Error("[GetPreviousPenaltyByHash] Adaptor v2 getPreviousEpochSwitchInfoByHash has error, potentially bug", "err", err)
-		return []common.Address{}
+		return nil, fmt.Errorf("get epoch switch info of %s: %w", hash.Hex(), err)
 	}
 	if limit == 0 {
-		return currentEpochSwitchInfo.Penalties
+		return currentEpochSwitchInfo.Penalties, nil
 	}
 	epochNum := x.config.V2.SwitchEpoch + uint64(currentEpochSwitchInfo.EpochSwitchBlockInfo.Round)/x.config.Epoch
 	if epochNum < uint64(limit) {
 		// avoid negative number
 		log.Error("[GetPreviousPenaltyByHash] Adaptor v2 getPreviousEpochSwitchInfoByHash has error, too large limit", "limit", limit)
-		return []common.Address{}
+		return []common.Address{}, nil
 	}
 	_, header, err := x.binarySearchBlockByEpochNumber(chain, epochNum-uint64(limit), currentEpochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()-x.config.Epoch*uint64(limit), currentEpochSwitchInfo.EpochSwitchParentBlockInfo.Number.Uint64())
-	if err != nil {
-		log.Error("[GetPreviousPenaltyByHash] Adaptor v2 getPreviousEpochSwitchInfoByHash has error, potentially bug", "err", err)
-		return []common.Address{}
+	if errors.Is(err, errNoEpochSwitchInSearch) {
+		log.Warn("[GetPreviousPenaltyByHash] no epoch switch block in epoch, no penalties", "epoch", epochNum-uint64(limit))
+		return []common.Address{}, nil
 	}
-	return common.ExtractAddressFromBytes(header.Penalties)
+	if err != nil {
+		return nil, fmt.Errorf("find the epoch switch block of epoch %d: %w", epochNum-uint64(limit), err)
+	}
+	return common.ExtractAddressFromBytes(header.Penalties), nil
 }
 
 // CurrentRound returns the BFT round the engine is currently in.

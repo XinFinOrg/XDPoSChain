@@ -52,6 +52,13 @@ var (
 	// verification: core's classification reads it as a local failure.
 	ErrMissingPenaltyBlock = errors.New("missing epoch penalty block")
 
+	// ErrMissingHistoryBlock is returned when the reward or v2 penalty hooks read a header or
+	// block body of an earlier block of the chain under verification and this node does not
+	// hold it. Skipping it would change the rewards or the penalty list, so the read fails; the
+	// condition is this node's own chain, not of the batch under verification: core's
+	// classification reads it as a local failure.
+	ErrMissingHistoryBlock = errors.New("missing history block")
+
 	// ErrFutureBlock is returned when a block's timestamp is in the future according
 	// to the current node.
 	ErrFutureBlock = errors.New("block in the future")
