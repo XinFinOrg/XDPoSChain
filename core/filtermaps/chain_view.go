@@ -55,7 +55,7 @@ func NewChainView(chain blockchain, number uint64, hash common.Hash) *ChainView 
 		headNumber: number,
 		hashes:     []common.Hash{hash},
 	}
-	if !cv.extendNonCanonical() {
+	if ok, _ := cv.extendNonCanonical(nil); !ok {
 		return nil
 	}
 	return cv
@@ -159,12 +159,7 @@ func matchViews(cv1, cv2 *ChainView, number uint64) bool {
 // hashes still ends with one that is canonical on the underlying blockchain.
 // If necessary then it traverses further back on the header chain and adds
 // more hashes to the list.
-func (cv *ChainView) extendNonCanonical() bool {
-	ok, _ := cv.extendNonCanonicalWhile(nil)
-	return ok
-}
-
-func (cv *ChainView) extendNonCanonicalWhile(stop func() bool) (ok, stopped bool) {
+func (cv *ChainView) extendNonCanonical(stop func() bool) (ok, stopped bool) {
 	for {
 		hash, number := cv.hashes[len(cv.hashes)-1], cv.headNumber-uint64(len(cv.hashes)-1)
 		if cv.chain.GetCanonicalHash(number) == hash {
@@ -201,37 +196,26 @@ func (cv *ChainView) blockHashWhile(number uint64, stop func() bool) (common.Has
 	cv.lock.Lock()
 	defer cv.lock.Unlock()
 
-	if stop != nil && stop() {
-		return common.Hash{}, false
-	}
-	if number+uint64(len(cv.hashes)) > cv.headNumber {
-		return cv.hashes[cv.headNumber-number], true
-	}
-	lastNumber, lastHash := cv.headNumber-uint64(len(cv.hashes)-1), cv.hashes[len(cv.hashes)-1]
-	// The block is before the known non-canonical section, so the canonical
-	// hash is valid if the last hash of the section is still canonical.
-	hash := cv.chain.GetCanonicalHash(number)
-	if cv.chain.GetCanonicalHash(lastNumber) == lastHash {
-		return hash, true
-	}
-	ok, stopped := cv.extendNonCanonicalWhile(stop)
-	if !ok {
-		if stopped {
-			return common.Hash{}, false
-		}
-		return common.Hash{}, true
-	}
-	for number+uint64(len(cv.hashes)) <= cv.headNumber {
+	for {
 		if stop != nil && stop() {
 			return common.Hash{}, false
 		}
-		hash, blockNumber := cv.hashes[len(cv.hashes)-1], cv.headNumber-uint64(len(cv.hashes)-1)
-		header := cv.chain.GetHeader(hash, blockNumber)
-		if header == nil {
-			log.Debug("Header not found during chain view extension", "number", blockNumber, "hash", hash)
+		if number+uint64(len(cv.hashes)) > cv.headNumber {
+			return cv.hashes[cv.headNumber-number], true
+		}
+		lastNumber, lastHash := cv.headNumber-uint64(len(cv.hashes)-1), cv.hashes[len(cv.hashes)-1]
+		// The block is before the known non-canonical section, so the canonical
+		// hash is valid if the last hash of the section is still canonical.
+		hash := cv.chain.GetCanonicalHash(number)
+		if cv.chain.GetCanonicalHash(lastNumber) == lastHash {
+			return hash, true
+		}
+		ok, stopped := cv.extendNonCanonical(stop)
+		if !ok {
+			if stopped {
+				return common.Hash{}, false
+			}
 			return common.Hash{}, true
 		}
-		cv.hashes = append(cv.hashes, header.ParentHash)
 	}
-	return cv.hashes[cv.headNumber-number], true
 }
