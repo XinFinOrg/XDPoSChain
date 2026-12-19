@@ -220,7 +220,7 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 			f.setTarget(target)
 		case req := <-f.matcherSyncCh:
 			f.matcherSyncRequests = append(f.matcherSyncRequests, req)
-		case <-f.matcherCloseCh:
+		case <-f.matcherWakeCh:
 		case f.blockProcessing = <-f.blockProcessingCh:
 		case <-f.closeCh:
 			f.stop = true
@@ -242,7 +242,7 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 			f.setTarget(target)
 		case req := <-f.matcherSyncCh:
 			f.matcherSyncRequests = append(f.matcherSyncRequests, req)
-		case <-f.matcherCloseCh:
+		case <-f.matcherWakeCh:
 		case f.blockProcessing = <-f.blockProcessingCh:
 		case <-f.closeCh:
 			f.stop = true

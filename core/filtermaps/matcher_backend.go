@@ -75,15 +75,19 @@ func (fm *FilterMapsMatcherBackend) GetParams() *Params {
 func (fm *FilterMapsMatcherBackend) Close() {
 	fm.closeOnce.Do(func() {
 		close(fm.closedCh)
-		select {
-		case fm.f.matcherCloseCh <- struct{}{}:
-		default:
-		}
+		fm.f.wakeMatcherQueue()
 	})
 	fm.f.matchersLock.Lock()
 	defer fm.f.matchersLock.Unlock()
 
 	delete(fm.f.matchers, fm)
+}
+
+func (f *FilterMaps) wakeMatcherQueue() {
+	select {
+	case f.matcherWakeCh <- struct{}{}:
+	default:
+	}
 }
 
 func (fm *FilterMapsMatcherBackend) isClosed() bool {
@@ -310,6 +314,7 @@ func (fm *FilterMapsMatcherBackend) SyncLogIndex(ctx context.Context) (SyncRange
 	case vr := <-req.replyCh:
 		return vr, nil
 	case <-ctx.Done():
+		fm.f.wakeMatcherQueue()
 		return SyncRange{}, ctx.Err()
 	case <-fm.closedCh:
 		return SyncRange{}, errMatcherClosed

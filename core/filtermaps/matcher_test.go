@@ -575,7 +575,7 @@ func TestMatcherCloseWakesQueueCleanup(t *testing.T) {
 		targetCh:          make(chan targetUpdate, 1),
 		blockProcessingCh: make(chan bool, 1),
 		matcherSyncCh:     make(chan *matcherSyncRequest),
-		matcherCloseCh:    make(chan struct{}, 1),
+		matcherWakeCh:     make(chan struct{}, 1),
 		matchers:          make(map[*FilterMapsMatcherBackend]struct{}),
 	}
 	mb := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
@@ -601,6 +601,54 @@ func TestMatcherCloseWakesQueueCleanup(t *testing.T) {
 	}
 	if len(f.matcherSyncRequests) != 0 {
 		t.Fatalf("closed matcher request remained queued: %d pending", len(f.matcherSyncRequests))
+	}
+}
+
+// TestMatcherCancelWakesQueueCleanup checks that canceling a deferred sync
+// request wakes the indexer to discard it while the sync gate stays closed.
+func TestMatcherCancelWakesQueueCleanup(t *testing.T) {
+	f := &FilterMaps{
+		closeCh:           make(chan struct{}),
+		disabledCh:        make(chan struct{}),
+		waitIdleCh:        make(chan chan bool),
+		targetCh:          make(chan targetUpdate, 1),
+		blockProcessingCh: make(chan bool, 1),
+		matcherSyncCh:     make(chan *matcherSyncRequest),
+		matcherWakeCh:     make(chan struct{}, 1),
+	}
+	mb := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	syncDone := make(chan error, 1)
+	go func() {
+		_, err := mb.SyncLogIndex(ctx)
+		syncDone <- err
+	}()
+	req := <-f.matcherSyncCh
+	f.matcherSyncRequests = []*matcherSyncRequest{req}
+
+	cleanupDone := make(chan struct{})
+	go func() {
+		defer close(cleanupDone)
+		f.processSingleEvent(true)
+		f.processSingleEvent(false)
+	}()
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-syncDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("SyncLogIndex error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SyncLogIndex did not return after cancel")
+	}
+	select {
+	case <-cleanupDone:
+	case <-time.After(time.Second):
+		t.Fatal("context cancel did not wake matcher sync queue cleanup")
+	}
+	if len(f.matcherSyncRequests) != 0 {
+		t.Fatalf("canceled matcher request remained queued: %d pending", len(f.matcherSyncRequests))
 	}
 }
 
