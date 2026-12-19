@@ -17,6 +17,7 @@
 package rawdb
 
 import (
+	"bytes"
 	"math/big"
 	"slices"
 	"testing"
@@ -276,5 +277,37 @@ func TestDeleteFilterMapRowsBoundary(t *testing.T) {
 		} else if !has {
 			t.Fatalf("boundary row %d (base=%v) was deleted", afterLast, base)
 		}
+	}
+}
+
+type bloomDeleteInterruptDB struct {
+	ethdb.KeyValueStore
+}
+
+func (db bloomDeleteInterruptDB) DeleteRange(start, end []byte) error {
+	if bytes.HasPrefix(start, bloomBitsPrefix) {
+		return ethdb.ErrTooManyKeys
+	}
+	return db.KeyValueStore.DeleteRange(start, end)
+}
+
+func TestDeleteBloomBitsDbRemovesMetadataFirst(t *testing.T) {
+	db := bloomDeleteInterruptDB{NewMemoryDatabase()}
+	defer db.Close()
+	if err := db.Put(bloomBitsKey(1, 2, common.HexToHash("0x1234")), []byte("bits")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put(append(bytes.Clone(BloomBitsIndexPrefix), 0x01), []byte("meta")); err != nil {
+		t.Fatal(err)
+	}
+	err := DeleteBloomBitsDb(db, false, func(bool) bool { return true })
+	if err != ErrDeleteRangeInterrupted {
+		t.Fatalf("expected ErrDeleteRangeInterrupted, got %v", err)
+	}
+	if has, _ := db.Has(append(bytes.Clone(BloomBitsIndexPrefix), 0x01)); has {
+		t.Fatal("legacy index metadata was not removed before vector deletion")
+	}
+	if has, _ := db.Has(bloomBitsKey(1, 2, common.HexToHash("0x1234"))); !has {
+		t.Fatal("vector was deleted before metadata removal")
 	}
 }

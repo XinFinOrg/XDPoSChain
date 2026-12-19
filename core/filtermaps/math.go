@@ -83,6 +83,31 @@ var RangeTestParams = Params{
 	logLayerDiff:       4,
 }
 
+// FilterTestParams uses small epochs for the 1000-block filter tests while
+// keeping enough values per map to hold the complete test log records.
+var FilterTestParams = Params{
+	logMapHeight:       8,
+	logMapWidth:        24,
+	logMapsPerEpoch:    4, // 16 maps per epoch, 256 log values per epoch
+	logValuesPerMap:    4, // 16 log values per map
+	baseRowGroupSize:   8,
+	baseRowLengthRatio: 16,
+	logLayerDiff:       4,
+}
+
+// BenchmarkFilterParams uses epochs small enough for history pruning to leave
+// partial coverage of the 100k-block benchmark, while keeping the map count low
+// enough to build in reasonable time.
+var BenchmarkFilterParams = Params{
+	logMapHeight:       8,
+	logMapWidth:        24,
+	logMapsPerEpoch:    7, // 128 maps per epoch, 32768 log values per epoch
+	logValuesPerMap:    8, // 256 log values per map
+	baseRowGroupSize:   32,
+	baseRowLengthRatio: 8,
+	logLayerDiff:       4,
+}
+
 // deriveFields calculates the derived fields of the parameter set.
 func (p *Params) deriveFields() {
 	p.mapHeight = uint32(1) << p.logMapHeight

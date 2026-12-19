@@ -534,8 +534,8 @@ func DeleteFilterMapsDb(db ethdb.KeyValueStore, hashScheme bool, stopCallback fu
 // DeleteBloomBitsDb removes the old bloombits database and the associated
 // chain indexer database.
 func DeleteBloomBitsDb(db ethdb.KeyValueStore, hashScheme bool, stopCallback func(bool) bool) error {
-	if err := deletePrefixRange(db, bloomBitsPrefix, hashScheme, stopCallback); err != nil {
+	if err := deletePrefixRange(db, BloomBitsIndexPrefix, hashScheme, stopCallback); err != nil {
 		return err
 	}
-	return deletePrefixRange(db, BloomBitsIndexPrefix, hashScheme, stopCallback)
+	return deletePrefixRange(db, bloomBitsPrefix, hashScheme, stopCallback)
 }

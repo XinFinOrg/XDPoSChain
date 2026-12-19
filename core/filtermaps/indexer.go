@@ -36,8 +36,9 @@ func (f *FilterMaps) indexerLoop() {
 	defer f.closeWg.Done()
 
 	if f.disabled {
-		f.reset()
+		// Let searches fall back to unindexed mode before database cleanup.
 		close(f.disabledCh)
+		f.reset()
 		return
 	}
 	log.Info("Started log indexer")
@@ -63,12 +64,7 @@ func (f *FilterMaps) indexerLoop() {
 				return
 			}
 		} else {
-			if f.finalBlock != f.lastFinal {
-				if f.exportFileName != "" {
-					f.exportCheckpoints()
-				}
-				f.lastFinal = f.finalBlock
-			}
+			f.tryExportCheckpoints()
 			// always attempt unindexing before indexing the tail in order to
 			// ensure that a potentially dirty previously unindexed epoch is
 			// always cleaned up before any new maps are rendered.
@@ -159,7 +155,8 @@ func (f *FilterMaps) WaitIdle() {
 // waitForNewHead blocks until there is a new target head to index and block
 // processing has been finished.
 func (f *FilterMaps) waitForNewHead() {
-	for !f.stop && (f.blockProcessing || f.targetHeadIndexed()) {
+	for !f.stop && (f.blockProcessing || f.targetHeadIndexed()) &&
+		!f.exportPending() {
 		f.processSingleEvent(true)
 	}
 }
@@ -203,7 +200,8 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 				f.setTarget(target)
 			default:
 			}
-			ch <- !f.blockProcessing && f.targetHeadIndexed()
+			ch <- !f.blockProcessing && f.targetHeadIndexed() &&
+				!f.exportPending()
 		}
 	} else {
 		select {

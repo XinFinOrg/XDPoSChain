@@ -47,7 +47,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/eth"
 	"github.com/XinFinOrg/XDPoSChain/eth/downloader"
 	"github.com/XinFinOrg/XDPoSChain/eth/ethconfig"
-	"github.com/XinFinOrg/XDPoSChain/eth/filters"
 	"github.com/XinFinOrg/XDPoSChain/eth/gasprice"
 	"github.com/XinFinOrg/XDPoSChain/eth/tracers"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
@@ -452,6 +451,21 @@ var (
 		Usage:    "Maximum block range (end - begin) allowed for range queries (0 = unlimited)",
 		Value:    ethconfig.Defaults.RangeLimit,
 		Category: flags.APICategory,
+	}
+	HistoryLogsFlag = &cli.Uint64Flag{
+		Name:     "history-logs",
+		Usage:    "Number of recent blocks for which a log search index is maintained (0 = disabled; opt-in on XDC)",
+		Category: flags.EthCategory,
+	}
+	HistoryLogsDisableFlag = &cli.BoolFlag{
+		Name:     "history-logs-disable",
+		Usage:    "Disable the log search index entirely",
+		Category: flags.EthCategory,
+	}
+	HistoryLogsExportFlag = &cli.StringFlag{
+		Name:     "history-logs-export",
+		Usage:    "Export log index checkpoints to the given file",
+		Category: flags.EthCategory,
 	}
 	// Authenticated RPC HTTP settings
 	AuthListenFlag = &cli.StringFlag{
@@ -1712,6 +1726,16 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 	if ctx.IsSet(RPCGlobalLogQueryLimit.Name) {
 		cfg.LogQueryLimit = ctx.Int(RPCGlobalLogQueryLimit.Name)
 	}
+	if ctx.IsSet(HistoryLogsFlag.Name) {
+		cfg.LogHistory = ctx.Uint64(HistoryLogsFlag.Name)
+		cfg.LogNoHistory = false
+	}
+	if ctx.IsSet(HistoryLogsDisableFlag.Name) {
+		cfg.LogNoHistory = ctx.Bool(HistoryLogsDisableFlag.Name)
+	}
+	if ctx.IsSet(HistoryLogsExportFlag.Name) {
+		cfg.LogExportCheckpoints = ctx.String(HistoryLogsExportFlag.Name)
+	}
 	if ctx.IsSet(VMEnableDebugFlag.Name) {
 		// TODO(fjl): force-enable this in --dev mode
 		cfg.EnablePreimageRecording = ctx.Bool(VMEnableDebugFlag.Name)
@@ -2127,18 +2151,4 @@ func WalkMatch(root, pattern string) ([]string, error) {
 		return nil, err
 	}
 	return matches, nil
-}
-
-// RegisterFilterAPI adds the eth log filtering RPC API to the node.
-func RegisterFilterAPI(stack *node.Node, backend ethapi.Backend, ethcfg *ethconfig.Config) *filters.FilterSystem {
-	filterSystem := filters.NewFilterSystem(backend, filters.Config{
-		LogCacheSize:  ethcfg.FilterLogCacheSize,
-		LogQueryLimit: ethcfg.LogQueryLimit,
-		RangeLimit:    ethcfg.RangeLimit,
-	})
-	stack.RegisterAPIs([]rpc.API{{
-		Namespace: "eth",
-		Service:   filters.NewFilterAPI(filterSystem, false),
-	}})
-	return filterSystem
 }
