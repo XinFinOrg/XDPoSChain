@@ -44,6 +44,10 @@ type XDPoS_v1 struct {
 	config *params.XDPoSConfig // Consensus engine configuration parameters
 	db     ethdb.Database      // Database to store and retrieve snapshot checkpoints
 
+	// switchPin is the hash the chain config pins for the v2 switch block, the
+	// last v1 block. It is checked on every verification.
+	switchPin utils.SwitchBlockPin
+
 	recents             *lru.Cache[common.Hash, *SnapshotV1] // Snapshots for recent block to speed up reorgs
 	signatures          *utils.SigLRU                        // Signatures of recent blocks to speed up mining
 	validatorSignatures *utils.SigLRU                        // Signatures of recent blocks to speed up mining
@@ -97,8 +101,9 @@ func New(chainConfig *params.ChainConfig, db ethdb.Database) *XDPoS_v1 {
 	return &XDPoS_v1{
 		chainConfig: chainConfig,
 
-		config: &conf,
-		db:     db,
+		config:    &conf,
+		db:        db,
+		switchPin: utils.NewSwitchBlockPin(chainConfig),
 
 		recents:             lru.NewCache[common.Hash, *SnapshotV1](utils.InMemorySnapshots),
 		signatures:          lru.NewCache[common.Hash, common.Address](utils.InMemorySnapshots),
@@ -169,6 +174,13 @@ func (x *XDPoS_v1) shouldDisableFullVerify() bool {
 // looking those up from the database. This is useful for concurrently verifying
 // a batch of new headers.
 func (x *XDPoS_v1) verifyHeader(chain consensus.ChainReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
+	// The pin holds at every verification level, and before the faking skip
+	// below. Where v1 headers are not fully verified (Apothem), it is all that
+	// authenticates the masternode list the first v2 epoch reads from this
+	// header.
+	if err := x.switchPin.Check(header); err != nil {
+		return err
+	}
 	// If we're running a engine faking, accept any block as valid
 	if x.config.SkipV1Validation {
 		return nil

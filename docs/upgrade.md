@@ -794,3 +794,11 @@ Clearing the record also removes the protection for the rounds this node voted i
 ### Recovery from an unreadable record
 
 Make sure the network has moved past the rounds this node may have voted in, for example that the chain head has advanced while the node was stopped, then start the node once with `--set-head -1`. That rolls back one block, which the node imports again, and clears the record; the node votes again from the next round it is offered. If the node stops before the record is cleared, retry with the absolute block number as described above, not with `-1` again; at genesis, delete the key with `XDC db delete` instead.
+
+## Apothem V2 Switch Block Pin
+
+Apothem (chain ID 51) imports its v1 headers without full verification, so even a full sync does not compare checkpoint signer lists, and the first v2 epoch starts from the masternode list in the v2 switch header. The hash of that header, block 56828700, is now built in: `0x5ac967a20d0826edb4e50d0d6ceb6c2f3ae3356b43b28b307756e42e0bd35905`. Header verification refuses any other block at that height with `v2 switch block does not match the pinned hash`, and the first v2 snapshot is built only from the pinned header.
+
+The first v2 snapshot is also checked against the switch header on every read. It is stored under the hash of its gap block, which a different switch header above the same gap block does not change, so a snapshot whose masternodes differ from the canonical switch header is rebuilt from that header. A switch header that is not yet canonical, such as one in a batch still under verification, gets a snapshot for that check only.
+
+Nodes on the canonical Apothem chain are not affected. Other chains pin no switch block.
