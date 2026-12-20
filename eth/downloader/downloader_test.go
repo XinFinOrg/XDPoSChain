@@ -4208,6 +4208,9 @@ func TestFastSyncResumeAtOrAbovePinnedPivot(t *testing.T) {
 
 			storeSnapBlocks(tester, chain, tt.stored)
 			tester.stateDb.Put(chain.blockm[chain.chain[tt.stored]].Root().Bytes(), []byte{0x00})
+			// A stored chain at or above the pivot was committed with the
+			// pivot's state.
+			tester.stateDb.Put(pivot.Root.Bytes(), []byte{0x00})
 			tester.newPeer("peer", xdc100, chain)
 			tester.downloader.SetPivotBlock(pivotNum, tt.pinHash, pivot.Root)
 
