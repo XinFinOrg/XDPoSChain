@@ -1780,7 +1780,9 @@ func (d *Downloader) processHeaders(origin uint64, pivot uint64, td *big.Int) er
 		// can trail the headers the peer already delivered. A bailing peer
 		// never advances it, keeping the stalling-peer detection intact.
 		lastInserted *types.Header
+		timer        = time.NewTimer(time.Second)
 	)
+	defer timer.Stop()
 	defer func() {
 		if len(rollback) > 0 {
 			// Flatten the headers and roll them back
@@ -1919,11 +1921,18 @@ func (d *Downloader) processHeaders(origin uint64, pivot uint64, td *big.Int) er
 				if mode == FullSync || mode == FastSync {
 					// If we've reached the allowed number of pending headers, stall a bit
 					for d.queue.PendingBlocks() >= maxQueuedHeaders || d.queue.PendingReceipts() >= maxQueuedHeaders {
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						timer.Reset(time.Second)
 						select {
 						case <-d.cancelCh:
 							rollbackErr = errCanceled
 							return errCanceled
-						case <-time.After(time.Second):
+						case <-timer.C:
 						}
 					}
 					// Otherwise insert the headers for content retrieval
@@ -2312,7 +2321,9 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 	var (
 		oldPivot *fetchResult   // Locked in pivot block, might change eventually
 		oldTail  []*fetchResult // Downloaded content after the pivot
+		timer    = time.NewTimer(time.Second)
 	)
+	defer timer.Stop()
 	for {
 		// Wait for the next batch of downloaded data to be available, and if the pivot
 		// block became stale, move the goalpost
@@ -2380,6 +2391,13 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 				oldPivot = P
 			}
 			// Wait for completion, occasionally checking for pivot staleness
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(time.Second)
 			select {
 			case <-sync.done:
 				if sync.err != nil {
@@ -2424,7 +2442,7 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 				}
 				oldPivot = nil
 
-			case <-time.After(time.Second):
+			case <-timer.C:
 				oldTail = afterP
 				continue
 			}
