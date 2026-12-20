@@ -334,9 +334,9 @@ func (d *bftDispatcher) release(job bftJob) {
 // a signature utils.CheckSignatureFormat rejects qualifies, in a vote, a
 // timeout, or a syncInfo's QC or TC: every build of every version refuses
 // one, and every node verifies each before relaying it, so an honest peer
-// never forwards one, patched or not. A signature only some builds recover
-// (recovery ids 4 to 7) or a high-S one (a node without the low-S check
-// accepts it) does not qualify: an honest peer may relay either.
+// never forwards one. A signature only some builds recover (recovery ids 4 to
+// 7) or a high-S one (a node without the low-S check accepts it) does not
+// qualify: an honest peer may relay either.
 func isBFTPeerFault(err error) bool {
 	return err != nil && errors.Is(err, utils.ErrUnrecoverableSignature)
 }

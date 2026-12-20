@@ -305,16 +305,9 @@ func (pm *handler) handleSyncInfo(from bftConn, syncInfo *types.SyncInfo, size u
 // A live message marks hash known only once it is admitted, and a refused one
 // never does, so a copy relayed by another peer, or replayed, is skipped only
 // when a copy was admitted. Copies from two peers that pass the known check
-// at once may both be admitted. For a vote or timeout that costs a second
-// verification and nothing else: the vote pool and relay keep one vote per
-// signer and round, and the timeout pool and relay one timeout per signer,
-// round and gap. A second syncInfo is broadcast only to peers that have not
-// seen it, but processQC and processTC run again on its certificates: they
-// leave the highest QC or TC alone when it is not newer, yet processQC still
-// updates the lock QC and commits blocks, and either calls setNewRound if the
-// certificate's round is at least the current round. A
-// live message is dropped if the lane is full, or the peer is at
-// maxPendingBFTMsgsPerPeer or maxPendingBFTBytesPerPeer.
+// at once may both be admitted; that costs a second verification and is
+// otherwise harmless. A live message is dropped if the lane is full, or the
+// peer is at maxPendingBFTMsgsPerPeer or maxPendingBFTBytesPerPeer.
 //
 // A replayed message, one queued during a sync, waits for room instead and
 // ignores the live bounds: its sender marked it known and will not send it

@@ -21,11 +21,10 @@ const maxRecoveryID = 7
 // may cost a peer its connection, since no node relays one.
 //
 // Recovery ids 4 to 7 pass: the cgo backend refuses them, but the pure-Go one
-// recovers the key of v & 3, so a pure-Go node, patched or not, verifies and
-// relays such a signature honestly. They are left to crypto.Ecrecover, as
-// before, so block validation is unchanged in each build, and a cgo node
-// rejects them as ErrInvalidSignature, without a disconnect. A high s is in
-// range too: the low-S rule is a separate check.
+// recovers the key of v & 3, so a pure-Go node verifies and relays such a
+// signature honestly. They are left to crypto.Ecrecover: a cgo node rejects
+// them as ErrInvalidSignature, without a disconnect, and a pure-Go node
+// accepts them. A high s is in range too: the low-S rule is a separate check.
 func CheckSignatureFormat(sig []byte) error {
 	if len(sig) != crypto.SignatureLength {
 		return fmt.Errorf("%w: length %d", ErrUnrecoverableSignature, len(sig))

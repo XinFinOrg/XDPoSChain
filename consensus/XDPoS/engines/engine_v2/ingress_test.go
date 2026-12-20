@@ -47,7 +47,7 @@ func TestVerifyMsgSignature_MarksUnrecoverableSignature(t *testing.T) {
 	// The pure-Go backend recovers the signer from recovery ids 4 to 7 and
 	// the cgo one does not, so a pure-Go node relays such a vote honestly: it
 	// never costs the sender its connection. A cgo build rejects it, a
-	// pure-Go one accepts it, as before.
+	// pure-Go one accepts it.
 	bumped := signMsg(t, k, msg)
 	bumped[64] += 4
 	verified, _, err = x.verifyMsgSignature(msg, bumped, masternodes)

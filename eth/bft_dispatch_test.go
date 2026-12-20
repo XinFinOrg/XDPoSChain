@@ -720,10 +720,10 @@ func TestHandlerStopWaitsForBFTJobs(t *testing.T) {
 	}
 }
 
-// TestRemovePeerConnIgnoresStaleConnection checks that a penalty for a
-// message from an earlier connection does not drop a reconnect that reused
-// the node id.
-func TestRemovePeerConnIgnoresStaleConnection(t *testing.T) {
+// TestBFTPenaltyIgnoresStaleConnection checks that a penalty for a message
+// from an earlier connection does not drop a reconnect that reused the node
+// id, and that one for the current connection does.
+func TestBFTPenaltyIgnoresStaleConnection(t *testing.T) {
 	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
 	defer pm.Stop()
 	tp, _ := newTestPeer("peer", int(ethproto.XDC165), pm, true)
@@ -737,11 +737,11 @@ func TestRemovePeerConnIgnoresStaleConnection(t *testing.T) {
 		t.Fatal("peer did not register")
 	}
 
-	pm.removePeerConn(id, new(ethproto.Peer))
+	pm.bftDispatch.penalize(id, new(ethproto.Peer))
 	if pm.peers.Peer(id) == nil {
 		t.Fatal("a stale connection's penalty removed the current one")
 	}
-	pm.removePeerConn(id, tp.peer.Peer)
+	pm.bftDispatch.penalize(id, tp.peer.Peer)
 	if pm.peers.Peer(id) != nil {
 		t.Fatal("the current connection's penalty did not remove it")
 	}
