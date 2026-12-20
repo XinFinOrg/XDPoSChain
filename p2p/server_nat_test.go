@@ -77,6 +77,29 @@ func TestServerPortMapping(t *testing.T) {
 	if enr.UDP() != 30000 {
 		t.Error("wrong UDP port in ENR:", enr.UDP())
 	}
+
+	// An unchanged external IP must not terminate the mapping loop.
+	clock.Run(extipRetryInterval + time.Second)
+	for i := 0; i < 100 && mockNAT.ipRequests.Load() < 2; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if mockNAT.ipRequests.Load() < 2 {
+		t.Fatal("external IP was never re-requested")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := mockNAT.unmapRequests.Load(); n != 0 {
+		t.Fatalf("port mapping loop terminated after unchanged external IP: %d delete requests", n)
+	}
+
+	// Mappings must keep refreshing after the external IP check.
+	deadline = clock.Now().Add(portMapRefreshInterval)
+	for clock.Now() < deadline && mockNAT.mapRequests.Load() < 4 {
+		time.Sleep(10 * time.Millisecond)
+		clock.Run(1 * time.Second)
+	}
+	if n := mockNAT.mapRequests.Load(); n < 4 {
+		t.Fatalf("port mappings were not refreshed: got %d requests, want at least 4", n)
+	}
 }
 
 type mockNAT struct {

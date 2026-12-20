@@ -124,12 +124,12 @@ func (srv *Server) portMappingLoop() {
 			ip, err := srv.NAT.ExternalIP()
 			if err != nil {
 				log.Debug("Couldn't get external IP", "err", err, "interface", srv.NAT)
-			} else if !ip.Equal(lastExtIP) {
-				log.Debug("External IP changed", "ip", extip, "interface", srv.NAT)
-			} else {
-				return
+				continue
 			}
-			// Here, we either failed to get the external IP, or it has changed.
+			if ip.Equal(lastExtIP) {
+				continue
+			}
+			log.Debug("External IP changed", "ip", ip, "interface", srv.NAT)
 			lastExtIP = ip
 			srv.localnode.SetStaticIP(ip)
 			// Ensure port mappings are refreshed in case we have moved to a new network.
