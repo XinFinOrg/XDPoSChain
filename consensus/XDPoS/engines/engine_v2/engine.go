@@ -837,9 +837,12 @@ func (x *XDPoS_v2) SyncInfoHandler(chain consensus.ChainReader, syncInfo *types.
 		1. processQC
 		2. processTC
 	*/
-	err := x.processQC(chain, syncInfo.HighestQuorumCert)
-	if err != nil {
-		return err
+	// A QC that conflicts with the committed block is refused, but the TC is
+	// verified and processed on its own: it can still advance the round. The
+	// refusal is reported once the TC is handled.
+	qcErr := x.processQC(chain, syncInfo.HighestQuorumCert)
+	if qcErr != nil && !errors.Is(qcErr, utils.ErrQCConflictsWithCommit) {
+		return qcErr
 	}
 	// The head can move between VerifySyncInfoMessage and this call, so verify
 	// the certificate here, where processTC advances the round.
@@ -847,13 +850,16 @@ func (x *XDPoS_v2) SyncInfoHandler(chain consensus.ChainReader, syncInfo *types.
 		if err := x.verifyTC(chain, tc); err != nil {
 			if errors.Is(err, errGapNumberOutOfWindow) || isLocalTCFailure(err) {
 				log.Debug("[SyncInfoHandler] Skipped TC, gap number out of window or the gap block is unavailable to this node", "gapNum", tc.GapNumber, "round", tc.Round, "error", err)
-				return nil
+				return qcErr
 			}
 			// Report authenticity failures; the QC above stays processed
 			return err
 		}
 	}
-	return x.processTC(chain, syncInfo.HighestTimeoutCert)
+	if err := x.processTC(chain, syncInfo.HighestTimeoutCert); err != nil {
+		return err
+	}
+	return qcErr
 }
 
 /*
@@ -1184,11 +1190,10 @@ func (x *XDPoS_v2) processQC(blockChainReader consensus.ChainReader, incomingQuo
 		log.Error("[processQC] Refusing a QC that conflicts with the committed block", "qcNumber", incomingQuorumCert.ProposedBlockInfo.Number, "qcRound", incomingQuorumCert.ProposedBlockInfo.Round, "qcHash", incomingQuorumCert.ProposedBlockInfo.Hash, "committedNumber", committed.Number, "committedRound", committed.Round, "committedHash", committed.Hash)
 		return utils.ErrQCConflictsWithCommit
 	}
-	// A QC at or below the committed round can no longer move the commit, and
+	// A QC at or below the committed round cannot move the commit, and
 	// one for a branch off the commit must not move highestQC or the lock onto
 	// that branch. processQC and the startup restore keep both above the
-	// commit, where such a QC changes nothing below, so skipping it keeps
-	// normal behaviour.
+	// commit.
 	if committed != nil && incomingQuorumCert.ProposedBlockInfo.Round <= committed.Round {
 		log.Debug("[processQC] Skipping a QC at or below the committed round", "qcNumber", incomingQuorumCert.ProposedBlockInfo.Number, "qcRound", incomingQuorumCert.ProposedBlockInfo.Round, "committedRound", committed.Round)
 		return nil
@@ -1331,12 +1336,8 @@ const provenDescendantsLimit = 128
 // highestQC, the lock or the commit, so only higher ones are checked.
 //
 // The walk stops at the first block already proven to descend from the
-// committed block, and the certified block is then recorded as proven. While
-// the commit is stuck, timeouts breaking every 3-chain, the gap to the committed
-// height keeps growing; walking all of it for every QC under x.lock made the
-// total work quadratic in the length of the stall. With the cache each QC walks
-// only the blocks since the last proven one. A conflict is never cached: a
-// missing ancestor can be stored later.
+// committed block, and the certified block is then recorded as proven. A
+// conflict is never cached: a missing ancestor can be stored later.
 func (x *XDPoS_v2) conflictsWithCommittedBlock(chain consensus.ChainReader, qc *types.QuorumCert, header *types.Header) bool {
 	committed := x.highestCommitBlock.Load()
 	if committed == nil || committed.Number == nil || qc.ProposedBlockInfo.Round <= committed.Round {
@@ -1429,24 +1430,16 @@ func (x *XDPoS_v2) restoreCommittedBlock(chain consensus.ChainReader, head *type
 	}
 }
 
-// raiseToRestoredCommit lifts highestQuorumCert, the lock and the round to the 3-chain that
-// restoreCommittedBlock just committed from, as processQC would have for that chain's QC.
-// initial took them from the head's QC, and a head verified on its own may carry a valid QC
-// for an older block than its parent, which leaves them below the restored commit. processQC
-// skips QCs at or below the committed round, so nothing would raise them later. qc certifies
-// the 3-chain's top block and certifiedQC, the QC that block carries, is its lock.
-//
-// Neither is lowered while it stays on the committed branch. The head's QC can also certify a
-// block of another fork at a higher round, one that commits nothing, so processQC set no
-// commit and kept it. Comparing rounds would then keep a highestQC or lock that processQC now
-// refuses to build on, and parent selection would keep picking that fork. Such a certificate
-// is replaced by the recovered one whatever its round. The round itself is never lowered, so
-// the node does not step back into an earlier round and vote there. That does not stop a
-// second vote in the round that is kept: highestVotedRound is not persisted and is 0 after a
-// restart. The caller holds x.lock.
+// raiseToRestoredCommit sets highestQuorumCert, the lock and the round from the 3-chain that
+// restoreCommittedBlock just committed from: qc certifies the 3-chain's top block and
+// certifiedQC, the QC that block carries, is its lock. A certificate on the committed branch
+// is replaced only by a higher round; one off the committed branch is replaced whatever its
+// round. The round is never lowered. The caller holds x.lock.
 func (x *XDPoS_v2) raiseToRestoredCommit(chain consensus.ChainReader, qc, certifiedQC *types.QuorumCert) {
+	replacedHighestQC := false
 	if qc.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round || x.certifiesOffCommit(chain, x.highestQuorumCert) {
 		x.highestQuorumCert = qc
+		replacedHighestQC = true
 	}
 	if certifiedQC != nil && certifiedQC.ProposedBlockInfo != nil &&
 		(x.lockQuorumCert == nil || certifiedQC.ProposedBlockInfo.Round > x.lockQuorumCert.ProposedBlockInfo.Round || x.certifiesOffCommit(chain, x.lockQuorumCert)) {
@@ -1454,6 +1447,10 @@ func (x *XDPoS_v2) raiseToRestoredCommit(chain consensus.ChainReader, qc, certif
 	}
 	if qc.ProposedBlockInfo.Round >= x.currentRound {
 		x.setNewRound(chain, qc.ProposedBlockInfo.Round+1)
+	} else if replacedHighestQC {
+		// The timeout backoff grows with currentRound - highestQC round, so re-arm it for the
+		// replacement QC while keeping the round.
+		x.timeoutWorker.Reset(chain, x.currentRound, x.highestQuorumCert.ProposedBlockInfo.Round)
 	}
 }
 
@@ -1651,7 +1648,7 @@ func (x *XDPoS_v2) GetLatestCommittedBlockInfo() *types.BlockInfo {
 // moved, and no block is published as committed while the reorg is dropping it from the
 // canonical chain. A commit chosen meanwhile waits and is then published as chosen: it may
 // be a block on the branch the reorg dropped, and the chain's fork choice moves the head back
-// onto that branch with its next block (see core.BlockChain.beatsHead).
+// onto that branch with its next block (see core.BlockChain.forkChoiceBeatsHead).
 //
 // The engine publishes a commit while it holds x.lock, so the caller must not call anything
 // that takes x.lock before release, or the two wait on each other. release must be called

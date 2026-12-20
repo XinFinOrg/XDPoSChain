@@ -25,13 +25,11 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 )
 
-// TestCommitWaitsForReorgHeadWrite covers a commit published while a reorg runs. The reorg
-// checks the committed block and then rewrites the canonical chain; a QC processed in between
-// used to publish a commit on the branch being dropped mid-rewrite, and the reorg went on to
-// drop it. The chain now holds the committed block from the check to the head write, so the
-// commit is published only once the head is written. It is still the block commitBlocks
-// chose, on the dropped branch: TestForkChoicePrefersCommittedBranch covers the head moving
-// back onto that branch.
+// TestCommitWaitsForReorgHeadWrite covers a commit chosen while a reorg runs. The chain holds
+// the committed block from the reorg check to the head write, so a QC processed in between
+// publishes its commit only once the head is written. The commit is still the block
+// commitBlocks chose, on the dropped branch: TestForkChoicePrefersCommittedBranch covers the
+// head moving back onto that branch.
 func TestCommitWaitsForReorgHeadWrite(t *testing.T) {
 	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
 	t.Cleanup(chain.Stop)
@@ -169,9 +167,8 @@ func TestForkChoicePrefersCommittedBranch(t *testing.T) {
 
 // TestInsertBlockRebuildsLighterCommittedBranch is TestForkChoicePrefersCommittedBranch on the
 // single-block path, with the committed branch stored without state. The block's parent is a
-// pruned ancestor, and the single-block path used to compare total difficulty alone there: a
-// lighter block on the committed branch got ErrPrunedAncestor back, its ancestors were never
-// rebuilt, and the head stayed off the commit.
+// pruned ancestor; a lighter block on the committed branch has its ancestors rebuilt and moves
+// the head back onto the commit.
 func TestInsertBlockRebuildsLighterCommittedBranch(t *testing.T) {
 	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
 	t.Cleanup(chain.Stop)

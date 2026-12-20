@@ -150,10 +150,9 @@ func TestSideChainCanonicalAboveHeadPassesGate(t *testing.T) {
 }
 
 // TestFreshBlockCommittedReorgRefusalIsLocal covers a freshly executed block that wins fork
-// choice but whose reorg would drop the committed block. writeBlockWithState used to hand the
-// refusal out unclassified, so the downloader read it as errInvalidChain and dropped the peer
-// that served an otherwise valid block. It must be the same local refusal writeKnownBlock
-// reports for a stored block.
+// choice but whose reorg would drop the committed block. The refusal is the same local
+// refusal writeKnownBlock reports for a stored block, so the downloader does not read it as
+// errInvalidChain and drop the peer that served an otherwise valid block.
 func TestFreshBlockCommittedReorgRefusalIsLocal(t *testing.T) {
 	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
 	t.Cleanup(chain.Stop)

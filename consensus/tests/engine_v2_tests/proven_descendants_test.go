@@ -33,10 +33,8 @@ func committedInfo(t *testing.T, header *types.Header) *types.BlockInfo {
 }
 
 // TestConflictCheckWorkStaysBoundedWhileCommitStalls covers a commit that stops moving while
-// blocks keep being certified, which timeouts breaking every 3-chain cause. The ancestry check
-// used to walk the whole gap down to the committed height for every QC, under the engine lock,
-// so the work grew with the length of the stall. Each QC now walks only to the last block
-// already proven to descend from the commit.
+// blocks keep being certified, which timeouts breaking every 3-chain cause. Each QC walks only
+// to the last block already proven to descend from the commit.
 func TestConflictCheckWorkStaysBoundedWhileCommitStalls(t *testing.T) {
 	t.Parallel()
 	blockchain, _, currentBlock, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 950, params.TestXDPoSMockChainConfig, nil)

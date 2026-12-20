@@ -132,3 +132,8 @@ func (x *XDPoS_v2) ConflictsWithCommittedBlockFaker(chain consensus.ChainReader,
 	defer x.lock.Unlock()
 	return x.conflictsWithCommittedBlock(chain, qc, header)
 }
+
+// TimeoutRoundsFaker returns the rounds the timeout worker was last reset with, for tests only.
+func (x *XDPoS_v2) TimeoutRoundsFaker() (currentRound, highestRound types.Round) {
+	return x.timeoutWorker.LastReset()
+}

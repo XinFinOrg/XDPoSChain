@@ -286,9 +286,8 @@ func TestReorgTxLookupLockCoversHeadWrite(t *testing.T) {
 // TestRefuseCommittedReorg pins the finality guard. It judges the chain the
 // reorg produces: a reorg is allowed when the committed block stays at its
 // height or the new chain puts it there, and refused when the result carries
-// another block at the committed height. A mismatch used to be logged and the
-// reorg continued; refusing it without looking at the new chain stranded a
-// node whose commit had moved onto the branch it was reorging to.
+// another block at the committed height. A reorg onto the branch that carries
+// the commit is allowed even when the old chain has another block there.
 func TestRefuseCommittedReorg(t *testing.T) {
 	header := func(number int64, tag byte) *types.Header {
 		return &types.Header{Number: big.NewInt(number), Extra: []byte{tag}, Difficulty: big.NewInt(1)}

@@ -166,8 +166,9 @@ func staleForkChain(t *testing.T) (*core.BlockChain, *types.Block, common.Addres
 
 // TestRestartRaisesHighestQCToRestoredCommit covers a head whose QC certifies an old block
 // rather than its parent, which single-header verification lets through. initial takes
-// highestQC from that QC, below the commit the restore walk then finds, and a QC for a fork
-// block between the two rounds used to replace highestQC with a branch off the commit.
+// highestQC from that QC, below the commit the restore walk then finds. The restore raises
+// highestQC and the lock to the commit's 3-chain, and a later QC for a fork block between the
+// two rounds leaves them there.
 func TestRestartRaisesHighestQCToRestoredCommit(t *testing.T) {
 	t.Parallel()
 	blockchain, currentBlock, signer, signFn, staleQC := staleForkChain(t)
@@ -234,8 +235,8 @@ func TestProcessQCSkipsQCAtOrBelowCommit(t *testing.T) {
 
 // TestRestartReplacesQCOffRestoredCommit covers a head whose QC certifies a block of another
 // fork at a higher round than the 3-chain the restore walk finds, and commits nothing itself.
-// initial takes highestQC and the lock from that fork; comparing rounds alone used to keep
-// both, so the node went on building on a branch whose certificates processQC refuses.
+// initial takes highestQC and the lock from that fork; the restore replaces both with the
+// certificates of the commit's 3-chain, despite their lower rounds, and keeps the round.
 func TestRestartReplacesQCOffRestoredCommit(t *testing.T) {
 	t.Parallel()
 	// Blocks 901..906 carry rounds 1..6, so the QC of 906 commits 903.
@@ -282,6 +283,10 @@ func TestRestartReplacesQCOffRestoredCommit(t *testing.T) {
 	assert.Equal(t, blockchain.GetHeaderByNumber(903).Hash(), committed.Hash)
 	assert.Equal(t, blockchain.GetHeaderByNumber(905).Hash(), highestQC.ProposedBlockInfo.Hash)
 	assert.Equal(t, blockchain.GetHeaderByNumber(904).Hash(), lock.ProposedBlockInfo.Hash)
-	// The round the fork's QC raised is kept.
+	// The round the fork's QC raised is kept, and the timeout backoff is re-armed for the
+	// replacement highestQC.
 	assert.Greater(t, round, forkQC.ProposedBlockInfo.Round)
+	timerRound, timerHighestRound := engine.TimeoutRoundsFaker()
+	assert.Equal(t, round, timerRound)
+	assert.Equal(t, highestQC.ProposedBlockInfo.Round, timerHighestRound)
 }

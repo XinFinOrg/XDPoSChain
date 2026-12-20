@@ -126,6 +126,60 @@ func TestProcessQCRefusesConflictWithCommit(t *testing.T) {
 	assert.Equal(t, lockBefore.ProposedBlockInfo.Hash, lockAfter.ProposedBlockInfo.Hash)
 }
 
+// TestSyncInfoConflictingQCStillAppliesTC covers a SyncInfo whose QC conflicts with the
+// committed block and whose TC is valid. The QC is refused and leaves highestQC, the lock and
+// the commit in place; the TC is processed on its own and advances the round.
+func TestSyncInfoConflictingQCStillAppliesTC(t *testing.T) {
+	t.Parallel()
+	numOfForks := 4
+	blockchain, _, currentBlock, signer, signFn, forkedBlock := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, &ForkedBlockOptions{numOfForkedBlocks: &numOfForks})
+	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+
+	var mainExtra, forkExtra types.ExtraFields_v2
+	if err := utils.DecodeBytesExtraFields(currentBlock.Extra(), &mainExtra); err != nil {
+		t.Fatal("Fail to decode extra data", err)
+	}
+	if err := utils.DecodeBytesExtraFields(forkedBlock.Extra(), &forkExtra); err != nil {
+		t.Fatal("Fail to decode extra data", err)
+	}
+	assert.NoError(t, engineV2.ProcessQCFaker(blockchain, mainExtra.QuorumCert))
+	// Move the commit to 904 so the fork's QC, which certifies 905', is above it.
+	blockCoinBase := "0x111000000000000000000000000000000123"
+	next := CreateBlock(blockchain, params.TestXDPoSMockChainConfig, currentBlock, int(currentBlock.NumberU64())+1, int64(mainExtra.Round)+2, blockCoinBase, signer, signFn, nil, nil, currentBlock.Header().Root.Hex())
+	assert.NoError(t, blockchain.InsertBlock(next))
+	var nextExtra types.ExtraFields_v2
+	if err := utils.DecodeBytesExtraFields(next.Extra(), &nextExtra); err != nil {
+		t.Fatal("Fail to decode extra data", err)
+	}
+	assert.NoError(t, engineV2.ProcessQCFaker(blockchain, nextExtra.QuorumCert))
+	committed := engineV2.GetLatestCommittedBlockInfo()
+	assert.Equal(t, blockchain.GetHeaderByNumber(904).Hash(), committed.Hash)
+	assert.Greater(t, forkExtra.QuorumCert.ProposedBlockInfo.Round, committed.Round)
+
+	timeoutForSign := &types.TimeoutForSign{Round: types.Round(900), GapNumber: 450}
+	sigHash := types.TimeoutSigHash(timeoutForSign).Bytes()
+	tc := &types.TimeoutCert{
+		Round: timeoutForSign.Round,
+		Signatures: []types.Signature{
+			SignHashByPK(acc1Key, sigHash),
+			SignHashByPK(acc2Key, sigHash),
+			SignHashByPK(acc3Key, sigHash),
+			SignHashByPK(voterKey, sigHash),
+		},
+		GapNumber: timeoutForSign.GapNumber,
+	}
+
+	_, lockBefore, highestQCBefore, _, _, _ := engineV2.GetPropertiesFaker()
+	err := engineV2.SyncInfoHandler(blockchain, &types.SyncInfo{HighestQuorumCert: forkExtra.QuorumCert, HighestTimeoutCert: tc})
+	assert.ErrorIs(t, err, utils.ErrQCConflictsWithCommit)
+	round, lockAfter, highestQCAfter, highestTC, _, commitAfter := engineV2.GetPropertiesFaker()
+	assert.Equal(t, committed.Hash, commitAfter.Hash)
+	assert.Equal(t, highestQCBefore.ProposedBlockInfo.Hash, highestQCAfter.ProposedBlockInfo.Hash)
+	assert.Equal(t, lockBefore.ProposedBlockInfo.Hash, lockAfter.ProposedBlockInfo.Hash)
+	assert.Equal(t, types.Round(900), highestTC.Round)
+	assert.Equal(t, types.Round(901), round)
+}
+
 // TestProcessQCRefusesConflictDuringPartialReorg covers a canonical index caught
 // mid-reorg. reorgLocked writes one marker per height and deletes the stale ones
 // above the new head only at the end, so while it moves onto the committed
