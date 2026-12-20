@@ -357,3 +357,49 @@ func TestUpdateRateMeasuresThroughput(t *testing.T) {
 		t.Fatalf("measurement not recorded: throughput %f rtt %v", throughput, rtt)
 	}
 }
+
+func TestMedianRTTIndexSelection(t *testing.T) {
+	const base = 2 * time.Second
+
+	ascending := func(n int, step time.Duration) []time.Duration {
+		rtts := make([]time.Duration, n)
+		for i := range rtts {
+			rtts[i] = base + time.Duration(i)*step
+		}
+		return rtts
+	}
+
+	for _, tt := range []struct {
+		name string
+		rtts []time.Duration
+		want time.Duration
+	}{
+		{"no peers", nil, rttMaxEstimate},
+		{"single peer", []time.Duration{3 * time.Second}, 3 * time.Second},
+		{"single fast peer clamped", []time.Duration{100 * time.Millisecond}, rttMinEstimate},
+		{"single slow peer clamped", []time.Duration{rttMaxEstimate + time.Minute}, rttMaxEstimate},
+		{"unsorted input", []time.Duration{3 * time.Second, 2 * time.Second, 4 * time.Second}, 3 * time.Second},
+		{"four peers", []time.Duration{2 * time.Second, 3 * time.Second, 4 * time.Second, 5 * time.Second}, 4 * time.Second},
+		{"five peers", ascending(5, 100*time.Millisecond), 2200 * time.Millisecond},
+		{"nine peers", ascending(9, 100*time.Millisecond), 2300 * time.Millisecond},
+		{"sixteen peers", ascending(16, 100*time.Millisecond), 2400 * time.Millisecond},
+		{"200 peers", ascending(200, 10*time.Millisecond), 2140 * time.Millisecond},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ps := newPeerSet()
+			for i, rtt := range tt.rtts {
+				id := fmt.Sprintf("peer-%d", i)
+				p := newPeerConnection(id, xdc166, nil, log.New("id", id), nil, nil)
+				if err := ps.Register(p); err != nil {
+					t.Fatalf("failed to register %s: %v", id, err)
+				}
+				p.lock.Lock()
+				p.rtt = rtt
+				p.lock.Unlock()
+			}
+			if got := ps.medianRTT(); got != tt.want {
+				t.Fatalf("median RTT = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
