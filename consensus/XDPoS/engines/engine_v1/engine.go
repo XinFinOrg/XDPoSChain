@@ -175,9 +175,9 @@ func (x *XDPoS_v1) shouldDisableFullVerify() bool {
 // a batch of new headers.
 func (x *XDPoS_v1) verifyHeader(chain consensus.ChainReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
 	// The pin holds at every verification level, and before the faking skip
-	// below. Where v1 headers are not fully verified (Apothem), it is all that
-	// authenticates the masternode list the first v2 epoch reads from this
-	// header.
+	// below. Where v1 headers are not fully verified (Apothem, or a reduced
+	// check during fast sync), it is all that authenticates the masternode
+	// list the first v2 epoch reads from this header.
 	if err := x.switchPin.Check(header); err != nil {
 		return err
 	}

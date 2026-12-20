@@ -1152,7 +1152,7 @@ func TestBootstrapSnapshotNotPersistedFromBatchHeader(t *testing.T) {
 }
 
 // TestBootstrapSnapshotRefusesUnpinnedSwitchHeader covers a chain that pins its
-// v2 switch block, as Apothem does. A switch header with another hash supplies
+// v2 switch block, as XDC mainnet and Apothem do. A switch header with another hash supplies
 // no masternodes, and no snapshot is cached or stored from it. The pinned
 // header builds the bootstrap snapshot as usual.
 func TestBootstrapSnapshotRefusesUnpinnedSwitchHeader(t *testing.T) {

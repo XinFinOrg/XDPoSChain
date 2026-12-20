@@ -475,32 +475,40 @@ func TestBuiltInBootnodesWellFormed(t *testing.T) {
 	}
 }
 
-// TestPinnedV2SwitchBlock checks that only Apothem pins its v2 switch block,
-// and only at its own switch height.
+// TestPinnedV2SwitchBlock checks that only XDC mainnet and Apothem pin their v2
+// switch blocks, and only at their own switch heights.
 func TestPinnedV2SwitchBlock(t *testing.T) {
-	number, hash, ok := TestnetChainConfig.PinnedV2SwitchBlock()
-	if !ok || number != testnetV2SwitchBlock || hash != TestnetV2SwitchBlockHash {
-		t.Fatalf("Apothem pin = (%d, %x, %v), want (%d, %x, true)", number, hash, ok, testnetV2SwitchBlock, TestnetV2SwitchBlockHash)
+	for name, tt := range map[string]struct {
+		cfg    *ChainConfig
+		number uint64
+		hash   common.Hash
+	}{
+		"xdc mainnet": {XDCMainnetChainConfig, mainnetV2SwitchBlock, MainnetV2SwitchBlockHash},
+		"apothem":     {TestnetChainConfig, testnetV2SwitchBlock, TestnetV2SwitchBlockHash},
+	} {
+		number, hash, ok := tt.cfg.PinnedV2SwitchBlock()
+		if !ok || number != tt.number || hash != tt.hash {
+			t.Errorf("%s pin = (%d, %x, %v), want (%d, %x, true)", name, number, hash, ok, tt.number, tt.hash)
+		}
+		// The same chain ID with another switch height is not this network's switch.
+		moved := tt.cfg.Clone()
+		moved.XDPoS.V2.SwitchBlock = new(big.Int).SetUint64(tt.number + 900)
+		if _, _, ok := moved.PinnedV2SwitchBlock(); ok {
+			t.Errorf("a %s chain ID config with another switch block is pinned", name)
+		}
+		if _, _, ok := tt.cfg.PinnedV2SwitchBlock(); !ok {
+			t.Errorf("changing the clone changed the %s config", name)
+		}
 	}
 	for name, cfg := range map[string]*ChainConfig{
-		"xdc mainnet": XDCMainnetChainConfig,
-		"mainnet":     MainnetChainConfig,
-		"devnet":      DevnetChainConfig,
-		"mock":        TestXDPoSMockChainConfig,
-		"no XDPoS":    TestChainConfig,
-		"nil":         nil,
+		"mainnet":  MainnetChainConfig,
+		"devnet":   DevnetChainConfig,
+		"mock":     TestXDPoSMockChainConfig,
+		"no XDPoS": TestChainConfig,
+		"nil":      nil,
 	} {
 		if _, _, ok := cfg.PinnedV2SwitchBlock(); ok {
 			t.Errorf("%s pins a v2 switch block", name)
 		}
-	}
-	// Chain ID 51 with another switch height is not Apothem's switch.
-	moved := TestnetChainConfig.Clone()
-	moved.XDPoS.V2.SwitchBlock = new(big.Int).SetUint64(testnetV2SwitchBlock + 900)
-	if _, _, ok := moved.PinnedV2SwitchBlock(); ok {
-		t.Error("a chain ID 51 config with another switch block is pinned")
-	}
-	if _, _, ok := TestnetChainConfig.PinnedV2SwitchBlock(); !ok {
-		t.Fatal("changing the clone changed the Apothem config")
 	}
 }

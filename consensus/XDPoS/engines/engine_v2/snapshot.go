@@ -198,9 +198,8 @@ func (x *XDPoS_v2) bootstrapGapNumber() uint64 {
 // chain reader returns, and a cached or stored snapshot that names other
 // masternodes is rebuilt from that header.
 //
-// Where the chain config pins the switch block's hash (Apothem, whose v1
-// headers are not fully verified), a switch header with another hash is
-// refused.
+// Where the chain config pins the switch block's hash (XDC mainnet and
+// Apothem), a switch header with another hash is refused.
 //
 // The rebuilt snapshot is cached and stored only when that switch header is the
 // canonical one in the database. The reader VerifyHeaders passes returns the

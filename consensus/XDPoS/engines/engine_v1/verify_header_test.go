@@ -181,7 +181,7 @@ func TestFutureTimestampCheckPrecedesParentLookup(t *testing.T) {
 // refuses a v2 switch header whose hash differs from the pinned one, at either
 // verification level. Apothem skips full v1 verification, so this check is
 // all that authenticates the masternode list the first v2 epoch reads. Other
-// heights are not affected, and only Apothem's config sets the pin.
+// heights are not affected. The XDC mainnet and Apothem configs set the pin.
 func TestVerifyHeaderEnforcesV2SwitchPin(t *testing.T) {
 	config := *params.TestXDPoSMockChainConfig
 	engine := New(&config, nil)
@@ -205,7 +205,11 @@ func TestVerifyHeaderEnforcesV2SwitchPin(t *testing.T) {
 	other := futureTestHeader(&config, switchBlock-1, common.Hash{}, now)
 	assert.NotErrorIs(t, engine.verifyHeader(chain, other, nil, false), utils.ErrV2SwitchBlockMismatch)
 
-	apothem := New(params.TestnetChainConfig, nil)
-	want := utils.SwitchBlockPin{Number: params.TestnetChainConfig.XDPoS.V2.SwitchBlock.Uint64(), Hash: params.TestnetV2SwitchBlockHash, Set: true}
-	assert.Equal(t, want, apothem.switchPin)
+	for cfg, hash := range map[*params.ChainConfig]common.Hash{
+		params.XDCMainnetChainConfig: params.MainnetV2SwitchBlockHash,
+		params.TestnetChainConfig:    params.TestnetV2SwitchBlockHash,
+	} {
+		want := utils.SwitchBlockPin{Number: cfg.XDPoS.V2.SwitchBlock.Uint64(), Hash: hash, Set: true}
+		assert.Equal(t, want, New(cfg, nil).switchPin, "chain ID %v", cfg.ChainID)
+	}
 }
