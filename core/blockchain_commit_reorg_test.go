@@ -17,16 +17,19 @@
 package core
 
 import (
+	"math/big"
 	"testing"
 	"time"
 
+	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 )
 
 // TestCommitWaitsForReorgHeadWrite covers a commit chosen while a reorg runs. The chain holds
 // the committed block from the reorg check to the head write, so a QC processed in between
 // publishes its commit only once the head is written. The commit is still the block
-// commitBlocks chose, on the dropped branch.
+// commitBlocks chose, on the dropped branch: TestForkChoicePrefersCommittedBranch covers the
+// head moving back onto that branch.
 func TestCommitWaitsForReorgHeadWrite(t *testing.T) {
 	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
 	t.Cleanup(chain.Stop)
@@ -102,5 +105,101 @@ func TestCommitWaitsForReorgHeadWrite(t *testing.T) {
 	}
 	if info := engine.EngineV2.GetLatestCommittedBlockInfo(); info == nil || info.Hash != dropped.Hash {
 		t.Fatalf("unexpected committed block: have %v, want main #2", info)
+	}
+}
+
+// TestForkChoicePrefersCommittedBranch covers the head left on a branch that does not carry
+// the committed block, which a commit after a reorg (see TestCommitWaitsForReorgHeadWrite) or
+// a QC for another fork leaves behind. v2 blocks all have difficulty 1, so plain fork choice
+// keeps a longer branch however long the committed branch goes on: the first block on the
+// committed branch has to move the head back onto it.
+func TestForkChoicePrefersCommittedBranch(t *testing.T) {
+	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
+	t.Cleanup(chain.Stop)
+
+	// main is #1..#4, fork is #2'..#5' off #1. main #1..#3 go in first, then the longer fork
+	// takes the head.
+	main, fork := makeSealedPrefixAndFork(t, cfg, genesis, engine, 4, 1, 4)
+	if n, err := chain.InsertChain(main[:3]); err != nil {
+		t.Fatalf("block %d: failed to insert the main chain: %v", n, err)
+	}
+	if n, err := chain.InsertChain(fork); err != nil {
+		t.Fatalf("block %d: failed to insert the fork: %v", n, err)
+	}
+	head := chain.CurrentBlock()
+	if head.Hash() != fork[3].Hash() {
+		t.Fatalf("precondition: head is #%d %x, want the fork's #5", head.Number.Uint64(), head.Hash())
+	}
+
+	// Without a committed block, nothing puts main #4 ahead of the longer head.
+	if chain.committedBranchBeatsHead(main[3].Header(), head) {
+		t.Fatal("main #4 beat the head with no committed block")
+	}
+
+	// The engine commits main #2, off the canonical chain.
+	engine.EngineV2.SetHighestCommitBlockFaker(&types.BlockInfo{Number: main[1].Number(), Hash: main[1].Hash(), Round: 2})
+	if chain.committedBranchBeatsHead(fork[3].Header(), head) {
+		t.Fatal("a block off the committed branch beat the head")
+	}
+	// The head's own blocks and a direct extension of the head are answered from the
+	// canonical index without walking to the committed height; the answer must not change.
+	if chain.committedBranchBeatsHead(fork[1].Header(), head) {
+		t.Fatal("a canonical block below the head beat the head")
+	}
+	child := &types.Header{ParentHash: head.Hash(), Number: new(big.Int).Add(head.Number, common.Big1)}
+	if chain.committedBranchBeatsHead(child, head) {
+		t.Fatal("a direct extension of the head beat the head")
+	}
+	if !chain.committedBranchBeatsHead(main[3].Header(), head) {
+		t.Fatal("main #4 on the committed branch did not beat the head")
+	}
+
+	if n, err := chain.InsertChain(main[3:]); err != nil {
+		t.Fatalf("block %d: failed to insert main #4: %v", n, err)
+	}
+	if h := chain.CurrentBlock(); h.Hash() != main[3].Hash() {
+		t.Fatalf("unexpected head: have #%d %x, want main #4 on the committed branch", h.Number.Uint64(), h.Hash())
+	}
+	if hash := chain.GetCanonicalHash(main[1].NumberU64()); hash != main[1].Hash() {
+		t.Fatalf("the committed block is not canonical: have %x want %x", hash, main[1].Hash())
+	}
+}
+
+// TestInsertBlockRebuildsLighterCommittedBranch is TestForkChoicePrefersCommittedBranch on the
+// single-block path, with the committed branch stored without state. The block's parent is a
+// pruned ancestor; a lighter block on the committed branch has its ancestors rebuilt and moves
+// the head back onto the commit.
+func TestInsertBlockRebuildsLighterCommittedBranch(t *testing.T) {
+	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
+	t.Cleanup(chain.Stop)
+
+	// main is #1..#4, fork is #2'..#5' off #1. main #2 and #3 are stored without state, the
+	// way a side chain is, and the longer fork holds the head.
+	main, fork := makeSealedPrefixAndFork(t, cfg, genesis, engine, 4, 1, 4)
+	if n, err := chain.InsertChain(main[:1]); err != nil {
+		t.Fatalf("block %d: failed to insert main #1: %v", n, err)
+	}
+	if n, err := chain.InsertChain(fork); err != nil {
+		t.Fatalf("block %d: failed to insert the fork: %v", n, err)
+	}
+	writeStateless(t, chain, main[1:3])
+	if chain.HasFullState(main[2]) {
+		t.Fatal("precondition: main #3 is stored without state")
+	}
+	if head := chain.CurrentBlock(); head.Hash() != fork[3].Hash() {
+		t.Fatalf("precondition: head is #%d %x, want the fork's #5", head.Number.Uint64(), head.Hash())
+	}
+
+	// The engine commits main #2, off the canonical chain.
+	engine.EngineV2.SetHighestCommitBlockFaker(&types.BlockInfo{Number: main[1].Number(), Hash: main[1].Hash(), Round: 2})
+
+	if err := chain.InsertBlock(main[3]); err != nil {
+		t.Fatalf("failed to insert main #4: %v", err)
+	}
+	if h := chain.CurrentBlock(); h.Hash() != main[3].Hash() {
+		t.Fatalf("unexpected head: have #%d %x, want main #4 on the committed branch", h.Number.Uint64(), h.Hash())
+	}
+	if hash := chain.GetCanonicalHash(main[1].NumberU64()); hash != main[1].Hash() {
+		t.Fatalf("the committed block is not canonical: have %x want %x", hash, main[1].Hash())
 	}
 }
