@@ -942,6 +942,69 @@ func TestInitialRebuildsEmptyBootstrapSnapshot(t *testing.T) {
 	assertSnapshotStored(t, db, gapHash(t, chain, switchGap), switchMasternodes)
 }
 
+// TestInitialBootstrapFailureIsLocalAndRetryable covers a stored v2 switch
+// header that fails the pin when initial() first runs. The failure is local,
+// so the incoming block is not blamed, and it leaves no initialization state
+// behind: once the pinned header is in place, initial() runs in full, sending
+// the mine period and building the bootstrap snapshot.
+func TestInitialBootstrapFailureIsLocalAndRetryable(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	x := newRepairEngine(db)
+	x.highestQuorumCert = &types.QuorumCert{ProposedBlockInfo: &types.BlockInfo{}}
+	x.config.V2.CurrentConfig = &params.V2Config{
+		MinePeriod:       5,
+		TimeoutPeriod:    10,
+		ExpTimeoutConfig: params.ExpTimeoutConfig{Base: 2, MaxExponent: 4},
+	}
+	x.minePeriodCh = make(chan int, 1)
+	timeoutWorker, err := countdown.NewExpCountDown(10*time.Second, 2, 4)
+	if err != nil {
+		t.Fatalf("new countdown: %v", err)
+	}
+	x.timeoutWorker = timeoutWorker
+	x.timeoutWorker.OnTimeoutFn = func(time.Time, interface{}) error { return nil }
+	defer x.timeoutWorker.StopTimer()
+
+	gap := &types.Header{Number: new(big.Int).SetUint64(testRepairGap), Extra: []byte("gap")}
+	honestNodes := []common.Address{{0x2}, {0x3}, {0x4}}
+	honestSwitch := &types.Header{Number: new(big.Int).SetUint64(testRepairSwitchBlock), Extra: bootstrapExtra(honestNodes)}
+	x.switchPin = utils.SwitchBlockPin{Number: testRepairSwitchBlock, Hash: honestSwitch.Hash(), Set: true}
+
+	forged := &repairTestChain{db: db}
+	forged.addHeader(gap)
+	forgedSwitch := &types.Header{Number: new(big.Int).SetUint64(testRepairSwitchBlock), Extra: bootstrapExtra([]common.Address{{0xbb}})}
+	forged.addHeader(forgedSwitch)
+	err = x.initial(forged, forgedSwitch)
+	if !errors.Is(err, utils.ErrV2SwitchBlockMismatch) || !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+		t.Fatalf("initial() on a switch header that fails the pin = %v, want %v wrapped in %v", err, utils.ErrV2SwitchBlockMismatch, consensus.ErrGapSnapshotUnavailable)
+	}
+	if hash := x.highestQuorumCert.ProposedBlockInfo.Hash; hash != (common.Hash{}) {
+		t.Fatalf("highestQuorumCert set to %x by a failed initial()", hash)
+	}
+	if x.isInitilised {
+		t.Fatal("a failed initial() marked the engine initialised")
+	}
+
+	honest := &repairTestChain{db: db}
+	honest.addHeader(gap)
+	honest.addHeader(honestSwitch)
+	if err := x.initial(honest, honestSwitch); err != nil {
+		t.Fatalf("initial() on the pinned switch header = %v", err)
+	}
+	if !x.isInitilised || x.highestQuorumCert.ProposedBlockInfo.Hash != honestSwitch.Hash() {
+		t.Fatalf("initialised = %v, highest QC = %x; want true, %x", x.isInitilised, x.highestQuorumCert.ProposedBlockInfo.Hash, honestSwitch.Hash())
+	}
+	select {
+	case period := <-x.minePeriodCh:
+		if period != 5 {
+			t.Fatalf("mine period = %d, want 5", period)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the retried initial() did not send the mine period")
+	}
+	assertSnapshotStored(t, db, gap.Hash(), honestNodes)
+}
+
 // Only the snapshot initial() owns is rebuilt. A hole at any other gap block
 // stays an error, so a genuinely missing masternode set is never masked.
 func TestGetSnapshotDoesNotRebuildOtherGaps(t *testing.T) {

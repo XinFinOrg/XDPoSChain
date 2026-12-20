@@ -354,6 +354,19 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 		return nil
 	}
 
+	// The first v2 snapshot is prepared before highestQuorumCert is set, which
+	// marks initialization done: a failure leaves initial to run again in full.
+	// getSnapshot reports the failure as local, as it does on every later read.
+	lastGapNum := x.bootstrapGapNumber()
+	if lastGapHeader := chain.GetHeaderByNumber(lastGapNum); lastGapHeader != nil {
+		_, err := loadSnapshot(x.db, lastGapHeader.Hash())
+		reportBootstrapSnapshotLoad(x.db, lastGapNum, lastGapHeader.Hash(), err)
+	}
+	if _, err := x.getSnapshot(chain, lastGapNum, true); err != nil {
+		log.Error("[initial] Error while preparing the first v2 snapshot", "v2switch", x.config.V2.SwitchBlock.Uint64(), "error", err)
+		return err
+	}
+
 	var quorumCert *types.QuorumCert
 	var err error
 
@@ -385,21 +398,6 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 			return err
 		}
 		x.restoreCommittedBlock(chain, header)
-	}
-
-	// Initial first v2 snapshot
-	lastGapNum, _ := x.config.GapBlockNumber(x.config.V2.SwitchBlock.Uint64())
-	lastGapHeader := chain.GetHeaderByNumber(lastGapNum)
-	lastGapHash := lastGapHeader.Hash()
-
-	_, err = loadSnapshot(x.db, lastGapHash)
-	reportBootstrapSnapshotLoad(x.db, lastGapNum, lastGapHash, err)
-
-	// A stored snapshot is used only while it matches the switch header; see
-	// bootstrapSnapshot, which getSnapshot goes through as well.
-	if _, err := x.bootstrapSnapshot(chain, lastGapNum, lastGapHash); err != nil {
-		log.Error("[initial] Error while preparing the first v2 snapshot", "v2switch", x.config.V2.SwitchBlock.Uint64(), "error", err)
-		return err
 	}
 
 	// Initial timeout
