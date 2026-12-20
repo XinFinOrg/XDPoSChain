@@ -35,6 +35,7 @@
     "dynamicGasLimitBlock": 50000,
     "tipProportionalRewardBlock": 50000,
     "tipUpgradePenaltyBlock": 50000,
+    "tipValidatorOrderBlock": 2178900,
     "trc21IssuerSMC": "0x8c0faeb5C6bEd2129b8674F262Fd45c4e9468bee",
     "xdcxListingSMC": "0xDE34dD0f536170993E8CFF639DdFfCF1A85D3E53",
     "relayerRegistrationSMC": "0x16c63b79f9C8784168103C0b74E6A59EC2de4a02",
