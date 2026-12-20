@@ -3630,7 +3630,11 @@ func TestRefuseUnanchoredFastSyncRewind(t *testing.T) {
 			if tt.executed {
 				tester.stateDb.Put(chain.blockm[chain.chain[tt.snap]].Root().Bytes(), []byte{0x00})
 			}
-			err := tester.downloader.refuseUnanchoredFastSync(335, tt.trusted)
+			if tt.trusted {
+				pivot := chain.headerm[chain.chain[335]]
+				tester.downloader.SetPivotBlock(335, pivot.Hash(), pivot.Root)
+			}
+			err := tester.downloader.RefuseUnanchoredFastSync(335)
 			if got := errors.Is(err, ErrFastSyncUntrustedEpochSwitch); got != tt.wantErr {
 				t.Fatalf("refusal error = %v, want refusal %v", err, tt.wantErr)
 			}
@@ -3799,11 +3803,11 @@ func TestDownloaderUnregisterPeerNeverRegistered(t *testing.T) {
 	}
 }
 
-// TestRefuseUnpinnedFastSync checks the refusal the handler runs before it
-// picks fast sync. On XDPoS without a pinned pivot hash, it refuses and drops
-// snap data above an executed genesis head. A pinned hash or a chain without
-// XDPoS changes nothing.
-func TestRefuseUnpinnedFastSync(t *testing.T) {
+// TestRefuseUnanchoredFastSyncAnyPivot checks the refusal the handler runs
+// before it picks fast sync, with AnyFastSyncPivot. On XDPoS without a pinned
+// pivot hash, it refuses and drops snap data above an executed genesis head. A
+// pinned hash or a chain without XDPoS changes nothing.
+func TestRefuseUnanchoredFastSyncAnyPivot(t *testing.T) {
 	t.Parallel()
 
 	chain := testChainBase.shorten(400)
@@ -3832,7 +3836,7 @@ func TestRefuseUnpinnedFastSync(t *testing.T) {
 				pivot := chain.headerm[chain.chain[335]]
 				tester.downloader.SetPivotBlock(335, pivot.Hash(), pivot.Root)
 			}
-			err := tester.downloader.RefuseUnpinnedFastSync()
+			err := tester.downloader.RefuseUnanchoredFastSync(AnyFastSyncPivot)
 			if got := errors.Is(err, ErrFastSyncUntrustedEpochSwitch); got != tt.wantErr {
 				t.Fatalf("refusal error = %v, want refusal %v", err, tt.wantErr)
 			}

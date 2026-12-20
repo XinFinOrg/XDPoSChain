@@ -308,7 +308,7 @@ func (pm *handler) syncMode(currentBlock *types.Header) downloader.SyncMode {
 		// refuses: synchronise skips any peer no heavier than the snap head, and
 		// the ancestor search starts from the snap head. The refusal also drops
 		// that snap data, so the full sync starts from the genesis.
-		if err := pm.downloader.RefuseUnpinnedFastSync(); err != nil {
+		if err := pm.downloader.RefuseUnanchoredFastSync(downloader.AnyFastSyncPivot); err != nil {
 			if err != downloader.ErrFastSyncUntrustedEpochSwitch {
 				log.Error("Failed to drop snap data left by an unpinned fast sync", "err", err)
 			}

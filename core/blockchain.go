@@ -1261,9 +1261,7 @@ func (bc *BlockChain) TrustFastSyncPivot(header *types.Header) error {
 	if !ok || engine.EngineV2 == nil {
 		return nil
 	}
-	// The pivot hash already matched the operator's pin, so a failure here is
-	// this node's (a database write it refused), not the peer's that served the
-	// pivot. Classified as local, it does not back that peer off.
+	// The pivot hash already matched the operator's pin.
 	if err := engine.EngineV2.TrustFastSyncPivot(header); err != nil {
 		return wrapLocalCondition(err)
 	}
