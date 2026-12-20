@@ -144,6 +144,10 @@ func (x *XDPoS_v2) getSnapshot(chain consensus.ChainReader, number uint64, isGap
 	if gapBlockNum == x.bootstrapGapNumber() {
 		snap, err := x.bootstrapSnapshot(chain, gapBlockNum, gapBlockHash)
 		if err != nil {
+			// Local, including a switch header that fails the pin. One in a
+			// VerifyHeaders batch is refused by engine_v1, whose result reaches the
+			// caller before any v2 header's, so the batch is blamed there. This
+			// error decides only for a switch header already in the database.
 			return nil, fmt.Errorf("%w: bootstrap gap block %v (%s): %w",
 				consensus.ErrGapSnapshotUnavailable, gapBlockNum, gapBlockHash.Hex(), err)
 		}
