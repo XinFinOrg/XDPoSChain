@@ -184,17 +184,17 @@ var createGasTests = []struct {
 	// legacy create(0, 0, 0xc000) without 3860 used
 	{"0x61C00060006000f0" + "600052" + "60206000F3", false, 41237, 41237},
 	// legacy create(0, 0, 0xc000) _with_ 3860
-	{"0x61C00060006000f0" + "600052" + "60206000F3", true, 204909, 207811},
+	{"0x61C00060006000f0" + "600052" + "60206000F3", true, 204909, 204909},
 	// create2(0, 0, 0xc001, 0) without 3860
 	{"0x600061C00160006000f5" + "600052" + "60206000F3", false, 50471, 50471},
 	// create2(0, 0, 0x20001, 0) (too large), with 3860
 	{"0x60006202000160006000f5" + "600052" + "60206000F3", true, 32012, createGasSearchCeiling},
 	// create2(0, 0, 0xc000, 0)
 	// This case is trying to deploy code at (within) the Osaka limit
-	{"0x600061C00060006000f5" + "600052" + "60206000F3", true, 214128, 217030},
+	{"0x600061C00060006000f5" + "600052" + "60206000F3", true, 214128, 214128},
 	// create2(0, 0, 0x10001, 0)
 	// This case exceeds the Osaka initcode limit but stays within the Amsterdam one
-	{"0x60006201000160006000f5" + "600052" + "60206000F3", true, 223363, 226265},
+	{"0x60006201000160006000f5" + "600052" + "60206000F3", true, 223363, 223363},
 	// create2(0, 0, 0x20001, 0)
 	// This case is trying to deploy code exceeding the Amsterdam limit
 	{"0x60006202000160006000f5" + "600052" + "60206000F3", true, 32024, createGasSearchCeiling}}
@@ -224,6 +224,8 @@ func TestCreateGas(t *testing.T) {
 			legacyConfig.AmsterdamBlock = nil
 			chainConfig := &legacyConfig
 			if tt.eip3860 {
+				// ExtraEips re-enables EIP-3860; the Amsterdam guard in
+				// gasCreateEip3860 keeps gasCreateEip8037 in place.
 				config.ExtraEips = []int{3860}
 				chainConfig = params.MergedTestChainConfig
 			}

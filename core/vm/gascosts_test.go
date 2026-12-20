@@ -78,8 +78,8 @@ func TestGasBudget(t *testing.T) {
 	if prior.RegularGas != 100 || prior.StateGas != 10 {
 		t.Errorf("Charge pre-charge budget mismatch: %v", prior)
 	}
-	if spill.RegularGas != 93 || spill.StateGas != 0 {
-		t.Errorf("Charge with spillover: have %v, want <93,0>", spill)
+	if spill.RegularGas != 93 || spill.StateGas != 0 || spill.Spilled != 2 {
+		t.Errorf("Charge with spillover: have %v, want <93,0> with 2 borrowed", spill)
 	}
 	if spill.UsedRegularGas != 5 || spill.UsedStateGas != 12 {
 		t.Errorf("Charge usage mismatch: regular %d state %d", spill.UsedRegularGas, spill.UsedStateGas)
@@ -116,7 +116,7 @@ func TestGasBudget(t *testing.T) {
 	// Absorb reclaims the unused regular gas and the child reservoir.
 	caller := GasBudget{RegularGas: 100, UsedRegularGas: 40}
 	leftover := GasBudget{RegularGas: 25, StateGas: 7, UsedRegularGas: 15, UsedStateGas: 3}
-	caller.Absorb(leftover, 40)
+	caller.Absorb(leftover)
 	if caller.RegularGas != 125 || caller.StateGas != 7 {
 		t.Errorf("Absorb balance: have %v", caller)
 	}
@@ -134,7 +134,7 @@ func TestGasBudget(t *testing.T) {
 		t.Errorf("ExitRevert: have %v", got)
 	}
 	halt := GasBudget{RegularGas: 9, StateGas: 20, UsedRegularGas: 3, UsedStateGas: 0}
-	if got := halt.ExitHalt(20); got.RegularGas != 0 || got.StateGas != 20 || got.UsedRegularGas != 12 {
+	if got := halt.ExitHalt(); got.RegularGas != 0 || got.StateGas != 20 || got.UsedRegularGas != 12 {
 		t.Errorf("ExitHalt: have %v", got)
 	}
 
@@ -152,6 +152,32 @@ func TestGasBudget(t *testing.T) {
 			t.Errorf("IsZero %s: have %v, want %v", tc.name, got, tc.want)
 		}
 	}
+}
+
+// Absorb repays the caller's outstanding spill from the child's leftover
+// reservoir before crediting it, mirroring an inline state-gas refund.
+func TestAbsorbRepaysSpillBeforeReservoir(t *testing.T) {
+	initial := NewGasBudget(1000, 0)
+	b := initial
+	b.ChargeState(150) // reservoir empty: all 150 borrowed from regular gas
+	if b.Spilled != 150 || b.RegularGas != 850 {
+		t.Fatalf("after charge: spilled=%d regular=%d, want 150/850", b.Spilled, b.RegularGas)
+	}
+
+	child := NewGasBudget(0, 0)
+	child.RefundState(200) // a child refund hands 200 state gas back to the caller
+	b.Absorb(child)
+
+	if b.Spilled != 0 {
+		t.Fatalf("spilled = %d, want 0 (repaid from the child refund)", b.Spilled)
+	}
+	if b.RegularGas != 1000 || b.StateGas != 50 {
+		t.Fatalf("regular=%d reservoir=%d, want 1000/50", b.RegularGas, b.StateGas)
+	}
+	if b.UsedStateGas != -50 {
+		t.Fatalf("used state = %d, want -50", b.UsedStateGas)
+	}
+	assertBudgetSane(t, initial, b)
 }
 
 func TestGasBudgetAsTracing(t *testing.T) {
@@ -222,22 +248,22 @@ func TestGasCostsStateGasIsZero(t *testing.T) {
 // the reservoir on REVERT.
 func TestExitRevertKeepsUncappedReservoir(t *testing.T) {
 	g := GasBudget{RegularGas: 100, StateGas: math.MaxUint64}
-	if got := g.ExitRevert(); got.StateGas != math.MaxUint64 {
-		t.Fatalf("ExitRevert state reservoir = %d, want %d", got.StateGas, uint64(math.MaxUint64))
+	if got := g.ExitRevert(); got.StateGas != math.MaxUint64 || got.RegularGas != 100 {
+		t.Fatalf("ExitRevert: have %v, want regular 100 and state %d", got, uint64(math.MaxUint64))
 	}
 	// A signed refund is subtracted without narrowing the reservoir.
 	g = GasBudget{StateGas: math.MaxUint64 - 100, UsedStateGas: -100}
 	if got, want := g.ExitRevert().StateGas, uint64(math.MaxUint64-200); got != want {
 		t.Fatalf("ExitRevert refunded reservoir = %d, want %d", got, want)
 	}
-	// ExitHalt applies the same unsigned adjustment and only burns the
-	// spillover above the frame's initial reservoir.
-	g = GasBudget{StateGas: math.MaxUint64 - 100, UsedStateGas: 100}
-	got := g.ExitHalt(math.MaxUint64 - 10)
-	if got.StateGas != math.MaxUint64-10 {
-		t.Fatalf("ExitHalt state reservoir = %d, want %d", got.StateGas, uint64(math.MaxUint64-10))
+	// ExitHalt applies the same unsigned adjustment, burns all regular gas and
+	// repays the borrowed amount before restoring the reservoir.
+	g = GasBudget{RegularGas: 5, StateGas: math.MaxUint64 - 100, UsedStateGas: 100, Spilled: 3}
+	got := g.ExitHalt()
+	if want := uint64(math.MaxUint64 - 3); got.StateGas != want {
+		t.Fatalf("ExitHalt state reservoir = %d, want %d", got.StateGas, want)
 	}
-	if got.UsedRegularGas != 10 {
-		t.Fatalf("ExitHalt burned regular gas = %d, want 10", got.UsedRegularGas)
+	if got.RegularGas != 0 || got.UsedRegularGas != 8 || got.Spilled != 0 {
+		t.Fatalf("ExitHalt terminal budget = %v, want regular 0, used regular 8, spilled 0", got)
 	}
 }

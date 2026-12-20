@@ -510,7 +510,7 @@ func testCallContractAtHash(t *testing.T, client *rpc.Client) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 204_600 {
+	if gas != 21_000 {
 		t.Fatalf("unexpected gas price: %v", gas)
 	}
 	block, err := ec.HeaderByNumber(context.Background(), big.NewInt(1))
@@ -537,7 +537,7 @@ func testCallContract(t *testing.T, client *rpc.Client) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 204_600 {
+	if gas != 21_000 {
 		t.Fatalf("unexpected gas price: %v", gas)
 	}
 	// CallContract
@@ -680,7 +680,7 @@ func testAtFunctions(t *testing.T, client *rpc.Client) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 204_600 {
+	if gas != 21_000 {
 		t.Fatalf("unexpected gas limit: %v", gas)
 	}
 	// EstimateGasAtBlockHash
@@ -688,7 +688,7 @@ func testAtFunctions(t *testing.T, client *rpc.Client) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 204_600 {
+	if gas != 21_000 {
 		t.Fatalf("unexpected gas limit: %v", gas)
 	}
 

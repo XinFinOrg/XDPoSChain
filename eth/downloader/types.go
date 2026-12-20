@@ -19,12 +19,18 @@ package downloader
 import (
 	"fmt"
 
+	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 )
 
 // peerDropFn drops the exact connection a verdict was made against; peer ids
 // can be reused by a reconnect.
 type peerDropFn func(id string, peer Peer)
+
+type headerTask struct {
+	headers []*types.Header
+	hashes  []common.Hash
+}
 
 // dataPack is a data message returned by a peer for some query.
 type dataPack interface {
@@ -37,6 +43,7 @@ type dataPack interface {
 type headerPack struct {
 	peerId  string
 	headers []*types.Header
+	hashes  []common.Hash
 }
 
 func (p *headerPack) PeerId() string { return p.peerId }
@@ -48,6 +55,8 @@ type bodyPack struct {
 	peerId       string
 	transactions [][]*types.Transaction
 	uncles       [][]*types.Header
+	txHashes     []common.Hash
+	uncleHashes  []common.Hash
 }
 
 func (p *bodyPack) PeerId() string { return p.peerId }
@@ -63,6 +72,7 @@ func (p *bodyPack) Stats() string { return fmt.Sprintf("%d:%d", len(p.transactio
 type receiptPack struct {
 	peerId   string
 	receipts [][]*types.Receipt
+	hashes   []common.Hash
 }
 
 func (p *receiptPack) PeerId() string { return p.peerId }

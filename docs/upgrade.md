@@ -716,6 +716,16 @@ From `tipBaseFeeBurnBlock` the base fee part of an ordinary transaction fee is b
 - `eth_getTokenStats` reports `v2.burned` as a checkpointed cumulative total: the value stored at an epoch's checkpoint is the previous non-zero total plus `baseFee × gasUsed` summed over the buffer epoch, from the first epoch switch to the block before the paying checkpoint. The supply tracer reports `burn.1559` as that product for the block it traces. From the burn fork on the per-block increment matches the burn for blocks at or after the fork and for transactions paid in XDC, whose block proposer owner is registered and that are not special transactions to the randomize contract or the block signers, which, when executed (a randomize transaction, or a block-signer transaction before `TIPSigning`), bypass the fee-cap check and pay a charge no account receives, so the figure matches only when their gas price equals the base fee: above it they are understated by the tip, below it they are overstated by the difference, and a zero-price one pays nothing while the figure counts the whole base fee; from `TIPSigning` on a block-signer transaction pays no fee and reports no gas used, so it moves neither figure; for the earlier blocks above `tipTRC21FeeBlock` it is nominal for ordinary transactions, because the base fee was paid out instead, while an executed special transaction is credited to no account before the fork either, so the same comparison against the base fee applies to it at every height; at or below that height the figure was already exact for ordinary transactions, because the base fee was either not yet in the header or burned through the coinbase branch — except when `eip1559Block` and `tipTRC21FeeBlock` coincide: that block already carries a base fee but still takes the coinbase branch, so a zero-price special transaction there is counted in full, the same exception the fork blocks carry. Above `tipTRC21FeeBlock`, when the owner is not registered nothing is credited back, so the whole `gasPrice × gasUsed` leaves circulation and the figure understates the burn by the tip. The base fee is the active gas tier price, so a transaction priced at that tier leaves a zero tip and pays the owner nothing; the pool's minimum tip is also zero. For TRC21-sponsored transactions no XDC gas charge is withdrawn from the sender: the charge comes out of the token's fee capacity, which block processing debits from the issuer's XDC balance. From `max(tipBaseFeeBurnBlock, tipTRC21FeeBlock + 1)` on the owner branch pays only the tip and the TRC21 gas price is the base fee of the tier, so the reported burn covers those transactions as well; when `tipBaseFeeBurnBlock` and `tipTRC21FeeBlock` share a height, that activation block still takes the coinbase branch, whose EIP-1559 tip is zero there as well, so the figure is exact there too. The cumulative `v2.burned` keeps the nominal values it recorded above `tipTRC21FeeBlock` and before the fork, so it does not become an exact actual-burn total at the fork; only its increments do, and the increment of the checkpoint that straddles activation still carries the nominal part of the blocks before the fork.
 - Once a network has passed the fork, giving the base fee back to the owner is another consensus change: it needs a new fork height and another coordinated upgrade. No chain-config value turns the rule off.
 
+## Parole Counts Distinct Signed Blocks
+
+From `tipUpgradePenaltyBlock` on, a penalised candidate leaves the penalty list once it has been penalised for `limitPenaltyEpoch` epochs in a row and has signed at least `minimumSigningTx` merge-sign blocks in the epoch before the switch. Each signed block now counts once per signer. Earlier binaries counted every signing transaction, so repeated signatures of one block added up.
+
+- The penalty list is consensus data: at every epoch switch `verifyHeader` recomputes it and rejects a header whose `Penalties` differ. The new count has no fork height of its own.
+- Mainnet leaves `tipUpgradePenaltyBlock` unset and is not affected.
+- Localnet sets `tipUpgradePenaltyBlock` to 0, so it runs the new count from genesis. A localnet or custom network that already has history past its `tipUpgradePenaltyBlock` is affected the same way as testnet and devnet; its history was not checked.
+- On testnet both rules give the same penalty list at every epoch switch from 83,600,502 to 86,337,900, so this binary accepts that history. Devnet history was not checked.
+- On testnet, devnet and any other network past its `tipUpgradePenaltyBlock`, upgrade every node, masternodes and full or RPC nodes alike, together between two epoch switches. Every node recomputes the penalty list when it imports an epoch-switch block, so a node on an earlier binary disagrees whenever a parolee reaches `minimumSigningTx` only by counting repeated signatures, and the two versions then reject each other's epoch-switch block.
+
 ## HTTP/WS RPC Defaults
 
 The HTTP and WebSocket RPC defaults are loopback-only. A node that exposes RPC to a network must opt in explicitly.
@@ -757,3 +767,30 @@ grep -nE '^[[:space:]]*(HTTPHost|HTTPCors|HTTPVirtualHosts|HTTPModules|WSHost|WS
 ```
 
 A removed `HTTPHost` falls back to `127.0.0.1` when `--http` is given, a removed `HTTPCors`, `HTTPVirtualHosts` or `WSOrigins` restores the safe defaults described above, and a removed `HTTPModules` or `WSModules` restores the default `eth,net,txpool,web3,XDPoS` set. Alternatively, regenerate the file with `XDC dumpconfig` from this release.
+
+## XDPoS v2 Highest Voted Round
+
+A masternode records the highest XDPoS v2 round it has voted in, under the chain database key `XDPoSV2HighestVotedRound`, before it signs the vote, and loads it at startup. A restarted node therefore does not vote a second time in a round it already voted in (CertiK finding XDC-14). Only the round is recorded, not the hash of the block voted for.
+
+- Upgrade: a database written by an older binary has no record, and the node starts as if it had never voted, which is what every node did before this change. The record appears with the first vote. An older binary ignores the key, so a downgrade needs no migration.
+- Copied data directories: the record belongs to the node that wrote it, and a copy of its `chaindata` carries it along. On the same network it is a lower bound on the current round and has no effect; if that network has since rolled back, clear it with `--set-head` as described below.
+- Durability: the record is written without an fsync. It survives a process restart, including a crash or a kill, but a machine crash or power loss can lose the latest write.
+- Unreadable record: when the record exists but cannot be read, or is not 8 bytes long, the node keeps syncing and relaying blocks but does not vote. It logs `The highest voted round on disk cannot be read` at error level at startup and on every vote it refuses, and counts each refused vote in the `consensus/voted-round-unavailable` metric. The same metric counts votes dropped because the record could not be written; the node then tries again with the next proposal.
+
+### `--set-head` clears the record
+
+Starting the node with `--set-head` clears the record, on disk and in the engine, once the rollback has completed. A coordinated rollback of all masternodes, as used in incident recovery, replays rounds the nodes have already voted in; with the record kept, every node would refuse those proposals and rounds would advance only through timeouts until they passed the recorded round. Automatic rewinds keep the record: startup repair, the rewind for a changed chain config and `debug_setHead`. If clearing fails, the node does not start and reports `fail to clear the highest voted round after rollback`; if it stops between the rollback and the clearing, start it again with `--set-head` set to the block number the rollback reached, the `target` in the `Start rollback` and `Rollback completed` log lines. The head already sits at that block, so the retry rolls back nothing and only clears the record.
+
+Do not retry with a negative value. A negative value counts back from the current head, and after a completed rollback that is the rolled back head: retrying `--set-head -10` on a node rolled back from 100 to 90 rolls it back again, to 80.
+
+A node whose head is the genesis block cannot clear the record with `--set-head`: `0` is rejected, and every negative value reaches below genesis. Stop the node and delete the key from its chain database instead:
+
+```sh
+XDC db delete --datadir <datadir> XDPoSV2HighestVotedRound
+```
+
+Clearing the record also removes the protection for the rounds this node voted in before it stopped, so do not use `--set-head` on a single node as a routine restart.
+
+### Recovery from an unreadable record
+
+Make sure the network has moved past the rounds this node may have voted in, for example that the chain head has advanced while the node was stopped, then start the node once with `--set-head -1`. That rolls back one block, which the node imports again, and clears the record; the node votes again from the next round it is offered. If the node stops before the record is cleared, retry with the absolute block number as described above, not with `-1` again; at genesis, delete the key with `XDC db delete` instead.

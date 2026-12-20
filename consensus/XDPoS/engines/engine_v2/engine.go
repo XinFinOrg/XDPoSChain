@@ -23,6 +23,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/consensus/clique"
 	"github.com/XinFinOrg/XDPoSChain/consensus/misc"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
@@ -62,6 +63,10 @@ type XDPoS_v2 struct {
 	BroadcastCh  chan interface{}
 	minePeriodCh chan int
 	newRoundCh   chan types.Round
+
+	quit         chan struct{} // Closed by Close to stop the background goroutines
+	periodicDone chan struct{} // Closed by periodicJob on the way out
+	closeOnce    sync.Once
 
 	timeoutWorker *countdown.CountdownTimer // Timer to generate broadcast timeout msg if threashold reached
 	timeoutCount  int                       // number of timeout being sent
@@ -104,6 +109,10 @@ type XDPoS_v2 struct {
 	// branch off the new one. Protected by lock.
 	provenCommit      common.Hash
 	provenDescendants *lru.Cache[common.Hash, struct{}]
+	// votedRoundErr is set when the highest voted round persisted by an
+	// earlier run cannot be read. The round is then unknown, and sendVote
+	// refuses to vote while it is set. Protected by lock.
+	votedRoundErr error
 
 	latestReward         map[string]interface{}
 	latestRewardBlocknum uint64
@@ -170,6 +179,8 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		BroadcastCh:     make(chan interface{}),
 		minePeriodCh:    minePeriodCh,
 		newRoundCh:      newRoundCh,
+		quit:            make(chan struct{}),
+		periodicDone:    make(chan struct{}),
 
 		round2epochBlockInfo: lru.NewCache[types.Round, *types.BlockInfo](utils.InMemoryRound2Epochs),
 
@@ -196,6 +207,16 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 
 		provenDescendants: lru.NewCache[common.Hash, struct{}](provenDescendantsLimit),
 	}
+	// Resume from the highest round this node voted in before a restart, so
+	// that it does not vote in that round again. A record that cannot be read
+	// leaves the round unknown: the node keeps running but refuses to vote
+	// (see sendVote) rather than reading it as "never voted".
+	if round, err := rawdb.ReadXdposV2HighestVotedRound(db); err != nil {
+		engine.votedRoundErr = err
+		log.Error(votedRoundUnknownMsg, "err", err)
+	} else {
+		engine.highestVotedRound = types.Round(round)
+	}
 	// Add callback to the timer
 	timeoutTimer.OnTimeoutFn = engine.OnCountdownTimeout
 
@@ -203,6 +224,38 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 	config.V2.BuildConfigIndex()
 
 	return engine, nil
+}
+
+// Close stops the periodic pool hygiene job and the countdown timer, and
+// returns once both have exited, including any timeout callback already
+// running. It is safe to call more than once.
+func (x *XDPoS_v2) Close() error {
+	x.closeOnce.Do(func() {
+		// newEngine sets quit, periodicDone and timeoutWorker together, so a nil
+		// quit means no goroutine was ever started for this engine.
+		if x.quit == nil {
+			return
+		}
+		close(x.quit)
+		x.timeoutWorker.StopTimer()
+		// StopTimer joins the timer loop, not the callback goroutines it
+		// spawned. A callback that passed its quit check before the close holds
+		// x.lock for the whole timeout, so taking the lock waits it out.
+		x.lock.Lock()
+		x.lock.Unlock()
+		<-x.periodicDone
+	})
+	return nil
+}
+
+// quitClosed reports whether Close has started shutting the engine down.
+func (x *XDPoS_v2) quitClosed() bool {
+	select {
+	case <-x.quit:
+		return true
+	default:
+		return false
+	}
 }
 
 func (x *XDPoS_v2) UpdateParams(header *types.Header) {
@@ -221,7 +274,10 @@ func (x *XDPoS_v2) UpdateParams(header *types.Header) {
 	}
 	// avoid deadlock
 	go func() {
-		x.minePeriodCh <- currentConfig.MinePeriod
+		select {
+		case x.minePeriodCh <- currentConfig.MinePeriod:
+		case <-x.quit:
+		}
 	}()
 }
 
@@ -255,6 +311,26 @@ func (x *XDPoS_v2) Initial(chain consensus.ChainReader, header *types.Header) er
 	if gapChain, ok := chain.(GapStateReader); ok {
 		x.RepairGapSnapshots(gapChain)
 	}
+	return nil
+}
+
+// ResetHighestVotedRound forgets the highest round this node has voted in, on
+// disk and in memory, including a record that could not be read. Only the
+// operator rollback at startup (--set-head) calls it: after a coordinated
+// rollback the network votes again in rounds this node may already have voted
+// in, and a kept record would refuse those votes until the rounds catch up.
+// Automatic rewinds must not call it, since the rounds this node voted in are
+// still live for the rest of the network.
+func (x *XDPoS_v2) ResetHighestVotedRound() error {
+	x.lock.Lock()
+	defer x.lock.Unlock()
+
+	if err := rawdb.DeleteXdposV2HighestVotedRound(x.db); err != nil {
+		return err
+	}
+	log.Warn("Cleared the highest voted round", "previous", x.highestVotedRound, "unreadable", x.votedRoundErr != nil)
+	x.highestVotedRound = 0
+	x.votedRoundErr = nil
 	return nil
 }
 
@@ -360,7 +436,10 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 	log.Warn("[initial] miner wait period", "period", currentConfig.MinePeriod)
 	// avoid deadlock
 	go func() {
-		x.minePeriodCh <- currentConfig.MinePeriod
+		select {
+		case x.minePeriodCh <- currentConfig.MinePeriod:
+		case <-x.quit:
+		}
 	}()
 
 	// Kick-off the countdown timer
@@ -1256,7 +1335,10 @@ func (x *XDPoS_v2) setNewRound(blockChainReader consensus.ChainReader, round typ
 
 func (x *XDPoS_v2) broadcastToBftChannel(msg interface{}) {
 	go func() {
-		x.BroadcastCh <- msg
+		select {
+		case x.BroadcastCh <- msg:
+		case <-x.quit:
+		}
 	}()
 }
 
@@ -1503,13 +1585,25 @@ func (x *XDPoS_v2) GetPenalties(chain consensus.ChainReader, header *types.Heade
 	return epochSwitchInfo.Penalties
 }
 
-func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.Header) []common.Address {
+// GetStandbynodes reads the gap snapshot again instead of trusting
+// epochSwitchInfo.Standbynodes, which is cached empty when the snapshot was
+// missing (e.g. below the fast-sync pivot). A missing snapshot is an error, not
+// an empty pool: the reward checkpoint pays protectors and observers from it,
+// and paying no one would diverge from the network's state root.
+func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.Header) ([]common.Address, error) {
 	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{header}, header.Hash())
 	if err != nil {
-		log.Error("[GetStandbynodes] Adaptor v2 getEpochSwitchInfo has error", "err", err)
-		return []common.Address{}
+		return nil, err
 	}
-	return epochSwitchInfo.Standbynodes
+	number := epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()
+	if number == 0 {
+		return []common.Address{}, nil
+	}
+	snap, err := x.getSnapshot(chain, number, false)
+	if err != nil {
+		return nil, fmt.Errorf("cannot derive the standby pool of epoch switch block %d: %w", number, err)
+	}
+	return standbynodesFromSnapshot(snap, epochSwitchInfo.Masternodes, epochSwitchInfo.Penalties), nil
 }
 
 // Calculate masternodes for a block number and parent hash. In V2, truncating candidates[:MaxMasternodes] is done in this function.
@@ -1624,12 +1718,17 @@ func (x *XDPoS_v2) allowedToSend(chain consensus.ChainReader, blockHeader *types
 // Periodlly execution(Attached to engine initialisation during "new"). Used for pool cleaning etc
 func (x *XDPoS_v2) periodicJob() {
 	go func() {
+		defer close(x.periodicDone)
 		ticker := time.NewTicker(utils.PeriodicJobPeriod * time.Second)
 		defer ticker.Stop()
 		for {
-			<-ticker.C
-			x.hygieneVotePool()
-			x.hygieneTimeoutPool()
+			select {
+			case <-ticker.C:
+				x.hygieneVotePool()
+				x.hygieneTimeoutPool()
+			case <-x.quit:
+				return
+			}
 		}
 	}()
 }

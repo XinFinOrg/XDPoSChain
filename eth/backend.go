@@ -304,6 +304,15 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 			return nil, fmt.Errorf("fail to rollback: target=%d, current=%d, err: %w", rollbackTarget, currentNumber, err)
 		}
 		log.Warn("Rollback completed", "target", rollbackTarget)
+		// An explicit rollback is how the masternodes recover together: each
+		// rewinds and votes again in rounds it may already have voted in, so the
+		// highest voted round is cleared here. Only here: automatic rewinds
+		// (startup repair, config rewinds, debug_setHead) keep it.
+		if engine, ok := eth.blockchain.Engine().(*XDPoS.XDPoS); ok {
+			if err := engine.EngineV2.ResetHighestVotedRound(); err != nil {
+				return nil, fmt.Errorf("fail to clear the highest voted round after rollback to %d: %w", rollbackTarget, err)
+			}
+		}
 	}
 
 	if engine, ok := eth.blockchain.Engine().(*XDPoS.XDPoS); ok {
@@ -790,6 +799,12 @@ func (e *Ethereum) Stop() error {
 	log.Info("Stopping Ethereum miner start")
 	e.miner.Stop()
 	log.Info("Ethereum miner stopped")
+
+	log.Info("Stopping Ethereum consensus engine")
+	if err := e.engine.Close(); err != nil {
+		log.Error("Ethereum consensus engine stop failed", "err", err)
+	}
+	log.Info("Ethereum consensus engine stopped")
 
 	log.Info("Stopping Ethereum eventMux start")
 	e.eventMux.Stop()
