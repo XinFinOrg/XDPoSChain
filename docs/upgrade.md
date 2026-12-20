@@ -328,10 +328,6 @@ Fast sync does not execute the blocks below its pivot and does not fully verify 
 - Nodes started with `--syncmode fast` (`SYNC_MODE=fast` in the start scripts) without the three pivot values. They now run a full sync, which takes longer. The start scripts default to `full`.
 - Nodes that completed a fast sync with an earlier binary have no pinned pivot recorded. If such a node has to re-execute pruned blocks across an epoch switch whose gap snapshot it lacks, for example to reorganise onto a side chain, that re-execution is refused. Resynchronise it with a pinned pivot or with a full sync.
 
-### Apothem v2 switch block
-
-Apothem (chain ID 51) imports its v1 headers without full verification, so even a full sync does not compare checkpoint signer lists, and the first v2 epoch starts from the masternode list in the v2 switch header. The hash of that header, block 56828700, is now built in: `0x5ac967a20d0826edb4e50d0d6ceb6c2f3ae3356b43b28b307756e42e0bd35905`. Header verification refuses any other block at that height with `v2 switch block does not match the pinned hash`, and the first v2 snapshot is built only from the pinned header. Nodes on the canonical Apothem chain are not affected.
-
 ### How to fast sync
 
 Read the pivot's number, hash and state root from a node you trust, for example with `eth_getBlockByNumber` on your own synced node, and start an empty data directory with all three flags. A pivot whose hash differs from `--fastsyncpivothash` is refused with `pivot block hash mismatch`.
