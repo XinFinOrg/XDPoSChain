@@ -25,15 +25,20 @@ import (
 	"net"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/XinFinOrg/XDPoSChain/common/mclock"
 	"github.com/XinFinOrg/XDPoSChain/internal/testlog"
+	"github.com/XinFinOrg/XDPoSChain/internal/testshort"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/p2p/discover/v5wire"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
+	"github.com/XinFinOrg/XDPoSChain/p2p/netutil"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
+	"github.com/stretchr/testify/require"
 )
 
 // Real sockets, real crypto: this test checks end-to-end connectivity for UDPv5.
@@ -109,7 +114,7 @@ func startLocalhostV5(t *testing.T, cfg Config) *UDPv5 {
 
 // This test checks that incoming PING calls are handled correctly.
 func TestUDPv5_pingHandling(t *testing.T) {
-	skipLongInShortMode(t)
+	testshort.Skip(t)
 	t.Parallel()
 
 	test := newUDPV5Test(t)
@@ -128,7 +133,7 @@ func TestUDPv5_pingHandling(t *testing.T) {
 
 // This test checks that incoming 'unknown' packets trigger the handshake.
 func TestUDPv5_unknownPacket(t *testing.T) {
-	skipLongInShortMode(t)
+	testshort.Skip(t)
 	t.Parallel()
 
 	test := newUDPV5Test(t)
@@ -164,16 +169,89 @@ func TestUDPv5_unknownPacket(t *testing.T) {
 	})
 }
 
+// This test checks that invalid discv5 packets are forwarded to the Unhandled
+// channel without blocking and that the forwarded packet keeps its bytes.
+func TestUDPv5_unhandledPacket(t *testing.T) {
+	key := newkey()
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ln := enode.NewLocalNode(db, key)
+	udp := &UDPv5{
+		localNode: ln,
+		codec:     v5wire.NewCodec(ln, key, mclock.System{}, nil),
+	}
+	addr := &net.UDPAddr{IP: net.IP{127, 0, 0, 1}, Port: 30303}
+
+	// A full Unhandled channel without a receiver must not block dispatch.
+	full := make(chan ReadPacket, 1)
+	full <- ReadPacket{}
+	udp.unhandled = full
+	if err := udp.handlePacket([]byte{0x00}, addr); err != nil {
+		t.Fatalf("handlePacket error with full unhandled channel: %v", err)
+	}
+
+	// The forwarded packet must retain its original bytes after the input buffer changes.
+	unhandled := make(chan ReadPacket, 1)
+	udp.unhandled = unhandled
+	raw := []byte{0x01, 0x02, 0x03}
+	if err := udp.handlePacket(raw, addr); err != nil {
+		t.Fatalf("handlePacket error for invalid packet: %v", err)
+	}
+	clear(raw)
+	select {
+	case packet := <-unhandled:
+		if !bytes.Equal(packet.Data, []byte{0x01, 0x02, 0x03}) {
+			t.Fatalf("forwarded packet data = %x, want 010203", packet.Data)
+		}
+		if packet.Addr != addr {
+			t.Fatalf("forwarded packet addr = %v, want %v", packet.Addr, addr)
+		}
+	default:
+		t.Fatal("invalid packet was not forwarded to the Unhandled channel")
+	}
+
+	// A full-length packet with a protocol ID mismatch reaches header unmasking.
+	customID := [6]byte{'x', 'd', 'c', '5', 't', 's'}
+	other := v5wire.NewCodec(ln, key, mclock.System{}, &customID)
+	long, _, err := other.Encode(ln.ID(), addr.String(), &v5wire.Findnode{}, nil)
+	if err != nil {
+		t.Fatalf("encode packet error: %v", err)
+	}
+	if len(long) < 63 {
+		t.Fatalf("test packet too short for header unmasking: %d bytes", len(long))
+	}
+	original := bytes.Clone(long)
+	unhandled = make(chan ReadPacket, 1)
+	udp.unhandled = unhandled
+	if err := udp.handlePacket(long, addr); err != nil {
+		t.Fatalf("handlePacket error for mismatched protocol ID: %v", err)
+	}
+	if !bytes.Equal(long, original) {
+		t.Fatalf("Decode modified its input: got %x, want %x", long, original)
+	}
+	select {
+	case packet := <-unhandled:
+		if !bytes.Equal(packet.Data, original) {
+			t.Fatalf("forwarded packet data = %x, want %x", packet.Data, original)
+		}
+	default:
+		t.Fatal("mismatched protocol ID packet was not forwarded to the Unhandled channel")
+	}
+}
+
 // This test checks that incoming FINDNODE calls are handled correctly.
 func TestUDPv5_findnodeHandling(t *testing.T) {
-	skipLongInShortMode(t)
+	testshort.Skip(t)
 	t.Parallel()
 
 	test := newUDPV5Test(t)
 	defer test.close()
 
 	// Create test nodes and insert them into the table.
-	nodes253 := nodesAtDistance(test.table.self().ID(), 253, 10)
+	nodes253 := nodesAtDistance(test.table.self().ID(), 253, 16)
 	nodes249 := nodesAtDistance(test.table.self().ID(), 249, 4)
 	nodes248 := nodesAtDistance(test.table.self().ID(), 248, 10)
 	fillTable(test.table, wrapNodes(nodes253))
@@ -198,7 +276,7 @@ func TestUDPv5_findnodeHandling(t *testing.T) {
 
 	// This request gets all the distance-253 nodes.
 	test.packetIn(&v5wire.Findnode{ReqID: []byte{4}, Distances: []uint{253}})
-	test.expectNodes([]byte{4}, 4, nodes253)
+	test.expectNodes([]byte{4}, 1, nodes253)
 
 	// This request gets all the distance-249 nodes and some more at 248 because
 	// the bucket at 249 is not full.
@@ -206,7 +284,7 @@ func TestUDPv5_findnodeHandling(t *testing.T) {
 	var nodes []*enode.Node
 	nodes = append(nodes, nodes249...)
 	nodes = append(nodes, nodes248[:10]...)
-	test.expectNodes([]byte{5}, 5, nodes)
+	test.expectNodes([]byte{5}, 1, nodes)
 }
 
 func (test *udpV5Test) expectNodes(wantReqID []byte, wantTotal uint8, wantNodes []*enode.Node) {
@@ -220,11 +298,8 @@ func (test *udpV5Test) expectNodes(wantReqID []byte, wantTotal uint8, wantNodes 
 			if !bytes.Equal(p.ReqID, wantReqID) {
 				test.t.Fatalf("wrong request ID %v in response, want %v", p.ReqID, wantReqID)
 			}
-			if len(p.Nodes) > 3 {
-				test.t.Fatalf("too many nodes in response")
-			}
-			if p.Total != wantTotal {
-				test.t.Fatalf("wrong total response count %d, want %d", p.Total, wantTotal)
+			if p.RespCount != wantTotal {
+				test.t.Fatalf("wrong total response count %d, want %d", p.RespCount, wantTotal)
 			}
 			for _, record := range p.Nodes {
 				n, _ := enode.New(enode.ValidSchemesForTesting, record)
@@ -244,9 +319,72 @@ func (test *udpV5Test) expectNodes(wantReqID []byte, wantTotal uint8, wantNodes 
 	}
 }
 
+// This test checks that packNodes splits the response into multiple packets
+// based on the encoded record size and fills a packet up to the size limit.
+func TestUDPv5_packNodes(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sizeLimit = 1000 // mirrors the limit in packNodes
+		small     = sizeLimit - 3*enr.SizeLimit
+	)
+	reqid := []byte{1}
+
+	// Three full-size records plus a small one exactly fill the first packet,
+	// which also holds more than three records. The last record must start a
+	// new packet.
+	nodes := []*enode.Node{
+		nodeWithRecordSize(t, enode.ID{1}, enr.SizeLimit),
+		nodeWithRecordSize(t, enode.ID{2}, enr.SizeLimit),
+		nodeWithRecordSize(t, enode.ID{3}, enr.SizeLimit),
+		nodeWithRecordSize(t, enode.ID{4}, small),
+		nodeWithRecordSize(t, enode.ID{5}, small),
+	}
+	resp := packNodes(reqid, nodes)
+	if len(resp) != 2 {
+		t.Fatalf("wrong number of response packets %d, want 2", len(resp))
+	}
+	if want := []int{4, 1}; len(resp[0].Nodes) != want[0] || len(resp[1].Nodes) != want[1] {
+		t.Fatalf("wrong nodes per packet [%d %d], want %d", len(resp[0].Nodes), len(resp[1].Nodes), want)
+	}
+	for i, p := range resp {
+		if !bytes.Equal(p.ReqID, reqid) {
+			t.Errorf("packet %d has wrong request ID %v, want %v", i, p.ReqID, reqid)
+		}
+		if p.RespCount != uint8(len(resp)) {
+			t.Errorf("packet %d has wrong total %d, want %d", i, p.RespCount, len(resp))
+		}
+	}
+}
+
+// nodeWithRecordSize creates a node whose ENR record encodes to exactly size bytes.
+func nodeWithRecordSize(t *testing.T, id enode.ID, size uint64) *enode.Node {
+	t.Helper()
+
+	// SignNull panics once the record grows past enr.SizeLimit, which happens while
+	// searching for a size the RLP headers skip over. Turn that panic into a failure.
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("can't create record of size %d: %v", size, r)
+		}
+	}()
+
+	for padding := 0; padding < int(size); padding++ {
+		var r enr.Record
+		r.Set(enr.IP{10, 0, 0, 1})
+		r.Set(enr.WithEntry("padding", make([]byte, padding)))
+		n := enode.SignNull(&r, id)
+		if n.Record().Size() == size {
+			return n
+		}
+	}
+	t.Fatalf("can't create record of size %d", size)
+	return nil
+}
+
 // This test checks that outgoing PING calls work.
 func TestUDPv5_pingCall(t *testing.T) {
-	skipLongInShortMode(t)
+	testshort.Skip(t)
 	t.Parallel()
 
 	test := newUDPV5Test(t)
@@ -294,6 +432,7 @@ func TestUDPv5_pingCall(t *testing.T) {
 // This test checks that outgoing FINDNODE calls work and multiple NODES
 // replies are aggregated.
 func TestUDPv5_findnodeCall(t *testing.T) {
+	testshort.Skip(t)
 	t.Parallel()
 	test := newUDPV5Test(t)
 	defer test.close()
@@ -318,14 +457,14 @@ func TestUDPv5_findnodeCall(t *testing.T) {
 			t.Fatalf("wrong distances in request: %v", p.Distances)
 		}
 		test.packetIn(&v5wire.Nodes{
-			ReqID: p.ReqID,
-			Total: 2,
-			Nodes: nodesToRecords(nodes[:4]),
+			ReqID:     p.ReqID,
+			RespCount: 2,
+			Nodes:     nodesToRecords(nodes[:4]),
 		})
 		test.packetIn(&v5wire.Nodes{
-			ReqID: p.ReqID,
-			Total: 2,
-			Nodes: nodesToRecords(nodes[4:]),
+			ReqID:     p.ReqID,
+			RespCount: 2,
+			Nodes:     nodesToRecords(nodes[4:]),
 		})
 	})
 
@@ -343,6 +482,7 @@ func TestUDPv5_findnodeCall(t *testing.T) {
 
 // This test checks that pending calls are re-sent when a handshake happens.
 func TestUDPv5_callResend(t *testing.T) {
+	testshort.Skip(t)
 	t.Parallel()
 	test := newUDPV5Test(t)
 	defer test.close()
@@ -380,7 +520,7 @@ func TestUDPv5_callResend(t *testing.T) {
 
 // This test ensures we don't allow multiple rounds of WHOAREYOU for a single call.
 func TestUDPv5_multipleHandshakeRounds(t *testing.T) {
-	skipLongInShortMode(t)
+	testshort.Skip(t)
 	t.Parallel()
 
 	test := newUDPV5Test(t)
@@ -408,7 +548,7 @@ func TestUDPv5_multipleHandshakeRounds(t *testing.T) {
 
 // This test checks that calls with n replies may take up to n * respTimeout.
 func TestUDPv5_callTimeoutReset(t *testing.T) {
-	skipLongInShortMode(t)
+	testshort.Skip(t)
 	t.Parallel()
 
 	test := newUDPV5Test(t)
@@ -430,16 +570,16 @@ func TestUDPv5_callTimeoutReset(t *testing.T) {
 	test.waitPacketOut(func(p *v5wire.Findnode, addr *net.UDPAddr, _ v5wire.Nonce) {
 		time.Sleep(respTimeout - 50*time.Millisecond)
 		test.packetIn(&v5wire.Nodes{
-			ReqID: p.ReqID,
-			Total: 2,
-			Nodes: nodesToRecords(nodes[:4]),
+			ReqID:     p.ReqID,
+			RespCount: 2,
+			Nodes:     nodesToRecords(nodes[:4]),
 		})
 
 		time.Sleep(respTimeout - 50*time.Millisecond)
 		test.packetIn(&v5wire.Nodes{
-			ReqID: p.ReqID,
-			Total: 2,
-			Nodes: nodesToRecords(nodes[4:]),
+			ReqID:     p.ReqID,
+			RespCount: 2,
+			Nodes:     nodesToRecords(nodes[4:]),
 		})
 	})
 	if err := <-done; err != nil {
@@ -449,6 +589,7 @@ func TestUDPv5_callTimeoutReset(t *testing.T) {
 
 // This test checks that TALKREQ calls the registered handler function.
 func TestUDPv5_talkHandling(t *testing.T) {
+	testshort.Skip(t)
 	t.Parallel()
 	test := newUDPV5Test(t)
 	defer test.close()
@@ -499,7 +640,7 @@ func TestUDPv5_talkHandling(t *testing.T) {
 
 // This test checks that outgoing TALKREQ calls work.
 func TestUDPv5_talkRequest(t *testing.T) {
-	skipLongInShortMode(t)
+	testshort.Skip(t)
 	t.Parallel()
 
 	test := newUDPV5Test(t)
@@ -540,9 +681,46 @@ func TestUDPv5_talkRequest(t *testing.T) {
 	}
 }
 
+// This test checks that lookupDistances works.
+func TestUDPv5_lookupDistances(t *testing.T) {
+	test := newUDPV5Test(t)
+	defer test.close()
+	lnID := test.table.self().ID()
+
+	t.Run("target distance of 1", func(t *testing.T) {
+		node := nodeAtDistance(lnID, 1, intIP(0))
+		dists := lookupDistances(lnID, node.ID())
+		require.Equal(t, []uint{1, 2, 3}, dists)
+	})
+
+	t.Run("target distance of 2", func(t *testing.T) {
+		node := nodeAtDistance(lnID, 2, intIP(0))
+		dists := lookupDistances(lnID, node.ID())
+		require.Equal(t, []uint{2, 3, 1}, dists)
+	})
+
+	t.Run("target distance of 128", func(t *testing.T) {
+		node := nodeAtDistance(lnID, 128, intIP(0))
+		dists := lookupDistances(lnID, node.ID())
+		require.Equal(t, []uint{128, 129, 127}, dists)
+	})
+
+	t.Run("target distance of 255", func(t *testing.T) {
+		node := nodeAtDistance(lnID, 255, intIP(0))
+		dists := lookupDistances(lnID, node.ID())
+		require.Equal(t, []uint{255, 256, 254}, dists)
+	})
+
+	t.Run("target distance of 256", func(t *testing.T) {
+		node := nodeAtDistance(lnID, 256, intIP(0))
+		dists := lookupDistances(lnID, node.ID())
+		require.Equal(t, []uint{256, 255, 254}, dists)
+	})
+}
+
 // This test checks that lookup works.
 func TestUDPv5_lookup(t *testing.T) {
-	skipLongInShortMode(t)
+	testshort.Skip(t)
 	t.Parallel()
 
 	test := newUDPV5Test(t)
@@ -621,7 +799,7 @@ func TestUDPv5_LocalNode(t *testing.T) {
 }
 
 func TestUDPv5_PingWithIPV4MappedAddress(t *testing.T) {
-	skipLongInShortMode(t)
+	testshort.Skip(t)
 	t.Parallel()
 
 	test := newUDPV5Test(t)
@@ -835,5 +1013,44 @@ func (test *udpV5Test) close() {
 	}
 	if len(test.pipe.queue) != 0 {
 		test.t.Fatalf("%d unmatched UDP packets in queue", len(test.pipe.queue))
+	}
+}
+
+// This test checks that node records in discovery responses are rejected
+// when they fall outside the netrestrict list.
+func TestUDPv5_verifyResponseNodeNetRestrict(t *testing.T) {
+	restrict, err := netutil.ParseNetlist("10.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	udp := startLocalhostV5(t, Config{NetRestrict: restrict})
+	defer udp.Close()
+
+	call := &callV5{node: udp.Self()}
+	for _, tt := range []struct {
+		ip      net.IP
+		wantErr bool
+	}{
+		{net.IP{10, 1, 2, 3}, false},
+		{net.IP{192, 168, 1, 1}, true},
+	} {
+		var rec enr.Record
+		rec.Set(enr.IP(tt.ip))
+		rec.Set(enr.UDP(30303))
+		if err := enode.SignV4(&rec, newkey()); err != nil {
+			t.Fatal(err)
+		}
+		got, err := udp.verifyResponseNode(call, &rec, nil, make(map[enode.ID]struct{}))
+		if tt.wantErr {
+			if err == nil {
+				t.Errorf("IP %v: expected netrestrict error, got node %v", tt.ip, got.ID())
+			} else if !strings.Contains(err.Error(), "netrestrict") {
+				t.Errorf("IP %v: unexpected error: %v", tt.ip, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("IP %v: unexpected error: %v", tt.ip, err)
+		}
 	}
 }

@@ -30,6 +30,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/eth/tracers"
+	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/tests"
 )
 
@@ -101,10 +102,14 @@ func testPrestateDiffTracer(tracerName string, dirPath string, t *testing.T) {
 					Transfer:    core.Transfer,
 					Coinbase:    test.Context.Miner,
 					BlockNumber: new(big.Int).SetUint64(uint64(test.Context.Number)),
+					SlotNum:     uint64(test.Context.Number),
 					Time:        uint64(test.Context.Time),
 					Difficulty:  (*big.Int)(test.Context.Difficulty),
 					GasLimit:    uint64(test.Context.GasLimit),
 					BaseFee:     test.Genesis.BaseFee,
+					// Price state growth as production does, or an Amsterdam
+					// fixture would exercise the state-gas codepath for free.
+					CostPerStateByte: params.CostPerStateByte,
 				}
 				state = tests.MakePreState(rawdb.NewMemoryDatabase(), test.Genesis.Alloc)
 			)
@@ -121,10 +126,12 @@ func testPrestateDiffTracer(tracerName string, dirPath string, t *testing.T) {
 			evm := vm.NewEVM(context, state, nil, test.Genesis.Config, vm.Config{Tracer: tracer.Hooks})
 			evm.SetTxContext(core.NewEVMTxContext(msg))
 			tracer.OnTxStart(evm.GetVMContext(), tx, msg.From)
-			vmRet, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas()), common.Address{})
+			vmRet, err := core.ApplyMessage(evm, msg, core.NewGasPool(tx.Gas()), common.Address{})
 			if err != nil {
 				t.Fatalf("failed to execute transaction: %v", err)
 			}
+			// Finalise as block processing does before OnTxEnd.
+			evm.StateDB.Finalise(test.Genesis.Config.IsEIP158(context.BlockNumber))
 			tracer.OnTxEnd(&types.Receipt{GasUsed: vmRet.UsedGas}, nil)
 			// Retrieve the trace result and compare against the expected
 			res, err := tracer.GetResult()

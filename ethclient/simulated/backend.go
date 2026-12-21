@@ -86,6 +86,7 @@ var errNotXDPoSV2 = errors.New("only XDPoS v2 can lookup committed block")
 type Backend struct {
 	database   ethdb.Database   // In memory database to store our testing data
 	blockchain *core.BlockChain // Ethereum blockchain to handle the consensus
+	stack      *node.Node       // Node owning the trading database, nil for the ethash backend
 
 	mu              sync.Mutex
 	pendingBlock    *types.Block   // Currently pending block that will be imported on request
@@ -96,6 +97,16 @@ type Backend struct {
 	filterSystem *filters.FilterSystem // for filtering database logs
 
 	config *params.ChainConfig
+
+	// closeOnce runs the shutdown once. A concurrent Close waits for the first
+	// one and reports its error instead of closing the node, and with it the
+	// trading database, while the chain is still stopping.
+	closeOnce sync.Once
+	closeErr  error
+
+	// testHookBeforeStackClose runs after the blockchain stopped and before the
+	// node is closed. Tests use it to hold a shutdown open.
+	testHookBeforeStackClose func()
 }
 
 // Client exposes the methods provided by the simulated backend client.
@@ -166,12 +177,16 @@ func newXDCSimulatedBackend(alloc types.GenesisAlloc, gasLimit uint64, chainConf
 	}
 	stack, err := node.New(&node.Config{DataDir: ""})
 	if err != nil {
-		log.Error("Could not create new node: %v", err)
+		log.Error("Could not create new node", "err", err)
 		return nil
 	}
-	defer stack.Close()
 
-	XDCXServ := XDCx.New(stack, &DefaultConfig)
+	XDCXServ, err := XDCx.New(stack, &DefaultConfig)
+	if err != nil {
+		log.Error("Could not create XDCx service", "err", err)
+		stack.Close()
+		return nil
+	}
 
 	lendingServ := XDCxlending.New(stack, XDCXServ)
 
@@ -193,14 +208,13 @@ func newXDCSimulatedBackend(alloc types.GenesisAlloc, gasLimit uint64, chainConf
 	backend := &Backend{
 		database:   database,
 		blockchain: blockchain,
+		stack:      stack,
 		config:     genesis.Config,
 	}
 
 	filterBackend := &filterBackend{database, blockchain, backend}
 	backend.filterSystem = filters.NewFilterSystem(filterBackend, filters.Config{})
 	backend.events = filters.NewEventSystem(backend.filterSystem, false)
-
-	blockchain.Client = backend
 
 	header := backend.blockchain.CurrentBlock()
 	block := backend.blockchain.GetBlock(header.Hash(), header.Number.Uint64())
@@ -248,10 +262,29 @@ func newEthashSimulatedBackendWithConfig(alloc types.GenesisAlloc, gasLimit uint
 	return backend
 }
 
-// Close terminates the underlying blockchain's update loop.
+// Close terminates the underlying blockchain's update loop and releases the
+// node that owns the trading database. It is safe to call concurrently: the
+// shutdown runs once and every caller reports the same error.
 func (b *Backend) Close() error {
-	b.blockchain.Stop()
-	return nil
+	b.closeOnce.Do(func() {
+		b.blockchain.Stop()
+		// The chain's engine owns background threads of its own. Close it before
+		// the stack can short-circuit, so the ethash-style backends (stack == nil)
+		// get the same treatment as node-hosted ones.
+		if err := b.blockchain.Engine().Close(); err != nil {
+			b.closeErr = errors.Join(b.closeErr, err)
+		}
+		if b.stack == nil {
+			return
+		}
+		if b.testHookBeforeStackClose != nil {
+			b.testHookBeforeStackClose()
+		}
+		if err := b.stack.Close(); err != nil && !errors.Is(err, node.ErrNodeStopped) {
+			b.closeErr = errors.Join(b.closeErr, err)
+		}
+	})
+	return b.closeErr
 }
 
 // Commit imports all the pending transactions as a single block and starts a
@@ -927,13 +960,19 @@ func (b *Backend) EstimateGas(ctx context.Context, call ethereum.CallMsg) (uint6
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	// Determine the lowest and highest possible gas limits to binary search in between
+	// Determine the lowest and highest possible gas limits to binary search in between.
+	// EIP-2780 lowers the transaction base below the flat 21,000, so the search starts
+	// from the base in effect at the pending block.
+	base := params.TxGas
+	if b.config.IsAmsterdam(b.pendingBlock.Number()) {
+		base = params.TxBaseCost2780
+	}
 	var (
-		lo  uint64 = params.TxGas - 1
+		lo  uint64 = base - 1
 		hi  uint64
 		cap uint64
 	)
-	if call.Gas >= params.TxGas {
+	if call.Gas >= base {
 		hi = call.Gas
 	} else {
 		hi = b.pendingBlock.GasLimit()
@@ -1071,7 +1110,7 @@ func (b *Backend) callContract(ctx context.Context, call ethereum.CallMsg, block
 	// Create a new environment which holds all relevant information
 	// about the transaction and calling mechanisms.
 	evm := vm.NewEVM(evmContext, stateDB, nil, b.config, vm.Config{NoBaseFee: true})
-	gaspool := new(core.GasPool).AddGas(gomath.MaxUint64)
+	gaspool := core.NewGasPool(gomath.MaxUint64)
 	return core.ApplyMessage(evm, msg, gaspool, common.Address{})
 }
 

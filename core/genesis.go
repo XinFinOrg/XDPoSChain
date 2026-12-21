@@ -143,13 +143,26 @@ func builtInNetworkName(hash common.Hash) string {
 	}
 }
 
-// builtInGenesisConfigConflictError wraps built-in conflicts with remediation guidance.
+// builtInGenesisConfigConflictError wraps same-hash custom override conflicts
+// with remediation guidance.
 func builtInGenesisConfigConflictError(hash common.Hash) error {
 	cfg := builtInChainConfigByHash(hash)
 	if cfg == nil {
 		return errGenesisConfigConflict
 	}
-	return fmt.Errorf("%w: same-hash custom overrides on built-in networks require --allow-builtin-config-override; builtin=%s chainId=%d; repair by starting from a fresh datadir: delete chaindata and reinitialize with the intended genesis, or rerun with --allow-builtin-config-override using the matching explicit genesis", errGenesisConfigConflict, builtInNetworkName(hash), cfg.ChainID)
+	return fmt.Errorf("%w: same-hash custom overrides on built-in networks require --allow-builtin-config-override; builtin=%s chainId=%d; repair by starting from a fresh datadir: delete chaindata and reinitialize with the intended genesis, or rerun with --allow-builtin-config-override", errGenesisConfigConflict, builtInNetworkName(hash), cfg.ChainID)
+}
+
+// builtInStoredDriftConflictError wraps a stored built-in config that differs
+// from the bundled one, naming only the remediations that can change the
+// outcome. --allow-builtin-config-override is deliberately not one of them: it
+// keeps a custom config, it does not adopt an updated bundled one.
+func builtInStoredDriftConflictError(hash common.Hash) error {
+	cfg := builtInChainConfigByHash(hash)
+	if cfg == nil {
+		return errGenesisConfigConflict
+	}
+	return fmt.Errorf("%w: the stored chain config for builtin=%s chainId=%d differs from this binary's bundled config and was left untouched; adopt the bundled config with --chain-config-mismatch-policy=update-config-only (or rewind-and-update; no rewind is required while every changed fork is above the head), or back up the data directory and delete the chain-config blob for genesis %s (rawdb key \"ethereum-config-\" followed by the 32 raw hash bytes) and restart so it is rebuilt from the bundled genesis. --allow-builtin-config-override does not apply: it keeps a same-hash custom config, it does not adopt an updated bundled one", errGenesisConfigConflict, builtInNetworkName(hash), cfg.ChainID, hash.Hex())
 }
 
 // resolveProvidedChainConfig resolves a caller-supplied chain config for the
@@ -176,6 +189,11 @@ func resolveStoredChainConfig(hash common.Hash, cfg *params.ChainConfig) (*param
 func resolveChainConfigForGenesisHash(hash common.Hash, cfg *params.ChainConfig, origin chainConfigOrigin, policy builtInChainConfigPolicy) (*params.ChainConfig, error) {
 	if cfg == nil {
 		return nil, nil
+	}
+	// Check before built-in hydration so a same-hash override with another chain
+	// ID cannot inherit the XDC fork shape instead of declaring it.
+	if err := cfg.CheckBaseFeeBurnConfigDeclaration(); err != nil {
+		return nil, err
 	}
 	if builtin := builtInBackfillSourceByHash(hash); builtin != nil {
 		hydrated := cfg.BackfillMissingFieldsFrom(builtin)
@@ -490,20 +508,62 @@ func annotateResolvedCustomBuiltInConfig(hash common.Hash, cfg *params.ChainConf
 	}
 }
 
+// builtInDriftPolicy is the operator-authorized disposition of a stored
+// built-in config that differs from the bundled one.
+type builtInDriftPolicy uint8
+
+const (
+	// builtInDriftReject keeps the terminal conflict: unmarked drift may be an
+	// intentionally maintained same-hash custom config.
+	builtInDriftReject builtInDriftPolicy = iota
+	// builtInDriftAdopt replaces the stored config with the bundled one and
+	// persists it.
+	builtInDriftAdopt
+	// builtInDriftAdoptInMemory runs with the bundled config but leaves the
+	// stored blob untouched, mirroring ignore-mismatch.
+	builtInDriftAdoptInMemory
+)
+
+// builtInDriftPolicyFor maps the startup mismatch policy onto built-in drift.
+// Only policies that already let the resolved runtime config win authorize the
+// adoption; exit keeps the conflict, ignore-mismatch never writes. Parsing
+// trims surrounding whitespace so a directly supplied policy means the same
+// thing here as in NewBlockChainResolved; invalid values stay a conservative
+// reject.
+func builtInDriftPolicyFor(policy ChainConfigMismatchPolicy) builtInDriftPolicy {
+	normalized, err := ParseChainConfigMismatchPolicy(string(policy))
+	if err != nil {
+		return builtInDriftReject
+	}
+	switch normalized {
+	case MismatchUpdateConfigOnly, MismatchRewindAndUpdate:
+		return builtInDriftAdopt
+	case MismatchIgnoreMismatch:
+		return builtInDriftAdoptInMemory
+	default:
+		return builtInDriftReject
+	}
+}
+
 type builtInChainConfigFacts struct {
 	hasBuiltInConfig        bool
 	trustedOverride         bool
 	storedMatchesBuiltIn    bool
 	candidateMatchesBuiltIn bool
 	allowStoredDriftRepair  bool
+	driftPolicy             builtInDriftPolicy
 }
 
 type builtInChainConfigAction struct {
 	canonicalizeToBuiltIn bool
+	persistCanonical      bool
 	terminalError         error
 }
 
 // decideBuiltInChainConfigAction resolves built-in canonicalization vs conflict outcomes.
+// The drift policy only releases the stored-versus-bundled conflict: a
+// candidate that itself differs from the bundled config stays terminal, so no
+// policy can discard an explicit custom genesis.
 func decideBuiltInChainConfigAction(facts builtInChainConfigFacts) builtInChainConfigAction {
 	if !facts.hasBuiltInConfig || facts.trustedOverride {
 		return builtInChainConfigAction{}
@@ -511,10 +571,25 @@ func decideBuiltInChainConfigAction(facts builtInChainConfigFacts) builtInChainC
 	if !facts.candidateMatchesBuiltIn {
 		return builtInChainConfigAction{terminalError: startup.ErrGenesisConfigConflict}
 	}
-	if facts.storedMatchesBuiltIn || facts.allowStoredDriftRepair {
-		return builtInChainConfigAction{canonicalizeToBuiltIn: true}
+	if facts.storedMatchesBuiltIn {
+		return builtInChainConfigAction{canonicalizeToBuiltIn: true, persistCanonical: true}
 	}
-	return builtInChainConfigAction{terminalError: startup.ErrGenesisConfigConflict}
+	// Genesis-only repair still persists for the default and adopting policies;
+	// ignore-mismatch must never write.
+	if facts.allowStoredDriftRepair {
+		return builtInChainConfigAction{
+			canonicalizeToBuiltIn: true,
+			persistCanonical:      facts.driftPolicy != builtInDriftAdoptInMemory,
+		}
+	}
+	switch facts.driftPolicy {
+	case builtInDriftAdopt:
+		return builtInChainConfigAction{canonicalizeToBuiltIn: true, persistCanonical: true}
+	case builtInDriftAdoptInMemory:
+		return builtInChainConfigAction{canonicalizeToBuiltIn: true}
+	default:
+		return builtInChainConfigAction{terminalError: startup.ErrGenesisConfigConflict}
+	}
 }
 
 // normalizeProvidedGenesisConfig clones and normalizes a caller-provided genesis config.

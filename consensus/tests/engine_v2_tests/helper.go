@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	crand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
 	"math/rand"
-	"os"
 	"testing"
 	"time"
 
@@ -27,7 +27,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
-	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/trie"
 	"github.com/stretchr/testify/assert"
@@ -70,10 +69,114 @@ func SignHashByPK(pk *ecdsa.PrivateKey, itemToSign []byte) []byte {
 	return signedHash
 }
 
-func skipLongInShortMode(t *testing.T) {
+// signVariant signs hash with a fresh random nonce, so repeated calls return
+// distinct valid low-S 65-byte signatures by the same key. crypto.Sign is
+// deterministic (RFC 6979), but any nonce gives a valid signature: this is how
+// one masternode makes many copies of the same vote or timeout.
+func signVariant(t *testing.T, key *ecdsa.PrivateKey, hash []byte) []byte {
 	t.Helper()
-	if testing.Short() {
-		t.Skip("skipping long-running test in -short mode")
+	n := crypto.S256().Params().N
+	halfN := new(big.Int).Rsh(n, 1)
+	want := crypto.PubkeyToAddress(key.PublicKey)
+	z := new(big.Int).SetBytes(hash)
+	for {
+		k, err := crand.Int(crand.Reader, n)
+		if err != nil || k.Sign() == 0 {
+			continue
+		}
+		// R = k*G: the public key of k taken as a private key.
+		nonceKey, err := crypto.ToECDSA(k.FillBytes(make([]byte, 32)))
+		if err != nil {
+			continue
+		}
+		r := new(big.Int).Mod(nonceKey.PublicKey.X, n)
+		if r.Sign() == 0 {
+			continue
+		}
+		// s = k^-1 * (z + r*d) mod n
+		s := new(big.Int).Mul(r, key.D)
+		s.Add(s, z)
+		s.Mul(s, new(big.Int).ModInverse(k, n))
+		s.Mod(s, n)
+		if s.Sign() == 0 {
+			continue
+		}
+		if s.Cmp(halfN) > 0 {
+			s.Sub(n, s) // low-S, or verifyMsgSignature rejects it
+		}
+		sig := make([]byte, 65)
+		r.FillBytes(sig[:32])
+		s.FillBytes(sig[32:64])
+		for v := byte(0); v < 2; v++ { // find the recovery id
+			sig[64] = v
+			pub, err := crypto.Ecrecover(hash, sig)
+			if err != nil {
+				continue
+			}
+			var addr common.Address
+			copy(addr[:], crypto.Keccak256(pub[1:])[12:])
+			if addr == want {
+				return sig
+			}
+		}
+	}
+}
+
+// drainBroadcast drops everything already pending on ch without blocking.
+func drainBroadcast(ch chan interface{}) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
+// expectVote waits for the next vote on ch, skipping countdown broadcasts.
+func expectVote(t *testing.T, ch chan interface{}, window time.Duration) *types.Vote {
+	t.Helper()
+	timer := time.NewTimer(window)
+	defer timer.Stop()
+	for {
+		select {
+		case msg := <-ch:
+			if vote, ok := msg.(*types.Vote); ok {
+				return vote
+			}
+		case <-timer.C:
+			t.Fatalf("no vote within %v", window)
+			return nil
+		}
+	}
+}
+
+// expectNoVote fails the test if a vote arrives on ch within window.
+func expectNoVote(t *testing.T, ch chan interface{}, window time.Duration) {
+	t.Helper()
+	check := func(msg interface{}) {
+		if _, ok := msg.(*types.Vote); ok {
+			t.Fatalf("should not broadcast a vote, got %T", msg)
+		}
+	}
+	timer := time.NewTimer(window)
+	defer timer.Stop()
+	for {
+		select {
+		case msg := <-ch:
+			check(msg)
+		case <-timer.C:
+			// BroadcastCh is unbuffered: a sender may be parked here, and its
+			// message would otherwise turn up in the next read.
+			for {
+				select {
+				case msg := <-ch:
+					check(msg)
+				default:
+					return
+				}
+			}
+		}
 	}
 }
 
@@ -87,22 +190,24 @@ func RandStringBytes(n int) string {
 	return string(b)
 }
 
+// getSignerAndSignFn returns pk's address and a sign function that behaves like
+// an unlocked keystore's SignHash: it signs with pk and refuses other accounts.
+//
+// It signs directly instead of importing pk into a throwaway keystore. Every
+// keystore starts a filesystem watcher that nothing here closes, and on macOS
+// (kqueue) each watcher goroutine blocks in a syscall and holds an OS thread
+// until the test binary exits. This helper runs hundreds of times per package
+// run, which drove the binary into macOS's 4096 threads-per-process limit
+// (runtime/cgo: pthread_create failed).
 func getSignerAndSignFn(pk *ecdsa.PrivateKey) (common.Address, func(account accounts.Account, hash []byte) ([]byte, error), error) {
-	veryLightScryptN := 2
-	veryLightScryptP := 1
-	dir, _ := os.MkdirTemp("", fmt.Sprintf("eth-getSignerAndSignFn-test-%v", RandStringBytes(5)))
-	defer os.RemoveAll(dir)
-
-	ks := keystore.NewKeyStore(dir, veryLightScryptN, veryLightScryptP)
-	pass := "" // not used but required by API
-	a1, err := ks.ImportECDSA(pk, pass)
-	if err != nil {
-		return common.Address{}, nil, err
+	signer := crypto.PubkeyToAddress(pk.PublicKey)
+	signFn := func(account accounts.Account, hash []byte) ([]byte, error) {
+		if account.Address != signer {
+			return nil, keystore.ErrLocked
+		}
+		return crypto.Sign(hash, pk)
 	}
-	if err := ks.Unlock(a1, ""); err != nil {
-		return a1.Address, nil, err
-	}
-	return a1.Address, ks.SignHash, nil
+	return signer, signFn, nil
 }
 
 func voteTX(gasLimit uint64, nonce uint64, addr string) (*types.Transaction, error) {
@@ -126,11 +231,18 @@ func voteTX(gasLimit uint64, nonce uint64, addr string) (*types.Transaction, err
 	return signedTX, nil
 }
 
+func closeScratchBackend(t *testing.T, backend *backends.SimulatedBackend) {
+	if err := backend.Close(); err != nil {
+		t.Errorf("closing the scratch simulated backend: %v", err)
+	}
+}
+
 func getCommonBackend(t *testing.T, chainConfig *params.ChainConfig) *backends.SimulatedBackend {
 	// initial helper backend
 	contractBackendForSC := backends.NewXDCSimulatedBackend(types.GenesisAlloc{
 		voterAddr: {Balance: new(big.Int).SetUint64(1000000000000000000)},
 	}, 10000000, chainConfig)
+	defer closeScratchBackend(t, contractBackendForSC)
 
 	transactOpts, err := bind.NewKeyedTransactorWithChainID(voterKey, chainConfig.ChainID)
 	if err != nil {
@@ -201,6 +313,11 @@ func getCommonBackend(t *testing.T, chainConfig *params.ChainConfig) *backends.S
 		common.MasternodeVotingSMCBinary: {Balance: new(big.Int).SetUint64(1), Code: code, Storage: storage}, // Binding the MasternodeVotingSMC with newly created 'code' for SC execution
 	}, 10000000, chainConfig)
 
+	t.Cleanup(func() {
+		if err := contractBackend2.Close(); err != nil {
+			t.Errorf("closing the simulated backend: %v", err)
+		}
+	})
 	return contractBackend2
 }
 
@@ -210,6 +327,7 @@ func getMultiCandidatesBackend(t *testing.T, chainConfig *params.ChainConfig, n 
 	contractBackendForSC := backends.NewXDCSimulatedBackend(types.GenesisAlloc{
 		voterAddr: {Balance: new(big.Int).SetUint64(1000000000000000000)},
 	}, 1000000000, chainConfig)
+	defer closeScratchBackend(t, contractBackendForSC)
 
 	transactOpts, err := bind.NewKeyedTransactorWithChainID(voterKey, chainConfig.ChainID)
 	if err != nil {
@@ -281,6 +399,11 @@ func getMultiCandidatesBackend(t *testing.T, chainConfig *params.ChainConfig, n 
 		common.MasternodeVotingSMCBinary: {Balance: new(big.Int).SetUint64(1), Code: code, Storage: storage}, // Binding the MasternodeVotingSMC with newly created 'code' for SC execution
 	}, 10000000, chainConfig)
 
+	t.Cleanup(func() {
+		if err := contractBackend2.Close(); err != nil {
+			t.Errorf("closing the simulated backend: %v", err)
+		}
+	})
 	return contractBackend2
 }
 
@@ -289,6 +412,7 @@ func getProtectorObserverBackend(t *testing.T, chainConfig *params.ChainConfig) 
 	contractBackendForSC := backends.NewXDCSimulatedBackend(types.GenesisAlloc{
 		voterAddr: {Balance: new(big.Int).SetUint64(1000000000000000000)},
 	}, 10000000, chainConfig)
+	defer closeScratchBackend(t, contractBackendForSC)
 
 	transactOpts, err := bind.NewKeyedTransactorWithChainID(voterKey, chainConfig.ChainID)
 	if err != nil {
@@ -361,6 +485,11 @@ func getProtectorObserverBackend(t *testing.T, chainConfig *params.ChainConfig) 
 		common.MasternodeVotingSMCBinary: {Balance: new(big.Int).SetUint64(1), Code: code, Storage: storage}, // Binding the MasternodeVotingSMC with newly created 'code' for SC execution
 	}, 10000000, chainConfig)
 
+	t.Cleanup(func() {
+		if err := contractBackend2.Close(); err != nil {
+			t.Errorf("closing the simulated backend: %v", err)
+		}
+	})
 	return contractBackend2
 }
 
@@ -394,13 +523,46 @@ func signingTxWithSignerFn(header *types.Header, nonce uint64, signer common.Add
 	return signedTx, nil
 }
 
+// v2TestTimings shortens the V2 periods for this package. Round 10 needs a
+// larger period than round 0 for TestIsYourTurnConsensusV2CrossConfig.
+var v2TestTimings = map[uint64]struct {
+	timeoutPeriod int
+	minePeriod    int
+}{
+	0:   {timeoutPeriod: 1, minePeriod: 1},
+	10:  {timeoutPeriod: 1, minePeriod: 2},
+	900: {timeoutPeriod: 2, minePeriod: 2},
+}
+
+// shortenV2Timings rewrites the V2 timing knobs of cfg, which must be a clone.
+func shortenV2Timings(cfg *params.ChainConfig) {
+	if cfg == nil || cfg.XDPoS == nil || cfg.XDPoS.V2 == nil {
+		return
+	}
+	v2 := cfg.XDPoS.V2
+	for round, timing := range v2TestTimings {
+		if c, ok := v2.AllConfigs[round]; ok && c != nil {
+			c.TimeoutPeriod = timing.timeoutPeriod
+			c.MinePeriod = timing.minePeriod
+		}
+	}
+	if c := v2.CurrentConfig; c != nil {
+		if timing, ok := v2TestTimings[c.SwitchRound]; ok {
+			c.TimeoutPeriod = timing.timeoutPeriod
+			c.MinePeriod = timing.minePeriod
+		}
+	}
+}
+
 // legacyExecutionConfigForV2Tests shifts execution-layer forks far into the
 // future so V2 tests isolate consensus behavior from execution fork changes.
 func legacyExecutionConfigForV2Tests(chainConfig *params.ChainConfig) *params.ChainConfig {
 	if chainConfig == nil {
 		return nil
 	}
-	legacy := *chainConfig
+	// Clone so the timing rewrite cannot leak into the shared test config.
+	legacy := chainConfig.Clone()
+	shortenV2Timings(legacy)
 	futureForkBlock := big.NewInt(1_000_000_000)
 	legacy.ConstantinopleBlock = new(big.Int).Set(futureForkBlock)
 	legacy.PetersburgBlock = new(big.Int).Set(futureForkBlock)
@@ -422,6 +584,7 @@ func legacyExecutionConfigForV2Tests(chainConfig *params.ChainConfig) *params.Ch
 	legacy.MergeBlock = new(big.Int).Set(futureForkBlock)
 	legacy.ShanghaiBlock = new(big.Int).Set(futureForkBlock)
 	legacy.EIP1559Block = new(big.Int).Set(futureForkBlock)
+	legacy.TIPBaseFeeBurnBlock = new(big.Int).Set(futureForkBlock)
 	legacy.CancunBlock = new(big.Int).Set(futureForkBlock)
 	legacy.PragueBlock = new(big.Int).Set(futureForkBlock)
 	legacy.OsakaBlock = new(big.Int).Set(futureForkBlock)
@@ -430,7 +593,7 @@ func legacyExecutionConfigForV2Tests(chainConfig *params.ChainConfig) *params.Ch
 	legacy.TIPFixedRewardBlock = new(big.Int).Set(futureForkBlock)
 	legacy.TIPUpgradePenaltyBlock = new(big.Int).Set(futureForkBlock)
 	legacy.TIPEpochHalvingBlock = new(big.Int).Set(futureForkBlock)
-	return refreshChainConfigPresence(&legacy)
+	return refreshChainConfigPresence(legacy)
 }
 
 // refreshChainConfigPresence round-trips a chain config through JSON so tests
@@ -467,7 +630,6 @@ func PrepareXDCTestBlockChainForV2Engine(t *testing.T, numOfBlocks int, chainCon
 	}
 	backend := getCommonBackend(t, chainConfig)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	engine := blockchain.Engine().(*XDPoS.XDPoS)
 
@@ -477,12 +639,6 @@ func PrepareXDCTestBlockChainForV2Engine(t *testing.T, numOfBlocks int, chainCon
 	currentBlock := blockchain.Genesis()
 
 	var currentForkBlock *types.Block
-
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
 
 	// Insert initial blocks
 	for i := 1; i <= numOfBlocks; i++ {
@@ -551,18 +707,11 @@ func PrepareXDCTestBlockChainWithPenaltyForV2Engine(t *testing.T, numOfBlocks in
 	}
 	backend := getCommonBackend(t, chainConfig)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	// Authorise
 	blockchain.Engine().(*XDPoS.XDPoS).Authorize(signer, signFn)
 
 	currentBlock := blockchain.Genesis()
-
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
 
 	// Insert initial blocks
 	for i := 1; i <= numOfBlocks; i++ {
@@ -600,18 +749,11 @@ func PrepareXDCTestBlockChainWithPenaltyCustomized(t *testing.T, numOfBlocks int
 	}
 	backend := getCommonBackend(t, chainConfig)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	// Authorise
 	blockchain.Engine().(*XDPoS.XDPoS).Authorize(signer, signFn)
 
 	currentBlock := blockchain.Genesis()
-
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
 
 	penaltyCnt := 0
 	// Insert initial blocks
@@ -656,7 +798,6 @@ func PrepareXDCTestBlockChainWith128Candidates(t *testing.T, numOfBlocks int, ch
 	}
 	backend := getMultiCandidatesBackend(t, chainConfig, 128)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	engine := blockchain.Engine().(*XDPoS.XDPoS)
 
@@ -664,12 +805,6 @@ func PrepareXDCTestBlockChainWith128Candidates(t *testing.T, numOfBlocks int, ch
 	engine.Authorize(signer, signFn)
 
 	currentBlock := blockchain.Genesis()
-
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
 
 	// Insert initial blocks
 	for i := 1; i <= numOfBlocks; i++ {
@@ -713,7 +848,6 @@ func PrepareXDCTestBlockChainWithProtectorObserver(t *testing.T, numOfBlocks int
 	}
 	backend := getProtectorObserverBackend(t, chainConfig)
 	blockchain := backend.BlockChain()
-	blockchain.Client = backend
 
 	engine := blockchain.Engine().(*XDPoS.XDPoS)
 
@@ -721,12 +855,6 @@ func PrepareXDCTestBlockChainWithProtectorObserver(t *testing.T, numOfBlocks int
 	engine.Authorize(signer, signFn)
 
 	currentBlock := blockchain.Genesis()
-
-	go func() {
-		for checkpointChanMsg := range core.CheckpointCh {
-			log.Info("[V2] Got a message from core CheckpointChan!", "msg", checkpointChanMsg)
-		}
-	}()
 
 	// Insert initial blocks
 	for i := 1; i <= numOfBlocks; i++ {
@@ -893,22 +1021,21 @@ func createBlockFromHeader(bc *core.BlockChain, customHeader *types.Header, txs 
 		if err != nil {
 			return nil, fmt.Errorf("%v when get state", err)
 		}
-		gp := new(core.GasPool).AddGas(header.GasLimit)
+		gp := core.NewGasPool(header.GasLimit)
 
-		var gasUsed = new(uint64)
 		var receipts types.Receipts
 		for i, tx := range txs {
 			statedb.SetTxContext(tx.Hash(), i)
 			blockContext := core.NewEVMBlockContext(&header, bc, &header.Coinbase)
 			evm := vm.NewEVM(blockContext, statedb, nil, bc.Config(), vm.Config{})
-			receipt, _, _, err := core.ApplyTransaction(nil, evm, gp, statedb, &header, tx, gasUsed)
+			receipt, _, _, err := core.ApplyTransaction(nil, evm, gp, statedb, &header, tx)
 			if err != nil {
 				return nil, fmt.Errorf("%v when applying transaction", err)
 			}
 			receipts = append(receipts, receipt)
 		}
 
-		header.GasUsed = *gasUsed
+		header.GasUsed = gp.Used()
 
 		// Sign all the things and seal it
 		signerAddress, signerFunction := findSignerAndSignFn(bc, &header, signer, signFn, config)
@@ -999,7 +1126,10 @@ func generateV2Extra(roundNumber int64, currentBlock *types.Block, signer common
 		Round:  round,
 		Number: currentBlock.Number(),
 	}
-	gapNumber := currentBlock.Number().Uint64() - currentBlock.Number().Uint64()%params.TestXDPoSMockChainConfig.XDPoS.Epoch - params.TestXDPoSMockChainConfig.XDPoS.Gap
+	gapNumber, ok := params.TestXDPoSMockChainConfig.XDPoS.GapBlockNumber(currentBlock.Number().Uint64())
+	if !ok {
+		panic("TestXDPoSMockChainConfig designates no gap block")
+	}
 	voteForSign := &types.VoteForSign{
 		ProposedBlockInfo: proposedBlockInfo,
 		GapNumber:         gapNumber,

@@ -45,6 +45,89 @@ import (
 	_ "github.com/XinFinOrg/XDPoSChain/eth/tracers/js"
 )
 
+// TestSlotNumBlockContext pins EIP-7843's runtime path: the slot number the
+// block context carries is the runtime block number, and a config without one
+// leaves it at zero (docs/adr/0006-define-slot-number-as-block-number.md).
+func TestSlotNumBlockContext(t *testing.T) {
+	evm := NewEnv(&Config{ChainConfig: params.TestChainConfig, BlockNumber: big.NewInt(42)})
+	if got := evm.Context.SlotNum; got != 42 {
+		t.Errorf("SlotNum = %d, want 42", got)
+	}
+	evm = NewEnv(&Config{ChainConfig: params.TestChainConfig})
+	if got := evm.Context.SlotNum; got != 0 {
+		t.Errorf("SlotNum = %d without a block number, want 0", got)
+	}
+}
+
+// TestAmsterdamRuntimeGasIncludesStateReservoir pins that the runtime helpers
+// fold the leftover state-gas reservoir into the receipt and the returned gas.
+// A 0->x->0 SSTORE refunds its state charge into the reservoir, so the state
+// dimension nets to zero and the scalar result is only the regular cost.
+func TestAmsterdamRuntimeGasIncludesStateReservoir(t *testing.T) {
+	const gasLimit = 1_000_000
+	// 4 PUSH1 (3 gas each) + cold slot creation (SSTORE_RESET_GAS) + warm
+	// restore (WARM_STORAGE_READ_COST). The state charge nets to zero.
+	wantUsed := uint64(4*3) + params.SstoreResetGasEIP2200 + params.WarmStorageReadCostEIP2929
+	wantLeft := gasLimit - wantUsed
+
+	code := []byte{
+		byte(vm.PUSH1), 0x01, byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+	}
+	address := common.BytesToAddress([]byte("contract"))
+
+	newConfig := func() (*Config, *uint64) {
+		cfg := &Config{
+			ChainConfig: params.AllDevChainProtocolChanges.Clone(),
+			BlockNumber: big.NewInt(1),
+			GasLimit:    gasLimit,
+		}
+		var err error
+		cfg.State, err = state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		if err != nil {
+			t.Fatalf("failed to create state: %v", err)
+		}
+		gasUsed := new(uint64)
+		cfg.EVMConfig.Tracer = &tracing.Hooks{
+			OnTxEnd: func(receipt *types.Receipt, err error) {
+				if receipt != nil {
+					*gasUsed = receipt.GasUsed
+				}
+			},
+		}
+		return cfg, gasUsed
+	}
+	cfg, gasUsed := newConfig()
+	cfg.State.CreateAccount(address)
+	cfg.State.SetCode(address, code)
+	if _, gasLeft, err := Call(address, nil, cfg); err != nil {
+		t.Fatalf("Call: %v", err)
+	} else if gasLeft != wantLeft {
+		t.Errorf("Call gas left = %d, want %d", gasLeft, wantLeft)
+	}
+	if *gasUsed != wantUsed {
+		t.Errorf("Call receipt gas = %d, want %d", *gasUsed, wantUsed)
+	}
+
+	cfg, gasUsed = newConfig()
+	if _, _, gasLeft, err := Create(code, cfg); err != nil {
+		t.Fatalf("Create: %v", err)
+	} else if gasLeft != wantLeft {
+		t.Errorf("Create gas left = %d, want %d", gasLeft, wantLeft)
+	}
+	if *gasUsed != wantUsed {
+		t.Errorf("Create receipt gas = %d, want %d", *gasUsed, wantUsed)
+	}
+
+	cfg, gasUsed = newConfig()
+	if _, _, err := Execute(code, nil, cfg); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if *gasUsed != wantUsed {
+		t.Errorf("Execute receipt gas = %d, want %d", *gasUsed, wantUsed)
+	}
+}
+
 func TestDefaults(t *testing.T) {
 	cfg := new(Config)
 	setDefaults(cfg)

@@ -106,6 +106,7 @@ func traceNonEVMTxOnce(t *testing.T, tc nonEVMRouteCase, tracerName string) (jso
 		Transfer:    core.Transfer,
 		Coinbase:    common.HexToAddress("0x000000000000000000000000000000000000c01b"),
 		BlockNumber: blockNumber,
+		SlotNum:     blockNumber.Uint64(),
 		Difficulty:  big.NewInt(1),
 		GasLimit:    30_000_000,
 		BaseFee:     common.Big0,
@@ -125,8 +126,7 @@ func traceNonEVMTxOnce(t *testing.T, tc nonEVMRouteCase, tracerName string) (jso
 	// not the plain one behind it.
 	hookedState := state.NewHookedState(statedb, tracer.Hooks)
 	evm := vm.NewEVM(blockCtx, hookedState, nil, &config, vm.Config{Tracer: tracer.Hooks, NoBaseFee: true})
-	var usedGas uint64
-	receipt, _, _, err := core.ApplyTransactionWithEVM(msg, new(core.GasPool).AddGas(msg.GasLimit), statedb, blockNumber, common.Hash{}, tx, &usedGas, evm, nil)
+	receipt, _, _, err := core.ApplyTransactionWithEVM(msg, core.NewGasPool(msg.GasLimit), statedb, blockNumber, common.Hash{}, tx, evm, nil)
 	if err != nil {
 		t.Fatalf("%s: ApplyTransactionWithEVM failed: %v", tracerName, err)
 	}

@@ -1,3 +1,19 @@
+// Copyright 2025 The go-ethereum Authors
+// This file is part of the go-ethereum library.
+//
+// The go-ethereum library is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// The go-ethereum library is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
+
 package live
 
 import (
@@ -6,12 +22,12 @@ import (
 	"fmt"
 	"math/big"
 	"path/filepath"
+	"sync"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
-	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/eth/tracers"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -57,15 +73,16 @@ type supplyInfo struct {
 	ParentHash common.Hash `json:"parentHash"`
 }
 
-type supplyTxCallstack struct {
-	calls []supplyTxCallstack
-	burn  *big.Int
-}
-
 type supply struct {
-	delta       supplyInfo
-	txCallstack []supplyTxCallstack // Callstack for current transaction
-	logger      *lumberjack.Logger
+	delta   supplyInfo
+	baseFee *big.Int // base fee of the current block, nil before London
+	logger  *lumberjack.Logger
+
+	// pending holds the deltas of blocks whose execution ended but whose commit
+	// outcome is not known yet. OnBlockEnd is serialized by traceMu; the commit
+	// outcome can arrive later, after traceMu was released, hence the mutex.
+	mu      sync.Mutex
+	pending map[common.Hash]supplyInfo
 }
 
 type supplyTracerConfig struct {
@@ -97,14 +114,13 @@ func newSupply(cfg json.RawMessage) (*tracing.Hooks, error) {
 		logger: logger,
 	}
 	return &tracing.Hooks{
-		OnBlockStart:    t.OnBlockStart,
-		OnBlockEnd:      t.OnBlockEnd,
-		OnGenesisBlock:  t.OnGenesisBlock,
-		OnTxStart:       t.OnTxStart,
-		OnBalanceChange: t.OnBalanceChange,
-		OnEnter:         t.OnEnter,
-		OnExit:          t.OnExit,
-		OnClose:         t.OnClose,
+		OnBlockStart:     t.OnBlockStart,
+		OnBlockEnd:       t.OnBlockEnd,
+		OnBlockCommitted: t.OnBlockCommitted,
+		OnGenesisBlock:   t.OnGenesisBlock,
+		OnTxEnd:          t.OnTxEnd,
+		OnBalanceChange:  t.OnBalanceChange,
+		OnClose:          t.OnClose,
 	}, nil
 }
 
@@ -138,15 +154,44 @@ func (s *supply) OnBlockStart(ev tracing.BlockEvent) {
 	s.delta.Hash = ev.Block.Hash()
 	s.delta.ParentHash = ev.Block.ParentHash()
 
-	// Calculate Burn for this block
-	if ev.Block.BaseFee() != nil {
-		burn := new(big.Int).Mul(new(big.Int).SetUint64(ev.Block.GasUsed()), ev.Block.BaseFee())
-		s.delta.Burn.EIP1559 = burn
+	// The EIP-1559 burn is summed per transaction from the receipts in OnTxEnd:
+	// from Amsterdam on, the header's gas used is not the gas the transactions
+	// paid for (EIP-7778).
+	s.baseFee = ev.Block.BaseFee()
+}
+
+func (s *supply) OnTxEnd(receipt *types.Receipt, err error) {
+	if receipt == nil || s.baseFee == nil {
+		return
 	}
+	burn := new(big.Int).Mul(new(big.Int).SetUint64(receipt.GasUsed), s.baseFee)
+	s.delta.Burn.EIP1559.Add(s.delta.Burn.EIP1559, burn)
 }
 
 func (s *supply) OnBlockEnd(err error) {
-	s.write(s.delta)
+	// An aborted attempt did not produce the block: its per-transaction deltas are
+	// partial. A complete one is held until OnBlockCommitted reports that the block
+	// was written or adopted; the next attempt traces the block from the start.
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending == nil {
+		s.pending = make(map[common.Hash]supplyInfo)
+	}
+	s.pending[s.delta.Hash] = s.delta
+}
+
+func (s *supply) OnBlockCommitted(hash common.Hash, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delta, ok := s.pending[hash]
+	delete(s.pending, hash)
+	if err != nil || !ok {
+		return
+	}
+	s.write(delta)
 }
 
 func (s *supply) OnGenesisBlock(b *types.Block, alloc types.GenesisAlloc) {
@@ -169,82 +214,27 @@ func (s *supply) OnBalanceChange(a common.Address, prevBalance, newBalance *big.
 
 	// NOTE: don't handle "BalanceIncreaseGenesisBalance" because it is handled in OnGenesisBlock
 	switch reason {
-	case tracing.BalanceIncreaseRewardMineUncle:
-	case tracing.BalanceIncreaseRewardMineBlock:
+	case tracing.BalanceIncreaseRewardMineBlock, tracing.BalanceIncreaseRewardMineUncle:
 		s.delta.Issuance.Reward.Add(s.delta.Issuance.Reward, diff)
 	case tracing.BalanceIncreaseWithdrawal:
 		s.delta.Issuance.Withdrawals.Add(s.delta.Issuance.Withdrawals, diff)
 	case tracing.BalanceDecreaseSelfdestructBurn:
 		// BalanceDecreaseSelfdestructBurn is non-reversible as it happens
-		// at the end of the transaction.
+		// at the end of the transaction. It is also the only source of the
+		// selfdestruct burn: the state reports the balance a destruct really
+		// destroys, so the EVM does not have to guess it from the SELFDESTRUCT
+		// enter event, where a self-destruct to self keeps its balance from
+		// EIP-6780 (Cancun) onwards and from EIP-8246 (Amsterdam) onwards.
 		s.delta.Burn.Misc.Sub(s.delta.Burn.Misc, diff)
 	default:
 		return
 	}
 }
 
-func (s *supply) OnTxStart(vm *tracing.VMContext, tx *types.Transaction, from common.Address) {
-	s.txCallstack = make([]supplyTxCallstack, 0, 1)
-}
-
-// internalTxsHandler handles internal transactions burned amount
-func (s *supply) internalTxsHandler(call *supplyTxCallstack) {
-	// Handle Burned amount
-	if call.burn != nil {
-		s.delta.Burn.Misc.Add(s.delta.Burn.Misc, call.burn)
-	}
-
-	if len(call.calls) > 0 {
-		// Recursivelly handle internal calls
-		for _, call := range call.calls {
-			callCopy := call
-			s.internalTxsHandler(&callCopy)
-		}
-	}
-}
-
-func (s *supply) OnEnter(depth int, typ byte, from common.Address, to common.Address, input []byte, gas uint64, value *big.Int) {
-	call := supplyTxCallstack{
-		calls: make([]supplyTxCallstack, 0),
-	}
-
-	// This is a special case of burned amount which has to be handled here
-	// which happens when type == selfdestruct and from == to.
-	if vm.OpCode(typ) == vm.SELFDESTRUCT && from == to && value.Cmp(common.Big0) == 1 {
-		call.burn = value
-	}
-
-	// Append call to the callstack, so we can fill the details in CaptureExit
-	s.txCallstack = append(s.txCallstack, call)
-}
-
-func (s *supply) OnExit(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
-	if depth == 0 {
-		// No need to handle Burned amount if transaction is reverted
-		if !reverted {
-			s.internalTxsHandler(&s.txCallstack[0])
-		}
-		return
-	}
-
-	size := len(s.txCallstack)
-	if size <= 1 {
-		return
-	}
-	// Pop call
-	call := s.txCallstack[size-1]
-	s.txCallstack = s.txCallstack[:size-1]
-	size -= 1
-
-	// In case of a revert, we can drop the call and all its subcalls.
-	// Caution, that this has to happen after popping the call from the stack.
-	if reverted {
-		return
-	}
-	s.txCallstack[size-1].calls = append(s.txCallstack[size-1].calls, call)
-}
-
 func (s *supply) OnClose() {
+	s.mu.Lock()
+	s.pending = nil
+	s.mu.Unlock()
 	if err := s.logger.Close(); err != nil {
 		log.Warn("failed to close supply tracer log file", "error", err)
 	}

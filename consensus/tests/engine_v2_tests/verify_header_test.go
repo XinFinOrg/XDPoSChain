@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/internal/testshort"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/stretchr/testify/assert"
 )
@@ -33,6 +35,7 @@ func (m *maskingChainReader) GetHeader(hash common.Hash, number uint64) *types.H
 
 // TestShouldVerifyBlock tests should verify block.
 func TestShouldVerifyBlock(t *testing.T) {
+	t.Parallel()
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)
 	configString := string(b)
@@ -183,6 +186,7 @@ func TestShouldVerifyBlock(t *testing.T) {
 
 // TestConfigSwitchOnDifferentCertThreshold tests config switch on different cert threshold.
 func TestConfigSwitchOnDifferentCertThreshold(t *testing.T) {
+	t.Parallel()
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)
 	configString := string(b)
@@ -280,7 +284,7 @@ func TestConfigSwitchOnDifferentCertThreshold(t *testing.T) {
 */
 // TestConfigSwitchOnDifferentMasternodeCount tests config switch on different masternode count.
 func TestConfigSwitchOnDifferentMasternodeCount(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)
 	configString := string(b)
@@ -318,6 +322,7 @@ func TestConfigSwitchOnDifferentMasternodeCount(t *testing.T) {
 
 // TestConfigSwitchOnDifferentMindPeriod tests config switch on different mind period.
 func TestConfigSwitchOnDifferentMindPeriod(t *testing.T) {
+	t.Parallel()
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)
 	configString := string(b)
@@ -362,7 +367,8 @@ func TestConfigSwitchOnDifferentMindPeriod(t *testing.T) {
 	// after 910 require 5 signs, but we only give 3 signs
 	block911 := blockchain.GetBlockByNumber(911).Header()
 	block911.Extra = extraInBytes
-	block911.Time = blockchain.GetBlockByNumber(910).Time() + 2 // 2 is previous config, should get the right config from round
+	// 1s is the previous config's period; round 12 requires the switched-to 2s.
+	block911.Time = blockchain.GetBlockByNumber(910).Time() + 1
 	err = adaptor.VerifyHeader(blockchain, block911, true)
 
 	assert.Equal(t, utils.ErrInvalidTimestamp, err)
@@ -370,6 +376,7 @@ func TestConfigSwitchOnDifferentMindPeriod(t *testing.T) {
 
 // TestShouldFailIfNotEnoughQCSignatures tests should fail if not enough qc signatures.
 func TestShouldFailIfNotEnoughQCSignatures(t *testing.T) {
+	t.Parallel()
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)
 	configString := string(b)
@@ -419,7 +426,8 @@ func TestShouldFailIfNotEnoughQCSignatures(t *testing.T) {
 
 // TestShouldVerifyHeaders tests should verify headers.
 func TestShouldVerifyHeaders(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
+	testshort.Skip(t)
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)
 	configString := string(b)
@@ -458,7 +466,8 @@ func TestShouldVerifyHeaders(t *testing.T) {
 
 // TestShouldVerifyHeadersEvenIfParentsNotYetWrittenIntoDB tests should verify headers even if parents not yet written into db.
 func TestShouldVerifyHeadersEvenIfParentsNotYetWrittenIntoDB(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
+	testshort.Skip(t)
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)
 	configString := string(b)
@@ -508,7 +517,7 @@ func TestShouldVerifyHeadersEvenIfParentsNotYetWrittenIntoDB(t *testing.T) {
 
 // TestShouldVerifyMixedHeadersWhenParentLookupByHashIsMasked tests should verify mixed headers when parent lookup by hash is masked.
 func TestShouldVerifyMixedHeadersWhenParentLookupByHashIsMasked(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)
 
@@ -545,7 +554,7 @@ func TestShouldVerifyMixedHeadersWhenParentLookupByHashIsMasked(t *testing.T) {
 
 // TestShouldVerifyPureV2EpochSwitchHeadersEvenIfParentNotYetWrittenIntoDB tests should verify pure v 2 epoch switch headers even if parent not yet written into db.
 func TestShouldVerifyPureV2EpochSwitchHeadersEvenIfParentNotYetWrittenIntoDB(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)
 
@@ -615,7 +624,7 @@ func TestShouldVerifyPureV2EpochSwitchHeadersEvenIfParentNotYetWrittenIntoDB(t *
 
 // TestVerifyHeadersDoesNotFabricateBatchBlocksForHookPenalty tests verify headers does not fabricate batch blocks for hook penalty.
 func TestVerifyHeadersDoesNotFabricateBatchBlocksForHookPenalty(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)
 
@@ -696,7 +705,7 @@ func TestVerifyHeadersDoesNotFabricateBatchBlocksForHookPenalty(t *testing.T) {
 // block stop being classified as future blocks and insertChain treats a valid
 // delivery as an invalid chain, which makes the downloader drop the peer.
 func TestFutureTimestampCheckPrecedesParentLookup(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)
 	configString := string(b)
@@ -774,6 +783,7 @@ func TestFutureTimestampCheckPrecedesParentLookup(t *testing.T) {
 // reduced call and rejected by the full one - unless the reduced result was remembered, in
 // which case the full call answers nil from the cache and the timestamp is never looked at.
 func TestVerifiedHeadersOnlyRemembersFullVerification(t *testing.T) {
+	t.Parallel()
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)
 
@@ -801,4 +811,61 @@ func TestVerifiedHeadersOnlyRemembersFullVerification(t *testing.T) {
 	// behind by the reduced call looks like.
 	err = adaptor.VerifyHeader(blockchain, futureHeader, true)
 	assert.Equal(t, consensus.ErrFutureBlock, err)
+}
+
+// TestVerifyHeaderValidatorOrderFork checks the TIPValidatorOrder gate on the
+// epoch-switch header at block 901. A reversed validator list, resealed by the
+// leader, passes below the fork and is rejected from it on; the honest order
+// passes at the fork. The timestamp bump gives each header a new hash, so it is
+// not answered from the engine's verified-header cache.
+func TestVerifyHeaderValidatorOrderFork(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		forkBlock *big.Int
+		reorder   bool
+		want      error
+	}{
+		{name: "fork not scheduled", forkBlock: nil, reorder: true, want: nil},
+		{name: "header below the fork", forkBlock: big.NewInt(902), reorder: true, want: nil},
+		{name: "header at the fork", forkBlock: big.NewInt(901), reorder: true, want: utils.ErrValidatorsNotLegit},
+		{name: "honest order at the fork", forkBlock: big.NewInt(901), reorder: false, want: nil},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			b, err := json.Marshal(params.TestXDPoSMockChainConfig)
+			assert.Nil(t, err)
+			var config params.ChainConfig
+			assert.Nil(t, json.Unmarshal(b, &config))
+			config.TIPValidatorOrderBlock = test.forkBlock
+
+			// Block 901 is the first v2 block and an epoch switch.
+			blockchain, _, _, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 910, &config, nil)
+			adaptor := blockchain.Engine().(*XDPoS.XDPoS)
+
+			header := blockchain.GetBlockByNumber(901).Header()
+			if test.reorder {
+				validators := common.ExtractAddressFromBytes(header.Validators)
+				if len(validators) < 2 {
+					t.Fatal("epoch-switch header needs at least two validators")
+				}
+				reversed := slices.Clone(validators)
+				slices.Reverse(reversed)
+				if slices.Equal(reversed, validators) {
+					t.Fatal("reversing the validator list must change its order")
+				}
+				packed := make([]byte, 0, len(reversed)*common.AddressLength)
+				for _, v := range reversed {
+					packed = append(packed, v[:]...)
+				}
+				header.Validators = packed
+			}
+			header.Time++
+			leader, leaderSignFn := findSignerAndSignFn(blockchain, header, signer, signFn, &config)
+			sealHeader(blockchain, header, leader, leaderSignFn)
+
+			assert.Equal(t, test.want, adaptor.VerifyHeader(blockchain, header, true))
+		})
+	}
 }
