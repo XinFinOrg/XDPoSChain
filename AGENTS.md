@@ -2,7 +2,7 @@
 
 ## Guidelines
 
-- **Keep changes minimal and focused.** Only modify code directly related to the task at hand. Do not refactor unrelated code, rename existing variables or functions for style, or bundle unrelated fixes into the same commit or PR.
+- **Keep bug fixes in their own PR.** Only fix the bug the task is about. If you find other bugs along the way, fix them in a separate PR (or report them) instead of bundling them into the same commit or PR. Refactoring, renames, and similar cleanups may be included in the same PR.
 - **Do not add, remove, or update dependencies** unless the task explicitly requires it.
 
 ## Pre-Commit Checklist
