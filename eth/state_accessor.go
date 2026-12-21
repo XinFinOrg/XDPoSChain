@@ -271,7 +271,7 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 		// The replay finalises the pending state once per transaction itself, the way block
 		// processing does, so there is nothing left to commit here.
 		statedb.SetTxContext(tx.Hash(), idx)
-		if err := core.ApplyTransactionForReplay(msg, new(core.GasPool).AddGas(tx.Gas()), block.Number(), tx, evm, balance); err != nil {
+		if err := core.ApplyTransactionForReplay(msg, core.NewGasPool(tx.Gas()), block.Number(), tx, evm, balance); err != nil {
 			// An EVM this replay cannot use is a problem of this caller, not of the
 			// transaction: report it as it is instead of blaming the transaction.
 			if errors.Is(err, core.ErrReplayTracingEVM) || errors.Is(err, core.ErrReplayStateType) {

@@ -192,8 +192,7 @@ func (t *StateTest) RunWithGas(subtest StateSubtest, vmconfig vm.Config) (*state
 
 	// Execute the message.
 	snapshot := statedb.Snapshot()
-	gaspool := new(core.GasPool)
-	gaspool.AddGas(block.GasLimit())
+	gaspool := core.NewGasPool(block.GasLimit())
 
 	coinbase := &t.json.Env.Coinbase
 	result, err := core.ApplyMessage(evm, msg, gaspool, *coinbase)

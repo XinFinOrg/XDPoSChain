@@ -28,6 +28,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/holiman/uint256"
 )
@@ -133,7 +134,7 @@ func TestPreCheckRejectsTransactionTypesBeforeTheirFork(t *testing.T) {
 			}
 			blockContext := vm.BlockContext{BlockNumber: test.blockNumber}
 			evm := vm.NewEVM(blockContext, statedb, nil, config, vm.Config{NoBaseFee: true})
-			st := newStateTransition(evm, test.msg, new(GasPool).AddGas(test.msg.GasLimit))
+			st := newStateTransition(evm, test.msg, NewGasPool(test.msg.GasLimit))
 
 			err = st.preCheck(config.Rules(test.blockNumber))
 			if test.want == "" {
@@ -170,7 +171,7 @@ func TestApplyMessageRejectsAccessListBeforeEIP1559(t *testing.T) {
 
 	msg := newTestMessage()
 	msg.AccessList = types.AccessList{{Address: testReceiver}}
-	if _, err := ApplyMessage(evm, msg, new(GasPool).AddGas(msg.GasLimit), common.Address{}); !errors.Is(err, ErrTxTypeNotSupported) {
+	if _, err := ApplyMessage(evm, msg, NewGasPool(msg.GasLimit), common.Address{}); !errors.Is(err, ErrTxTypeNotSupported) {
 		t.Fatalf("ApplyMessage error: %v, want %v", err, ErrTxTypeNotSupported)
 	}
 }
@@ -197,7 +198,7 @@ func TestApplyMessageAcceptsAccessListAtEIP1559(t *testing.T) {
 
 	msg := newTestMessage()
 	msg.AccessList = types.AccessList{{Address: testReceiver}}
-	if _, err := ApplyMessage(evm, msg, new(GasPool).AddGas(msg.GasLimit), common.Address{}); err != nil {
+	if _, err := ApplyMessage(evm, msg, NewGasPool(msg.GasLimit), common.Address{}); err != nil {
 		t.Fatalf("ApplyMessage rejected the access list at EIP-1559: %v", err)
 	}
 }
@@ -304,7 +305,7 @@ func TestApplyMessageCalldataFloor(t *testing.T) {
 		msg := newTestMessage()
 		msg.Data = data
 		msg.GasLimit = gasLimit
-		return ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), common.Address{})
+		return ApplyMessage(evm, msg, NewGasPool(gasLimit), common.Address{})
 	}
 
 	amsterdam := params.TestChainConfig.Clone()
@@ -390,7 +391,7 @@ func TestApplyMessageAccessListAmsterdam(t *testing.T) {
 		msg.Data = input
 		msg.AccessList = accessList
 		msg.GasLimit = gasLimit
-		return ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), common.Address{})
+		return ApplyMessage(evm, msg, NewGasPool(gasLimit), common.Address{})
 	}
 
 	amsterdam := params.TestChainConfig.Clone()
@@ -454,7 +455,7 @@ func TestApplyMessageEIP2780Intrinsic(t *testing.T) {
 	amsterdam := params.TestChainConfig.Clone()
 	amsterdam.AmsterdamBlock = big.NewInt(0)
 
-	apply := func(t *testing.T, msg *Message, gasLimit uint64) (*ExecutionResult, error) {
+	apply := func(t *testing.T, msg *Message, gasLimit uint64) (*ExecutionResult, *state.StateDB, error) {
 		t.Helper()
 
 		statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
@@ -472,7 +473,8 @@ func TestApplyMessageEIP2780Intrinsic(t *testing.T) {
 		evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, amsterdam, vm.Config{NoBaseFee: true})
 
 		msg.GasLimit = gasLimit
-		return ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), common.Address{})
+		res, err := ApplyMessage(evm, msg, NewGasPool(gasLimit), common.Address{})
+		return res, statedb, err
 	}
 	for _, tt := range []struct {
 		name  string
@@ -494,19 +496,394 @@ func TestApplyMessageEIP2780Intrinsic(t *testing.T) {
 			if overflow {
 				t.Fatalf("value overflows uint256")
 			}
-			intrinsic, err := IntrinsicGas(msg.Data, msg.AccessList, msg.SetCodeAuthorizations, msg.From, msg.To, value, rules)
+			intrinsic, err := IntrinsicGas(msg.Data, msg.AccessList, msg.SetCodeAuthorizations, msg.From, msg.To, value, rules, params.CostPerStateByte)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if res, err := apply(t, msg, intrinsic-1); res != nil || !errors.Is(err, ErrIntrinsicGas) {
+			// At the intrinsic limit the message is valid. Account creation for
+			// contract deployment is part of the intrinsic state gas; a plain
+			// value transfer no longer charges it inside EVM.Call after T16-c.
+			successGas := intrinsic.Sum()
+			if res, _, err := apply(t, msg, intrinsic.Sum()-1); res != nil || !errors.Is(err, ErrIntrinsicGas) {
 				t.Fatalf("below intrinsic: result=%v err=%v, want ErrIntrinsicGas", res, err)
 			}
-			res, err := apply(t, msg, intrinsic)
+			res, statedb, err := apply(t, msg, successGas)
 			if err != nil || res == nil {
 				t.Fatalf("at intrinsic: result=%v err=%v", res, err)
 			}
-			if res.UsedGas != intrinsic {
-				t.Fatalf("used gas = %d, want intrinsic %d", res.UsedGas, intrinsic)
+			if res.Err != nil {
+				t.Fatalf("at intrinsic: execution error %v", res.Err)
+			}
+			if res.UsedGas != successGas {
+				t.Fatalf("used gas = %d, want %d", res.UsedGas, successGas)
+			}
+			if tt.to != nil && *tt.to != testSender && tt.value.Sign() > 0 {
+				if have := statedb.GetBalance(*tt.to); have.Cmp(tt.value) != 0 {
+					t.Fatalf("receiver balance = %v, want %v", have, tt.value)
+				}
+			}
+		})
+	}
+}
+
+// TestPreCheckGasCapAcrossAmsterdam checks the transaction gas limit cap on both
+// sides of Amsterdam: before it the EIP-7825 cap applies, from Amsterdam on the
+// EIP-8037 total cap replaces it.
+func TestPreCheckGasCapAcrossAmsterdam(t *testing.T) {
+	t.Parallel()
+
+	var (
+		block     = big.NewInt(1)
+		osaka     = params.TestChainConfig.Clone()
+		amsterdam = params.TestChainConfig.Clone()
+	)
+	osaka.AmsterdamBlock = nil
+
+	for _, tt := range []struct {
+		name   string
+		config *params.ChainConfig
+		gas    uint64
+		want   error
+	}{
+		{"osaka at cap", osaka, params.MaxTxGas, nil},
+		{"osaka above cap", osaka, params.MaxTxGas + 1, ErrGasLimitTooHigh},
+		{"amsterdam above osaka cap", amsterdam, params.MaxTxGas + 1, nil},
+		{"amsterdam at total cap", amsterdam, 1<<32 - 1, nil},
+		{"amsterdam above total cap", amsterdam, 1 << 32, ErrGasLimitTooHigh},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+			if err != nil {
+				t.Fatalf("failed to open state: %v", err)
+			}
+			evm := vm.NewEVM(vm.BlockContext{BlockNumber: block}, statedb, nil, tt.config, vm.Config{NoBaseFee: true})
+			msg := newTestMessage()
+			msg.GasLimit = tt.gas
+			msg.SkipTransactionChecks = false
+			st := newStateTransition(evm, msg, NewGasPool(tt.gas))
+
+			err = st.preCheck(tt.config.Rules(block))
+			if tt.want == nil {
+				if err != nil {
+					t.Fatalf("preCheck rejected gas limit %d: %v", tt.gas, err)
+				}
+				return
+			}
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("preCheck error = %v, want %v", err, tt.want)
+			}
+		})
+	}
+}
+
+// TestAmsterdamBuyGasSplitsRegularAndState checks that the per-tx regular
+// budget is capped at MaxTxGas under Amsterdam, with the rest of the gas
+// limit forming the EIP-8037 state-gas reservoir; using the total cap here
+// would leave the reservoir empty and lift the per-tx execution cap.
+func TestAmsterdamBuyGasSplitsRegularAndState(t *testing.T) {
+	t.Parallel()
+
+	config := params.TestChainConfig.Clone()
+	config.AmsterdamBlock = big.NewInt(0)
+
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+	if err != nil {
+		t.Fatalf("failed to open state: %v", err)
+	}
+	evm := vm.NewEVM(vm.BlockContext{BlockNumber: common.Big1}, statedb, nil, config, vm.Config{NoBaseFee: true})
+
+	msg := newTestMessage()
+	msg.GasLimit = params.MaxTxGas + 1_000_000
+	st := newStateTransition(evm, msg, NewGasPool(30_000_000))
+	if err := st.buyGas(); err != nil {
+		t.Fatalf("buyGas: %v", err)
+	}
+	if have, want := st.gasRemaining.RegularGas, params.MaxTxGas; have != want {
+		t.Fatalf("regular budget = %d, want %d", have, want)
+	}
+	if have, want := st.gasRemaining.StateGas, uint64(1_000_000); have != want {
+		t.Fatalf("state reservoir = %d, want %d", have, want)
+	}
+}
+
+// TestAmsterdamFloorCappedByRegularBudget checks that the calldata floor may
+// not exceed the per-tx regular cap, even though the total gas limit may go
+// up to the EIP-8037 total cap.
+func TestAmsterdamFloorCappedByRegularBudget(t *testing.T) {
+	t.Parallel()
+
+	config := params.TestChainConfig.Clone()
+	config.AmsterdamBlock = big.NewInt(0)
+
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+	if err != nil {
+		t.Fatalf("failed to open state: %v", err)
+	}
+	statedb.SetBalance(testSender, big.NewInt(1_000_000), 0)
+	header := &types.Header{
+		Number:     common.Big1,
+		Difficulty: new(big.Int),
+		GasLimit:   30_000_000,
+		BaseFee:    new(big.Int),
+	}
+	author := common.Address{}
+	evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, config, vm.Config{NoBaseFee: true})
+
+	// 270,000 non-zero bytes give a 15,000 + 270,000*4*16 = 17,295,000 floor,
+	// above MaxTxGas but below MaxTxTotalGas.
+	msg := newTestMessage()
+	msg.Data = bytes.Repeat([]byte{0xff}, 270_000)
+	msg.GasLimit = 20_000_000
+	if _, err := ApplyMessage(evm, msg, NewGasPool(msg.GasLimit), common.Address{}); !errors.Is(err, ErrFloorDataGas) {
+		t.Fatalf("error = %v, want %v", err, ErrFloorDataGas)
+	}
+}
+
+// TestAmsterdamFloorChargesBlockPool checks that the calldata floor is
+// charged to the regular dimension of the block gas pool, not only recorded
+// in the receipt: the pre-refund regular contribution stays below the floor.
+func TestAmsterdamFloorChargesBlockPool(t *testing.T) {
+	t.Parallel()
+
+	config := params.TestChainConfig.Clone()
+	config.AmsterdamBlock = big.NewInt(0)
+
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+	if err != nil {
+		t.Fatalf("failed to open state: %v", err)
+	}
+	statedb.SetBalance(testSender, big.NewInt(1_000_000), 0)
+	header := &types.Header{
+		Number:     common.Big1,
+		Difficulty: new(big.Int),
+		GasLimit:   8_000_000,
+		BaseFee:    new(big.Int),
+	}
+	author := common.Address{}
+	evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, config, vm.Config{NoBaseFee: true})
+
+	// 100 non-zero bytes: 15,000 + 1,600 intrinsic, 21,400 calldata floor.
+	const floor = uint64(21_400)
+	msg := newTestMessage()
+	msg.Data = bytes.Repeat([]byte{0xff}, 100)
+	msg.GasLimit = floor
+	gp := NewGasPool(floor)
+	res, err := ApplyMessage(evm, msg, gp, common.Address{})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if res.UsedGas != floor {
+		t.Fatalf("receipt gas = %d, want %d", res.UsedGas, floor)
+	}
+	if have := gp.CumulativeUsed(); have != floor {
+		t.Fatalf("cumulative receipt gas = %d, want %d", have, floor)
+	}
+	if have := gp.Used(); have != floor {
+		t.Fatalf("block gas = %d, want %d", have, floor)
+	}
+}
+
+// TestApplyMessageAuthorizationReconciliation covers the EIP-8037 per-auth
+// state prepayment reconciliation: rejected authorizations refund their full
+// prepayment, an existing authority refunds only the account-creation part,
+// a new authority retains both parts, and delegate→clear→delegate keeps one
+// account creation plus one delegation indicator.
+func TestApplyMessageAuthorizationReconciliation(t *testing.T) {
+	config := params.AllEthashProtocolChanges.Clone()
+	config.AmsterdamBlock = big.NewInt(0)
+
+	authKey, err := crypto.HexToECDSA("0202020202020202020202020202020202020202020202020202002020202020")
+	if err != nil {
+		t.Fatalf("failed to create authority key: %v", err)
+	}
+	authority := crypto.PubkeyToAddress(authKey.PublicKey)
+	target1 := common.HexToAddress("0x00000000000000000000000000000000000000c1")
+	target2 := common.HexToAddress("0x00000000000000000000000000000000000000c2")
+	sign := func(nonce uint64, address common.Address) types.SetCodeAuthorization {
+		t.Helper()
+		auth, err := types.SignSetCode(authKey, types.SetCodeAuthorization{
+			ChainID: *uint256.MustFromBig(config.ChainID),
+			Address: address,
+			Nonce:   nonce,
+		})
+		if err != nil {
+			t.Fatalf("failed to sign authorization nonce %d: %v", nonce, err)
+		}
+		return auth
+	}
+	authState := func(account, indicator bool) uint64 {
+		var state uint64
+		if account {
+			state += params.AccountCreationSize * params.CostPerStateByte
+		}
+		if indicator {
+			state += params.AuthorizationCreationSize * params.CostPerStateByte
+		}
+		return state
+	}
+	tests := []struct {
+		name      string
+		auths     []types.SetCodeAuthorization
+		existing  bool
+		wantState uint64
+		wantCode  common.Address
+	}{
+		{
+			name:      "rejected authorization",
+			auths:     []types.SetCodeAuthorization{sign(1, target1)},
+			wantState: 0,
+		},
+		{
+			name:      "new authority",
+			auths:     []types.SetCodeAuthorization{sign(0, target1)},
+			wantState: authState(true, true),
+			wantCode:  target1,
+		},
+		{
+			name:      "existing authority",
+			auths:     []types.SetCodeAuthorization{sign(0, target1)},
+			existing:  true,
+			wantState: authState(false, true),
+			wantCode:  target1,
+		},
+		{
+			name:      "delegate clear delegate",
+			auths:     []types.SetCodeAuthorization{sign(0, target1), sign(1, common.Address{}), sign(2, target2)},
+			wantState: authState(true, true),
+			wantCode:  target2,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+			if err != nil {
+				t.Fatalf("failed to open state: %v", err)
+			}
+			statedb.SetBalance(testSender, big.NewInt(1_000_000_000), 0)
+			if tt.existing {
+				statedb.SetBalance(authority, big.NewInt(1), 0)
+			}
+			blockContext := vm.BlockContext{
+				BlockNumber:      common.Big1,
+				BaseFee:          new(big.Int),
+				CanTransfer:      func(vm.StateDB, common.Address, *uint256.Int) bool { return true },
+				Transfer:         func(vm.StateDB, common.Address, common.Address, *uint256.Int, *params.Rules) {},
+				CostPerStateByte: params.CostPerStateByte,
+			}
+			evm := vm.NewEVM(blockContext, statedb, nil, config, vm.Config{NoBaseFee: true})
+			msg := newTestMessage()
+			msg.GasLimit = 2_000_000
+			msg.SetCodeAuthorizations = tt.auths
+			gp := NewGasPool(msg.GasLimit)
+			res, err := ApplyMessage(evm, msg, gp, common.Address{})
+			if err != nil {
+				t.Fatalf("ApplyMessage failed: %v", err)
+			}
+			if res.Err != nil {
+				t.Fatalf("execution failed: %v", res.Err)
+			}
+			if got := gp.cumulativeState; got != tt.wantState {
+				t.Fatalf("block state gas = %d, want %d", got, tt.wantState)
+			}
+			if gp.cumulativeRegular == 0 {
+				t.Fatal("block regular gas was not charged")
+			}
+			if got, want := res.UsedGas, gp.CumulativeUsed(); got != want {
+				t.Fatalf("receipt gas = %d, pool cumulative gas = %d", got, want)
+			}
+			if got, want := gp.Used(), max(gp.cumulativeRegular, gp.cumulativeState); got != want {
+				t.Fatalf("block gas used = %d, want %d", got, want)
+			}
+			code := statedb.GetCode(authority)
+			delegated, ok := types.ParseDelegation(code)
+			if tt.wantCode == (common.Address{}) {
+				if ok {
+					t.Fatalf("authority unexpectedly delegated to %s", delegated)
+				}
+			} else if !ok || delegated != tt.wantCode {
+				t.Fatalf("authority delegation = %s, %v; want %s", delegated, ok, tt.wantCode)
+			}
+		})
+	}
+}
+
+// TestApplyMessageCrossFrameStateRefund covers the inline EIP-8037 state refund
+// across a DELEGATECALL boundary. The parent creates slot 0, the child clears it
+// and then succeeds, reverts or halts. The child's state gas has to return to the
+// parent through Absorb/ExitRevert/ExitHalt, so the block state dimension and
+// the receipt gas reflect the net storage change.
+func TestApplyMessageCrossFrameStateRefund(t *testing.T) {
+	config := params.AllEthashProtocolChanges.Clone()
+	config.AmsterdamBlock = big.NewInt(0)
+
+	var (
+		parent = common.HexToAddress("0x00000000000000000000000000000000000000aa")
+		child  = common.HexToAddress("0x00000000000000000000000000000000000000bb")
+	)
+	// Parent: SSTORE(0, 1); DELEGATECALL(child, all gas); STOP.
+	parentCode := []byte{
+		byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0,
+		byte(vm.PUSH1), 0xbb, byte(vm.GAS), byte(vm.DELEGATECALL), byte(vm.STOP),
+	}
+	childCode := map[string][]byte{
+		"success": {byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP)},
+		"revert":  {byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.REVERT)},
+		"halt":    {byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.INVALID)},
+	}
+	creationStateGas := uint64(params.StorageCreationSize) * params.CostPerStateByte
+	tests := []struct {
+		name      string
+		childCode []byte
+		wantSlot  common.Hash
+		wantState uint64
+	}{
+		{"success", childCode["success"], common.Hash{}, 0},
+		{"revert", childCode["revert"], common.BytesToHash([]byte{1}), creationStateGas},
+		{"halt", childCode["halt"], common.BytesToHash([]byte{1}), creationStateGas},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+			if err != nil {
+				t.Fatalf("failed to open state: %v", err)
+			}
+			statedb.SetBalance(testSender, big.NewInt(1_000_000_000), 0)
+			statedb.SetCode(parent, parentCode)
+			statedb.SetCode(child, tt.childCode)
+			blockContext := vm.BlockContext{
+				BlockNumber:      common.Big1,
+				BaseFee:          new(big.Int),
+				CanTransfer:      func(vm.StateDB, common.Address, *uint256.Int) bool { return true },
+				Transfer:         func(vm.StateDB, common.Address, common.Address, *uint256.Int, *params.Rules) {},
+				CostPerStateByte: params.CostPerStateByte,
+			}
+			evm := vm.NewEVM(blockContext, statedb, nil, config, vm.Config{NoBaseFee: true})
+			msg := newTestMessage()
+			msg.To = &parent
+			msg.GasLimit = 2_000_000
+			gp := NewGasPool(msg.GasLimit)
+			res, err := ApplyMessage(evm, msg, gp, common.Address{})
+			if err != nil {
+				t.Fatalf("ApplyMessage failed: %v", err)
+			}
+			if res.Err != nil {
+				t.Fatalf("parent execution failed: %v", res.Err)
+			}
+			if got := statedb.GetState(parent, common.Hash{}); got != tt.wantSlot {
+				t.Fatalf("slot 0 = %s, want %s", got, tt.wantSlot)
+			}
+			if got := gp.cumulativeState; got != tt.wantState {
+				t.Fatalf("block state gas = %d, want %d", got, tt.wantState)
+			}
+			if gp.cumulativeRegular == 0 {
+				t.Fatal("block regular gas was not charged")
+			}
+			if got, want := res.UsedGas, gp.CumulativeUsed(); got != want {
+				t.Fatalf("receipt gas = %d, pool cumulative gas = %d", got, want)
+			}
+			if got, want := gp.Used(), max(gp.cumulativeRegular, gp.cumulativeState); got != want {
+				t.Fatalf("block gas used = %d, want %d", got, want)
 			}
 		})
 	}

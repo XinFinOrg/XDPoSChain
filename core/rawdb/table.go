@@ -17,6 +17,9 @@
 package rawdb
 
 import (
+	"bytes"
+	"errors"
+
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 )
 
@@ -103,6 +106,32 @@ func (t *table) Delete(key []byte) error {
 	return t.db.Delete(append([]byte(t.prefix), key...))
 }
 
+// tableUpperBound returns the first key after every key carrying prefix, or
+// nil if the prefix has no finite successor.
+func tableUpperBound(prefix string) []byte {
+	bound := []byte(prefix)
+	for i := len(bound) - 1; i >= 0; i-- {
+		bound[i]++
+		if bound[i] != 0 {
+			return bound[:i+1]
+		}
+	}
+	return nil
+}
+
+// DeleteRange deletes all of the keys (and values) in the range [start,end)
+// (inclusive on start, exclusive on end).
+//
+// A nil end covers the whole table namespace.
+func (t *table) DeleteRange(start, end []byte) error {
+	if end == nil {
+		end = tableUpperBound(t.prefix)
+	} else {
+		end = append([]byte(t.prefix), end...)
+	}
+	return t.db.DeleteRange(append([]byte(t.prefix), start...), end)
+}
+
 // NewIterator creates a binary-alphabetical iterator over a subset
 // of database content with a particular key prefix, starting at a particular
 // initial key (or after, if it does not exist).
@@ -181,6 +210,18 @@ func (b *tableBatch) Delete(key []byte) error {
 	return b.batch.Delete(append([]byte(b.prefix), key...))
 }
 
+// DeleteRange removes all keys in the range [start, end) from the batch for later committing.
+//
+// A nil end covers the whole table namespace.
+func (b *tableBatch) DeleteRange(start, end []byte) error {
+	if end == nil {
+		end = tableUpperBound(b.prefix)
+	} else {
+		end = append([]byte(b.prefix), end...)
+	}
+	return b.batch.DeleteRange(append([]byte(b.prefix), start...), end)
+}
+
 // ValueSize retrieves the amount of data queued up for writing.
 func (b *tableBatch) ValueSize() int {
 	return b.batch.ValueSize()
@@ -215,7 +256,38 @@ func (r *tableReplayer) Delete(key []byte) error {
 	return r.w.Delete(trimmed)
 }
 
-// Replay replays the batch contents.
+// DeleteRange implements the interface KeyValueRangeDeleter.
+func (r *tableReplayer) DeleteRange(start, end []byte) error {
+	w, ok := r.w.(ethdb.KeyValueRangeDeleter)
+	if !ok {
+		return errors.New("ethdb.KeyValueWriter does not implement DeleteRange")
+	}
+	if start != nil {
+		start = start[len(r.prefix):]
+	}
+	if end != nil {
+		// Translate an unbounded table range back to nil so the destination
+		// resolves the bound in its own namespace
+		if bound := tableUpperBound(r.prefix); bound != nil && bytes.Equal(end, bound) {
+			end = nil
+		} else {
+			end = end[len(r.prefix):]
+		}
+	}
+	return w.DeleteRange(start, end)
+}
+
+// Replay replays the batch contents into w, stripping the table prefix from
+// keys and range bounds, so w must resolve them in its own namespace, as a
+// table does. Replaying into the underlying database instead spreads the batch
+// over that database's key space: an unbounded table range becomes an
+// unbounded range from the table start there.
+//
+// A range deletion only reaches w when the backing batch still holds it. A
+// memorydb batch keeps the range, so it is stripped and forwarded. A leveldb
+// batch has already expanded the range into the keys committed when
+// DeleteRange was called, so only those point deletions are replayed: a range
+// that matched nothing replays nothing.
 func (b *tableBatch) Replay(w ethdb.KeyValueWriter) error {
 	return b.batch.Replay(&tableReplayer{w: w, prefix: b.prefix})
 }

@@ -26,8 +26,11 @@ func NewForensics() *Forensics {
 	return &Forensics{}
 }
 
+// ForensicsMonitoring records the QCs of the newly committed headers. The
+// analysis half (QC forensics and vote equivocation detection) has been
+// disabled since #1517 (1a2c8ee180); restoring it needs new entry points and
+// their locking designed again.
 func (f *Forensics) ForensicsMonitoring(chain consensus.ChainReader, engine *XDPoS_v2, headerQcToBeCommitted []types.Header, incomingQC types.QuorumCert) error {
-	f.ProcessForensics(chain, engine, incomingQC)
 	return f.SetCommittedQCs(headerQcToBeCommitted, incomingQC)
 }
 
@@ -77,38 +80,4 @@ func (f *Forensics) GetCommittedQCs() []types.QuorumCert {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]types.QuorumCert(nil), f.HighestCommittedQCs...)
-}
-
-// ProcessForensics is the entry point for processing forensics, triggered
-// once processQC succeeds; it runs in a separate goroutine as it is not
-// system critical. The real implementation was commented out in #1517
-// (1a2c8ee180) and is preserved in git history (flow diagram:
-// https://hashlabs.atlassian.net/wiki/spaces/HASHLABS/pages/97878029/Forensics+Diagram+flow).
-// Restoring it needs findAncestorQCs, checkQCsOnTheSameChain,
-// findAncestorQcThroughRound and isVoteBlamed (gone with #1517) plus
-// findQCsInSameRound and SendForensicProof back first.
-func (f *Forensics) ProcessForensics(chain consensus.ChainReader, engine *XDPoS_v2, incomingQC types.QuorumCert) error {
-	return nil
-}
-
-// ProcessVoteEquivocation is the entry point for processing vote
-// equivocation, triggered once a vote is handled. The real implementation
-// was commented out in #1517 (1a2c8ee180) and is preserved in git history
-// (specification:
-// https://hashlabs.atlassian.net/wiki/spaces/HASHLABS/pages/99516417/Vote+Equivocation+detection+specification).
-// Restoring it needs GetVoteSignerAddresses, SendVoteEquivocationProof and
-// isVoteBlamed back, and the isExtendingFromAncestor call must go through
-// the engine argument, since it is a method of XDPoS_v2 (vote.go), not of
-// Forensics.
-func (f *Forensics) ProcessVoteEquivocation(chain consensus.ChainReader, engine *XDPoS_v2, incomingVote *types.Vote) error {
-	return nil
-}
-
-// DetectEquivocationInVotePool reports two votes in the vote pool on the
-// same round signed by the same signer. The real implementation was
-// commented out in #1517 (1a2c8ee180) and is preserved in git history;
-// restoring it needs GetVoteSignerAddresses and SendVoteEquivocationProof
-// back, and the strconv/strings imports with them.
-func (f *Forensics) DetectEquivocationInVotePool(vote *types.Vote, votePool *utils.Pool) {
-	return
 }

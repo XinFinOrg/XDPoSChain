@@ -17,19 +17,23 @@
 package v4wire
 
 import (
+	"bytes"
 	"encoding/hex"
 	"net"
 	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
 	"github.com/davecgh/go-spew/spew"
 )
 
 // EIP-8 test vectors.
+//
+// The two Ping vectors only assert rejection here: this fork encodes pings with
+// the custom PingPacketXdc type, so Decode stops at the packet type before the
+// payload is compared. Their wantPacket values are kept in sync with upstream.
 var testPackets = []struct {
 	input      string
 	wantPacket interface{}
@@ -41,7 +45,6 @@ var testPackets = []struct {
 			From:       Endpoint{net.ParseIP("127.0.0.1").To4(), 3322, 5544},
 			To:         Endpoint{net.ParseIP("::1"), 2222, 3333},
 			Expiration: 1136239445,
-			Rest:       []rlp.RawValue{},
 		},
 	},
 	{
@@ -51,26 +54,8 @@ var testPackets = []struct {
 			From:       Endpoint{net.ParseIP("127.0.0.1").To4(), 3322, 5544},
 			To:         Endpoint{net.ParseIP("::1"), 2222, 3333},
 			Expiration: 1136239445,
-			Rest:       []rlp.RawValue{{0x01}, {0x02}},
-		},
-	},
-	{
-		input: "577be4349c4dd26768081f58de4c6f375a7a22f3f7adda654d1428637412c3d7fe917cadc56d4e5e7ffae1dbe3efffb9849feb71b262de37977e7c7a44e677295680e9e38ab26bee2fcbae207fba3ff3d74069a50b902a82c9903ed37cc993c50001f83e82022bd79020010db83c4d001500000000abcdef12820cfa8215a8d79020010db885a308d313198a2e037073488208ae82823a8443b9a355c5010203040531b9019afde696e582a78fa8d95ea13ce3297d4afb8ba6433e4154caa5ac6431af1b80ba76023fa4090c408f6b4bc3701562c031041d4702971d102c9ab7fa5eed4cd6bab8f7af956f7d565ee1917084a95398b6a21eac920fe3dd1345ec0a7ef39367ee69ddf092cbfe5b93e5e568ebc491983c09c76d922dc3",
-		wantPacket: &Ping{
-			Version:    555,
-			From:       Endpoint{net.ParseIP("2001:db8:3c4d:15::abcd:ef12"), 3322, 5544},
-			To:         Endpoint{net.ParseIP("2001:db8:85a3:8d3:1319:8a2e:370:7348"), 2222, 33338},
-			Expiration: 1136239445,
-			Rest:       []rlp.RawValue{{0xC5, 0x01, 0x02, 0x03, 0x04, 0x05}},
-		},
-	},
-	{
-		input: "09b2428d83348d27cdf7064ad9024f526cebc19e4958f0fdad87c15eb598dd61d08423e0bf66b2069869e1724125f820d851c136684082774f870e614d95a2855d000f05d1648b2d5945470bc187c2d2216fbe870f43ed0909009882e176a46b0102f846d79020010db885a308d313198a2e037073488208ae82823aa0fbc914b16819237dcd8801d7e53f69e9719adecb3cc0e790c57e91ca4461c9548443b9a355c6010203c2040506a0c969a58f6f9095004c0177a6b47f451530cab38966a25cca5cb58f055542124e",
-		wantPacket: &Pong{
-			To:         Endpoint{net.ParseIP("2001:db8:85a3:8d3:1319:8a2e:370:7348"), 2222, 33338},
-			ReplyTok:   common.Hex2Bytes("fbc914b16819237dcd8801d7e53f69e9719adecb3cc0e790c57e91ca4461c954"),
-			Expiration: 1136239445,
-			Rest:       []rlp.RawValue{{0xC6, 0x01, 0x02, 0x03, 0xC2, 0x04, 0x05}, {0x06}},
+			ENRSeq:     1,
+			Rest:       []rlp.RawValue{{0x02}},
 		},
 	},
 	{
@@ -144,6 +129,229 @@ func TestForwardCompatibility(t *testing.T) {
 			t.Errorf("got id %v\nwant id %v", nodekey, wantNodeKey)
 		}
 	}
+}
+
+// TestENRSeqWireCompat checks that carrying the sequence number in an optional
+// field keeps the wire encoding identical to the legacy tail-based layout.
+// XDC discovery uses PingPacketXdc for pings, so nodes running older and newer
+// versions must keep decoding each other's Ping and Pong packets.
+func TestENRSeqWireCompat(t *testing.T) {
+	// Legacy packet layouts, used before the sequence number became a field.
+	type legacyPing struct {
+		Version    uint
+		From, To   Endpoint
+		Expiration uint64
+		Rest       []rlp.RawValue `rlp:"tail"`
+	}
+	type legacyPong struct {
+		To         Endpoint
+		ReplyTok   []byte
+		Expiration uint64
+		Rest       []rlp.RawValue `rlp:"tail"`
+	}
+
+	const (
+		version    = uint(4)
+		expiration = uint64(1136239445)
+		seq        = uint64(42)
+	)
+	rawSeq, err := rlp.EncodeToBytes(seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := Endpoint{IP: net.ParseIP("127.0.0.1").To4(), UDP: 3322, TCP: 5544}
+	to := Endpoint{IP: net.ParseIP("::1"), UDP: 2222, TCP: 3333}
+	replyTok := []byte{0xde, 0xad, 0xbe, 0xef}
+
+	t.Run("Ping", func(t *testing.T) {
+		legacy, err := rlp.EncodeToBytes(&legacyPing{
+			Version: version, From: from, To: to, Expiration: expiration,
+			Rest: []rlp.RawValue{rlp.RawValue(rawSeq)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		current, err := rlp.EncodeToBytes(&Ping{Version: version, From: from, To: to, Expiration: expiration, ENRSeq: seq})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(current) != string(legacy) {
+			t.Fatalf("ping encoding changed:\n new %x\n old %x", current, legacy)
+		}
+		// New decoder must accept packets produced by the legacy encoder.
+		var decoded Ping
+		if err := rlp.DecodeBytes(legacy, &decoded); err != nil {
+			t.Fatalf("new decoder rejected legacy ping: %v", err)
+		}
+		if decoded.ENRSeq != seq {
+			t.Errorf("decoded ENRSeq = %d, want %d", decoded.ENRSeq, seq)
+		}
+		// Legacy decoder must find the sequence number in the tail.
+		var tail legacyPing
+		if err := rlp.DecodeBytes(current, &tail); err != nil {
+			t.Fatalf("legacy decoder rejected new ping: %v", err)
+		}
+		if len(tail.Rest) != 1 {
+			t.Fatalf("legacy decoder got %d tail elements, want 1", len(tail.Rest))
+		}
+		var tailSeq uint64
+		if err := rlp.DecodeBytes(tail.Rest[0], &tailSeq); err != nil {
+			t.Fatalf("legacy decoder failed to read seq: %v", err)
+		}
+		if tailSeq != seq {
+			t.Errorf("legacy decoded seq = %d, want %d", tailSeq, seq)
+		}
+	})
+
+	t.Run("Pong", func(t *testing.T) {
+		legacy, err := rlp.EncodeToBytes(&legacyPong{
+			To: to, ReplyTok: replyTok, Expiration: expiration,
+			Rest: []rlp.RawValue{rlp.RawValue(rawSeq)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		current, err := rlp.EncodeToBytes(&Pong{To: to, ReplyTok: replyTok, Expiration: expiration, ENRSeq: seq})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(current) != string(legacy) {
+			t.Fatalf("pong encoding changed:\n new %x\n old %x", current, legacy)
+		}
+		var decoded Pong
+		if err := rlp.DecodeBytes(legacy, &decoded); err != nil {
+			t.Fatalf("new decoder rejected legacy pong: %v", err)
+		}
+		if decoded.ENRSeq != seq {
+			t.Errorf("decoded ENRSeq = %d, want %d", decoded.ENRSeq, seq)
+		}
+		var tail legacyPong
+		if err := rlp.DecodeBytes(current, &tail); err != nil {
+			t.Fatalf("legacy decoder rejected new pong: %v", err)
+		}
+		if len(tail.Rest) != 1 {
+			t.Fatalf("legacy decoder got %d tail elements, want 1", len(tail.Rest))
+		}
+		var tailSeq uint64
+		if err := rlp.DecodeBytes(tail.Rest[0], &tailSeq); err != nil {
+			t.Fatalf("legacy decoder failed to read seq: %v", err)
+		}
+		if tailSeq != seq {
+			t.Errorf("legacy decoded seq = %d, want %d", tailSeq, seq)
+		}
+	})
+
+	// Pings travel as PingPacketXdc on this network, so the split between the
+	// sequence number and the tail has to be pinned on the real packet type and
+	// not only on the bare RLP layout.
+	t.Run("PingPacketXdc", func(t *testing.T) {
+		key, err := crypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := &Ping{
+			Version: version, From: from, To: to, Expiration: expiration,
+			ENRSeq: seq, Rest: []rlp.RawValue{{0x02}},
+		}
+		enc, _, err := Encode(key, want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		packet, nodekey, _, err := Decode(enc)
+		if err != nil {
+			t.Fatalf("decode ping: %v", err)
+		}
+		got, ok := packet.(*Ping)
+		if !ok {
+			t.Fatalf("decoded %T, want *Ping", packet)
+		}
+		if got.Kind() != PingPacketXdc {
+			t.Errorf("kind = %d, want %d", got.Kind(), PingPacketXdc)
+		}
+		if got.ENRSeq != seq {
+			t.Errorf("ENRSeq = %d, want %d", got.ENRSeq, seq)
+		}
+		if len(got.Rest) != 1 || !bytes.Equal(got.Rest[0], []byte{0x02}) {
+			t.Errorf("Rest = %x, want one 0x02 element", got.Rest)
+		}
+		if nodekey != EncodePubkey(&key.PublicKey) {
+			t.Error("decoded signer mismatch")
+		}
+	})
+
+	// A list in the sequence-number slot used to be swallowed by the tail decoder
+	// and read back as zero. The optional uint64 field rejects the packet, which
+	// is the one behavioural change of this refactor.
+	t.Run("MalformedSeq", func(t *testing.T) {
+		type pingWithListSeq struct {
+			Version    uint
+			From, To   Endpoint
+			Expiration uint64
+			Seq        []rlp.RawValue
+		}
+		payload, err := rlp.EncodeToBytes(&pingWithListSeq{
+			Version: version, From: from, To: to, Expiration: expiration,
+			Seq: []rlp.RawValue{{0x01}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var legacy legacyPing
+		if err := rlp.DecodeBytes(payload, &legacy); err != nil {
+			t.Fatalf("legacy decoder rejected the packet: %v", err)
+		}
+		if len(legacy.Rest) != 1 {
+			t.Fatalf("legacy decoder got %d tail elements, want 1", len(legacy.Rest))
+		}
+		var decoded Ping
+		if err := rlp.DecodeBytes(payload, &decoded); err == nil {
+			t.Fatal("new decoder accepted an RLP list as sequence number")
+		}
+	})
+
+	// Zero is encoded by omitting the optional field, so the packet has one
+	// element less than the legacy layout. Both decode to sequence number zero.
+	t.Run("ZeroSeq", func(t *testing.T) {
+		rawZero, err := rlp.EncodeToBytes(uint64(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy, err := rlp.EncodeToBytes(&legacyPing{
+			Version: version, From: from, To: to, Expiration: expiration,
+			Rest: []rlp.RawValue{rlp.RawValue(rawZero)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		current, err := rlp.EncodeToBytes(&Ping{Version: version, From: from, To: to, Expiration: expiration})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var legacyElems, currentElems []rlp.RawValue
+		if err := rlp.DecodeBytes(legacy, &legacyElems); err != nil {
+			t.Fatal(err)
+		}
+		if err := rlp.DecodeBytes(current, &currentElems); err != nil {
+			t.Fatal(err)
+		}
+		if len(legacyElems) != 5 || len(currentElems) != 4 {
+			t.Fatalf("element count = %d legacy / %d current, want 5 / 4", len(legacyElems), len(currentElems))
+		}
+		var decoded Ping
+		if err := rlp.DecodeBytes(legacy, &decoded); err != nil {
+			t.Fatalf("new decoder rejected legacy zero-seq ping: %v", err)
+		}
+		if decoded.ENRSeq != 0 || len(decoded.Rest) != 0 {
+			t.Errorf("decoded ENRSeq = %d, Rest = %x, want 0 and empty", decoded.ENRSeq, decoded.Rest)
+		}
+		var tail legacyPing
+		if err := rlp.DecodeBytes(current, &tail); err != nil {
+			t.Fatalf("legacy decoder rejected new zero-seq ping: %v", err)
+		}
+		if len(tail.Rest) != 0 {
+			t.Errorf("legacy decoder got %d tail elements, want 0", len(tail.Rest))
+		}
+	})
 }
 
 func hexPubkey(h string) (ret Pubkey) {

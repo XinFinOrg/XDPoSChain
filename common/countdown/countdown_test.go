@@ -191,9 +191,11 @@ func TestCountdownShouldBeAbleToStop(t *testing.T) {
 	start := time.Now()
 	countdown.Reset(fakeI, 0, 0)
 	require.True(t, countdown.isInitilised())
-	// Stop well before the callback fires. No defer: StopTimer runs once, and a
-	// second call would block on quitc after startTimer returned. The call is
-	// bounded, and StopTimer returns only after startTimer took the quit branch,
+	// Stop well before the callback fires. No defer: the stop is issued at a
+	// chosen point to time it against the first deadline, and StopTimer is
+	// idempotent, so only the placement, not a second call, keeps this explicit.
+	// The call is bounded, and StopTimer returns only after startTimer took the
+	// quit branch,
 	// so the baseline below is the stop's completion, not its request: a callback
 	// goroutine launched before the stop may stamp after the request and is
 	// skipped, while one stamped after the completion fails. That holds only

@@ -35,6 +35,7 @@ func TestRandomizeStatedbUtils(t *testing.T) {
 	legacyConfig := *params.AllEthashProtocolChanges
 	futureForkBlock := big.NewInt(1_000_000_000)
 	legacyConfig.EIP1559Block = new(big.Int).Set(futureForkBlock)
+	legacyConfig.TIPBaseFeeBurnBlock = new(big.Int).Set(futureForkBlock)
 	legacyConfig.CancunBlock = new(big.Int).Set(futureForkBlock)
 	legacyConfig.PragueBlock = new(big.Int).Set(futureForkBlock)
 	legacyConfig.OsakaBlock = new(big.Int).Set(futureForkBlock)

@@ -40,6 +40,8 @@ func TestMinGasPriceResolvesAtPendingBlock(t *testing.T) {
 	cfg := *params.TestChainConfig
 	cfg.Gas50xBlock = big.NewInt(100)
 	cfg.Gas2500xBlock = big.NewInt(200)
+	// The inherited burn fork at 0 would precede the Gas50x tier this fixture schedules
+	cfg.TIPBaseFeeBurnBlock = nil
 
 	chain, pool := newMinGasPriceTestEnv(t, &cfg, 200)
 	defer chain.Stop()
@@ -91,6 +93,8 @@ func TestMinGasPriceFallsBackWithoutHeadNumber(t *testing.T) {
 	cfg := *params.TestChainConfig
 	cfg.Gas50xBlock = big.NewInt(1)
 	cfg.Gas2500xBlock = big.NewInt(200)
+	// The inherited burn fork at 0 would precede the Gas50x tier this fixture schedules
+	cfg.TIPBaseFeeBurnBlock = nil
 
 	pool, err := txpool.New(0, numberlessChain{cfg: &cfg}, nil)
 	if err != nil {

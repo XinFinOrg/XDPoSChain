@@ -29,7 +29,15 @@ const (
 	GenesisGasLimit      uint64 = 4712388            // Gas limit of the Genesis block.
 	XDCGenesisGasLimit   uint64 = 42000000
 
-	MaxTxGas uint64 = 1 << 24 // Maximum transaction gas limit after EIP-7825 (16,777,216).
+	MaxTxGas      uint64 = 1 << 24   // Maximum transaction gas limit after EIP-7825 (16,777,216).
+	MaxTxTotalGas uint64 = 1<<32 - 1 // Maximum total transaction gas limit after EIP-8037 (4,294,967,295).
+
+	// EIP-8037 multidimensional state-gas metering constants.
+	AccountCreationSize       = 120
+	StorageCreationSize       = 64
+	AuthorizationCreationSize = 23
+	CostPerStateByte          = 1530
+	SystemMaxSStoresPerCall   = 16
 
 	MaximumExtraDataSize  uint64 = 32    // Maximum size extra data may be after Genesis.
 	ExpByteGas            uint64 = 10    // Times ceil(log256(exponent)) for the EXP instruction.
@@ -48,23 +56,24 @@ const (
 	Keccak256WordGas uint64 = 6  // Once per word of the KECCAK256 operation's data.
 	InitCodeWordGas  uint64 = 2  // Once per word of the init code when creating a contract.
 
-	SstoreResetGas   uint64 = 5000  // Once per SSTORE operation if the zeroness changes from zero.
-	SstoreClearGas   uint64 = 5000  // Once per SSTORE operation if the zeroness doesn't change.
-	SstoreRefundGas  uint64 = 15000 // Once per SSTORE operation if the zeroness changes to zero.
-	JumpdestGas      uint64 = 1     // Once per JUMPDEST operation.
-	EpochDuration    uint64 = 30000 // Duration between proof-of-work epochs.
-	CallGas          uint64 = 40    // Once per CALL operation & message call transaction.
-	CreateDataGas    uint64 = 200   //
-	CallCreateDepth  uint64 = 1024  // Maximum depth of call/create stack.
-	ExpGas           uint64 = 10    // Once per EXP instruction
-	LogGas           uint64 = 375   // Per LOG* operation.
-	CopyGas          uint64 = 3     // Multiplied by the number of 32-byte words that are copied (round up) for any *COPY operation and added.
-	StackLimit       uint64 = 1024  // Maximum size of VM stack allowed.
-	TierStepGas      uint64 = 0     // Once per operation, for a selection of them.
-	LogTopicGas      uint64 = 375   // Multiplied by the * of the LOG*, per LOG transaction. e.g. LOG0 incurs 0 * c_txLogTopicGas, LOG4 incurs 4 * c_txLogTopicGas.
-	CreateGas        uint64 = 32000 // Once per CREATE operation & contract-creation transaction.
-	SuicideRefundGas uint64 = 24000 // Refunded following a suicide operation.
-	MemoryGas        uint64 = 3     // Times the address of the (highest referenced byte in memory + 1). NOTE: referencing happens on read, write and in instructions such as RETURN and CALL.
+	SstoreResetGas     uint64 = 5000  // Once per SSTORE operation if the zeroness changes from zero.
+	SstoreClearGas     uint64 = 5000  // Once per SSTORE operation if the zeroness doesn't change.
+	SstoreRefundGas    uint64 = 15000 // Once per SSTORE operation if the zeroness changes to zero.
+	JumpdestGas        uint64 = 1     // Once per JUMPDEST operation.
+	EpochDuration      uint64 = 30000 // Duration between proof-of-work epochs.
+	CallGas            uint64 = 40    // Once per CALL operation & message call transaction.
+	CreateDataGas      uint64 = 200   //
+	CallCreateDepth    uint64 = 1024  // Maximum depth of call/create stack.
+	ExpGas             uint64 = 10    // Once per EXP instruction
+	LogGas             uint64 = 375   // Per LOG* operation.
+	CopyGas            uint64 = 3     // Multiplied by the number of 32-byte words that are copied (round up) for any *COPY operation and added.
+	StackLimit         uint64 = 1024  // Maximum size of VM stack allowed.
+	TierStepGas        uint64 = 0     // Once per operation, for a selection of them.
+	LogTopicGas        uint64 = 375   // Multiplied by the * of the LOG*, per LOG transaction. e.g. LOG0 incurs 0 * c_txLogTopicGas, LOG4 incurs 4 * c_txLogTopicGas.
+	CreateGas          uint64 = 32000 // Once per CREATE operation & contract-creation transaction.
+	CreateGasAmsterdam uint64 = 9000  // Regular gas portion of CREATE in Amsterdam (EIP-8037); state gas is charged separately.
+	SuicideRefundGas   uint64 = 24000 // Refunded following a suicide operation.
+	MemoryGas          uint64 = 3     // Times the address of the (highest referenced byte in memory + 1). NOTE: referencing happens on read, write and in instructions such as RETURN and CALL.
 
 	TxTokenPerNonZeroByte     uint64 = 4     // Token cost per non-zero byte as specified by EIP-7623.
 	TxCostFloorPerToken       uint64 = 10    // Cost floor per byte of data as specified by EIP-7623.
@@ -72,6 +81,7 @@ const (
 	TxAccessListAddressGas    uint64 = 2400  // Per address specified in EIP 2930 access list
 	TxAccessListStorageKeyGas uint64 = 1900  // Per storage key specified in EIP 2930 access list
 	TxAuthTupleGas            uint64 = 12500 // Per auth tuple code specified in EIP-7702
+	TxAuthTupleRegularGas     uint64 = 7500  // Per auth tuple regular gas specified in EIP-8037
 
 	// EIP-2780: resource-based intrinsic transaction gas.
 	TxBaseCost2780  uint64 = 12000 // Sender cost: signature recovery, account access and write, transaction inclusion.

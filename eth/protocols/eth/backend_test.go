@@ -27,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/ethash"
@@ -185,7 +186,24 @@ func newTestPeer(t *testing.T, name string, version uint, backend *testBackend) 
 	go func() {
 		tp.errc <- Handle(backend, peer)
 	}()
-	t.Cleanup(tp.close)
+	t.Cleanup(func() {
+		tp.close()
+		// The tracker is process-wide and the dispatcher cancels its leftover
+		// requests only after consuming p.term: wait for it here, or a late
+		// cancel lands in the next test that reads the shared gauge. The wait is
+		// bounded so a peer loop that never exits fails this test instead of
+		// hanging the whole package until `go test -timeout`.
+		done := make(chan struct{})
+		go func() {
+			peer.broadcastWg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Errorf("peer loops did not exit after close")
+		}
+	})
 	return tp
 }
 

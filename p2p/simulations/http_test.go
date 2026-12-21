@@ -20,10 +20,14 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"html"
+	"io"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -452,6 +456,37 @@ func TestMuxPathTrailingSlash(t *testing.T) {
 		if rec.Code != tt.want {
 			t.Fatalf("GET %s: got status %d, want %d", tt.path, rec.Code, tt.want)
 		}
+	}
+}
+
+// TestStartMockerEscapesType checks that an unknown mocker type is
+// HTML-escaped before it is reflected into the 400 response.
+func TestStartMockerEscapesType(t *testing.T) {
+	_, s := testHTTPServer(t)
+	defer s.Close()
+
+	payload := `<script>alert(1)</script>`
+	resp, err := http.PostForm(s.URL+"/mocker/start", url.Values{
+		"mocker-type": {payload},
+		"node-count":  {"1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), payload) {
+		t.Fatalf("response reflects the mocker type unescaped: %q", body)
+	}
+	if want := html.EscapeString(payload); !strings.Contains(string(body), want) {
+		t.Fatalf("response does not contain %q: %q", want, body)
 	}
 }
 

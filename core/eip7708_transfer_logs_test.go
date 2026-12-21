@@ -242,7 +242,7 @@ func TestEIP7708RevertedTransferLog(t *testing.T) {
 			db := rawdb.NewMemoryDatabase()
 			genesis := gspec.MustCommit(db)
 			tx, err := types.SignTx(types.NewTransaction(
-				0, contract, nil, 100_000, eip7708GasPrice(), nil,
+				0, contract, nil, 1_000_000, eip7708GasPrice(), nil,
 			), types.LatestSigner(&config), key)
 			if err != nil {
 				t.Fatalf("failed to sign the call transaction: %v", err)
@@ -547,7 +547,7 @@ func TestEIP7708SpecialRecipients(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			config := *params.AllEthashProtocolChanges
 			to := tc.to
-			receipt, sender := eip7708RunTx(t, &config, nil, &to, big.NewInt(1), 100_000, nil, tc.coinbase)
+			receipt, sender := eip7708RunTx(t, &config, nil, &to, big.NewInt(1), 1_000_000, nil, tc.coinbase)
 			if receipt.Status != types.ReceiptStatusSuccessful {
 				t.Fatalf("transfer failed with status %d", receipt.Status)
 			}
@@ -567,7 +567,7 @@ func TestEIP7708FeesNotLogged(t *testing.T) {
 		recipient = common.HexToAddress("0x00000000000000000000000000000000000000c4")
 		coinbase  = common.HexToAddress("0x00000000000000000000000000000000000000c5")
 	)
-	receipt, sender := eip7708RunTx(t, &config, nil, &recipient, big.NewInt(1), params.TxGas, nil, coinbase)
+	receipt, sender := eip7708RunTx(t, &config, nil, &recipient, big.NewInt(1), 1_000_000, nil, coinbase)
 	if receipt.Status != types.ReceiptStatusSuccessful {
 		t.Fatalf("transfer failed with status %d", receipt.Status)
 	}
@@ -682,20 +682,20 @@ func TestEIP7708TransactionTypes(t *testing.T) {
 		tx   *types.Transaction
 	}{
 		{"legacy", build(&types.LegacyTx{
-			Nonce: 0, To: &recipient, Value: big.NewInt(1), Gas: 100_000, GasPrice: gasPrice,
+			Nonce: 0, To: &recipient, Value: big.NewInt(1), Gas: 1_000_000, GasPrice: gasPrice,
 		})},
 		{"access-list", build(&types.AccessListTx{
-			ChainID: config.ChainID, Nonce: 0, GasPrice: gasPrice, Gas: 100_000,
+			ChainID: config.ChainID, Nonce: 0, GasPrice: gasPrice, Gas: 1_000_000,
 			To: &recipient, Value: big.NewInt(1),
 		})},
 		{"dynamic", build(&types.DynamicFeeTx{
 			ChainID: config.ChainID, Nonce: 0, GasTipCap: gasPrice, GasFeeCap: gasPrice,
-			Gas: 100_000, To: &recipient, Value: big.NewInt(1),
+			Gas: 1_000_000, To: &recipient, Value: big.NewInt(1),
 		})},
 		{"set-code", build(&types.SetCodeTx{
 			ChainID: uint256.MustFromBig(config.ChainID), Nonce: 0,
 			GasTipCap: uint256.MustFromBig(gasPrice), GasFeeCap: uint256.MustFromBig(gasPrice),
-			Gas: 300_000, To: recipient, Value: uint256.NewInt(1),
+			Gas: 1_000_000, To: recipient, Value: uint256.NewInt(1),
 			AuthList: []types.SetCodeAuthorization{auth},
 		})},
 	}
@@ -718,7 +718,7 @@ func TestEIP7708TransactionTypes(t *testing.T) {
 			impl      = common.HexToAddress("0x00000000000000000000000000000000000000ce")
 		)
 		tx := build(&types.LegacyTx{
-			Nonce: 0, To: &delegated, Value: big.NewInt(1), Gas: 100_000, GasPrice: gasPrice,
+			Nonce: 0, To: &delegated, Value: big.NewInt(1), Gas: 1_000_000, GasPrice: gasPrice,
 		})
 		receipt := eip7708RunRawTx(t, &config, types.GenesisAlloc{
 			delegated: {Code: types.AddressToDelegation(impl)},
