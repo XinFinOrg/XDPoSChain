@@ -181,6 +181,9 @@ const (
 	// write needs the chain mutex the batch holds.
 	// TestInsertBlockSkipsABlockWhileTheReimportChunkRuns pins the two-chunk case.
 	downloadingBlockLimit = 2 * prunedAncestorsImportChunk
+	// committedAncestryCacheLimit covers the same two batches as downloadingBlockLimit, so each
+	// block of a replayed batch finds its parent's answer still cached.
+	committedAncestryCacheLimit = 2 * prunedAncestorsImportChunk
 
 	// BlockChainVersion ensures that an incompatible database forces a resync from scratch.
 	//
@@ -334,6 +337,8 @@ type BlockChain struct {
 	// Blocks hash array by block number
 	// cache field for tracking finality purpose, can't use for tracking block vs block relationship
 	blocksHashCache *lru.Cache[uint64, []common.Hash]
+
+	committedAncestry *lru.Cache[committedAncestryKey, bool]
 }
 
 // The full chain must answer both halves of the proposed-block judgment; this
@@ -754,6 +759,8 @@ func newBlockChain(db ethdb.Database, cacheConfig *CacheConfig, engine consensus
 		vmConfig:         vmConfig,
 		logger:           vmConfig.Tracer,
 		blocksHashCache:  lru.NewCache[uint64, []common.Hash](blocksHashCacheLimit),
+
+		committedAncestry: lru.NewCache[committedAncestryKey, bool](committedAncestryCacheLimit),
 	}
 	bc.stateCache = state.NewDatabaseWithNodeDB(bc.db, bc.triedb)
 	bc.validator = NewBlockValidator(chainConfig, bc, engine)
@@ -2481,9 +2488,14 @@ func (bc *BlockChain) forkChoiceBeatsHead(header *types.Header, td, headTd *big.
 // itself included, while the canonical head does not. It is false when the engine knows no
 // committed block.
 //
-// The head is checked through the canonical index, which is safe because every caller holds
-// the chain mutex that every reorg holds too, so the index is not half rewritten. header is
-// walked by parent links: it may be a block not yet stored, whose parent is.
+// The head is checked through the canonical index only while that index describes the head.
+// Holding the chain mutex is not enough for that: InsertHeaderChain holds it too, and its
+// header-only reorgs rewrite the index without moving the full-block head (fast sync writes
+// headers ahead of, and possibly on another branch than, the blocks it imports). A rewrite
+// always runs down the whole ancestry, so an index that maps the head's own height to the head
+// maps every lower height to the head's ancestor. When it does not, the head's ancestry is
+// walked by parent links instead. header is always walked by parent links: it may be a block
+// not yet stored, whose parent is.
 func (bc *BlockChain) committedBranchBeatsHead(header, head *types.Header) bool {
 	if header == nil || head == nil {
 		return false
@@ -2498,8 +2510,16 @@ func (bc *BlockChain) committedBranchBeatsHead(header, head *types.Header) bool 
 	}
 	number := committed.Number.Uint64()
 	headNumber := head.Number.Uint64()
-	if headNumber >= number && bc.GetCanonicalHash(number) == committed.Hash {
-		return false
+	headCanonical := bc.GetCanonicalHash(headNumber) == head.Hash()
+	if headNumber >= number {
+		if headCanonical {
+			if bc.GetCanonicalHash(number) == committed.Hash {
+				return false
+			}
+		} else if onBranch, ok := bc.onCommittedBranch(head, committed); onBranch || !ok {
+			// A head whose ancestry cannot be walked is not known to be off the branch.
+			return false
+		}
 	}
 	if header.Number.Uint64() < number {
 		return false
@@ -2507,8 +2527,8 @@ func (bc *BlockChain) committedBranchBeatsHead(header, head *types.Header) bool 
 	// A head at or above the committed height is here known to be off the committed branch, and
 	// so is every block whose chain runs through the head's chain above that height. Blocks that
 	// are already canonical, and blocks whose parent is, need no walk down to the committed
-	// height.
-	if n := header.Number.Uint64(); headNumber >= number && n > number {
+	// height, but only while the index describes the head's chain.
+	if n := header.Number.Uint64(); headCanonical && headNumber >= number && n > number {
 		if n <= headNumber && bc.GetCanonicalHash(n) == header.Hash() {
 			return false
 		}
@@ -2516,13 +2536,54 @@ func (bc *BlockChain) committedBranchBeatsHead(header, head *types.Header) bool 
 			return false
 		}
 	}
+	onBranch, _ := bc.onCommittedBranch(header, committed)
+	return onBranch
+}
+
+// committedAncestryKey keys on hashes only, so a cached answer never goes stale: a new commit
+// is asked under a new key.
+type committedAncestryKey struct {
+	block     common.Hash
+	committed common.Hash
+}
+
+// onCommittedBranch reports whether header is the committed block or descends from it, walking
+// parent links down to the committed height. ok is false when a header on the way is missing,
+// and the answer is then unknown rather than "off the branch".
+//
+// Every header the walk passes shares the answer, since they all have the same ancestor at the
+// committed height, so each is cached under its own hash once the walk reaches that height, and
+// a walk stops at the first header it finds cached. Without that, a batch of known blocks from a
+// third fork - neither the head's branch nor the committed one - walks every block down to the
+// committed height in insertChain's skip loop, quadratic in the batch with the chain mutex held.
+// A walk that stops at a missing header caches nothing: the header may arrive later.
+func (bc *BlockChain) onCommittedBranch(header *types.Header, committed *types.BlockInfo) (onBranch, ok bool) {
+	number := committed.Number.Uint64()
+	if header.Number.Uint64() < number {
+		return false, true
+	}
+	var (
+		hash   = header.Hash()
+		walked []common.Hash
+		cached bool
+	)
 	for header.Number.Uint64() > number {
-		header = bc.GetHeader(header.ParentHash, header.Number.Uint64()-1)
-		if header == nil {
-			return false
+		if onBranch, cached = bc.committedAncestry.Get(committedAncestryKey{hash, committed.Hash}); cached {
+			break
+		}
+		walked = append(walked, hash)
+		hash = header.ParentHash
+		if header = bc.GetHeader(hash, header.Number.Uint64()-1); header == nil {
+			return false, false
 		}
 	}
-	return header.Hash() == committed.Hash
+	if !cached {
+		onBranch = hash == committed.Hash
+	}
+	for _, h := range walked {
+		bc.committedAncestry.Add(committedAncestryKey{h, committed.Hash}, onBranch)
+	}
+	return onBranch, true
 }
 
 // blockTd returns the total difficulty this node stored for block: the one it wrote when it
