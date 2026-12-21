@@ -4,6 +4,7 @@
 
 - **Keep changes minimal and focused.** Only modify code directly related to the task at hand. Do not refactor unrelated code, rename existing variables or functions for style, or bundle unrelated fixes into the same commit or PR.
 - **Do not add, remove, or update dependencies** unless the task explicitly requires it.
+- **Check upstream before fixing a bug.** Before writing your own fix, search [go-ethereum](https://github.com/ethereum/go-ethereum) (code, issues, PRs and commits) for the same bug or the same code path. If upstream has already fixed it, port that fix first, keeping its structure and naming, and cite the upstream PR or commit in the PR description. Write an XDC-specific fix only when upstream has no fix or its fix does not apply (for example, XDPoS-only code); say in the PR description what you searched and why the upstream fix was not used. List every deviation from an upstream fix with a one-line reason.
 
 ## Pre-Commit Checklist
 
