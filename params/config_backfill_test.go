@@ -437,6 +437,7 @@ func TestCheckConfigForkOrderRejectsEthereumTrioBeforeTheXDCAnchor(t *testing.T)
 				cfg.MergeBlock = nil
 				cfg.CancunBlock = nil
 				cfg.EIP1559Block = nil
+				cfg.TIPBaseFeeBurnBlock = nil
 				cfg.ShanghaiBlock = nil
 				cfg.PragueBlock = nil
 				cfg.OsakaBlock = nil
@@ -467,6 +468,7 @@ func TestCheckConfigForkOrderRejectsEthereumTrioBeforeTheXDCAnchor(t *testing.T)
 				cfg.MergeBlock = nil
 				cfg.CancunBlock = nil
 				cfg.EIP1559Block = nil
+				cfg.TIPBaseFeeBurnBlock = nil
 				cfg.ShanghaiBlock = nil
 				cfg.PragueBlock = nil
 				cfg.OsakaBlock = nil
@@ -1222,6 +1224,7 @@ func TestCheckConfigForkOrderHintsAreExecutable(t *testing.T) {
 		cfg.ShanghaiBlock = nil
 		cfg.CancunBlock = nil
 		cfg.EIP1559Block = nil
+		cfg.TIPBaseFeeBurnBlock = nil
 		cfg.PragueBlock = nil
 		cfg.OsakaBlock = nil
 		cfg.AmsterdamBlock = nil
@@ -1359,6 +1362,7 @@ func TestCheckConfigForkOrderHintRepairSurvivesHydration(t *testing.T) {
 		cfg.ShanghaiBlock = nil
 		cfg.CancunBlock = nil
 		cfg.EIP1559Block = nil
+		cfg.TIPBaseFeeBurnBlock = nil
 		cfg.PragueBlock = nil
 		cfg.OsakaBlock = nil
 		cfg.AmsterdamBlock = nil

@@ -169,7 +169,7 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 			petersburgBlock:             big.NewInt(23779191),
 			istanbulBlock:               big.NewInt(23779191),
 			tipTRC21Fee:                 big.NewInt(23779191),
-			tipBaseFeeBurnBlock:         nil,
+			tipBaseFeeBurnBlock:         big.NewInt(87065000),
 			berlinBlock:                 big.NewInt(61290000),
 			londonBlock:                 big.NewInt(61290000),
 			mergeBlock:                  big.NewInt(61290000),
