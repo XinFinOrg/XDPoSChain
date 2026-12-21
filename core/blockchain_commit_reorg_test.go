@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/common/lru"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 )
@@ -215,22 +216,27 @@ func headersOf(blocks []*types.Block) []*types.Header {
 
 // restoreCanonicalIndex points the canonical index back at the full-block head's ancestry and
 // drops it above the head. Stop's saveData reads the blocks at the head's height and below
-// through the index, and a header-only rewrite leaves blocks there it holds no body for.
+// through the index, and a header-only rewrite leaves blocks there it holds no body for. The
+// whole ancestry is checked, not only up to the first height that matches: a block that
+// extends the head after the rewrite writes its own height and leaves the ones below stale.
 func restoreCanonicalIndex(chain *BlockChain) {
 	head := chain.CurrentBlock()
 	for n := head.Number.Uint64() + 1; rawdb.ReadCanonicalHash(chain.db, n) != (common.Hash{}); n++ {
 		rawdb.DeleteCanonicalHash(chain.db, n)
 	}
-	for h := head; h != nil && rawdb.ReadCanonicalHash(chain.db, h.Number.Uint64()) != h.Hash(); h = chain.GetHeader(h.ParentHash, h.Number.Uint64()-1) {
-		rawdb.WriteCanonicalHash(chain.db, h.Hash(), h.Number.Uint64())
+	for h := head; h != nil && h.Number.Sign() > 0; h = chain.GetHeader(h.ParentHash, h.Number.Uint64()-1) {
+		if rawdb.ReadCanonicalHash(chain.db, h.Number.Uint64()) != h.Hash() {
+			rawdb.WriteCanonicalHash(chain.db, h.Hash(), h.Number.Uint64())
+		}
 	}
 }
 
 // TestCommittedBranchIgnoresHeaderOnlyIndex covers a canonical index that no longer describes
 // the full-block head. InsertHeaderChain holds the chain mutex but rewrites the index without
-// moving the head, the way fast sync writes headers ahead of the blocks it imports, so the
-// index shortcuts of committedBranchBeatsHead would read another branch's ancestry as the
-// head's.
+// moving the head, the way fast sync writes headers ahead of the blocks it imports, so reading
+// the head's ancestry from the index would read another branch's. A block that then extends
+// the head maps the head's own height back to the head and leaves the heights below stale, so
+// an index that matches at the head's height proves nothing either.
 func TestCommittedBranchIgnoresHeaderOnlyIndex(t *testing.T) {
 	// The head carries the commit, a header-only fork rewrites the index below it: the
 	// committed block itself must not beat the head, which would roll the head back.
@@ -263,6 +269,49 @@ func TestCommittedBranchIgnoresHeaderOnlyIndex(t *testing.T) {
 		td, headTd := chain.GetTd(main[1].Hash(), main[1].NumberU64()), chain.GetTd(head.Hash(), head.Number.Uint64())
 		if chain.forkChoiceBeatsHead(main[1].Header(), td, headTd, head) {
 			t.Fatal("fork choice would roll the head back to the committed block")
+		}
+	})
+
+	// As above, then a full block extends the head: the index maps the new head's height to it,
+	// while #2 and #3 still name the fork. The committed block must still not beat the head.
+	t.Run("head extended after the header-only reorg", func(t *testing.T) {
+		chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
+		t.Cleanup(chain.Stop)
+
+		// main is #1..#4, fork is #2'..#5' off #1.
+		main, fork := makeSealedPrefixAndFork(t, cfg, genesis, engine, 4, 1, 4)
+		if n, err := chain.InsertChain(main[:3]); err != nil {
+			t.Fatalf("block %d: failed to insert the main chain: %v", n, err)
+		}
+		engine.EngineV2.SetHighestCommitBlockFaker(&types.BlockInfo{Number: main[1].Number(), Hash: main[1].Hash(), Round: 2})
+		// Runs before chain.Stop: cleanups run last registered first.
+		t.Cleanup(func() { restoreCanonicalIndex(chain) })
+		if n, err := chain.InsertHeaderChain(headersOf(fork), 1); err != nil {
+			t.Fatalf("header %d: failed to insert the fork's headers: %v", n, err)
+		}
+		if n, err := chain.InsertChain(main[3:]); err != nil {
+			t.Fatalf("block %d: failed to insert main #4: %v", n, err)
+		}
+		head := chain.CurrentBlock()
+		if head.Hash() != main[3].Hash() {
+			t.Fatalf("precondition: head is #%d %x, want main #4", head.Number.Uint64(), head.Hash())
+		}
+		if hash := chain.GetCanonicalHash(head.Number.Uint64()); hash != head.Hash() {
+			t.Fatalf("precondition: the index at #4 is %x, want the head", hash)
+		}
+		if hash := chain.GetCanonicalHash(main[1].NumberU64()); hash != fork[0].Hash() {
+			t.Fatalf("precondition: the index at #2 is %x, want the fork's #2'", hash)
+		}
+
+		if chain.committedBranchBeatsHead(main[1].Header(), head) {
+			t.Fatal("the committed block beat a head that carries it")
+		}
+		td, headTd := chain.GetTd(main[1].Hash(), main[1].NumberU64()), chain.GetTd(head.Hash(), head.Number.Uint64())
+		if chain.forkChoiceBeatsHead(main[1].Header(), td, headTd, head) {
+			t.Fatal("fork choice would roll the head back to the committed block")
+		}
+		if chain.committedBranchBeatsHead(fork[3].Header(), head) {
+			t.Fatal("the fork's #5' beat the head")
 		}
 	})
 
@@ -381,5 +430,48 @@ func TestCommittedBranchCachesProvenAncestry(t *testing.T) {
 	}
 	if n := chain.committedAncestry.Len(); n != 0 {
 		t.Fatalf("a walk that stopped at a missing header cached %d answers", n)
+	}
+}
+
+// TestCommittedBranchKeepsCandidateCachedPastCapacity covers a walk longer than the
+// committedAncestry cache. The walk has to add its answers from the lowest header up, so the
+// cache keeps the header it was asked about and the next block stops at its parent; added from
+// the top down, the header asked about is the first evicted and every next block walks again.
+// The cache is shrunk to a few entries so that a short chain exceeds it.
+func TestCommittedBranchKeepsCandidateCachedPastCapacity(t *testing.T) {
+	const capacity = 3
+
+	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
+	t.Cleanup(chain.Stop)
+	chain.committedAncestry = lru.NewCache[committedAncestryKey, bool](capacity)
+
+	// main is #1..#10, the commit is #2: asking about #9 walks #9..#3, seven headers.
+	main, _ := makeSealedPrefixAndFork(t, cfg, genesis, engine, 10, 9, 1)
+	if n, err := chain.InsertChain(main); err != nil {
+		t.Fatalf("block %d: failed to insert the main chain: %v", n, err)
+	}
+	committed := &types.BlockInfo{Number: main[1].Number(), Hash: main[1].Hash(), Round: 2}
+	key := func(block *types.Block) committedAncestryKey {
+		return committedAncestryKey{block: block.Hash(), committed: committed.Hash}
+	}
+
+	chain.committedAncestry.Purge()
+	if onBranch, ok := chain.onCommittedBranch(main[8].Header(), committed); !ok || !onBranch {
+		t.Fatalf("#9: have %v (ok %v), want on the committed branch", onBranch, ok)
+	}
+	for _, block := range main[8-capacity+1 : 9] {
+		if _, ok := chain.committedAncestry.Peek(key(block)); !ok {
+			t.Fatalf("#%d: evicted, want the top %d headers of the walk cached", block.NumberU64(), capacity)
+		}
+	}
+	if _, ok := chain.committedAncestry.Peek(key(main[2])); ok {
+		t.Fatal("#3, the lowest header of the walk, is cached in place of a higher one")
+	}
+
+	// The next block stops at its parent. The answer planted for #9 is false, so a walk that
+	// went past it would answer true; reading false shows it stopped there.
+	chain.committedAncestry.Add(key(main[8]), false)
+	if onBranch, ok := chain.onCommittedBranch(main[9].Header(), committed); !ok || onBranch {
+		t.Fatalf("#10: have %v (ok %v), want the answer cached for its parent", onBranch, ok)
 	}
 }

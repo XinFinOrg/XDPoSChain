@@ -2488,14 +2488,14 @@ func (bc *BlockChain) forkChoiceBeatsHead(header *types.Header, td, headTd *big.
 // itself included, while the canonical head does not. It is false when the engine knows no
 // committed block.
 //
-// The head is checked through the canonical index only while that index describes the head.
-// Holding the chain mutex is not enough for that: InsertHeaderChain holds it too, and its
-// header-only reorgs rewrite the index without moving the full-block head (fast sync writes
-// headers ahead of, and possibly on another branch than, the blocks it imports). A rewrite
-// always runs down the whole ancestry, so an index that maps the head's own height to the head
-// maps every lower height to the head's ancestor. When it does not, the head's ancestry is
-// walked by parent links instead. header is always walked by parent links: it may be a block
-// not yet stored, whose parent is.
+// Both ancestries are walked by parent links, never read from the canonical index: the index
+// does not reliably describe the full-block head's chain, even under the chain mutex. A
+// header-only reorg (InsertHeaderChain, which fast sync runs ahead of the blocks it imports)
+// rewrites the index without moving the head, and a block that then extends the head writes
+// only its own height (writeHeadBlock): the index maps the head's height to the head while the
+// heights below it still name the header-only branch. Reading the committed height there would
+// roll back a head that carries the commit, or keep a head that does not. header may also be a
+// block not yet stored, whose parent is.
 func (bc *BlockChain) committedBranchBeatsHead(header, head *types.Header) bool {
 	if header == nil || head == nil {
 		return false
@@ -2508,31 +2508,12 @@ func (bc *BlockChain) committedBranchBeatsHead(header, head *types.Header) bool 
 	if committed == nil || committed.Number == nil {
 		return false
 	}
-	number := committed.Number.Uint64()
-	headNumber := head.Number.Uint64()
-	headCanonical := bc.GetCanonicalHash(headNumber) == head.Hash()
-	if headNumber >= number {
-		if headCanonical {
-			if bc.GetCanonicalHash(number) == committed.Hash {
-				return false
-			}
-		} else if onBranch, ok := bc.onCommittedBranch(head, committed); onBranch || !ok {
-			// A head whose ancestry cannot be walked is not known to be off the branch.
-			return false
-		}
-	}
-	if header.Number.Uint64() < number {
+	if header.Number.Uint64() < committed.Number.Uint64() {
 		return false
 	}
-	// A head at or above the committed height is here known to be off the committed branch, and
-	// so is every block whose chain runs through the head's chain above that height. Blocks that
-	// are already canonical, and blocks whose parent is, need no walk down to the committed
-	// height, but only while the index describes the head's chain.
-	if n := header.Number.Uint64(); headCanonical && headNumber >= number && n > number {
-		if n <= headNumber && bc.GetCanonicalHash(n) == header.Hash() {
-			return false
-		}
-		if n-1 <= headNumber && bc.GetCanonicalHash(n-1) == header.ParentHash {
+	if head.Number.Uint64() >= committed.Number.Uint64() {
+		// A head whose ancestry cannot be walked is not known to be off the branch.
+		if onBranch, ok := bc.onCommittedBranch(head, committed); onBranch || !ok {
 			return false
 		}
 	}
@@ -2580,8 +2561,10 @@ func (bc *BlockChain) onCommittedBranch(header *types.Header, committed *types.B
 	if !cached {
 		onBranch = hash == committed.Hash
 	}
-	for _, h := range walked {
-		bc.committedAncestry.Add(committedAncestryKey{h, committed.Hash}, onBranch)
+	// Lowest first: a walk longer than the cache then evicts its lowest headers and keeps the
+	// one asked about, which the next block of a batch stops at.
+	for i := len(walked) - 1; i >= 0; i-- {
+		bc.committedAncestry.Add(committedAncestryKey{walked[i], committed.Hash}, onBranch)
 	}
 	return onBranch, true
 }
@@ -4589,8 +4572,7 @@ func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 b
 		if localTd.Cmp(externTd) > 0 {
 			// A lighter block on the committed branch still has its ancestors rebuilt when the
 			// head is off that branch, as insertSideChain and reimportPrunedAncestors do: it is
-			// what lets forkChoiceBeatsHead move the head back. committedBranchBeatsHead reads the
-			// canonical index, which only chainmu keeps whole, and neither caller holds it yet.
+			// what lets forkChoiceBeatsHead move the head back.
 			if !bc.chainmu.TryLock() {
 				return nil, nil, nil, false, ErrChainStopped
 			}
