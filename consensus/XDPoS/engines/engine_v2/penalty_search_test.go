@@ -110,3 +110,11 @@ func TestGetPreviousPenaltyByHashFindsPreviousSwitch(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, []common.Address{{11}}, pens)
 }
+
+// An epoch switch header this node cannot read by hash fails the lookup as missing history.
+func TestGetPreviousPenaltyByHashMissingEpochSwitchHeader(t *testing.T) {
+	x, chain, _ := newPenaltySearchFixture(t, withEpoch1(35))
+	pens, err := x.GetPreviousPenaltyByHash(chain, common.Hash{0xff}, 1)
+	assert.ErrorIs(t, err, consensus.ErrMissingHistoryBlock)
+	assert.Nil(t, pens)
+}

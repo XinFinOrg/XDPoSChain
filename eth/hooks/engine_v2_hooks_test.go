@@ -172,3 +172,21 @@ func TestGetSigningTxCountFailsOnMissingBlock(t *testing.T) {
 		t.Fatalf("err = %v, want %v", err, consensus.ErrMissingHistoryBlock)
 	}
 }
+
+// TestGetSigningTxCountFailsOnMissingHeader pins that a header the reward walk cannot read
+// fails the count as missing history, like a missing block body.
+func TestGetSigningTxCountFailsOnMissingHeader(t *testing.T) {
+	config := params.TestXDPoSMockChainConfig
+	engine, err := XDPoS.New(config, rawdb.NewMemoryDatabase())
+	if err != nil {
+		t.Fatalf("failed to create XDPoS engine: %v", err)
+	}
+	parent := &types.Header{Number: big.NewInt(1)}
+	header := &types.Header{Number: big.NewInt(2), ParentHash: parent.Hash()}
+	chain := &missingBodyChain{config: config, headers: map[common.Hash]*types.Header{}}
+
+	_, _, _, err = GetSigningTxCount(engine, chain, header, nil)
+	if !errors.Is(err, consensus.ErrMissingHistoryBlock) {
+		t.Fatalf("err = %v, want %v", err, consensus.ErrMissingHistoryBlock)
+	}
+}

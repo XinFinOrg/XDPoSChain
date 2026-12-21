@@ -535,7 +535,7 @@ func GetSigningTxCount(c *XDPoS.XDPoS, chain consensus.ChainReader, header *type
 		h = chain.GetHeader(parentHash, i)
 		if h == nil {
 			log.Error("[GetSigningTxCount] fail to get header", "number", i, "hash", parentHash)
-			return nil, signSlots, burnedInOneEpoch, fmt.Errorf("fail to get header in GetSigningTxCount at number: %v, hash: %v", i, parentHash)
+			return nil, signSlots, burnedInOneEpoch, fmt.Errorf("%w: fail to get header in GetSigningTxCount at number: %v, hash: %v", consensus.ErrMissingHistoryBlock, i, parentHash)
 		}
 		if epochCount == 0 && h.BaseFee != nil {
 			// add burned for the first epoch during loop

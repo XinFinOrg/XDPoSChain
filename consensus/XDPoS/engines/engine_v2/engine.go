@@ -1499,6 +1499,11 @@ func (x *XDPoS_v2) GetMasternodesByHash(chain consensus.ChainReader, hash common
 // of the blocks already on chain.
 func (x *XDPoS_v2) GetPreviousPenaltyByHash(chain consensus.ChainReader, hash common.Hash, limit int) ([]common.Address, error) {
 	currentEpochSwitchInfo, err := x.getEpochSwitchInfo(chain, nil, hash)
+	if errors.Is(err, errEpochSwitchHeaderNotFound) {
+		// hash is a block of this node's own chain, so a header the walk cannot read is
+		// missing history rather than a fault of the block under verification.
+		return nil, fmt.Errorf("%w: get epoch switch info of %s: %w", consensus.ErrMissingHistoryBlock, hash.Hex(), err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("get epoch switch info of %s: %w", hash.Hex(), err)
 	}
