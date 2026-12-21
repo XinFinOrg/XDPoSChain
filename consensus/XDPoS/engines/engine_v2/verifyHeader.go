@@ -148,9 +148,10 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 			return utils.ErrInvalidCheckpointSigners
 		}
 
-		// Check the validator list against the gap snapshot when one exists.
-		// Otherwise use the header list only for this pass, or when the header
-		// sits under a pinned fast-sync pivot.
+		// Check the validator list against the gap snapshot when one exists and,
+		// on a reduced check, the header is not the first v2 switch. Otherwise
+		// use the header list only for this pass, or when the header sits under
+		// a pinned fast-sync pivot.
 		//
 		// A reduced check does not recompute the penalties: they depend on the
 		// signing transactions in the epoch's blocks, which a header chain cannot
@@ -267,17 +268,29 @@ func (x *XDPoS_v2) VerifyEpochSwitchMasternodes(chain consensus.ChainReader, hea
 // RemoveItemFromArray keeps the candidates' order, so expected is in the order
 // calcMasternodes would produce and validatorsMatch can apply the same order rule.
 // A missing snapshot is ErrGapSnapshotUnavailable or ErrMissingCanonicalGapHeader.
+//
+// The first v2 switch is reported as having no snapshot. Its gap snapshot is
+// built from the v2 switch header, which a reduced check has not verified
+// either: reduced v1 verification skips the checkpoint signer lists, and the
+// batch reader serves the batch's own switch header. initial() and the
+// bootstrap rebuild behind verifyQC can already have stored a snapshot from a
+// forged switch header under the honest gap hash, so comparing against it would
+// reject the honest first switch while authenticating nothing.
 func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, header *types.Header, round types.Round) ([]common.Address, error) {
-	snap, err := x.getSnapshot(chain, header.Number.Uint64(), false)
-	if err != nil {
-		return nil, err
-	}
 	penalties := common.ExtractAddressFromBytes(header.Penalties)
 	// calcMasternodes assigns no penalties to the first v2 block, nor when no
 	// penalty hook is set.
 	firstV2 := header.Number.Cmp(new(big.Int).Add(x.config.V2.SwitchBlock, big.NewInt(1))) == 0
 	if (firstV2 || x.HookPenalty == nil) && len(penalties) != 0 {
 		return nil, utils.ErrPenaltiesNotLegit
+	}
+	if firstV2 {
+		return nil, fmt.Errorf("%w: first v2 epoch switch %d: its bootstrap snapshot comes from the unverified v2 switch header",
+			consensus.ErrGapSnapshotUnavailable, header.Number)
+	}
+	snap, err := x.getSnapshot(chain, header.Number.Uint64(), false)
+	if err != nil {
+		return nil, err
 	}
 	expected := common.RemoveItemFromArray(snap.NextEpochCandidates, penalties)
 	if maxMasternodes := x.config.V2.Config(uint64(round)).MaxMasternodes; len(expected) > maxMasternodes {
