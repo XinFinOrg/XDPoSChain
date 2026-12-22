@@ -403,9 +403,7 @@ func TestServerRouting(t *testing.T) {
 		{"/nodes/x/../y", "/nodes/y"},
 	} {
 		rec := serve(http.MethodGet, tt.path)
-		if rec.Code != http.StatusMovedPermanently && rec.Code != http.StatusTemporaryRedirect {
-			t.Fatalf("GET %s: got status %d, want %d", tt.path, rec.Code, http.StatusMovedPermanently)
-		}
+		checkPathRedirect(t, tt.path, rec.Code)
 		if got := rec.Header().Get("Location"); got != tt.location {
 			t.Fatalf("GET %s: got Location %q, want %q", tt.path, got, tt.location)
 		}
@@ -453,9 +451,23 @@ func TestMuxPathTrailingSlash(t *testing.T) {
 	} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tt.path, nil))
-		if rec.Code != tt.want && (tt.want != http.StatusMovedPermanently || rec.Code != http.StatusTemporaryRedirect) {
+		if tt.want == http.StatusMovedPermanently {
+			checkPathRedirect(t, tt.path, rec.Code)
+			continue
+		}
+		if rec.Code != tt.want {
 			t.Fatalf("GET %s: got status %d, want %d", tt.path, rec.Code, tt.want)
 		}
+	}
+}
+
+// checkPathRedirect fails the test unless code is a status ServeMux uses to
+// redirect to the cleaned or slash-terminated path: 301 before Go 1.27, 307
+// since.
+func checkPathRedirect(t *testing.T, path string, code int) {
+	t.Helper()
+	if code != http.StatusMovedPermanently && code != http.StatusTemporaryRedirect {
+		t.Fatalf("GET %s: got status %d, want %d or %d", path, code, http.StatusMovedPermanently, http.StatusTemporaryRedirect)
 	}
 }
 
