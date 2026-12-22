@@ -39,10 +39,11 @@ type tableRevalidation struct {
 }
 
 type revalidationResponse struct {
-	n          *node
-	node       *enode.Node
-	newRecord  *enode.Node
-	didRespond bool
+	n           *node
+	node        *enode.Node
+	endpointGen uint64
+	newRecord   *enode.Node
+	didRespond  bool
 }
 
 func (tr *tableRevalidation) init(cfg *Config) {
@@ -74,6 +75,7 @@ func (tr *tableRevalidation) nodeRemoved(n *node) {
 
 // nodeEndpointChanged is called when a change in IP or port is detected.
 func (tr *tableRevalidation) nodeEndpointChanged(tab *Table, n *node) {
+	n.endpointGen = tab.allocateEndpointGen()
 	n.isValidatedLive = false
 	tr.moveToList(&tr.fast, n, tab.cfg.Clock.Now(), &tab.rand)
 }
@@ -109,8 +111,9 @@ func (tr *tableRevalidation) startRequest(tab *Table, n *node) {
 	// Fetch the node while holding lock.
 	tab.mutex.Lock()
 	node := n.Node
-	tab.mutex.Unlock()
 	resp.node = node
+	resp.endpointGen = n.endpointGen
+	tab.mutex.Unlock()
 
 	go tab.doRevalidate(resp, node)
 }
@@ -157,7 +160,7 @@ func (tr *tableRevalidation) handleResponse(tab *Table, resp revalidationRespons
 		// Capture the predicate and record while holding Table lock, then release
 		// the lock before writing to the database.
 		var update *enode.Node
-		if n.isValidatedLive && n.livenessChecks > 5 {
+		if n.isValidatedLive && n.livenessChecks > 5 && !isDNSRoutingCopy(n.Node) {
 			update = n.Node
 		}
 		tab.mutex.Unlock()
@@ -166,8 +169,8 @@ func (tr *tableRevalidation) handleResponse(tab *Table, resp revalidationRespons
 		}
 	}()
 
-	// Ignore results for an endpoint that has changed since the request started.
-	if resp.node != nil && (n.IPAddr() != resp.node.IPAddr() || n.UDP() != resp.node.UDP()) {
+	// Ignore results for an endpoint that changed since the request started.
+	if resp.node != nil && (n.endpointGen != resp.endpointGen || n.IPAddr() != resp.node.IPAddr() || n.UDP() != resp.node.UDP()) {
 		return
 	}
 

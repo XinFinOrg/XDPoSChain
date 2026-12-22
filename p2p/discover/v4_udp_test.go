@@ -216,6 +216,29 @@ func TestUDPv4_resolveReturnsNilWhenUnresolved(t *testing.T) {
 	}
 }
 
+func TestUDPv4_requestENRWithoutAddress(t *testing.T) {
+	testshort.Skip(t)
+
+	test := newUDPTest(t)
+	defer test.close()
+
+	test.pipe.mu.Lock()
+	queued := len(test.pipe.queue)
+	test.pipe.mu.Unlock()
+
+	node := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	if _, err := test.udp.RequestENR(node); !errors.Is(err, errNoAddress) {
+		t.Fatalf("RequestENR error: have %v, want %v", err, errNoAddress)
+	}
+
+	test.pipe.mu.Lock()
+	sent := len(test.pipe.queue) - queued
+	test.pipe.mu.Unlock()
+	if sent != 0 {
+		t.Fatalf("%d packets were sent to a node without an address", sent)
+	}
+}
+
 func TestUDPv4_resolveReturnsNilWhenLookupMisses(t *testing.T) {
 	testshort.Skip(t)
 

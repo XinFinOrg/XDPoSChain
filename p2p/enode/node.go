@@ -38,6 +38,9 @@ type Node struct {
 	r  enr.Record
 	id ID
 
+	// hostname tracks the DNS name of the node.
+	hostname string
+
 	// endpoint information
 	ip  netip.Addr
 	udp uint16
@@ -195,6 +198,82 @@ func (n *Node) TCP() int {
 	return int(n.tcp)
 }
 
+// WithHostname adds a DNS hostname to the node.
+func (n *Node) WithHostname(hostname string) *Node {
+	cpy := *n
+	cpy.hostname = hostname
+	return &cpy
+}
+
+// Hostname returns the DNS name assigned by WithHostname.
+func (n *Node) Hostname() string {
+	return n.hostname
+}
+
+// WithIPs returns a copy of n with its IP entries replaced by ip4 and ip6.
+// An invalid address removes the corresponding entry. ip4 must be IPv4 and ip6
+// must be IPv6; IPv4-mapped addresses are accepted for ip4. The sequence number,
+// node ID, hostname and all other record entries are preserved. It returns an
+// error if an address has the wrong family or the updated record exceeds the
+// ENR size limit.
+func (n *Node) WithIPs(ip4, ip6 netip.Addr) (*Node, error) {
+	ip4, ip6 = ip4.Unmap(), ip6.Unmap()
+	if ip4.IsValid() && !ip4.Is4() {
+		return nil, errors.New("ip4 is not an IPv4 address")
+	}
+	if ip6.IsValid() && !ip6.Is6() {
+		return nil, errors.New("ip6 is not an IPv6 address")
+	}
+	rec := new(enr.Record)
+	entries := n.Record().AppendElements(nil)
+	for i := 1; i < len(entries); i += 2 {
+		key := entries[i].(string)
+		if key != "ip" && key != "ip6" {
+			rec.Set(enr.WithEntry(key, entries[i+1]))
+		}
+	}
+	if ip4.IsValid() {
+		rec.Set(enr.IPv4Addr(ip4))
+	}
+	if ip6.IsValid() {
+		rec.Set(enr.IPv6Addr(ip6))
+	}
+	rec.SetSeq(n.Seq())
+	updated, err := signNull(rec, n.ID())
+	if err != nil {
+		return nil, err
+	}
+	return updated.WithHostname(n.Hostname()), nil
+}
+
+// WithPreferredIP returns a copy of n with ip as its preferred endpoint address.
+// The address must match one of the node's IP entries; otherwise n is returned unchanged.
+func (n *Node) WithPreferredIP(ip netip.Addr) *Node {
+	ip = ip.Unmap()
+	if !validIP(ip) || ip.IsUnspecified() || ip.Zone() != "" {
+		return n
+	}
+	switch {
+	case ip.Is4():
+		var ip4 netip.Addr
+		if n.Load((*enr.IPv4Addr)(&ip4)) != nil || ip != ip4 {
+			return n
+		}
+		cpy := *n
+		cpy.setIP4(ip)
+		return &cpy
+	case ip.Is6():
+		var ip6 netip.Addr
+		if n.Load((*enr.IPv6Addr)(&ip6)) != nil || ip != ip6 {
+			return n
+		}
+		cpy := *n
+		cpy.setIP6(ip)
+		return &cpy
+	}
+	return n
+}
+
 // UDPEndpoint returns the announced UDP endpoint. A family-specific port entry
 // is paired with the address of its own family; a legacy "udp" entry is paired
 // with the preferred address.
@@ -337,6 +416,12 @@ func (n *Node) ValidateComplete() error {
 func (n *Node) String() string {
 	if isNewV4(n) {
 		return n.URLv4() // backwards-compatibility glue for NewV4 nodes
+	}
+	if n.hostname != "" && n.r.IdentityScheme() != "v4" && n.Pubkey() != nil {
+		// DNS-updated nodes are re-signed with the null scheme, which
+		// ValidSchemes cannot decode. Encode hostname nodes as enode://
+		// URLs so they stay round-trippable as text.
+		return n.URLv4()
 	}
 	enc, _ := rlp.EncodeToBytes(&n.r) // always succeeds because record is valid
 	b64 := base64.RawURLEncoding.EncodeToString(enc)

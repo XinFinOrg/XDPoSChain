@@ -75,6 +75,7 @@ func TestNodeEndpoints(t *testing.T) {
 		wantUDP  int
 		wantTCP  int
 		wantQUIC int
+		wantDNS  string
 	}
 	tests := []endpointTest{
 		{
@@ -285,6 +286,19 @@ func TestNodeEndpoints(t *testing.T) {
 			wantUDP: 30306,
 			wantTCP: 30307,
 		},
+		{
+			name: "dns-only",
+			node: func() *Node {
+				var r enr.Record
+				r.Set(enr.UDP(30303))
+				r.Set(enr.TCP(30303))
+				n := SignNull(&r, id).WithHostname("example.com")
+				return n
+			}(),
+			wantTCP: 30303,
+			wantUDP: 30303,
+			wantDNS: "example.com",
+		},
 	}
 
 	for _, test := range tests {
@@ -306,6 +320,9 @@ func TestNodeEndpoints(t *testing.T) {
 			}
 			if quic != wantQUIC || ok != wantOK {
 				t.Errorf("node has wrong QUIC endpoint %v (ok=%v), want %v (ok=%v)", quic, ok, wantQUIC, wantOK)
+			}
+			if test.wantDNS != test.node.Hostname() {
+				t.Errorf("node has wrong DNS name %s, want %s", test.node.Hostname(), test.wantDNS)
 			}
 		})
 	}
@@ -496,6 +513,62 @@ func TestNodeUDPEndpointMatchesAddressFamily(t *testing.T) {
 	}
 }
 
+func TestNodeWithPreferredIP(t *testing.T) {
+	id := HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc")
+	ip4 := netip.MustParseAddr("192.0.2.1")
+	ip6 := netip.MustParseAddr("2001:db8::1")
+	var r enr.Record
+	r.Set(enr.IPv4Addr(ip4))
+	r.Set(enr.IPv6Addr(ip6))
+	r.Set(enr.TCP(30303))
+	r.Set(enr.UDP(30301))
+	r.Set(enr.TCP6(30304))
+	r.Set(enr.UDP6(30302))
+	n := SignNull(&r, id)
+	if n.IPAddr() != ip4 {
+		t.Fatalf("default preferred IP = %v, want %v", n.IPAddr(), ip4)
+	}
+
+	preferred := n.WithPreferredIP(ip6)
+	if preferred == n || preferred.IPAddr() != ip6 {
+		t.Fatalf("preferred IP = %v, want %v", preferred.IPAddr(), ip6)
+	}
+	if endpoint, ok := preferred.TCPEndpoint(); !ok || endpoint != netip.AddrPortFrom(ip6, 30304) {
+		t.Errorf("TCP endpoint = %v (ok=%v), want %v:30304", endpoint, ok, ip6)
+	}
+	if endpoint, ok := preferred.UDPEndpoint(); !ok || endpoint != netip.AddrPortFrom(ip6, 30302) {
+		t.Errorf("UDP endpoint = %v (ok=%v), want %v:30302", endpoint, ok, ip6)
+	}
+	if n.IPAddr() != ip4 {
+		t.Errorf("WithPreferredIP modified the original node: IP = %v, want %v", n.IPAddr(), ip4)
+	}
+	if mapped := preferred.WithPreferredIP(netip.MustParseAddr("::ffff:192.0.2.1")); mapped.IPAddr() != ip4 {
+		t.Errorf("IPv4-mapped address preferred IP = %v, want %v", mapped.IPAddr(), ip4)
+	}
+
+	for _, bad := range []netip.Addr{
+		{},
+		netip.MustParseAddr("0.0.0.0"),
+		netip.MustParseAddr("::"),
+		netip.MustParseAddr("224.0.0.1"),
+		netip.MustParseAddr("fe80::1%eth0"),
+		netip.MustParseAddr("198.51.100.1"),
+		netip.MustParseAddr("2001:db8::2"),
+	} {
+		if got := preferred.WithPreferredIP(bad); got != preferred {
+			t.Errorf("WithPreferredIP(%v) replaced node, got IP %v", bad, got.IPAddr())
+		}
+	}
+
+	var r6 enr.Record
+	r6.Set(enr.IPv6Addr(ip6))
+	r6.Set(enr.TCP6(30304))
+	n6 := SignNull(&r6, id)
+	if got := n6.WithPreferredIP(ip4); got != n6 {
+		t.Errorf("WithPreferredIP accepted an address not present in the record: IP = %v", got.IPAddr())
+	}
+}
+
 func TestNodeQUICEndpointMixedFamilies(t *testing.T) {
 	id := HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc")
 	tests := []struct {
@@ -626,5 +699,48 @@ func TestID_logdistEqual(t *testing.T) {
 	x := ID{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 	if LogDist(x, x) != 0 {
 		t.Errorf("LogDist(x, x) != 0")
+	}
+}
+
+func TestWithIPsRejectsOversizedRecord(t *testing.T) {
+	id := HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc")
+	var r enr.Record
+	r.Set(enr.WithEntry("pad", make([]byte, 220)))
+	node := SignNull(&r, id).WithHostname("example.com")
+	updated, err := node.WithIPs(netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1"))
+	if err == nil {
+		t.Fatalf("WithIPs succeeded with %d-byte record, want size limit error", updated.Record().Size())
+	}
+}
+
+func TestWithIPsRejectsWrongFamily(t *testing.T) {
+	id := HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc")
+	ip4 := netip.MustParseAddr("192.0.2.1")
+	ip6 := netip.MustParseAddr("2001:db8::1")
+	var r enr.Record
+	r.Set(enr.TCP(30303))
+	r.Set(enr.UDP(30303))
+	node := SignNull(&r, id).WithHostname("example.com")
+
+	for _, test := range []struct {
+		name string
+		ip4  netip.Addr
+		ip6  netip.Addr
+	}{
+		{"IPv6 passed as ip4", ip6, netip.Addr{}},
+		{"IPv4 passed as ip6", netip.Addr{}, ip4},
+		{"IPv4-mapped IPv6 passed as ip6", netip.Addr{}, netip.MustParseAddr("::ffff:192.0.2.1")},
+	} {
+		if _, err := node.WithIPs(test.ip4, test.ip6); err == nil {
+			t.Errorf("%s: WithIPs succeeded, want error", test.name)
+		}
+	}
+
+	updated, err := node.WithIPs(netip.MustParseAddr("::ffff:192.0.2.1"), netip.Addr{})
+	if err != nil {
+		t.Fatalf("WithIPs with IPv4-mapped ip4 failed: %v", err)
+	}
+	if got := updated.IPAddr(); got != ip4 {
+		t.Errorf("preferred IP after IPv4-mapped ip4 = %v, want %v", got, ip4)
 	}
 }

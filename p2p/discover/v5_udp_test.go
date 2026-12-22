@@ -574,6 +574,28 @@ func TestUDPv5_findnodeCall(t *testing.T) {
 	}
 }
 
+func TestUDPv5_requestENRWithoutAddress(t *testing.T) {
+	testshort.Skip(t)
+	test := newUDPV5Test(t)
+	defer test.close()
+
+	test.pipe.mu.Lock()
+	queued := len(test.pipe.queue)
+	test.pipe.mu.Unlock()
+
+	node := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	if _, err := test.udp.RequestENR(node); !errors.Is(err, errNoAddress) {
+		t.Fatalf("RequestENR error: have %v, want %v", err, errNoAddress)
+	}
+
+	test.pipe.mu.Lock()
+	sent := len(test.pipe.queue) - queued
+	test.pipe.mu.Unlock()
+	if sent != 0 {
+		t.Fatalf("%d packets were sent to a node without an address", sent)
+	}
+}
+
 // BadIdentityScheme mocks an identity scheme not supported by the test node.
 type BadIdentityScheme struct{}
 

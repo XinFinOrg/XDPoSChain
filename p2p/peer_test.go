@@ -61,22 +61,22 @@ func uintID(i uint16) enode.ID {
 // newNode creates a node record with the given address.
 func newNode(id enode.ID, addr string) *enode.Node {
 	var r enr.Record
-	if addr != "" {
-		// Set the port if present.
-		if strings.Contains(addr, ":") {
-			hs, ps, err := net.SplitHostPort(addr)
-			if err != nil {
-				panic(fmt.Errorf("invalid address %q", addr))
-			}
-			port, err := strconv.Atoi(ps)
-			if err != nil {
-				panic(fmt.Errorf("invalid port in %q", addr))
-			}
-			r.Set(enr.TCP(port))
-			r.Set(enr.UDP(port))
-			addr = hs
+	// Set the port if present.
+	if strings.Contains(addr, ":") {
+		hs, ps, err := net.SplitHostPort(addr)
+		if err != nil {
+			panic(fmt.Errorf("invalid address %q", addr))
 		}
-		// Set the IP.
+		port, err := strconv.Atoi(ps)
+		if err != nil {
+			panic(fmt.Errorf("invalid port in %q", addr))
+		}
+		r.Set(enr.TCP(port))
+		r.Set(enr.UDP(port))
+		addr = hs
+	}
+	// Set the IP.
+	if addr != "" {
 		ip := net.ParseIP(addr)
 		if ip == nil {
 			panic(fmt.Errorf("invalid IP %q", addr))
@@ -110,6 +110,36 @@ func testPeer(protos []Protocol) (func(), *conn, *Peer, <-chan error) {
 
 	closer := func() { c2.close(errors.New("close func called")) }
 	return closer, c2, peer, errc
+}
+
+func TestPeerInfoENROnlyForSignedV4Records(t *testing.T) {
+	peer := NewPeer(uintID(1), "test", nil)
+
+	var nullRec enr.Record
+	nullRec.Set(enr.TCP(30303))
+	nullRec.SetSeq(42)
+	peer.rw.node = enode.SignNull(&nullRec, uintID(1))
+	if info := peer.Info(); info.ENR != "" {
+		t.Fatalf("null record exported as ENR: %q", info.ENR)
+	}
+
+	key := newkey()
+	var signedRec enr.Record
+	signedRec.Set(enr.IP{127, 0, 0, 1})
+	signedRec.Set(enr.UDP(30303))
+	signedRec.Set(enr.TCP(30303))
+	signedRec.SetSeq(5)
+	if err := enode.SignV4(&signedRec, key); err != nil {
+		t.Fatal(err)
+	}
+	signedNode, err := enode.New(enode.ValidSchemes, &signedRec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer.rw.node = signedNode
+	if info := peer.Info(); info.ENR != signedNode.String() {
+		t.Fatalf("signed v4 record ENR mismatch: have %q, want %q", info.ENR, signedNode.String())
+	}
 }
 
 func TestPeerProtoReadMsg(t *testing.T) {
