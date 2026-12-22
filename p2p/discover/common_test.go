@@ -52,8 +52,8 @@ func TestConfigWithDefaultsPingInterval(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tab.pingInterval != test.want {
-				t.Fatalf("table pingInterval = %v, want %v", tab.pingInterval, test.want)
+			if tab.cfg.PingInterval != test.want {
+				t.Fatalf("table config PingInterval = %v, want %v", tab.cfg.PingInterval, test.want)
 			}
 		})
 	}

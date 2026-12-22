@@ -42,23 +42,22 @@ type Config struct {
 	// These settings are required and configure the UDP listener:
 	PrivateKey *ecdsa.PrivateKey
 
-	// These settings are optional:
+	// All remaining settings are optional.
+
+	// Packet handling configuration:
 	NetRestrict *netutil.Netlist  // list of allowed IP networks
-	Bootnodes   []*enode.Node     // list of bootstrap nodes
 	Unhandled   chan<- ReadPacket // unhandled packets are sent on this channel
-	Log         log.Logger        // if set, log messages go here
 
-	// V5ProtocolID configures the discv5 protocol identifier. This is only
-	// useful in specific cases, such as running a custom discovery network
-	// in tests.
+	// Node table configuration:
+	Bootnodes       []*enode.Node // list of bootstrap nodes
+	PingInterval    time.Duration // speed of node liveness check
+	RefreshInterval time.Duration // used in bucket refresh
+
+	// The options below are useful in very specific cases, like in unit tests.
 	V5ProtocolID *[6]byte
-
+	Log          log.Logger         // if set, log messages go here
 	ValidSchemes enr.IdentityScheme // allowed identity schemes
 	Clock        mclock.Clock
-	// PingInterval is the interval between table revalidation pings. It must be
-	// positive: non-positive values are replaced by the default, and very small
-	// values make the table revalidate continuously.
-	PingInterval time.Duration
 }
 
 func (cfg Config) withDefaults() Config {
@@ -71,11 +70,16 @@ func (cfg Config) withDefaults() Config {
 	if cfg.Clock == nil {
 		cfg.Clock = mclock.System{}
 	}
+
+	// Node table configuration:
 	if cfg.PingInterval <= 0 {
 		if cfg.PingInterval < 0 {
 			cfg.Log.Warn("Negative table revalidation interval, using default", "interval", cfg.PingInterval, "default", revalidateInterval)
 		}
 		cfg.PingInterval = revalidateInterval
+	}
+	if cfg.RefreshInterval == 0 {
+		cfg.RefreshInterval = 30 * time.Minute
 	}
 	return cfg
 }
