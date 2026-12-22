@@ -120,11 +120,18 @@ const (
 // storage that BuildSnapshotFromState reads, with candidates in the given order.
 func newCandidateState(t *testing.T, candidates []common.Address, caps []*big.Int) *state.StateDB {
 	t.Helper()
+	return newCandidateStateAt(t, 8, candidates, caps) // slotValidatorMapping["candidates"]
+}
+
+// newCandidateStateAt is newCandidateState with the candidates array stored at
+// slot, such as 7 for the subnet validator contract.
+func newCandidateStateAt(t *testing.T, slot uint64, candidates []common.Address, caps []*big.Int) *state.StateDB {
+	t.Helper()
 	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
 	if err != nil {
 		t.Fatalf("create state: %v", err)
 	}
-	slotHash := common.BigToHash(new(big.Int).SetUint64(8)) // slotValidatorMapping["candidates"]
+	slotHash := common.BigToHash(new(big.Int).SetUint64(slot))
 	statedb.SetState(common.MasternodeVotingSMCBinary, slotHash, common.BigToHash(new(big.Int).SetUint64(uint64(len(candidates)))))
 	for i, candidate := range candidates {
 		statedb.SetState(common.MasternodeVotingSMCBinary, state.GetLocDynamicArrAtElement(slotHash, uint64(i), 1), candidate.Hash())
@@ -1057,4 +1064,60 @@ func TestReportBootstrapSnapshotLoad(t *testing.T) {
 			t.Fatalf("a read failure was not reported: %v", logs.messages())
 		}
 	})
+}
+
+// newSubnetCandidateState returns a subnet validator contract state holding n
+// distinct candidates with distinct stakes.
+func newSubnetCandidateState(t *testing.T, n int) *state.StateDB {
+	t.Helper()
+	candidates := make([]common.Address, n)
+	caps := make([]*big.Int, n)
+	for i := range n {
+		candidates[i] = common.BigToAddress(big.NewInt(int64(i + 1)))
+		caps[i] = big.NewInt(int64(i + 1))
+	}
+	return newCandidateStateAt(t, 7, candidates, caps) // slotSubnetValidatorCandidates
+}
+
+// TestSubnetSnapshotCandidateBound checks that both subnet snapshot paths accept
+// as many candidates as the block after the gap block can publish within the
+// header size limit, and refuse one more, so a producer never packs a
+// NextValidators that SanityCheck rejects on every receiver.
+func TestSubnetSnapshotCandidateBound(t *testing.T) {
+	if got := types.MaxHeaderAddresses; got != 1024 {
+		t.Fatalf("MaxHeaderAddresses = %d, want 1024", got)
+	}
+	x := &XDPoS_v2{
+		config: &params.XDPoSConfig{Epoch: testRepairEpoch, Gap: testRepairGap, IsSubnet: true, V2: &params.V2{SwitchBlock: big.NewInt(0)}},
+		HookPenalty: func(consensus.ChainReader, *big.Int, common.Hash, []common.Address) ([]common.Address, error) {
+			return nil, nil
+		},
+	}
+	header := &types.Header{Number: big.NewInt(int64(testRepairEpoch - testRepairGap)), ParentHash: common.Hash{0x01}}
+	paths := map[string]func(*state.StateDB) (*SnapshotV2, error){
+		"BuildSubnetSnapshotFromState": func(statedb *state.StateDB) (*SnapshotV2, error) {
+			return BuildSubnetSnapshotFromState(statedb, header.Number.Uint64(), header.Hash(), nil)
+		},
+		"BuildGapSnapshot": func(statedb *state.StateDB) (*SnapshotV2, error) {
+			return x.BuildGapSnapshot(nil, statedb, header)
+		},
+	}
+	for name, build := range paths {
+		t.Run(name, func(t *testing.T) {
+			snap, err := build(newSubnetCandidateState(t, types.MaxHeaderAddresses))
+			if err != nil {
+				t.Fatalf("%d candidates: unexpected error %v", types.MaxHeaderAddresses, err)
+			}
+			if len(snap.NextEpochCandidates) != types.MaxHeaderAddresses {
+				t.Fatalf("%d candidates: snapshot holds %d", types.MaxHeaderAddresses, len(snap.NextEpochCandidates))
+			}
+			packed := &types.Header{Number: big.NewInt(1), Difficulty: big.NewInt(1), Subnet: true, NextValidators: types.PackAddresses(snap.NextEpochCandidates)}
+			if err := packed.SanityCheck(); err != nil {
+				t.Fatalf("%d candidates: published header fails SanityCheck: %v", types.MaxHeaderAddresses, err)
+			}
+			if _, err := build(newSubnetCandidateState(t, types.MaxHeaderAddresses+1)); !errors.Is(err, ErrTooManySubnetCandidates) {
+				t.Fatalf("%d candidates: error = %v, want %v", types.MaxHeaderAddresses+1, err, ErrTooManySubnetCandidates)
+			}
+		})
+	}
 }

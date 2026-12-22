@@ -10,6 +10,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
+	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/log"
 )
@@ -239,12 +240,31 @@ func BuildSnapshotFromState(statedb *state.StateDB, number uint64, hash common.H
 // the penalties themselves, which takes the bodies of the epoch before the gap
 // block; see XDPoS_v2.BuildGapSnapshot for the one that can.
 func BuildSubnetSnapshotFromState(statedb *state.StateDB, number uint64, hash common.Hash, penalties []common.Address) (*SnapshotV2, error) {
-	snap, err := buildSnapshotFromCandidates(statedb, statedb.GetSubnetCandidates(), number, hash)
+	snap, err := buildSubnetSnapshot(statedb, number, hash)
 	if err != nil {
 		return nil, err
 	}
 	snap.NextEpochPenalties = penalties
 	return snap, nil
+}
+
+// ErrTooManySubnetCandidates is returned when a subnet gap block state holds
+// more validator candidates than the block after it can publish.
+var ErrTooManySubnetCandidates = errors.New("too many subnet validator candidates")
+
+// buildSubnetSnapshot derives a subnet gap block snapshot from the candidates
+// of the subnet validator contract. Every candidate is published in the
+// NextValidators of the block after the gap block, whose size SanityCheck caps
+// at types.MaxHeaderAddresses, so a larger set is refused here: producing that
+// block would only yield a header no peer accepts. Both subnet snapshot paths,
+// BuildSubnetSnapshotFromState and XDPoS_v2.BuildGapSnapshot, go through here so
+// the producer and the receivers apply the same bound.
+func buildSubnetSnapshot(statedb *state.StateDB, number uint64, hash common.Hash) (*SnapshotV2, error) {
+	candidates := statedb.GetSubnetCandidates()
+	if len(candidates) > types.MaxHeaderAddresses {
+		return nil, fmt.Errorf("%w: gap block %d (%s) has %d, limit %d", ErrTooManySubnetCandidates, number, hash.Hex(), len(candidates), types.MaxHeaderAddresses)
+	}
+	return buildSnapshotFromCandidates(statedb, candidates, number, hash)
 }
 
 // buildSnapshotFromCandidates sorts the candidates read from statedb by their

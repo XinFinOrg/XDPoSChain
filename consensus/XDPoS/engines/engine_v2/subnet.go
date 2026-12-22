@@ -221,7 +221,7 @@ func (x *XDPoS_v2) BuildGapSnapshot(chain consensus.ChainReader, statedb *state.
 	if !x.config.IsSubnet {
 		return BuildSnapshotFromState(statedb, number, hash)
 	}
-	snap, err := buildSnapshotFromCandidates(statedb, statedb.GetSubnetCandidates(), number, hash)
+	snap, err := buildSubnetSnapshot(statedb, number, hash)
 	if err != nil {
 		return nil, err
 	}

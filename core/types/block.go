@@ -154,6 +154,10 @@ var headerSize = common.StorageSize(reflect.TypeOf(Header{}).Size())
 
 const maxHeaderByteFieldSize = 20 * 1024
 
+// MaxHeaderAddresses is the most addresses a header address list, such as the
+// subnet NextValidators and Penalties, can pack within the SanityCheck limit.
+const MaxHeaderAddresses = maxHeaderByteFieldSize / common.AddressLength
+
 func checkHeaderByteFieldSize(name string, size int) error {
 	if size <= maxHeaderByteFieldSize {
 		return nil
