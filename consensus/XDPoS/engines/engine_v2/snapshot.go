@@ -252,6 +252,10 @@ func BuildSubnetSnapshotFromState(statedb *state.StateDB, number uint64, hash co
 // more validator candidates than the block after it can publish.
 var ErrTooManySubnetCandidates = errors.New("too many subnet validator candidates")
 
+// ErrTooManySubnetPenalties is returned when a subnet gap block derives more
+// next-epoch penalties than the block after it can publish.
+var ErrTooManySubnetPenalties = errors.New("too many subnet next-epoch penalties")
+
 // buildSubnetSnapshot derives a subnet gap block snapshot from the candidates
 // of the subnet validator contract. Every candidate is published in the
 // NextValidators of the block after the gap block, whose size SanityCheck caps
