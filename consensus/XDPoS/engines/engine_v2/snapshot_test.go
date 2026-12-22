@@ -1115,6 +1115,11 @@ func TestSubnetSnapshotCandidateBound(t *testing.T) {
 			if err := packed.SanityCheck(); err != nil {
 				t.Fatalf("%d candidates: published header fails SanityCheck: %v", types.MaxHeaderAddresses, err)
 			}
+			// One address more is what SanityCheck rejects, so the bound is tight.
+			over := &types.Header{Number: big.NewInt(1), Difficulty: big.NewInt(1), Subnet: true, NextValidators: make([]byte, (types.MaxHeaderAddresses+1)*common.AddressLength)}
+			if err := over.SanityCheck(); err == nil {
+				t.Fatalf("%d addresses: SanityCheck accepted a NextValidators over the limit", types.MaxHeaderAddresses+1)
+			}
 			if _, err := build(newSubnetCandidateState(t, types.MaxHeaderAddresses+1)); !errors.Is(err, ErrTooManySubnetCandidates) {
 				t.Fatalf("%d candidates: error = %v, want %v", types.MaxHeaderAddresses+1, err, ErrTooManySubnetCandidates)
 			}

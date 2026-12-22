@@ -2785,7 +2785,8 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 					rebuildErr    error
 				)
 				if bc.chainConfig.IsSubnet() {
-					// On a subnet the rebuild is not gated on this batch outweighing the head:
+					// On a subnet the rebuild is not gated on this batch outweighing the head
+					// when the probe failed for want of a gap snapshot:
 					// the block after a gap block verifies its NextValidators against the
 					// snapshot built from that gap block's state, and full sync cuts a fork
 					// right after every gap block and right before every epoch switch
@@ -2794,10 +2795,13 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 					// in a later segment, which is only fetched once this one is imported;
 					// gating here would fail the same segment on every retry. The ancestors are
 					// imported through insertChain, which keeps them as a side chain unless they
-					// outweigh the head, so fork choice is unchanged. A parent without a total
-					// difficulty record is left to the verification below, which reports the
-					// missing record the way every other read of it does.
-					if bc.GetTd(parent.Hash(), parent.Number.Uint64()) != nil {
+					// outweigh the head, so fork choice is unchanged. Any other probe failure,
+					// such as a bad seal, is left to the verification below, so a junk block
+					// on a stateless side block cannot make this node re-execute its
+					// ancestors. A parent without a total difficulty record is left there too:
+					// the verification reports the missing record the way every other read of
+					// it does.
+					if errors.Is(probeErr, consensus.ErrGapSnapshotUnavailable) && bc.GetTd(parent.Hash(), parent.Number.Uint64()) != nil {
 						rebuiltEvents, rebuiltLogs, rebuildErr = bc.rebuildPrunedAncestors(parent)
 					}
 				} else {
@@ -3565,8 +3569,8 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ve
 // ancestors it sits on: XDPoS reads ancestors by canonical number (the gap block of an epoch
 // switch, through the snapshot walk), so a batch sitting on stored ancestors without state
 // fails there before insertSideChain - the path that rebuilds them after a scan - is ever
-// reached. insertSideChain calls it once its
-// scan is done, which is where the rebuild used to live.
+// reached. insertSideChain calls it once its scan is done, which is where the rebuild used to
+// live.
 //
 // Only headers are kept while the range is gathered - a full block per ancestor would be
 // memory heavy - and the blocks are read back in batches, exactly as the sidechain import

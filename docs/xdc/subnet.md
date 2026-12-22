@@ -184,7 +184,11 @@ explicitly rather than exposing an unlocked validator RPC port publicly. When
 enabled, the listeners bind to loopback (`127.0.0.1`) unless `RPC_ADDR` /
 `WS_ADDR` name another interface: CORS, virtual hosts and WebSocket origins do
 not authenticate clients, so any client that reaches a non-loopback listener can
-send transactions from the unlocked validator account.
+send transactions from the unlocked validator account. Inside a container,
+loopback is not reachable through published ports or from sibling containers
+(relayer, stats), so a Docker deployment that needs RPC must also set
+`RPC_ADDR` / `WS_ADDR` (for example `0.0.0.0`) and keep the port on a trusted
+network.
 
 Without Docker: `XDC init genesis.json`, then start `XDC` with `--mine` and the
 masternode account unlocked as for any XDPoS network.
