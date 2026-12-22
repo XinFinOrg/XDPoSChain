@@ -2779,37 +2779,60 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 		if parent := bc.GetHeader(chain[0].ParentHash(), num-1); bc.ancestorNeedsRebuild(parent) {
 			if probeErr := bc.verifyAgainstCanonicalChain(verifier, headers, seals); probeErr != nil {
 				before := bc.CurrentBlock()
-				headTd, tdErr := bc.headTd(before)
-				if tdErr != nil {
-					return 0, nil, nil, tdErr
-				}
-				// Compare the total difficulty of the incoming batch tip against
-				// the canonical head, matching insertSideChain. Using only the
-				// stored parent TD would refuse to rebuild pruned ancestors for a
-				// heavier fork whose gap block sits below the canonical head height
-				// and whose successor (gap+1) needs that gap block's state to verify.
-				externTd := bc.GetTd(parent.Hash(), parent.Number.Uint64())
-				if externTd != nil {
-					externTd = new(big.Int).Set(externTd)
-					prevHash := parent.Hash()
-					prevNum := parent.Number.Uint64()
-					for _, block := range chain {
-						if block.ParentHash() != prevHash || block.NumberU64() != prevNum+1 {
-							break
-						}
-						diff := block.Difficulty()
-						if diff == nil || diff.Sign() <= 0 {
-							break
-						}
-						if bc.chainConfig.XDPoS != nil && diff.Cmp(common.Big1) != 0 {
-							break
-						}
-						externTd.Add(externTd, diff)
-						prevHash = block.Hash()
-						prevNum = block.NumberU64()
+				var (
+					rebuiltEvents []interface{}
+					rebuiltLogs   []*types.Log
+					rebuildErr    error
+				)
+				if bc.chainConfig.IsSubnet() {
+					// On a subnet the rebuild is not gated on this batch outweighing the head:
+					// the block after a gap block verifies its NextValidators against the
+					// snapshot built from that gap block's state, and full sync cuts a fork
+					// right after every gap block and right before every epoch switch
+					// (splitBlocksForVerification). The segment right above a stateless gap
+					// block can therefore be lighter than the head while the heavier tip sits
+					// in a later segment, which is only fetched once this one is imported;
+					// gating here would fail the same segment on every retry. The ancestors are
+					// imported through insertChain, which keeps them as a side chain unless they
+					// outweigh the head, so fork choice is unchanged. A parent without a total
+					// difficulty record is left to the verification below, which reports the
+					// missing record the way every other read of it does.
+					if bc.GetTd(parent.Hash(), parent.Number.Uint64()) != nil {
+						rebuiltEvents, rebuiltLogs, rebuildErr = bc.rebuildPrunedAncestors(parent)
 					}
+				} else {
+					headTd, tdErr := bc.headTd(before)
+					if tdErr != nil {
+						return 0, nil, nil, tdErr
+					}
+					// Compare the total difficulty of the incoming batch tip against
+					// the canonical head, matching insertSideChain. Using only the
+					// stored parent TD would refuse to rebuild pruned ancestors for a
+					// heavier fork whose gap block sits below the canonical head height
+					// and whose successor (gap+1) needs that gap block's state to verify.
+					externTd := bc.GetTd(parent.Hash(), parent.Number.Uint64())
+					if externTd != nil {
+						externTd = new(big.Int).Set(externTd)
+						prevHash := parent.Hash()
+						prevNum := parent.Number.Uint64()
+						for _, block := range chain {
+							if block.ParentHash() != prevHash || block.NumberU64() != prevNum+1 {
+								break
+							}
+							diff := block.Difficulty()
+							if diff == nil || diff.Sign() <= 0 {
+								break
+							}
+							if bc.chainConfig.XDPoS != nil && diff.Cmp(common.Big1) != 0 {
+								break
+							}
+							externTd.Add(externTd, diff)
+							prevHash = block.Hash()
+							prevNum = block.NumberU64()
+						}
+					}
+					rebuiltEvents, rebuiltLogs, rebuildErr = bc.reimportPrunedAncestors(parent, headTd, externTd)
 				}
-				rebuiltEvents, rebuiltLogs, rebuildErr := bc.reimportPrunedAncestors(parent, headTd, externTd)
 				// The rebuild imports the ancestors through the normal path, so it can move the
 				// head before this batch is verified. Its head event is left to the deferred
 				// announcement below; whatever else it reported travels with this batch's events.
@@ -3537,11 +3560,12 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ve
 // the caller's verification, which reports the missing record the way every other read of it
 // does.
 //
-// insertChain calls this before verifying a batch, when verifying that batch against the chain
-// as it stands failed and the reason can be the stored ancestors it sits on: XDPoS reads
-// ancestors by canonical number (the gap block of an epoch switch, through the snapshot walk),
-// so a batch sitting on stored ancestors without state fails there before insertSideChain - the
-// path that rebuilds them after a scan - is ever reached. insertSideChain calls it once its
+// insertChain calls this (on a subnet, rebuildPrunedAncestors) before verifying a batch, when
+// verifying that batch against the chain as it stands failed and the reason can be the stored
+// ancestors it sits on: XDPoS reads ancestors by canonical number (the gap block of an epoch
+// switch, through the snapshot walk), so a batch sitting on stored ancestors without state
+// fails there before insertSideChain - the path that rebuilds them after a scan - is ever
+// reached. insertSideChain calls it once its
 // scan is done, which is where the rebuild used to live.
 //
 // Only headers are kept while the range is gathered - a full block per ancestor would be
@@ -3575,6 +3599,20 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header, localTd, exter
 		return nil, nil, nil
 	}
 	if localTd == nil || externTd == nil || localTd.Cmp(externTd) > 0 {
+		return nil, nil, nil
+	}
+	return bc.rebuildPrunedAncestors(from)
+}
+
+// rebuildPrunedAncestors is reimportPrunedAncestors without the total difficulty gate: it
+// re-executes from and the stored ancestors behind it that carry no state, whatever their
+// weight against the head. insertChain calls it directly for a batch that cannot be verified
+// before those ancestors have state on a subnet.
+func (bc *BlockChain) rebuildPrunedAncestors(from *types.Header) (events []interface{}, logs []*types.Log, err error) {
+	if from == nil {
+		return nil, nil, localConditionf("segment has no stored ancestor")
+	}
+	if !bc.ancestorNeedsRebuild(from) {
 		return nil, nil, nil
 	}
 	// Gather all the pruned hashes (full blocks may be memory heavy)

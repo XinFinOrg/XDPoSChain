@@ -278,6 +278,80 @@ func TestSubnetHeavierForkUnblocksPastGapPlusOne(t *testing.T) {
 	}
 }
 
+// TestSubnetHeavierForkUnblocksSplitSegments is TestSubnetHeavierForkUnblocksPastGapPlusOne
+// with the fork delivered the way full sync hands it over: the downloader cuts a batch right
+// after every gap block and right before every epoch switch (splitBlocksForVerification), so
+// the first segment above the stateless gap block 30 ends at 39 and its tip (TD 40) is lighter
+// than the canonical head 40 (TD 41). The ancestors still have to be rebuilt for gap+1 to
+// verify, otherwise the same segment fails on every retry and sync never reaches the heavier
+// fork tip in the next segment.
+func TestSubnetHeavierForkUnblocksSplitSegments(t *testing.T) {
+	gapNum := uint64(2*testEpoch - testGap)    // 30
+	switchNum := uint64(2 * testEpoch)         // 40
+	forkTip := uint64(2*testEpoch + testGap/2) // 45
+	canon := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
+	canon.extend(testEpoch+5, nil)
+
+	fork := canon.replica()
+	fork.offline = make(map[common.Address]bool)
+	for n := uint64(1); n <= testEpoch+5; n++ {
+		fork.insert(canon.bc.GetBlockByNumber(n))
+	}
+	canon.offline[canon.nodes[1].addr] = true
+	canon.extend(switchNum, nil)
+
+	fork.offline[fork.nodes[2].addr] = true
+	fork.extend(forkTip, func(n uint64) blockOpts {
+		if n != gapNum {
+			return blockOpts{}
+		}
+		target := fork.head()
+		return blockOpts{txs: func(*types.Header) []*types.Transaction {
+			sender := fork.nodes[0]
+			return []*types.Transaction{fork.signingTx(sender, fork.stateAtHead().GetNonce(sender.addr), target.NumberU64(), target.Hash())}
+		}}
+	})
+
+	forkGap := fork.bc.GetHeaderByNumber(gapNum)
+	if canon.bc.HasState(forkGap.Root) {
+		t.Fatalf("expected fork gap block 30 to have a state root unknown to canon")
+	}
+	// Fork blocks 26..30 stored without state, as insertSideChain leaves a lighter segment.
+	batch := canon.db.NewBatch()
+	for n := uint64(testEpoch + 6); n <= gapNum; n++ {
+		blk := fork.bc.GetBlockByNumber(n)
+		rawdb.WriteBlock(batch, blk)
+		rawdb.WriteTd(batch, blk.Hash(), n, new(big.Int).SetUint64(n+1))
+	}
+	if err := batch.Write(); err != nil {
+		t.Fatalf("write stateless sidechain segment: %v", err)
+	}
+
+	segment := func(from, to uint64) types.Blocks {
+		var blocks types.Blocks
+		for n := from; n <= to; n++ {
+			blocks = append(blocks, fork.bc.GetBlockByNumber(n))
+		}
+		return blocks
+	}
+	// Segment 31..39: lighter than the canonical head, but gap+1 needs gap block 30's state.
+	if _, err := canon.bc.InsertChain(segment(gapNum+1, switchNum-1)); err != nil {
+		t.Fatalf("fork segment 31..39 (lighter than the canonical head) failed: %v", err)
+	}
+	if canon.head().NumberU64() != switchNum {
+		t.Fatalf("canon head moved to %d on a lighter segment, want %d", canon.head().NumberU64(), switchNum)
+	}
+	// Segment 40..45: the heavier fork tip.
+	if _, err := canon.bc.InsertChain(segment(switchNum, forkTip)); err != nil {
+		t.Fatalf("fork segment 40..45 failed: %v", err)
+	}
+	if canon.head().Hash() != fork.head().Hash() {
+		t.Fatalf("canon head = %d (%s), want heavier fork head %d (%s)",
+			canon.head().NumberU64(), canon.head().Hash().Hex(),
+			fork.head().NumberU64(), fork.head().Hash().Hex())
+	}
+}
+
 // TestV1VerifierRejectsSubnetHeader verifies that XDPoS_v1 rejects a
 // subnet-layout header (Subnet=true) before cascading v1 checks.
 func TestV1VerifierRejectsSubnetHeader(t *testing.T) {
