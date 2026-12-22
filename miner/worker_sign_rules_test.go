@@ -469,3 +469,28 @@ func TestWorkerPostForkBeforeTIPSigningPreservesLegacyBranch(t *testing.T) {
 		t.Fatalf("candidate lookup called %d times before TIPSigning, want 0", f.engine.calls)
 	}
 }
+
+// TestWorkerRetriesCandidateLookupAcrossCommitCalls checks that a candidate
+// lookup error is cached for one commitTransactions call only: once the
+// snapshot heals, a later batch on the same work reloads the candidates and
+// packs a valid sign transaction.
+func TestWorkerRetriesCandidateLookupAcrossCommitCalls(t *testing.T) {
+	f := newSignRulesFixture(t, big.NewInt(1))
+	f.engine.err = errors.New("leveldb: I/O error")
+
+	signA := f.signTx(f.keyA, 0, signTxData(0))
+	f.commit(map[common.Address][]*types.Transaction{f.candidateA: {signA}})
+	if f.committed()[signA.Hash()] {
+		t.Fatalf("sign tx committed while the candidate lookup fails")
+	}
+
+	f.engine.err = nil
+	signB := f.signTx(f.keyB, 0, signTxData(0))
+	f.commit(map[common.Address][]*types.Transaction{f.candidateB: {signB}})
+	if !f.committed()[signB.Hash()] {
+		t.Fatalf("sign tx not committed after the candidate lookup recovered")
+	}
+	if f.engine.calls != 2 {
+		t.Fatalf("candidate lookup called %d times, want 2", f.engine.calls)
+	}
+}

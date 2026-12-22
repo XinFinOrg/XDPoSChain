@@ -1135,6 +1135,9 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 	totalFeeUsed := big.NewInt(0)
 	var coalescedLogs []*types.Log
 	signRules := w.signRules
+	// A candidate lookup error is cached for this batch only; a later batch for
+	// the same pending block retries the lookup.
+	signRules.RetryCandidates()
 	loggedLocalSignErr := false
 	// first priority for special Txs
 	for _, tx := range specialTxs {

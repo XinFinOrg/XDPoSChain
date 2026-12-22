@@ -366,6 +366,12 @@ func (p *StateProcessor) ProcessBlockNoValidator(cBlock *CalculatedBlock, stated
 			return nil, nil, 0, err
 		}
 		if err := signRules.Check(tx, msg.From); err != nil {
+			// The candidate lookup can run while another entry point stops this
+			// calculation: the stop must win over the verdict, as it does for
+			// Finalize below, or getResultBlock records a bad block.
+			if cBlock.stop.Load() {
+				return nil, nil, 0, ErrStopPreparingBlock
+			}
 			return nil, nil, 0, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
 		}
 		statedb.SetTxContext(tx.Hash(), i)

@@ -159,7 +159,8 @@ type SignTxRules struct {
 
 	// candidates loads the candidate set the first time a sign transaction is
 	// checked, so a block without sign transactions never reads a snapshot.
-	// Both the candidate set and any lookup error are cached for the block.
+	// Both the candidate set and any lookup error are cached for the block;
+	// RetryCandidates drops a cached error.
 	candidates       func() (map[common.Address]struct{}, error)
 	candidatesLoaded bool
 	loaded           map[common.Address]struct{}
@@ -257,6 +258,20 @@ func (r *SignTxRules) Check(tx *types.Transaction, from common.Address) error {
 		return fmt.Errorf("%w: %s", ErrSignTxDuplicateSender, from.Hex())
 	}
 	return nil
+}
+
+// RetryCandidates forgets a cached candidate lookup error, so the next Check
+// reads the candidates again. A successfully loaded candidate set and the
+// senders already recorded are kept. The miner calls it once per batch of
+// pending transactions, so a transient snapshot error does not keep sign
+// transactions out of the pending block until the next block starts; block
+// processing never calls it and keeps the error for the whole block.
+func (r *SignTxRules) RetryCandidates() {
+	if r != nil && r.loadErr != nil {
+		r.candidatesLoaded = false
+		r.loaded = nil
+		r.loadErr = nil
+	}
 }
 
 // Record counts tx, sent by from, against its sender once it is part of the

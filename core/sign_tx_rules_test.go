@@ -479,3 +479,70 @@ func TestSignTxRulesCandidateLoadErrorMemoized(t *testing.T) {
 		t.Fatalf("GetAuthorisedSignersFromSnapshot called %d times, want 1 (memoized)", source.calls)
 	}
 }
+
+// flakySigners is a SignerSource whose candidate list fails to load until
+// healed.
+type flakySigners struct {
+	signers []common.Address
+	err     error
+	calls   int
+}
+
+func (s *flakySigners) GetAuthorisedSignersFromSnapshot(consensus.ChainReader, *types.Header) ([]common.Address, error) {
+	s.calls++
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.signers, nil
+}
+
+// TestSignTxRulesRetryCandidates checks that RetryCandidates drops a cached
+// lookup error so a later Check reloads the candidates, while it keeps a
+// loaded candidate set and the senders already recorded.
+func TestSignTxRulesRetryCandidates(t *testing.T) {
+	t.Parallel()
+
+	// A nil SignTxRules (before TIPSignTxRules) accepts the call.
+	var none *core.SignTxRules
+	none.RetryCandidates()
+
+	cfg := signTxRulesConfig()
+	a, b := common.HexToAddress("0xa1"), common.HexToAddress("0xb2")
+	loadErr := errors.New("snapshot unavailable")
+	source := &flakySigners{signers: []common.Address{a, b}, err: loadErr}
+	rules := core.NewSignTxRules(cfg, big.NewInt(2000), source, nil, &types.Header{Number: big.NewInt(1999)})
+
+	txA := contracts.CreateTxSign(big.NewInt(1995), common.Hash{1}, 0, common.BlockSignersBinary)
+	txB := contracts.CreateTxSign(big.NewInt(1995), common.Hash{2}, 0, common.BlockSignersBinary)
+	if err := rules.Check(txA, a); !errors.Is(err, loadErr) {
+		t.Fatalf("err = %v, want %v", err, loadErr)
+	}
+	// Without a retry the error stays cached for the block.
+	if err := rules.Check(txA, a); !errors.Is(err, loadErr) || source.calls != 1 {
+		t.Fatalf("err = %v, calls = %d, want cached %v after 1 call", err, source.calls, loadErr)
+	}
+
+	// The snapshot heals and the next batch retries.
+	source.err = nil
+	rules.RetryCandidates()
+	if err := rules.Check(txA, a); err != nil {
+		t.Fatalf("after retry: err = %v, want nil", err)
+	}
+	if source.calls != 2 {
+		t.Fatalf("calls = %d, want 2", source.calls)
+	}
+	rules.Record(txA, a)
+
+	// A retry after a successful load keeps the candidates and the recorded
+	// senders.
+	rules.RetryCandidates()
+	if err := rules.Check(txA, a); !errors.Is(err, core.ErrSignTxDuplicateSender) {
+		t.Fatalf("err = %v, want %v", err, core.ErrSignTxDuplicateSender)
+	}
+	if err := rules.Check(txB, b); err != nil {
+		t.Fatalf("err = %v, want nil", err)
+	}
+	if source.calls != 2 {
+		t.Fatalf("calls = %d, want 2 (successful load kept)", source.calls)
+	}
+}

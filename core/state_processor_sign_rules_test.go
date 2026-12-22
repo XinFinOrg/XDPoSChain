@@ -462,3 +462,59 @@ func TestSignTxRulesForBlockZeroNoUnderflow(t *testing.T) {
 		t.Fatalf("block 0 Check(signed=0) = %v, want %v", err, ErrSignTxFutureBlock)
 	}
 }
+
+// stoppingSignerSource is a no-op engine that stops cBlock while it loads the
+// candidate list, as a committed insertion does to a speculative calculation
+// in flight, and then reports a candidate list without the sender.
+type stoppingSignerSource struct {
+	noopConsensusEngine
+	cBlock *CalculatedBlock
+}
+
+func (e *stoppingSignerSource) GetAuthorisedSignersFromSnapshot(consensus.ChainReader, *types.Header) ([]common.Address, error) {
+	if e.cBlock != nil {
+		e.cBlock.stop.Store(true)
+	}
+	return nil, nil
+}
+
+// TestProcessBlockNoValidatorStopWinsOverSignTxVerdict checks that a
+// calculation stopped during the sign transaction candidate lookup returns
+// ErrStopPreparingBlock instead of the rule's verdict, so getResultBlock does
+// not record a bad block for an abandoned calculation.
+func TestProcessBlockNoValidatorStopWinsOverSignTxVerdict(t *testing.T) {
+	t.Parallel()
+
+	key, _ := crypto.GenerateKey()
+	config := params.TestChainConfig.Clone()
+	config.TIPSignTxRulesBlock = big.NewInt(1)
+	gspec := &Genesis{Config: config, Alloc: types.GenesisAlloc{common.BlockSignersBinary: {Balance: big.NewInt(1)}}}
+	blockchain, err := NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, noopConsensusEngine{}, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer blockchain.Stop()
+
+	block := GenerateBadBlock(t, gspec.ToBlock(), noopConsensusEngine{}, types.Transactions{signRuleTx(t, config, key, 0, signCallData(0, common.Hash{1}))}, config)
+
+	for _, stop := range []bool{false, true} {
+		cBlock := &CalculatedBlock{block: block}
+		engine := &stoppingSignerSource{}
+		if stop {
+			engine.cBlock = cBlock
+		}
+		processor := NewStateProcessor(config, blockchain, engine)
+		statedb, err := blockchain.State()
+		if err != nil {
+			t.Fatalf("state: %v", err)
+		}
+		_, _, _, err = processor.ProcessBlockNoValidator(cBlock, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
+		want := ErrSignTxNotCandidate
+		if stop {
+			want = ErrStopPreparingBlock
+		}
+		if !errors.Is(err, want) {
+			t.Fatalf("stop=%v: err = %v, want %v", stop, err, want)
+		}
+	}
+}
