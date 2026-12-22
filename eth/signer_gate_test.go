@@ -293,3 +293,20 @@ func TestSignerStatusAndAdmitOnSnapshotError(t *testing.T) {
 		}
 	}
 }
+
+// TestNoteUnknownSignerSkip checks that a sign slot skipped for an unknown
+// signer status counts as a syncing skip only while the node is syncing, so a
+// snapshot failure on a synced node does not show up as a sync.
+func TestNoteUnknownSignerSkip(t *testing.T) {
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(900)})
+
+	before := skippedSignatureSyncing.Snapshot().Count()
+	noteUnknownSignerSkip(func() bool { return false }, block)
+	if got := skippedSignatureSyncing.Snapshot().Count(); got != before {
+		t.Fatalf("snapshot failure on a synced node counted as syncing: count %d -> %d", before, got)
+	}
+	noteUnknownSignerSkip(func() bool { return true }, block)
+	if got := skippedSignatureSyncing.Snapshot().Count(); got != before+1 {
+		t.Fatalf("skip while syncing not counted: count %d -> %d, want %d", before, got, before+1)
+	}
+}

@@ -387,8 +387,7 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 			signSlot := block.NumberU64()%common.MergeSignRange == 0 || !chainConfig.IsTIP2019(block.Number())
 			if !eth.canSign(eb) {
 				if _, known := eth.signerStatus(eb); signSlot && !known {
-					skippedSignatureSyncing.Inc(1)
-					log.Debug("Skipped block signature: node is syncing", "number", block.Number(), "hash", block.Hash())
+					noteUnknownSignerSkip(eth.Downloader().Synchronising, block)
 				}
 				return fetcher.ErrSignatureSkipped
 			}
@@ -571,6 +570,19 @@ func (e *Ethereum) canSign(address common.Address) bool {
 
 // skippedSignatureSyncing counts sign slots skipped because the node was syncing.
 var skippedSignatureSyncing = metrics.NewRegisteredCounter("eth/skipped-signature-syncing", nil)
+
+// noteUnknownSignerSkip records a sign slot skipped because this node's signer
+// status is unknown. That happens while syncing or when the signer snapshot
+// cannot be loaded; only the first counts toward skippedSignatureSyncing, so a
+// snapshot failure on a synced node is not reported as a sync.
+func noteUnknownSignerSkip(syncing func() bool, block *types.Block) {
+	if syncing != nil && syncing() {
+		skippedSignatureSyncing.Inc(1)
+		log.Debug("Skipped block signature: node is syncing", "number", block.Number(), "hash", block.Hash())
+		return
+	}
+	log.Debug("Skipped block signature: signer snapshot unavailable", "number", block.Number(), "hash", block.Hash())
+}
 
 // signerGateFor reports whether parking is worthwhile for this node: a node that
 // cannot sign would only build entries and report their drops. canSign answers
