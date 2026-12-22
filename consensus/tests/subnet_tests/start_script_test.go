@@ -247,6 +247,10 @@ func TestSubnetStartScriptFailureModesAndCleanup(t *testing.T) {
 		{"--http-corsdomain", "https://subnet.example"},
 		{"--http-vhosts", "rpc.subnet.example"},
 		{"--ws-origins", "https://subnet.example"},
+		// The validator account is unlocked, so the listeners stay on
+		// loopback unless RPC_ADDR / WS_ADDR name another interface.
+		{"--http-addr", "127.0.0.1"},
+		{"--ws-addr", "127.0.0.1"},
 	} {
 		idx := slices.Index(args, wantPair[0])
 		if idx < 0 || idx+1 >= len(args) || args[idx+1] != wantPair[1] {

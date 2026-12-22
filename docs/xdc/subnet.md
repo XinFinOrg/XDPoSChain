@@ -165,7 +165,7 @@ image.
 | `NETWORK_ID` | `--networkid` | 102 |
 | `BOOTNODES` | `--bootnodes` | |
 | `ENABLE_RPC`, `ENABLE_WS` | `--http` / `--http=false`, `--ws` / `--ws=false` | `false`, `false` (opt-in) |
-| `RPC_ADDR`, `WS_ADDR` | `--http-addr`, `--ws-addr` | `0.0.0.0`, `0.0.0.0` (when enabled) |
+| `RPC_ADDR`, `WS_ADDR` | `--http-addr`, `--ws-addr` | `127.0.0.1`, `127.0.0.1` (when enabled) |
 | `PORT`, `RPCPORT`, `WSPORT` | `--port`, `--http-port`, `--ws-port` | 30303, 8545, 8555 |
 | `ALLOWED_ORIGINS` | `--http-corsdomain`, `--ws-origins` | `localhost` (when enabled) |
 | `RPC_VHOSTS` | `--http-vhosts` | `localhost` (when enabled) |
@@ -180,7 +180,11 @@ image.
 default** (`--http=false`, `--ws=false`), matching XDC mainnet. Only enable
 `ENABLE_RPC=true` or `ENABLE_WS=true` on trusted internal networks (or on a
 dedicated non-validator RPC node), and scope `ALLOWED_ORIGINS` and `RPC_VHOSTS`
-explicitly rather than exposing an unlocked validator RPC port publicly.
+explicitly rather than exposing an unlocked validator RPC port publicly. When
+enabled, the listeners bind to loopback (`127.0.0.1`) unless `RPC_ADDR` /
+`WS_ADDR` name another interface: CORS, virtual hosts and WebSocket origins do
+not authenticate clients, so any client that reaches a non-loopback listener can
+send transactions from the unlocked validator account.
 
 Without Docker: `XDC init genesis.json`, then start `XDC` with `--mine` and the
 masternode account unlocked as for any XDPoS network.
