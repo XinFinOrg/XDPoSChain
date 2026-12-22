@@ -5926,7 +5926,7 @@ func TestTIPRandomizeDisableAdmissionTOCTOU(t *testing.T) {
 
 		// Phase 2 (locked): non-signer must now be rejected; signer still admitted.
 		pool.mu.Lock()
-		_, err := pool.add(nonSignerRand)
+		_, _, err := pool.add(nonSignerRand)
 		pool.mu.Unlock()
 		if !errors.Is(err, txpool.ErrSpecialTxNotFromSigner) {
 			t.Fatalf("locked add(non-signer randomize) after rewind = %v, want %v", err, txpool.ErrSpecialTxNotFromSigner)
@@ -5936,7 +5936,7 @@ func TestTIPRandomizeDisableAdmissionTOCTOU(t *testing.T) {
 		}
 
 		pool.mu.Lock()
-		_, err = pool.add(signerRand)
+		_, _, err = pool.add(signerRand)
 		pool.mu.Unlock()
 		if err != nil {
 			t.Fatalf("locked add(signer randomize) after rewind failed: %v", err)
@@ -5994,9 +5994,9 @@ func TestTIPRandomizeDisableAdmissionTOCTOU(t *testing.T) {
 
 		// Phase 2 (locked): zero-price and below-tip must be rejected; valid priced admitted.
 		pool.mu.Lock()
-		_, zeroErr := pool.add(zeroPriceTx)
-		_, tipErr := pool.add(belowTipTx)
-		_, validErr := pool.add(validPricedTx)
+		_, _, zeroErr := pool.add(zeroPriceTx)
+		_, _, tipErr := pool.add(belowTipTx)
+		_, _, validErr := pool.add(validPricedTx)
 		pool.mu.Unlock()
 
 		if !errors.Is(zeroErr, txpool.ErrZeroGasPrice) {
