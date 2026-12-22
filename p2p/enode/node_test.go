@@ -75,6 +75,7 @@ func TestNodeEndpoints(t *testing.T) {
 		wantUDP  int
 		wantTCP  int
 		wantQUIC int
+		wantDNS  string
 	}
 	tests := []endpointTest{
 		{
@@ -285,6 +286,19 @@ func TestNodeEndpoints(t *testing.T) {
 			wantUDP: 30306,
 			wantTCP: 30307,
 		},
+		{
+			name: "dns-only",
+			node: func() *Node {
+				var r enr.Record
+				r.Set(enr.UDP(30303))
+				r.Set(enr.TCP(30303))
+				n := SignNull(&r, id).WithHostname("example.com")
+				return n
+			}(),
+			wantTCP: 30303,
+			wantUDP: 30303,
+			wantDNS: "example.com",
+		},
 	}
 
 	for _, test := range tests {
@@ -306,6 +320,9 @@ func TestNodeEndpoints(t *testing.T) {
 			}
 			if quic != wantQUIC || ok != wantOK {
 				t.Errorf("node has wrong QUIC endpoint %v (ok=%v), want %v (ok=%v)", quic, ok, wantQUIC, wantOK)
+			}
+			if test.wantDNS != test.node.Hostname() {
+				t.Errorf("node has wrong DNS name %s, want %s", test.node.Hostname(), test.wantDNS)
 			}
 		})
 	}

@@ -569,8 +569,8 @@ func (p *Peer) Info() *PeerInfo {
 		Caps:      caps,
 		Protocols: make(map[string]interface{}, len(p.running)),
 	}
-	if p.Node().Seq() > 0 {
-		info.ENR = p.Node().String()
+	if n := p.Node(); n.Seq() > 0 && n.Record().IdentityScheme() == "v4" {
+		info.ENR = n.String()
 	}
 	info.Network.LocalAddress = p.LocalAddr().String()
 	info.Network.RemoteAddress = p.RemoteAddr().String()

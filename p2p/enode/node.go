@@ -38,6 +38,9 @@ type Node struct {
 	r  enr.Record
 	id ID
 
+	// hostname tracks the DNS name of the node.
+	hostname string
+
 	// endpoint information
 	ip  netip.Addr
 	udp uint16
@@ -195,6 +198,40 @@ func (n *Node) TCP() int {
 	return int(n.tcp)
 }
 
+// WithHostname adds a DNS hostname to the node.
+func (n *Node) WithHostname(hostname string) *Node {
+	cpy := *n
+	cpy.hostname = hostname
+	return &cpy
+}
+
+// Hostname returns the DNS name assigned by WithHostname.
+func (n *Node) Hostname() string {
+	return n.hostname
+}
+
+// WithIPs returns a copy of n with its IP entries replaced by ip4 and ip6.
+// An invalid address removes the corresponding entry. The sequence number,
+// node ID, hostname and all other record entries are preserved.
+func (n *Node) WithIPs(ip4, ip6 netip.Addr) *Node {
+	rec := new(enr.Record)
+	entries := n.Record().AppendElements(nil)
+	for i := 1; i < len(entries); i += 2 {
+		key := entries[i].(string)
+		if key != "ip" && key != "ip6" {
+			rec.Set(enr.WithEntry(key, entries[i+1]))
+		}
+	}
+	if ip4.IsValid() {
+		rec.Set(enr.IPv4Addr(ip4))
+	}
+	if ip6.IsValid() {
+		rec.Set(enr.IPv6Addr(ip6))
+	}
+	rec.SetSeq(n.Seq())
+	return SignNull(rec, n.ID()).WithHostname(n.Hostname())
+}
+
 // UDPEndpoint returns the announced UDP endpoint. A family-specific port entry
 // is paired with the address of its own family; a legacy "udp" entry is paired
 // with the preferred address.
@@ -337,6 +374,12 @@ func (n *Node) ValidateComplete() error {
 func (n *Node) String() string {
 	if isNewV4(n) {
 		return n.URLv4() // backwards-compatibility glue for NewV4 nodes
+	}
+	if n.hostname != "" && n.r.IdentityScheme() != "v4" && n.Pubkey() != nil {
+		// DNS-updated nodes are re-signed with the null scheme, which
+		// ValidSchemes cannot decode. Encode hostname nodes as enode://
+		// URLs so they stay round-trippable as text.
+		return n.URLv4()
 	}
 	enc, _ := rlp.EncodeToBytes(&n.r) // always succeeds because record is valid
 	b64 := base64.RawURLEncoding.EncodeToString(enc)
