@@ -455,7 +455,10 @@ func (tab *Table) doRefresh(done chan struct{}) {
 // reschedules without holding tab.mutex.
 func (tab *Table) loadSeedNodes() {
 	for _, seed := range tab.seedNodes() {
-		if tab.handleAddNode(addNodeOp{node: seed, isInbound: false}) {
+		tab.mutex.Lock()
+		added := tab.handleAddNode(addNodeOp{node: seed, isInbound: false})
+		tab.mutex.Unlock()
+		if added {
 			tab.nodeFeed.Send(seed.Node)
 		}
 	}
