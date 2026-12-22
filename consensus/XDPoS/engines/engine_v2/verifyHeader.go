@@ -146,11 +146,13 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 		if len(header.Validators)%common.AddressLength != 0 {
 			return utils.ErrInvalidCheckpointSigners
 		}
+		if x.config.IsSubnet && len(header.Penalties)%common.AddressLength != 0 {
+			return utils.ErrInvalidCheckpointSigners
+		}
 
 		// if fullVerify, verify masternodes and penalties; else use them inside header
 		if fullVerify {
 			localMasterNodes, localPenalties, err := x.calcMasternodes(chain, header.Number, header.ParentHash, round)
-			masterNodes = localMasterNodes
 			if err != nil {
 				log.Error("[verifyHeader] Fail to calculate master nodes list with penalty", "Number", header.Number, "Hash", header.Hash())
 				return err
@@ -166,6 +168,15 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 				}
 				return utils.ErrValidatorsNotLegit
 			}
+			// The leader check below uses the computed order, so the header
+			// cannot pick the leader. A subnet also requires header.Validators
+			// to be in that exact order: the rest of the epoch and the reduced
+			// check read the leader order from the header.
+			if x.config.IsSubnet && !slices.Equal(localMasterNodes, validatorsAddress) {
+				log.Warn("[verifyHeader] subnet epoch switch validators are not in the computed order", "Number", header.Number, "Hash", header.Hash())
+				return utils.ErrValidatorsNotLegit
+			}
+			masterNodes = localMasterNodes
 
 			penaltiesAddress := common.ExtractAddressFromBytes(header.Penalties)
 			if !utils.CompareSignersLists(localPenalties, penaltiesAddress) {
