@@ -50,6 +50,12 @@ func IsTemporaryReject(err error) bool {
 		return true
 	case errors.Is(err, legacypool.ErrFutureReplacePending):
 		return true
+	case errors.Is(err, txpool.ErrSignerCheckUnavailable):
+		// The signer snapshot could not be loaded, so the sender is not known
+		// to be a non-signer. Tracking keeps the transaction for resubmission
+		// once the snapshot recovers; recheck retires it if the sender then
+		// turns out not to be a signer.
+		return true
 	default:
 		return false
 	}

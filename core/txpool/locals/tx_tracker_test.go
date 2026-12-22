@@ -1614,6 +1614,69 @@ func TestTxTrackerTransientSignerCheckRetainsLocalSpecialTxs(t *testing.T) {
 	}
 }
 
+// TestAddLocalTracksTransientSignerCheckReject verifies that a local special
+// transaction rejected by AddLocal because the signer snapshot could not be
+// loaded is tracked as a temporary reject, and is admitted by resubmission once
+// the snapshot recovers.
+func TestAddLocalTracksTransientSignerCheckReject(t *testing.T) {
+	cfg := params.TestChainConfig.Clone()
+	cfg.XDPoS = testXDPoSConfig(900)
+	cfg.TIPSignTxRulesBlock = big.NewInt(0)
+	cfg.TIPRandomizeDisableBlock = big.NewInt(1000)
+
+	gspec := &core.Genesis{
+		Config:    cfg,
+		Alloc:     types.GenesisAlloc{address: {Balance: new(big.Int).Set(funds)}},
+		BaseFee:   big.NewInt(params.InitialBaseFee),
+		ExtraData: append(append(make([]byte, 32), address.Bytes()...), make([]byte, 65)...),
+	}
+	signer := types.LatestSigner(cfg)
+
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	defer chain.Stop()
+
+	legacyPool := legacypool.New(legacypool.DefaultConfig, chain)
+	pool, err := txpool.New(0, chain, []txpool.SubPool{legacyPool})
+	if err != nil {
+		t.Fatalf("txpool.New: %v", err)
+	}
+	defer pool.Close()
+
+	var snapshotReady atomic.Bool
+	pool.SetSignerCheck(func(_ *types.Header, addr common.Address) (bool, error) {
+		if !snapshotReady.Load() {
+			return false, errors.New("transient snapshot unavailable")
+		}
+		return addr == address, nil
+	})
+	tracker := New("", time.Hour, cfg, pool)
+	pool.SetLocalTracker(tracker)
+
+	sign0 := makeTrackerSignTx(t, signer, 0, 0, chain.Genesis().Hash())
+	err = pool.AddLocal(sign0, true)
+	if !errors.Is(err, txpool.ErrSignerCheckUnavailable) {
+		t.Fatalf("AddLocal during snapshot outage = %v, want %v", err, txpool.ErrSignerCheckUnavailable)
+	}
+	if pool.Has(sign0.Hash()) {
+		t.Fatal("admission must stay fail-closed while the snapshot is unavailable")
+	}
+	tracker.mu.Lock()
+	_, tracked := tracker.all[sign0.Hash()]
+	tracker.mu.Unlock()
+	if !tracked {
+		t.Fatal("transient signer-check reject must be tracked for resubmission")
+	}
+
+	snapshotReady.Store(true)
+	tracker.resubmit(tracker.recheck(false))
+	if !pool.Has(sign0.Hash()) {
+		t.Fatal("tracked sign tx must enter the pool once the snapshot recovers")
+	}
+}
+
 // TestTxTrackerReorgMinedOrphanSignTxNotResurrected verifies that when a local
 // sign(15, H15a) was mined in discarded block H16a and then reorged out to
 // H15b->H16b->H17b, LegacyPool.reset untracks sign(15, H15a) via onSpecialEvict
