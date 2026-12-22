@@ -41,6 +41,11 @@ var (
 	// ErrSignTxFutureBlock is returned for a sign transaction that signs a block
 	// at or above the block it is included in (or past the pool lookahead cap).
 	ErrSignTxFutureBlock = errors.New("sign transaction signs a block that is not below the including block")
+	// ErrSignTxBlockOutOfRange is wrapped alongside ErrSignTxFutureBlock for a
+	// sign transaction whose signed block number does not fit in a uint64. No
+	// chain head reaches such a block, so unlike a plain ErrSignTxFutureBlock
+	// the transaction can never become valid by waiting.
+	ErrSignTxBlockOutOfRange = errors.New("sign transaction signed block number out of range")
 	// ErrSignTxNotMergeBlock is returned for a sign transaction that signs a
 	// block whose number is not a multiple of common.MergeSignRange.
 	ErrSignTxNotMergeBlock = errors.New("sign transaction signs a block outside the merge sign range")
@@ -117,7 +122,7 @@ func checkSignTxFields(config *params.ChainConfig, number *big.Int, tx *types.Tr
 	// No block number reaches 2^64; rejecting such a number here also keeps
 	// the merge check below from reading a truncated value.
 	if !signed.IsUint64() {
-		return fmt.Errorf("%w: signed %v", ErrSignTxFutureBlock, signed)
+		return fmt.Errorf("%w: %w: signed %v", ErrSignTxFutureBlock, ErrSignTxBlockOutOfRange, signed)
 	}
 	if limit := new(big.Int).Add(number, big.NewInt(signTxLookahead)); signed.Cmp(limit) > 0 {
 		return fmt.Errorf("%w: signed %v, block %v", ErrSignTxFutureBlock, signed, number)

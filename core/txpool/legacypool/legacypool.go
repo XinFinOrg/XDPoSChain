@@ -1034,7 +1034,8 @@ func hasHash(m map[common.Hash]struct{}, h common.Hash) bool {
 // can retire them from any local transaction tracker after releasing pool.mu.
 // Transactions dropped solely for core.ErrSignTxFutureBlock (for example after
 // a head rewind) are removed from the pool without being retired so a local
-// tracker can resubmit them once the head advances.
+// tracker can resubmit them once the head advances, unless the signed block
+// number is out of range (core.ErrSignTxBlockOutOfRange) and never reachable.
 //
 // Note, this method assumes the pool lock is held!
 func (pool *LegacyPool) dropInvalidSpecialTxs(discardedHashes map[common.Hash]struct{}) []common.Hash {
@@ -1090,7 +1091,7 @@ func (pool *LegacyPool) dropInvalidSpecialTxs(discardedHashes map[common.Hash]st
 				if err := core.CheckSignTxFields(pool.chainconfig, next, tx); err != nil {
 					drop = append(drop, dropItem{
 						hash:   tx.Hash(),
-						retire: !errors.Is(err, core.ErrSignTxFutureBlock),
+						retire: !errors.Is(err, core.ErrSignTxFutureBlock) || errors.Is(err, core.ErrSignTxBlockOutOfRange),
 					})
 				}
 			}

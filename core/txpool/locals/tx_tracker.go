@@ -131,12 +131,14 @@ func (tracker *TxTracker) Untrack(hashes ...common.Hash) {
 // isPermanentSpecialTxError reports whether err indicates a special
 // transaction can no longer become valid by retrying. ErrSignTxFutureBlock and
 // ErrSignerCheckUnavailable are deliberately excluded because advancing the
-// chain head or recovering the signer snapshot can make the transaction valid.
+// chain head or recovering the signer snapshot can make the transaction valid;
+// ErrSignTxBlockOutOfRange is the exception, a signed block no head reaches.
 func isPermanentSpecialTxError(err error) bool {
 	if errors.Is(err, txpool.ErrSignerCheckUnavailable) {
 		return false
 	}
-	return errors.Is(err, core.ErrSignTxOutOfWindow) ||
+	return errors.Is(err, core.ErrSignTxBlockOutOfRange) ||
+		errors.Is(err, core.ErrSignTxOutOfWindow) ||
 		errors.Is(err, core.ErrSignTxData) ||
 		errors.Is(err, core.ErrSignTxType) ||
 		errors.Is(err, core.ErrSignTxValue) ||

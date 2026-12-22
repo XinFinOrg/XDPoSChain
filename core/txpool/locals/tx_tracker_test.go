@@ -1374,7 +1374,7 @@ func TestTxTrackerRetiresEvictedAndExpiredSignTxs(t *testing.T) {
 		}
 		defer tracker.Stop()
 
-		// head=31 -> pending=32. Build all 5 permanent CheckSignTxFields failures +
+		// head=31 -> pending=32. Build all 6 permanent CheckSignTxFields failures +
 		// 1 transient ErrSignTxFutureBlock (signed block 60 > 32 + 14).
 		expired := makeTrackerSignTx(t, signer, 0, 0, common.Hash{0x01})
 		badData, _ := types.SignTx(types.NewTransaction(1, common.BlockSignersBinary, common.Big0, 200_000, common.Big0, make([]byte, 100)), signer, key)
@@ -1386,8 +1386,13 @@ func TestTxTrackerRetiresEvictedAndExpiredSignTxs(t *testing.T) {
 			Data: makeTrackerSignTxData(30, common.Hash{0x04}),
 		}), signer, key)
 		futureSign := makeTrackerSignTx(t, signer, 5, 60, common.Hash{0x05})
+		// A signed block number >= 2^64 also reports ErrSignTxFutureBlock, but
+		// no head reaches it, so it must be retired rather than kept forever.
+		outOfRangeData := append(common.Hex2Bytes(common.HexSignMethod), common.LeftPadBytes(new(big.Int).Lsh(big.NewInt(1), 64).Bytes(), 32)...)
+		outOfRangeData = append(outOfRangeData, common.Hash{0x06}.Bytes()...)
+		outOfRange, _ := types.SignTx(types.NewTransaction(6, common.BlockSignersBinary, common.Big0, 200_000, common.Big0, outOfRangeData), signer, key)
 
-		tracker.TrackAll([]*types.Transaction{expired, badData, nonZeroVal, notMerge, typedSign, futureSign})
+		tracker.TrackAll([]*types.Transaction{expired, badData, nonZeroVal, notMerge, typedSign, futureSign, outOfRange})
 
 		resubmits := tracker.recheck(true)
 		if len(resubmits) != 1 || resubmits[0].Hash() != futureSign.Hash() {
@@ -1398,7 +1403,7 @@ func TestTxTrackerRetiresEvictedAndExpiredSignTxs(t *testing.T) {
 		trackedCount := len(tracker.all)
 		tracker.mu.Unlock()
 		if trackedCount != 1 || !futureStillTracked {
-			t.Fatalf("tracker must retire all 5 permanent errors and keep futureSign: count=%d futureStillTracked=%v", trackedCount, futureStillTracked)
+			t.Fatalf("tracker must retire all 6 permanent errors and keep futureSign: count=%d futureStillTracked=%v", trackedCount, futureStillTracked)
 		}
 
 		// Calling resubmit with futureSign (which pool rejects with ErrSignTxFutureBlock)
@@ -1913,5 +1918,78 @@ func TestTxTrackerHeadRewindFutureBlockSignTxRetainedAndResubmitted(t *testing.T
 	tracker.resubmit(resubmits)
 	if !pool.Has(sign30.Hash()) {
 		t.Fatal("sign(30) must re-enter LegacyPool once head advances back to 15")
+	}
+}
+
+// TestTxTrackerOutOfRangeSignTxRetiredAtFork verifies that a local sign tx
+// whose signed block number does not fit in a uint64, admitted before
+// TIPSignTxRules, is retired from the tracker when the fork evicts it: no head
+// ever reaches that block, so it must not be resubmitted or journaled forever.
+func TestTxTrackerOutOfRangeSignTxRetiredAtFork(t *testing.T) {
+	cfg := params.TestChainConfig.Clone()
+	cfg.XDPoS = testXDPoSConfig(900)
+	cfg.TIPSignTxRulesBlock = big.NewInt(5)
+	cfg.TIPRandomizeDisableBlock = big.NewInt(1000)
+
+	gspec := &core.Genesis{
+		Config:    cfg,
+		Alloc:     types.GenesisAlloc{address: {Balance: new(big.Int).Set(funds)}},
+		BaseFee:   big.NewInt(params.InitialBaseFee),
+		ExtraData: append(append(make([]byte, 32), address.Bytes()...), make([]byte, 65)...),
+	}
+	signer := types.LatestSigner(cfg)
+
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("NewBlockChain: %v", err)
+	}
+	defer chain.Stop()
+	_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 5, func(int, *core.BlockGen) {})
+
+	legacyPool := legacypool.New(legacypool.DefaultConfig, chain)
+	pool, err := txpool.New(0, chain, []txpool.SubPool{legacyPool})
+	if err != nil {
+		t.Fatalf("txpool.New: %v", err)
+	}
+	defer pool.Close()
+
+	pool.SetSignerCheck(func(_ *types.Header, addr common.Address) (bool, error) {
+		return addr == address, nil
+	})
+	tracker := New("", time.Hour, cfg, pool)
+	pool.SetLocalTracker(tracker)
+
+	data := append(common.Hex2Bytes(common.HexSignMethod), common.LeftPadBytes(new(big.Int).Lsh(big.NewInt(1), 64).Bytes(), 32)...)
+	data = append(data, common.Hash{0x01}.Bytes()...)
+	outOfRange, err := types.SignTx(types.NewTransaction(0, common.BlockSignersBinary, common.Big0, 200_000, common.Big0, data), signer, key)
+	if err != nil {
+		t.Fatalf("sign out-of-range sign tx: %v", err)
+	}
+	// head=0 -> pending=1, before TIPSignTxRules: the field rules do not apply yet.
+	if err := pool.AddLocal(outOfRange, true); err != nil {
+		t.Fatalf("AddLocal before fork: %v", err)
+	}
+	if !pool.Has(outOfRange.Hash()) {
+		t.Fatal("out-of-range sign tx should be pooled before TIPSignTxRules")
+	}
+
+	// head=5 -> pending=6, past the fork: the reset sweep evicts it.
+	if _, err := chain.InsertChain(blocks); err != nil {
+		t.Fatalf("InsertChain: %v", err)
+	}
+	if err := pool.Sync(); err != nil {
+		t.Fatalf("pool.Sync: %v", err)
+	}
+	if pool.Has(outOfRange.Hash()) {
+		t.Fatal("out-of-range sign tx must be evicted once TIPSignTxRules applies")
+	}
+	tracker.mu.Lock()
+	_, stillTracked := tracker.all[outOfRange.Hash()]
+	tracker.mu.Unlock()
+	if stillTracked {
+		t.Fatal("eviction of an out-of-range sign tx must retire it from the tracker")
+	}
+	if resubmits := tracker.recheck(false); len(resubmits) != 0 {
+		t.Fatalf("recheck must not resubmit a retired out-of-range sign tx, got %d", len(resubmits))
 	}
 }
