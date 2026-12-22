@@ -118,8 +118,11 @@ func fillBucket(tab *Table, n *node) (last *node) {
 
 // fillTable adds nodes to the table using addSeenNode.
 // The caller must not hold tab.mutex.
-func fillTable(tab *Table, nodes []*node) {
+func fillTable(tab *Table, nodes []*node, setLive bool) {
 	for _, n := range nodes {
+		if setLive {
+			n.livenessChecks = 1
+		}
 		tab.addSeenNode(n)
 	}
 }

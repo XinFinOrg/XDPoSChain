@@ -217,7 +217,7 @@ func TestTable_findnodeByID(t *testing.T) {
 		transport := newPingRecorder()
 		tab := newTestTableWithDB(transport, db)
 		defer tab.close()
-		fillTable(tab, test.All)
+		fillTable(tab, test.All, true)
 
 		// check that closest(Target, N) returns nodes
 		result := tab.findnodeByID(test.Target, test.N, false).entries
@@ -282,7 +282,7 @@ func TestTable_ReadRandomNodesGetAll(t *testing.T) {
 
 		for i := 0; i < len(buf); i++ {
 			ld := cfg.Rand.Intn(len(tab.buckets))
-			fillTable(tab, []*node{nodeAtDistance(tab.self().ID(), ld, intIP(ld))})
+			fillTable(tab, []*node{nodeAtDistance(tab.self().ID(), ld, intIP(ld))}, true)
 		}
 		gotN := tab.ReadRandomNodes(buf)
 		if gotN != tab.len() {

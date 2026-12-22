@@ -60,6 +60,22 @@ func TestUDPv5_lookupE2E(t *testing.T) {
 		nodes = append(nodes, node)
 		defer node.Close()
 	}
+	// Wait for initial discovery to finish so handshakes between nodes have
+	// completed before marking table entries live.
+	for _, n := range nodes {
+		<-n.tab.initDone
+	}
+	// Mark known table entries live so FINDNODE returns them without waiting
+	// for the periodic revalidation loop.
+	for _, n := range nodes {
+		n.tab.mutex.Lock()
+		for _, b := range n.tab.buckets {
+			for _, entry := range b.entries {
+				entry.livenessChecks = 1
+			}
+		}
+		n.tab.mutex.Unlock()
+	}
 	last := nodes[N-1]
 	target := nodes[rand.Intn(N-2)].Self()
 
@@ -261,9 +277,9 @@ func TestUDPv5_findnodeHandling(t *testing.T) {
 	nodes253 := nodesAtDistance(test.table.self().ID(), 253, 16)
 	nodes249 := nodesAtDistance(test.table.self().ID(), 249, 4)
 	nodes248 := nodesAtDistance(test.table.self().ID(), 248, 10)
-	fillTable(test.table, wrapNodes(nodes253))
-	fillTable(test.table, wrapNodes(nodes249))
-	fillTable(test.table, wrapNodes(nodes248))
+	fillTable(test.table, wrapNodes(nodes253), true)
+	fillTable(test.table, wrapNodes(nodes249), true)
+	fillTable(test.table, wrapNodes(nodes248), true)
 
 	// Requesting with distance zero should return the node's own record.
 	test.packetIn(&v5wire.Findnode{ReqID: []byte{0}, Distances: []uint{0}})
@@ -292,6 +308,12 @@ func TestUDPv5_findnodeHandling(t *testing.T) {
 	nodes = append(nodes, nodes249...)
 	nodes = append(nodes, nodes248[:10]...)
 	test.expectNodes([]byte{5}, 1, nodes)
+
+	// Nodes that have not passed a liveness check must not be returned.
+	deadNode := nodesAtDistance(test.table.self().ID(), 252, 1)[0]
+	fillTable(test.table, []*node{wrapNode(deadNode)}, false)
+	test.packetIn(&v5wire.Findnode{ReqID: []byte{6}, Distances: []uint{252}})
+	test.expectNodes([]byte{6}, 1, nil)
 }
 
 func (test *udpV5Test) expectNodes(wantReqID []byte, wantTotal uint8, wantNodes []*enode.Node) {
@@ -2140,7 +2162,7 @@ func TestUDPv5_lookup(t *testing.T) {
 
 	// Seed table with initial node.
 	initialNode := lookupTestnet.node(256, 0)
-	fillTable(test.table, []*node{wrapNode(initialNode)})
+	fillTable(test.table, []*node{wrapNode(initialNode)}, true)
 
 	// Start the lookup.
 	resultC := make(chan []*enode.Node, 1)
