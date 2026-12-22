@@ -465,17 +465,18 @@ func TestSignTxRulesForBlockZeroNoUnderflow(t *testing.T) {
 
 // stoppingSignerSource is a no-op engine that stops cBlock while it loads the
 // candidate list, as a committed insertion does to a speculative calculation
-// in flight, and then reports a candidate list without the sender.
+// in flight, and then reports candidates as the candidate list.
 type stoppingSignerSource struct {
 	noopConsensusEngine
-	cBlock *CalculatedBlock
+	cBlock     *CalculatedBlock
+	candidates []common.Address
 }
 
 func (e *stoppingSignerSource) GetAuthorisedSignersFromSnapshot(consensus.ChainReader, *types.Header) ([]common.Address, error) {
 	if e.cBlock != nil {
 		e.cBlock.stop.Store(true)
 	}
-	return nil, nil
+	return e.candidates, nil
 }
 
 // TestProcessBlockNoValidatorStopWinsOverSignTxVerdict checks that a
@@ -510,6 +511,50 @@ func TestProcessBlockNoValidatorStopWinsOverSignTxVerdict(t *testing.T) {
 		}
 		_, _, _, err = processor.ProcessBlockNoValidator(cBlock, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
 		want := ErrSignTxNotCandidate
+		if stop {
+			want = ErrStopPreparingBlock
+		}
+		if !errors.Is(err, want) {
+			t.Fatalf("stop=%v: err = %v, want %v", stop, err, want)
+		}
+	}
+}
+
+// TestProcessBlockNoValidatorStopWinsOverApplyAfterSignTxLookup checks that a
+// calculation stopped during a candidate lookup that admits the sender returns
+// ErrStopPreparingBlock before applying the transaction, so an apply error
+// (here a nonce gap) is not recorded as a bad block for an abandoned
+// calculation.
+func TestProcessBlockNoValidatorStopWinsOverApplyAfterSignTxLookup(t *testing.T) {
+	t.Parallel()
+
+	key, _ := crypto.GenerateKey()
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	config := params.TestChainConfig.Clone()
+	config.TIPSignTxRulesBlock = big.NewInt(1)
+	gspec := &Genesis{Config: config, Alloc: types.GenesisAlloc{common.BlockSignersBinary: {Balance: big.NewInt(1)}}}
+	blockchain, err := NewBlockChain(rawdb.NewMemoryDatabase(), nil, gspec, noopConsensusEngine{}, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer blockchain.Stop()
+
+	// The sender's state nonce is 0, so nonce 5 fails when the tx is applied.
+	block := GenerateBadBlock(t, gspec.ToBlock(), noopConsensusEngine{}, types.Transactions{signRuleTx(t, config, key, 5, signCallData(0, common.Hash{1}))}, config)
+
+	for _, stop := range []bool{false, true} {
+		cBlock := &CalculatedBlock{block: block}
+		engine := &stoppingSignerSource{candidates: []common.Address{sender}}
+		if stop {
+			engine.cBlock = cBlock
+		}
+		processor := NewStateProcessor(config, blockchain, engine)
+		statedb, err := blockchain.State()
+		if err != nil {
+			t.Fatalf("state: %v", err)
+		}
+		_, _, _, err = processor.ProcessBlockNoValidator(cBlock, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
+		want := ErrNonceTooHigh
 		if stop {
 			want = ErrStopPreparingBlock
 		}
