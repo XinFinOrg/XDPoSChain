@@ -307,35 +307,21 @@ func (d *Downloader) SetPivotBlock(number uint64, hash common.Hash, root common.
 // built from state synced for them. It returns nil when XDPoS is not configured or
 // the schedule designates no gap block.
 //
-// The list starts two epochs before the pivot's epoch, not at it. An epoch switch only
-// reads the snapshot of the gap block just before it, but the reward checkpoint pays
-// the epoch two switches back and, from TIPTieredReward, reads that epoch's standby
-// pool from its own gap snapshot. For the first checkpoint after the pivot that epoch
-// switch lies below the pivot, and a v2 epoch spans at most Epoch blocks (a round per
-// block at least), so it is less than 2*Epoch blocks below N.
+// The list starts at XDPoSConfig.GapWindowStart, two epochs before the pivot's epoch:
+// the first reward checkpoint after the pivot reads the gap snapshot of an epoch whose
+// switch lies below the pivot.
 func (d *Downloader) gapPivotNumbers(number uint64) []uint64 {
 	cfg := d.blockchain.Config().XDPoS
 	if cfg == nil {
 		return nil
 	}
-	trigger, ok := cfg.GapTrigger()
+	baseGap, ok := cfg.GapWindowStart(number)
 	if !ok {
 		return nil
 	}
-	epoch, gap := cfg.Epoch, cfg.Gap
-	epochBase := number - number%epoch
-	epochBase -= min(epochBase, 2*epoch)
-	// That epoch start anchors the list, unless it sits within the first gap of the
-	// chain: the trigger itself is then the smallest gap height. This is deliberately
-	// not GapBlockNumber's answer, which reports 0 for that shape; SetPivotBlock walks
-	// the list to sync the snapshots those heights carry, and 0 carries none.
-	baseGap := trigger
-	if epochBase >= gap {
-		baseGap = epochBase - gap
-	}
 	var gaps []uint64
 	for i := uint64(0); ; i++ {
-		gapNumber := baseGap + epoch*i
+		gapNumber := baseGap + cfg.Epoch*i
 		if gapNumber >= number {
 			break
 		}

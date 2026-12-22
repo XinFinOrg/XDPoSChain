@@ -288,6 +288,43 @@ func TestGapBlockNumber(t *testing.T) {
 	}
 }
 
+// TestGapWindowStart pins the oldest gap block whose snapshot the chain can still
+// read: two epochs before number's epoch, minus Gap, falling back to the trigger
+// near the chain start.
+func TestGapWindowStart(t *testing.T) {
+	var nilSchedule *XDPoSConfig
+	defaultSchedule := &XDPoSConfig{Epoch: 900, Gap: 450}
+	for _, test := range []struct {
+		name     string
+		schedule *XDPoSConfig
+		number   uint64
+		want     uint64
+		wantOK   bool
+	}{
+		{name: "nil schedule", schedule: nilSchedule, number: 1800},
+		{name: "genesis", schedule: defaultSchedule, number: 0, want: 450, wantOK: true},
+		{name: "second epoch", schedule: defaultSchedule, number: 1799, want: 450, wantOK: true},
+		{name: "third epoch start", schedule: defaultSchedule, number: 1800, want: 450, wantOK: true},
+		{name: "third epoch, last block", schedule: defaultSchedule, number: 2699, want: 450, wantOK: true},
+		{name: "fourth epoch start", schedule: defaultSchedule, number: 2700, want: 450, wantOK: true},
+		{name: "fifth epoch start", schedule: defaultSchedule, number: 3600, want: 1350, wantOK: true},
+		{name: "reward checkpoint", schedule: defaultSchedule, number: 85_912_454, want: 85_909_950, wantOK: true},
+		{name: "small gap", schedule: &XDPoSConfig{Epoch: 900, Gap: 100}, number: 3700, want: 1700, wantOK: true},
+		{name: "max height", schedule: &XDPoSConfig{Epoch: 10, Gap: 5}, number: math.MaxUint64, want: math.MaxUint64 - 30, wantOK: true},
+		{name: "epoch past half of uint64", schedule: &XDPoSConfig{Epoch: math.MaxUint64/2 + 1, Gap: 1}, number: math.MaxUint64, want: math.MaxUint64 / 2, wantOK: true},
+		{name: "zero gap", schedule: &XDPoSConfig{Epoch: 900, Gap: 0}, number: 1800},
+		{name: "gap equal to the epoch", schedule: &XDPoSConfig{Epoch: 900, Gap: 900}, number: 1800},
+		{name: "zero epoch", schedule: &XDPoSConfig{Epoch: 0, Gap: 450}, number: 1800},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			number, ok := test.schedule.GapWindowStart(test.number)
+			if number != test.want || ok != test.wantOK {
+				t.Fatalf("GapWindowStart(%d) = (%d, %v), want (%d, %v)", test.number, number, ok, test.want, test.wantOK)
+			}
+		})
+	}
+}
+
 // TestIsGapBlock pins the height predicate both block production and block
 // import ask, including the schedules that must answer false instead of
 // dividing.

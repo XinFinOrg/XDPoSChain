@@ -442,9 +442,9 @@ func TestRepairGapCandidates(t *testing.T) {
 		{head: 3599, want: []uint64{450, 1350, 2250, 3150}},
 		{head: 3600, want: []uint64{1350, 2250, 3150}},
 		{head: 4050, want: []uint64{1350, 2250, 3150, 4050}},
-		// Concrete Apothem heights from #3236: head right before checkpoint
-		// 85,912,455 needs two-epoch-back gap 85,909,950 (latest - 2*epoch),
-		// and right at/after gap 85,912,650 still needs 85,909,950 (latest - 3*epoch).
+		// Head one block before the reward checkpoint at 85,912,455 needs the
+		// gap 85,909,950 two epochs back (latest - 2*epoch), and a head at the
+		// next gap 85,912,650 still needs it (latest - 3*epoch).
 		{head: 85_912_454, want: []uint64{85_909_950, 85_910_850, 85_911_750}},
 		{head: 85_912_650, want: []uint64{85_909_950, 85_910_850, 85_911_750, 85_912_650}},
 	}

@@ -262,31 +262,20 @@ func BuildSnapshotFromState(statedb *state.StateDB, number uint64, hash common.H
 }
 
 // repairGapCandidates returns the gap block numbers at or below head whose
-// snapshot can still matter to the running chain: (head - head%Epoch - 2*Epoch) - Gap
+// snapshot can still matter to the running chain: XDPoSConfig.GapWindowStart(head)
 // and every later gap block up to and including head (at most four gap blocks).
 //
 // An epoch switch only reads the snapshot of the gap block just before it, but
 // under TIPTieredReward a reward checkpoint pays the epoch two switches back and
 // reads that epoch's standby pool from its own gap snapshot. Because a v2 epoch
 // spans at most Epoch blocks, that rewarded epoch switch lies less than 2*Epoch
-// blocks below head, matching Downloader.gapPivotNumbers (while also including
-// head itself when head is a gap block).
+// blocks below head.
 func (x *XDPoS_v2) repairGapCandidates(head uint64) []uint64 {
-	trigger, ok := x.config.GapTrigger()
-	if !ok || head < trigger {
+	baseGap, ok := x.config.GapWindowStart(head)
+	if !ok || head < baseGap {
 		return nil
 	}
-	epoch, gap := x.config.Epoch, x.config.Gap
-	epochBase := head - head%epoch
-	if epochBase/epoch >= 2 {
-		epochBase -= 2 * epoch
-	} else {
-		epochBase = 0
-	}
-	baseGap := trigger
-	if epochBase >= gap {
-		baseGap = epochBase - gap
-	}
+	epoch := x.config.Epoch
 	var gaps []uint64
 	for gapNum := baseGap; gapNum <= head; gapNum += epoch {
 		gaps = append(gaps, gapNum)

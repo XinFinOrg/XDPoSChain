@@ -107,6 +107,39 @@ func (c *XDPoSConfig) GapBlockNumber(number uint64) (uint64, bool) {
 	return 0, true
 }
 
+// GapWindowStart returns the oldest gap block whose snapshot the chain can still
+// read once it has reached number, (number - number%Epoch - 2*Epoch) - Gap, and
+// whether the schedule designates a gap block at all. Every later gap block up to
+// number lies in the same window, Epoch blocks apart.
+//
+// The window reaches two epochs before number's epoch, not just one. An epoch
+// switch only reads the snapshot of the gap block just before it, but the reward
+// checkpoint pays the epoch two switches back and, from TIPTieredReward, reads
+// that epoch's standby pool from its own gap snapshot. That epoch switch can lie
+// below number, and a v2 epoch spans at most Epoch blocks (a round per block at
+// least), so it is less than 2*Epoch blocks below number.
+//
+// When the window's epoch start sits within the first gap of the chain, the
+// trigger itself is the smallest gap height. This is deliberately not
+// GapBlockNumber's answer, which reports 0 for that shape: callers walk the
+// window to read the snapshots its heights carry, and 0 carries none.
+func (c *XDPoSConfig) GapWindowStart(number uint64) (uint64, bool) {
+	trigger, ok := c.GapTrigger()
+	if !ok {
+		return 0, false
+	}
+	epochStart := number - number%c.Epoch
+	if epochStart/c.Epoch >= 2 {
+		epochStart -= 2 * c.Epoch
+	} else {
+		epochStart = 0
+	}
+	if epochStart >= c.Gap {
+		return epochStart - c.Gap, true
+	}
+	return trigger, true
+}
+
 // IsGapBlock reports whether number is the gap block the schedule designates,
 // i.e. whether the trigger sits on its residue in the epoch.
 //
