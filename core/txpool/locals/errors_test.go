@@ -18,6 +18,7 @@ package locals
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/core/txpool"
@@ -37,5 +38,18 @@ func TestIsTemporaryRejectExcludesMinGasPrice(t *testing.T) {
 	}
 	if IsTemporaryReject(errors.New("unrelated failure")) {
 		t.Error("an unrelated error must not be a temporary reject")
+	}
+}
+
+// TestIsTemporaryRejectSignerCheckUnavailable pins that a signer snapshot
+// outage is retryable while a confirmed non-signer is not, matching how the
+// tracker's recheck classifies the same errors.
+func TestIsTemporaryRejectSignerCheckUnavailable(t *testing.T) {
+	transient := fmt.Errorf("%w: %w: %w", txpool.ErrSpecialTxNotFromSigner, txpool.ErrSignerCheckUnavailable, errors.New("snapshot missing"))
+	if !IsTemporaryReject(transient) {
+		t.Error("a signer snapshot outage must be a temporary reject")
+	}
+	if IsTemporaryReject(fmt.Errorf("%w: 0xabc", txpool.ErrSpecialTxNotFromSigner)) {
+		t.Error("a confirmed non-signer must not be a temporary reject")
 	}
 }
