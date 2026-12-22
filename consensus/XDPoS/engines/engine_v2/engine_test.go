@@ -269,7 +269,6 @@ func TestVerifyVoteAndTimeoutConcurrentWithRoundUpdates(t *testing.T) {
 		Round: types.Round(5),
 	}
 
-	// Verify the relay hot path never blocks on x.lock while a handler holds it.
 	x.lock.Lock()
 	if verified, err := x.VerifyVoteMessage(chain, staleVote); err != nil || verified {
 		x.lock.Unlock()

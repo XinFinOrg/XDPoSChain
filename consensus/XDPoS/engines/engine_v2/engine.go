@@ -56,7 +56,7 @@ type XDPoS_v2 struct {
 
 	signer   common.Address  // Ethereum address of the signing key
 	signFn   clique.SignerFn // Signer function to authorize hashes with
-	lock     sync.RWMutex    // Protects BFT state (currentRound, certificates, init, rewards)
+	lock     sync.RWMutex    // Protects currentRound, highestQuorumCert, highestTimeoutCert, isInitilised and latestReward
 	signLock sync.RWMutex    // Protects the signer fields
 
 	BroadcastCh  chan interface{}
