@@ -17,6 +17,7 @@
 package v5wire
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	crand "crypto/rand"
 	"encoding/binary"
@@ -34,7 +35,7 @@ const handshakeTimeout = time.Second
 // state for in-progress handshakes in the Discovery v5 wire protocol.
 type SessionCache struct {
 	sessions   lru.BasicLRU[sessionID, *session]
-	handshakes map[sessionID]*Whoareyou
+	handshakes map[sessionID]handshakeEntry
 	clock      mclock.Clock
 
 	// hooks for overriding randomness.
@@ -47,6 +48,12 @@ type SessionCache struct {
 type sessionID struct {
 	id   enode.ID
 	addr string
+}
+
+// handshakeEntry keeps replay bytes private to the cache so caller edits cannot affect them.
+type handshakeEntry struct {
+	challenge *Whoareyou
+	raw       []byte
 }
 
 // session contains session information
@@ -68,7 +75,7 @@ func (s *session) keysFlipped() *session {
 func NewSessionCache(maxItems int, clock mclock.Clock) *SessionCache {
 	return &SessionCache{
 		sessions:        lru.NewBasicLRU[sessionID, *session](maxItems),
-		handshakes:      make(map[sessionID]*Whoareyou),
+		handshakes:      make(map[sessionID]handshakeEntry),
 		clock:           clock,
 		nonceGen:        generateNonce,
 		maskingIVGen:    generateMaskingIV,
@@ -104,15 +111,29 @@ func (sc *SessionCache) storeNewSession(id enode.ID, addr string, s *session) {
 	sc.sessions.Add(sessionID{id, addr}, s)
 }
 
-// getHandshake gets the handshake challenge we previously sent to the given remote node.
-func (sc *SessionCache) getHandshake(id enode.ID, addr string) *Whoareyou {
-	return sc.handshakes[sessionID{id, addr}]
+// getHandshake gets the handshake challenge we previously sent to the given remote node,
+// along with the raw packet bytes that were sent for it.
+// It drops the challenge and returns nil values if it has expired.
+func (sc *SessionCache) getHandshake(id enode.ID, addr string) (*Whoareyou, []byte) {
+	key := sessionID{id, addr}
+	entry, ok := sc.handshakes[key]
+	if !ok {
+		return nil, nil
+	}
+	if handshakeExpired(entry.challenge, sc.clock.Now().Add(-handshakeTimeout)) {
+		delete(sc.handshakes, key)
+		return nil, nil
+	}
+	return entry.challenge, entry.raw
 }
 
 // storeSentHandshake stores the handshake challenge sent to the given remote node.
 func (sc *SessionCache) storeSentHandshake(id enode.ID, addr string, challenge *Whoareyou) {
 	challenge.sent = sc.clock.Now()
-	sc.handshakes[sessionID{id, addr}] = challenge
+	sc.handshakes[sessionID{id, addr}] = handshakeEntry{
+		challenge: challenge,
+		raw:       bytes.Clone(challenge.Encoded),
+	}
 }
 
 // deleteHandshake deletes handshake data for the given node.
@@ -123,9 +144,14 @@ func (sc *SessionCache) deleteHandshake(id enode.ID, addr string) {
 // handshakeGC deletes timed-out handshakes.
 func (sc *SessionCache) handshakeGC() {
 	deadline := sc.clock.Now().Add(-handshakeTimeout)
-	for key, challenge := range sc.handshakes {
-		if challenge.sent < deadline {
+	for key, entry := range sc.handshakes {
+		if handshakeExpired(entry.challenge, deadline) {
 			delete(sc.handshakes, key)
 		}
 	}
+}
+
+// handshakeExpired reports whether a challenge was sent before the deadline.
+func handshakeExpired(challenge *Whoareyou, deadline mclock.AbsTime) bool {
+	return challenge.sent < deadline
 }
