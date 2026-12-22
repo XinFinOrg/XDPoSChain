@@ -351,7 +351,7 @@ func TestSignTxAdmissionUnderLockRecheck(t *testing.T) {
 		<-pool.requestReset(newHeader(1799), newHeader(1800))
 
 		pool.mu.Lock()
-		_, err := pool.add(tx)
+		_, _, err := pool.add(tx)
 		pool.mu.Unlock()
 		if !errors.Is(err, core.ErrSignTxOutOfWindow) {
 			t.Fatalf("locked add after expiry advance = %v, want %v", err, core.ErrSignTxOutOfWindow)
@@ -395,9 +395,9 @@ func TestSignTxAdmissionUnderLockRecheck(t *testing.T) {
 
 		// Phase 2 (locked): malformed and lagging must be rejected; valid admitted.
 		pool.mu.Lock()
-		_, malformedErr := pool.add(malformed)
-		_, laggingErr := pool.add(lagging)
-		_, validErr := pool.add(valid)
+		_, _, malformedErr := pool.add(malformed)
+		_, _, laggingErr := pool.add(lagging)
+		_, _, validErr := pool.add(valid)
 		pool.mu.Unlock()
 
 		if !errors.Is(malformedErr, core.ErrSignTxData) {
@@ -437,7 +437,7 @@ func TestSignTxAdmissionUnderLockRecheck(t *testing.T) {
 		<-pool.requestReset(newHeader(30), newHeader(29))
 
 		pool.mu.Lock()
-		_, err := pool.add(tx)
+		_, _, err := pool.add(tx)
 		pool.mu.Unlock()
 		if !errors.Is(err, core.ErrSignTxFutureBlock) {
 			t.Fatalf("locked add after lookahead rewind = %v, want %v", err, core.ErrSignTxFutureBlock)
