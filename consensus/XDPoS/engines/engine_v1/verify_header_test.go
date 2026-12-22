@@ -177,15 +177,14 @@ func TestFutureTimestampCheckPrecedesParentLookup(t *testing.T) {
 	}
 }
 
-// TestVerifyHeaderEnforcesV2SwitchPin checks that v1 header verification
-// refuses a v2 switch header whose hash differs from the pinned one, at either
-// verification level. Apothem skips full v1 verification, so this check is
-// all that authenticates the masternode list the first v2 epoch reads. Other
-// heights are not affected. The XDC mainnet and Apothem configs set the pin.
+// TestVerifyHeaderEnforcesV2SwitchPin checks that a v2 switch header whose hash
+// differs from the pinned one is refused at either verification level, that
+// other heights are not affected, and that the XDC mainnet and Apothem configs
+// set the pin.
 func TestVerifyHeaderEnforcesV2SwitchPin(t *testing.T) {
 	config := *params.TestXDPoSMockChainConfig
 	engine := New(&config, nil)
-	if engine.switchPin.Set {
+	if engine.switchPin != nil {
 		t.Fatal("the mock config pins a v2 switch block")
 	}
 	switchBlock := config.XDPoS.V2.SwitchBlock.Int64()
@@ -193,7 +192,7 @@ func TestVerifyHeaderEnforcesV2SwitchPin(t *testing.T) {
 	pinned := futureTestHeader(&config, switchBlock, common.Hash{}, now)
 	forged := types.CopyHeader(pinned)
 	forged.Extra = append(make([]byte, utils.ExtraVanity), append(common.Address{0xbb}.Bytes(), make([]byte, utils.ExtraSeal)...)...)
-	engine.switchPin = utils.SwitchBlockPin{Number: uint64(switchBlock), Hash: pinned.Hash(), Set: true}
+	engine.switchPin = &params.V2SwitchBlockPin{Number: uint64(switchBlock), Hash: pinned.Hash()}
 	chain := &futureTestChainReader{config: &config}
 
 	for _, full := range []bool{false, true} {
@@ -209,7 +208,7 @@ func TestVerifyHeaderEnforcesV2SwitchPin(t *testing.T) {
 		params.XDCMainnetChainConfig: params.MainnetV2SwitchBlockHash,
 		params.TestnetChainConfig:    params.TestnetV2SwitchBlockHash,
 	} {
-		want := utils.SwitchBlockPin{Number: cfg.XDPoS.V2.SwitchBlock.Uint64(), Hash: hash, Set: true}
+		want := &params.V2SwitchBlockPin{Number: cfg.XDPoS.V2.SwitchBlock.Uint64(), Hash: hash}
 		assert.Equal(t, want, New(cfg, nil).switchPin, "chain ID %v", cfg.ChainID)
 	}
 }

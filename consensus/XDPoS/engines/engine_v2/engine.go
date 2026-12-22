@@ -46,9 +46,7 @@ type XDPoS_v2 struct {
 	isInitilised bool                // status of v2 variables
 	whosTurn     common.Address      // Record waiting for who to mine
 
-	// switchPin is the hash the chain config pins for the v2 switch block. The
-	// bootstrap snapshot is built only from a switch header that matches it.
-	switchPin utils.SwitchBlockPin
+	switchPin *params.V2SwitchBlockPin
 
 	snapshots       *lru.Cache[common.Hash, *SnapshotV2]            // Snapshots for gap block
 	signatures      *utils.SigLRU                                   // Signatures of recent blocks to speed up mining
@@ -157,7 +155,7 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		config:       config,
 		db:           db,
 		isInitilised: false,
-		switchPin:    utils.NewSwitchBlockPin(chainConfig),
+		switchPin:    chainConfig.PinnedV2SwitchBlock(),
 
 		signatures: lru.NewCache[common.Hash, common.Address](utils.InMemorySnapshots),
 
@@ -356,13 +354,7 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 
 	// The first v2 snapshot is prepared before highestQuorumCert is set, which
 	// marks initialization done: a failure leaves initial to run again in full.
-	// getSnapshot reports the failure as local, as it does on every later read.
-	lastGapNum := x.bootstrapGapNumber()
-	if lastGapHeader := chain.GetHeaderByNumber(lastGapNum); lastGapHeader != nil {
-		_, err := loadSnapshot(x.db, lastGapHeader.Hash())
-		reportBootstrapSnapshotLoad(x.db, lastGapNum, lastGapHeader.Hash(), err)
-	}
-	if _, err := x.getSnapshot(chain, lastGapNum, true); err != nil {
+	if _, err := x.getSnapshot(chain, x.bootstrapGapNumber(), true); err != nil {
 		log.Error("[initial] Error while preparing the first v2 snapshot", "v2switch", x.config.V2.SwitchBlock.Uint64(), "error", err)
 		return err
 	}
@@ -422,18 +414,6 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 	log.Warn("[initial] finish initialisation")
 
 	return nil
-}
-
-// reportBootstrapSnapshotLoad logs why initial() is about to rewrite the bootstrap snapshot.
-func reportBootstrapSnapshotLoad(db ethdb.KeyValueReader, number uint64, hash common.Hash, err error) {
-	switch {
-	case err == nil || snapshotNotStored(db, hash):
-		// A missing record is the normal first start: initial() writes it.
-	case errors.Is(err, errUnusableSnapshot):
-		log.Warn("[initial] stored bootstrap snapshot is unusable, rebuilding", "number", number, "hash", hash, "err", err)
-	default:
-		log.Warn("[initial] cannot read the stored bootstrap snapshot, rewriting it", "number", number, "hash", hash, "err", err)
-	}
 }
 
 // Check if it's my turn to mine a block. Note: The second return value `preIndex` is useless in V2 engine

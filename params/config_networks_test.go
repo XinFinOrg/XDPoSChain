@@ -479,24 +479,22 @@ func TestBuiltInBootnodesWellFormed(t *testing.T) {
 // switch blocks, and only at their own switch heights.
 func TestPinnedV2SwitchBlock(t *testing.T) {
 	for name, tt := range map[string]struct {
-		cfg    *ChainConfig
-		number uint64
-		hash   common.Hash
+		cfg  *ChainConfig
+		want V2SwitchBlockPin
 	}{
-		"xdc mainnet": {XDCMainnetChainConfig, mainnetV2SwitchBlock, MainnetV2SwitchBlockHash},
-		"apothem":     {TestnetChainConfig, testnetV2SwitchBlock, TestnetV2SwitchBlockHash},
+		"xdc mainnet": {XDCMainnetChainConfig, V2SwitchBlockPin{Number: mainnetV2SwitchBlock, Hash: MainnetV2SwitchBlockHash}},
+		"apothem":     {TestnetChainConfig, V2SwitchBlockPin{Number: testnetV2SwitchBlock, Hash: TestnetV2SwitchBlockHash}},
 	} {
-		number, hash, ok := tt.cfg.PinnedV2SwitchBlock()
-		if !ok || number != tt.number || hash != tt.hash {
-			t.Errorf("%s pin = (%d, %x, %v), want (%d, %x, true)", name, number, hash, ok, tt.number, tt.hash)
+		if pin := tt.cfg.PinnedV2SwitchBlock(); pin == nil || *pin != tt.want {
+			t.Errorf("%s pin = %+v, want %+v", name, pin, tt.want)
 		}
 		// The same chain ID with another switch height is not this network's switch.
 		moved := tt.cfg.Clone()
-		moved.XDPoS.V2.SwitchBlock = new(big.Int).SetUint64(tt.number + 900)
-		if _, _, ok := moved.PinnedV2SwitchBlock(); ok {
-			t.Errorf("a %s chain ID config with another switch block is pinned", name)
+		moved.XDPoS.V2.SwitchBlock = new(big.Int).SetUint64(tt.want.Number + 900)
+		if pin := moved.PinnedV2SwitchBlock(); pin != nil {
+			t.Errorf("a %s chain ID config with another switch block is pinned: %+v", name, pin)
 		}
-		if _, _, ok := tt.cfg.PinnedV2SwitchBlock(); !ok {
+		if tt.cfg.PinnedV2SwitchBlock() == nil {
 			t.Errorf("changing the clone changed the %s config", name)
 		}
 	}
@@ -507,8 +505,8 @@ func TestPinnedV2SwitchBlock(t *testing.T) {
 		"no XDPoS": TestChainConfig,
 		"nil":      nil,
 	} {
-		if _, _, ok := cfg.PinnedV2SwitchBlock(); ok {
-			t.Errorf("%s pins a v2 switch block", name)
+		if pin := cfg.PinnedV2SwitchBlock(); pin != nil {
+			t.Errorf("%s pins a v2 switch block: %+v", name, pin)
 		}
 	}
 }

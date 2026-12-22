@@ -936,7 +936,7 @@ func TestInitialRebuildsEmptyBootstrapSnapshot(t *testing.T) {
 		t.Fatalf("Initial() = %v", err)
 	}
 
-	if !logs.contains("stored bootstrap snapshot is unusable, rebuilding") {
+	if !logs.contains("stored bootstrap snapshot is unusable, rebuilt it") {
 		t.Fatal("an unusable bootstrap snapshot was not reported")
 	}
 	assertSnapshotStored(t, db, gapHash(t, chain, switchGap), switchMasternodes)
@@ -968,7 +968,7 @@ func TestInitialBootstrapFailureIsLocalAndRetryable(t *testing.T) {
 	gap := &types.Header{Number: new(big.Int).SetUint64(testRepairGap), Extra: []byte("gap")}
 	honestNodes := []common.Address{{0x2}, {0x3}, {0x4}}
 	honestSwitch := &types.Header{Number: new(big.Int).SetUint64(testRepairSwitchBlock), Extra: bootstrapExtra(honestNodes)}
-	x.switchPin = utils.SwitchBlockPin{Number: testRepairSwitchBlock, Hash: honestSwitch.Hash(), Set: true}
+	x.switchPin = &params.V2SwitchBlockPin{Number: testRepairSwitchBlock, Hash: honestSwitch.Hash()}
 
 	forged := &repairTestChain{db: db}
 	forged.addHeader(gap)
@@ -1005,7 +1005,7 @@ func TestInitialBootstrapFailureIsLocalAndRetryable(t *testing.T) {
 	assertSnapshotStored(t, db, gap.Hash(), honestNodes)
 }
 
-// Only the snapshot initial() owns is rebuilt. A hole at any other gap block
+// Only the bootstrap snapshot is rebuilt. A hole at any other gap block
 // stays an error, so a genuinely missing masternode set is never masked.
 func TestGetSnapshotDoesNotRebuildOtherGaps(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
@@ -1081,94 +1081,96 @@ func captureLogs(t *testing.T) *logCapture {
 	return c
 }
 
-// A missing bootstrap record is the normal first start, not a database that refused a read:
-// reporting it as unreadable would send operators after a database that is fine.
-func TestReportBootstrapSnapshotLoad(t *testing.T) {
-	hash := common.Hash{0x35}
-
-	t.Run("a missing record is silent", func(t *testing.T) {
-		db := rawdb.NewMemoryDatabase()
-		logs := captureLogs(t)
-		_, err := loadSnapshot(db, hash)
-
-		reportBootstrapSnapshotLoad(db, 1350, hash, err)
-
-		if logs.contains("bootstrap snapshot") {
-			t.Fatalf("a missing record was reported: %v", logs.messages())
-		}
-	})
-
-	t.Run("an unusable record is reported", func(t *testing.T) {
-		db := rawdb.NewMemoryDatabase()
-		storeRawSnapshot(t, db, 1350, hash)
-		logs := captureLogs(t)
-		_, err := loadSnapshot(db, hash)
-
-		reportBootstrapSnapshotLoad(db, 1350, hash, err)
-
-		if !logs.contains("stored bootstrap snapshot is unusable, rebuilding") {
-			t.Fatalf("an unusable record was not reported: %v", logs.messages())
-		}
-	})
-
-	t.Run("a read failure is reported", func(t *testing.T) {
-		db := rawdb.NewMemoryDatabase()
-		if err := StoreSnapshot(NewSnapshot(1350, hash, []common.Address{{0x1}}), db); err != nil {
-			t.Fatalf("store snapshot: %v", err)
-		}
-		refusing := &refusingSnapshotDB{Database: db}
-		logs := captureLogs(t)
-		_, err := loadSnapshot(refusing, hash)
-
-		reportBootstrapSnapshotLoad(refusing, 1350, hash, err)
-
-		if !logs.contains("cannot read the stored bootstrap snapshot, rewriting it") {
-			t.Fatalf("a read failure was not reported: %v", logs.messages())
-		}
-	})
+// snapshotReadRefusingDB refuses to read the snapshot stored under hash, and
+// serves every other key.
+type snapshotReadRefusingDB struct {
+	ethdb.Database
+	hash common.Hash
 }
 
-// TestBootstrapSnapshotFollowsSwitchHeader covers a fast sync whose peer served a
-// forged v2 switch header above an honest gap block. The bootstrap snapshot is
-// stored under the gap hash, which the forgery leaves unchanged, so once the
-// forged branch is rejected and an honest peer's switch header becomes canonical,
-// the snapshot built from the forgery must not be served again: it would reject
-// the honest first v2 epoch switch.
-func TestBootstrapSnapshotFollowsSwitchHeader(t *testing.T) {
-	db := rawdb.NewMemoryDatabase()
-	x := newRepairEngine(db)
+func (db *snapshotReadRefusingDB) Get(key []byte) ([]byte, error) {
+	if bytes.HasSuffix(key, db.hash.Bytes()) {
+		return nil, gapSnapshotReadFailure
+	}
+	return db.Database.Get(key)
+}
+
+// TestBootstrapSnapshotReportsStoredRecord checks what is logged when the
+// bootstrap snapshot is written. A missing record is the normal first start,
+// not a database that refused a read: reporting it as unreadable would send
+// operators after a database that is fine. A switch header still under
+// verification writes nothing, so it reports nothing either.
+func TestBootstrapSnapshotReportsStoredRecord(t *testing.T) {
 	gap := &types.Header{Number: new(big.Int).SetUint64(testRepairGap), Extra: []byte("gap")}
-	forgedNodes := []common.Address{{0xbb}}
-	honestNodes := []common.Address{{0x2}, {0x3}, {0x4}}
+	switchHeader := &types.Header{Number: new(big.Int).SetUint64(testRepairSwitchBlock), Extra: bootstrapExtra([]common.Address{{0x2}})}
+	const unusable, unreadable = "stored bootstrap snapshot is unusable", "cannot read the stored bootstrap snapshot"
 
-	// The forged branch's headers were stored as canonical, and the engine cached
-	// and stored the bootstrap snapshot built from its switch header.
-	forged := &repairTestChain{db: db}
-	forged.addHeader(gap)
-	forged.addHeader(&types.Header{Number: new(big.Int).SetUint64(testRepairSwitchBlock), Extra: bootstrapExtra(forgedNodes)})
-	snap, err := x.getSnapshot(forged, testRepairGap, true)
-	if err != nil {
-		t.Fatalf("getSnapshot() on the forged branch = %v", err)
-	}
-	if !slices.Equal(snap.NextEpochCandidates, forgedNodes) {
-		t.Fatalf("candidates = %v, want %v", snap.NextEpochCandidates, forgedNodes)
-	}
-	assertSnapshotStored(t, db, gap.Hash(), forgedNodes)
+	for _, tt := range []struct {
+		name      string
+		prepare   func(t *testing.T, db ethdb.Database) ethdb.Database
+		canonical bool
+		want      string
+		notWant   []string
+	}{
+		{
+			name:      "a missing record is not reported as a fault",
+			prepare:   func(t *testing.T, db ethdb.Database) ethdb.Database { return db },
+			canonical: true,
+			want:      "built bootstrap snapshot from the v2 switch header",
+			notWant:   []string{unusable, unreadable},
+		},
+		{
+			name: "an unusable record is reported",
+			prepare: func(t *testing.T, db ethdb.Database) ethdb.Database {
+				storeRawSnapshot(t, db, testRepairGap, gap.Hash())
+				return db
+			},
+			canonical: true,
+			want:      unusable + ", rebuilt it",
+		},
+		{
+			name: "a read failure is reported",
+			prepare: func(t *testing.T, db ethdb.Database) ethdb.Database {
+				if err := StoreSnapshot(NewSnapshot(testRepairGap, gap.Hash(), []common.Address{{0x1}}), db); err != nil {
+					t.Fatalf("store snapshot: %v", err)
+				}
+				return &snapshotReadRefusingDB{Database: db, hash: gap.Hash()}
+			},
+			canonical: true,
+			want:      unreadable + ", rewrote it",
+		},
+		{
+			name: "a batch switch header reports nothing",
+			prepare: func(t *testing.T, db ethdb.Database) ethdb.Database {
+				storeRawSnapshot(t, db, testRepairGap, gap.Hash())
+				return db
+			},
+			notWant: []string{unusable, unreadable, "built bootstrap snapshot", "rebuilt it"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db := tt.prepare(t, rawdb.NewMemoryDatabase())
+			x := newRepairEngine(db)
+			chain := &repairTestChain{}
+			if tt.canonical {
+				chain.db = db
+			}
+			chain.addHeader(gap)
+			chain.addHeader(switchHeader)
+			logs := captureLogs(t)
 
-	// The branch is rejected and the honest switch header replaces it.
-	honest := &repairTestChain{db: db}
-	honest.addHeader(gap)
-	honest.addHeader(&types.Header{Number: new(big.Int).SetUint64(testRepairSwitchBlock), Extra: bootstrapExtra(honestNodes)})
-	snap, err = x.getSnapshot(honest, testRepairGap, true)
-	if err != nil {
-		t.Fatalf("getSnapshot() on the honest branch = %v", err)
-	}
-	if !slices.Equal(snap.NextEpochCandidates, honestNodes) {
-		t.Fatalf("candidates after the honest switch header = %v, want %v", snap.NextEpochCandidates, honestNodes)
-	}
-	assertSnapshotStored(t, db, gap.Hash(), honestNodes)
-	if cached, ok := x.snapshots.Get(gap.Hash()); !ok || !slices.Equal(cached.NextEpochCandidates, honestNodes) {
-		t.Fatalf("cached snapshot = %v, want %v", cached, honestNodes)
+			if _, err := x.getSnapshot(chain, testRepairGap, true); err != nil {
+				t.Fatalf("getSnapshot() = %v", err)
+			}
+			if tt.want != "" && !logs.contains(tt.want) {
+				t.Errorf("%q was not logged: %v", tt.want, logs.messages())
+			}
+			for _, msg := range tt.notWant {
+				if logs.contains(msg) {
+					t.Errorf("%q was logged: %v", msg, logs.messages())
+				}
+			}
+		})
 	}
 }
 
@@ -1224,7 +1226,7 @@ func TestBootstrapSnapshotRefusesUnpinnedSwitchHeader(t *testing.T) {
 	gap := &types.Header{Number: new(big.Int).SetUint64(testRepairGap), Extra: []byte("gap")}
 	honestNodes := []common.Address{{0x2}, {0x3}, {0x4}}
 	honestSwitch := &types.Header{Number: new(big.Int).SetUint64(testRepairSwitchBlock), Extra: bootstrapExtra(honestNodes)}
-	x.switchPin = utils.SwitchBlockPin{Number: testRepairSwitchBlock, Hash: honestSwitch.Hash(), Set: true}
+	x.switchPin = &params.V2SwitchBlockPin{Number: testRepairSwitchBlock, Hash: honestSwitch.Hash()}
 
 	forged := &repairTestChain{db: db}
 	forged.addHeader(gap)
@@ -1250,4 +1252,33 @@ func TestBootstrapSnapshotRefusesUnpinnedSwitchHeader(t *testing.T) {
 		t.Fatalf("candidates = %v, want %v", snap.NextEpochCandidates, honestNodes)
 	}
 	assertSnapshotStored(t, db, gap.Hash(), honestNodes)
+}
+
+// TestBootstrapSnapshotBlamesBatchSwitchHeader checks how a switch header that
+// supplies no masternodes is reported on a chain with no pin, where a reduced
+// v1 check does not compare the checkpoint signer list. One that only the batch
+// holds is the batch's fault, so it is returned without the local sentinel. The
+// same header stored as canonical is a condition of this node's database.
+func TestBootstrapSnapshotBlamesBatchSwitchHeader(t *testing.T) {
+	gap := &types.Header{Number: new(big.Int).SetUint64(testRepairGap), Extra: []byte("gap")}
+	empty := &types.Header{Number: new(big.Int).SetUint64(testRepairSwitchBlock), Extra: bootstrapExtra(nil)}
+
+	for _, canonical := range []bool{false, true} {
+		db := rawdb.NewMemoryDatabase()
+		x := newRepairEngine(db)
+		chain := &repairTestChain{}
+		if canonical {
+			chain.db = db
+		}
+		chain.addHeader(gap)
+		chain.addHeader(empty)
+
+		_, err := x.getSnapshot(chain, testRepairGap, true)
+		if err == nil || !strings.Contains(err.Error(), "no masternodes at v2 switch block") {
+			t.Fatalf("canonical=%v: getSnapshot() = %v, want no masternodes", canonical, err)
+		}
+		if local := errors.Is(err, consensus.ErrGapSnapshotUnavailable); local != canonical {
+			t.Errorf("canonical=%v: wrapped in %v = %v, want %v (%v)", canonical, consensus.ErrGapSnapshotUnavailable, local, canonical, err)
+		}
+	}
 }

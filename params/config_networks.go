@@ -57,55 +57,40 @@ var (
 	TestnetGenesisHash = common.HexToHash("0xbdea512b4f12ff1135ec92c00dc047ffb93890c2ea1aa0eefe9b013d80640075") // XDC Testnet genesis hash to enforce below configs on
 	DevnetGenesisHash  = common.HexToHash("0x50e63112ebf55bba9115ea875eedc3f6c62b42440d23786323e2678a9848b7ac") // XDC Devnet genesis hash to enforce below configs on
 
-	// MainnetV2SwitchBlockHash is the canonical hash of the XDC mainnet v2
-	// switch block, mainnetV2SwitchBlock. See ChainConfig.PinnedV2SwitchBlock.
-	MainnetV2SwitchBlockHash = common.HexToHash("0x83b8e385682ca0faa29e0cc4dbf7de08512ec36bc7d4f0cf173ca5a6dbf034dc")
-
-	// TestnetV2SwitchBlockHash is the canonical hash of the Apothem v2 switch
-	// block, testnetV2SwitchBlock. See ChainConfig.PinnedV2SwitchBlock.
-	TestnetV2SwitchBlockHash = common.HexToHash("0x5ac967a20d0826edb4e50d0d6ceb6c2f3ae3356b43b28b307756e42e0bd35905")
+	MainnetV2SwitchBlockHash = common.HexToHash("0x83b8e385682ca0faa29e0cc4dbf7de08512ec36bc7d4f0cf173ca5a6dbf034dc") // XDC Mainnet block mainnetV2SwitchBlock
+	TestnetV2SwitchBlockHash = common.HexToHash("0x5ac967a20d0826edb4e50d0d6ceb6c2f3ae3356b43b28b307756e42e0bd35905") // XDC Testnet block testnetV2SwitchBlock
 )
 
-// v2SwitchBlockPin is the number and canonical hash of a built-in network's v2
-// switch block.
-type v2SwitchBlockPin struct {
-	number uint64
-	hash   common.Hash
+// V2SwitchBlockPin is the canonical hash of a network's v2 switch block.
+type V2SwitchBlockPin struct {
+	Number uint64
+	Hash   common.Hash
 }
 
-// v2SwitchBlockPins holds the pinned v2 switch blocks, by chain ID.
-var v2SwitchBlockPins = map[uint64]v2SwitchBlockPin{
-	50: {number: mainnetV2SwitchBlock, hash: MainnetV2SwitchBlockHash},
-	51: {number: testnetV2SwitchBlock, hash: TestnetV2SwitchBlockHash},
+var v2SwitchBlockPins = map[uint64]V2SwitchBlockPin{
+	XDCMainnetChainConfig.ChainID.Uint64(): {Number: mainnetV2SwitchBlock, Hash: MainnetV2SwitchBlockHash},
+	TestnetChainConfig.ChainID.Uint64():    {Number: testnetV2SwitchBlock, Hash: TestnetV2SwitchBlockHash},
 }
 
-// PinnedV2SwitchBlock returns the number and hash the v2 switch block of this
-// chain must have. It returns false when the chain pins none.
+// PinnedV2SwitchBlock returns the pin for this chain's v2 switch block, or nil.
 //
-// The first v2 epoch is bootstrapped from the masternode list in the switch
-// header, and the hash binds the header and every ancestor of it.
-//
-// Apothem verifies its v1 headers without the checkpoint signer-list
-// comparison: engine_v1 skips full verification on chain ID 51. Without the
-// pin, a full sync would take that list from whichever peer served the header.
-//
-// XDC mainnet fully verifies v1 headers on a full sync. Its pin covers a
-// database whose v1 headers were imported without full verification, such as
-// one built by an unpinned fast sync: a forged switch header there is refused
-// rather than followed.
+// The first v2 epoch starts from the masternode list in the switch header, and
+// v1 headers are not always fully verified: Apothem never compares checkpoint
+// signer lists, and a fast sync may skip them on XDC mainnet. The pin
+// authenticates that list (see docs/upgrade.md, "V2 Switch Block Pins").
 //
 // A pin applies only to its chain ID with the same switch block. Devnet is not
 // pinned: several chains share its chain ID and switch block with different
 // genesis blocks.
-func (c *ChainConfig) PinnedV2SwitchBlock() (uint64, common.Hash, bool) {
+func (c *ChainConfig) PinnedV2SwitchBlock() *V2SwitchBlockPin {
 	if c == nil || c.ChainID == nil || !c.ChainID.IsUint64() || c.XDPoS == nil || c.XDPoS.V2 == nil || c.XDPoS.V2.SwitchBlock == nil {
-		return 0, common.Hash{}, false
+		return nil
 	}
 	pin, ok := v2SwitchBlockPins[c.ChainID.Uint64()]
-	if !ok || !c.XDPoS.V2.SwitchBlock.IsUint64() || c.XDPoS.V2.SwitchBlock.Uint64() != pin.number {
-		return 0, common.Hash{}, false
+	if !ok || !c.XDPoS.V2.SwitchBlock.IsUint64() || c.XDPoS.V2.SwitchBlock.Uint64() != pin.Number {
+		return nil
 	}
-	return pin.number, pin.hash, true
+	return &pin
 }
 
 var (

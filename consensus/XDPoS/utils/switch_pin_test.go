@@ -11,22 +11,22 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
-func TestSwitchBlockPinCheck(t *testing.T) {
+func TestCheckSwitchBlockPin(t *testing.T) {
 	pinned := &types.Header{Number: big.NewInt(900), Extra: []byte("honest")}
 	forged := &types.Header{Number: big.NewInt(900), Extra: []byte("forged")}
-	pin := SwitchBlockPin{Number: 900, Hash: pinned.Hash(), Set: true}
+	pin := &params.V2SwitchBlockPin{Number: 900, Hash: pinned.Hash()}
 
-	if err := pin.Check(pinned); err != nil {
+	if err := CheckSwitchBlockPin(pin, pinned); err != nil {
 		t.Fatalf("pinned header refused: %v", err)
 	}
-	if err := pin.Check(forged); !errors.Is(err, ErrV2SwitchBlockMismatch) {
+	if err := CheckSwitchBlockPin(pin, forged); !errors.Is(err, ErrV2SwitchBlockMismatch) {
 		t.Fatalf("forged switch header error = %v, want %v", err, ErrV2SwitchBlockMismatch)
 	}
-	if err := pin.Check(&types.Header{Number: big.NewInt(901)}); err != nil {
+	if err := CheckSwitchBlockPin(pin, &types.Header{Number: big.NewInt(901)}); err != nil {
 		t.Fatalf("a header at another height was refused: %v", err)
 	}
-	if err := (SwitchBlockPin{}).Check(forged); err != nil {
-		t.Fatalf("the zero pin refused a header: %v", err)
+	if err := CheckSwitchBlockPin(nil, forged); err != nil {
+		t.Fatalf("the nil pin refused a header: %v", err)
 	}
 }
 
@@ -104,11 +104,11 @@ func TestSwitchBlockPinAcceptsCanonicalSwitchHeaders(t *testing.T) {
 		if hash := header.Hash(); hash != tt.hash {
 			t.Errorf("%s switch header hash = %s, want %s", name, hash.Hex(), tt.hash.Hex())
 		}
-		pin := NewSwitchBlockPin(tt.cfg)
-		if !pin.Set || pin.Number != header.Number.Uint64() {
+		pin := tt.cfg.PinnedV2SwitchBlock()
+		if pin == nil || pin.Number != header.Number.Uint64() {
 			t.Errorf("%s pin = %+v, want block %d", name, pin, header.Number.Uint64())
 		}
-		if err := pin.Check(&header); err != nil {
+		if err := CheckSwitchBlockPin(pin, &header); err != nil {
 			t.Errorf("canonical %s switch header refused: %v", name, err)
 		}
 	}
