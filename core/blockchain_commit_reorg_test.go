@@ -143,8 +143,8 @@ func TestForkChoicePrefersCommittedBranch(t *testing.T) {
 	if chain.committedBranchBeatsHead(fork[3].Header(), head) {
 		t.Fatal("a block off the committed branch beat the head")
 	}
-	// The head's own blocks and a direct extension of the head are answered from the
-	// canonical index without walking to the committed height; the answer must not change.
+	// The head's own blocks and a direct extension of the head are answered by a short walk
+	// (or the cache); the answer must not change.
 	if chain.committedBranchBeatsHead(fork[1].Header(), head) {
 		t.Fatal("a canonical block below the head beat the head")
 	}
@@ -473,5 +473,87 @@ func TestCommittedBranchKeepsCandidateCachedPastCapacity(t *testing.T) {
 	chain.committedAncestry.Add(key(main[8]), false)
 	if onBranch, ok := chain.onCommittedBranch(main[9].Header(), committed); !ok || onBranch {
 		t.Fatalf("#10: have %v (ok %v), want the answer cached for its parent", onBranch, ok)
+	}
+}
+
+// TestInsertChainRebuildsLighterCommittedSideChain is TestInsertBlockRebuildsLighterCommittedBranch
+// on the batch path: a batch whose parent is stored without state verifies, fails its body check
+// on the pruned ancestor and is taken as a side chain. insertSideChain has to rebuild the segment
+// although it is lighter than the head, because it is on the committed branch and the head is not.
+func TestInsertChainRebuildsLighterCommittedSideChain(t *testing.T) {
+	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
+	t.Cleanup(chain.Stop)
+
+	// main is #1..#4, fork is #2'..#5' off #1. main #2 and #3 are stored without state and the
+	// longer fork holds the head.
+	main, fork := makeSealedPrefixAndFork(t, cfg, genesis, engine, 4, 1, 4)
+	if n, err := chain.InsertChain(main[:1]); err != nil {
+		t.Fatalf("block %d: failed to insert main #1: %v", n, err)
+	}
+	if n, err := chain.InsertChain(fork); err != nil {
+		t.Fatalf("block %d: failed to insert the fork: %v", n, err)
+	}
+	writeStateless(t, chain, main[1:3])
+	if head := chain.CurrentBlock(); head.Hash() != fork[3].Hash() {
+		t.Fatalf("precondition: head is #%d %x, want the fork's #5", head.Number.Uint64(), head.Hash())
+	}
+
+	// The engine commits main #2, off the canonical chain.
+	engine.EngineV2.SetHighestCommitBlockFaker(&types.BlockInfo{Number: main[1].Number(), Hash: main[1].Hash(), Round: 2})
+
+	if n, err := chain.InsertChain(main[3:]); err != nil {
+		t.Fatalf("block %d: failed to insert main #4: %v", n, err)
+	}
+	if h := chain.CurrentBlock(); h.Hash() != main[3].Hash() {
+		t.Fatalf("unexpected head: have #%d %x, want main #4 on the committed branch", h.Number.Uint64(), h.Hash())
+	}
+	if hash := chain.GetCanonicalHash(main[1].NumberU64()); hash != main[1].Hash() {
+		t.Fatalf("the committed block is not canonical: have %x want %x", hash, main[1].Hash())
+	}
+}
+
+// TestCommittedBranchKeepsHeadWithUnwalkableAncestry covers a head whose ancestry cannot be
+// walked down to the committed height. Whether the head carries the commit is then unknown, not
+// "off the branch", so a block on the committed branch must not beat it on that ground: fork
+// choice falls back to total difficulty, which the longer head wins.
+func TestCommittedBranchKeepsHeadWithUnwalkableAncestry(t *testing.T) {
+	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
+	t.Cleanup(chain.Stop)
+
+	// main is #1..#4, fork is #2'..#5' off #1. main #1..#3 go in first, then the longer fork
+	// takes the head.
+	main, fork := makeSealedPrefixAndFork(t, cfg, genesis, engine, 4, 1, 4)
+	if n, err := chain.InsertChain(main[:3]); err != nil {
+		t.Fatalf("block %d: failed to insert the main chain: %v", n, err)
+	}
+	if n, err := chain.InsertChain(fork); err != nil {
+		t.Fatalf("block %d: failed to insert the fork: %v", n, err)
+	}
+	head := chain.CurrentBlock()
+	if head.Hash() != fork[3].Hash() {
+		t.Fatalf("precondition: head is #%d %x, want the fork's #5", head.Number.Uint64(), head.Hash())
+	}
+
+	// The engine commits main #2. The fork's #3' is dropped from the database and the header
+	// cache, so the walk from the head stops above the committed height.
+	committed := &types.BlockInfo{Number: main[1].Number(), Hash: main[1].Hash(), Round: 2}
+	engine.EngineV2.SetHighestCommitBlockFaker(committed)
+	missing := fork[1].Header()
+	rawdb.DeleteHeader(chain.db, missing.Hash(), missing.Number.Uint64())
+	chain.hc.headerCache.Remove(missing.Hash())
+	chain.committedAncestry.Purge()
+	// Runs before chain.Stop: cleanups run last registered first.
+	t.Cleanup(func() { rawdb.WriteHeader(chain.db, missing) })
+	if _, ok := chain.onCommittedBranch(head, committed); ok {
+		t.Fatal("precondition: the head's ancestry can still be walked")
+	}
+
+	if chain.committedBranchBeatsHead(main[3].Header(), head) {
+		t.Fatal("main #4 on the committed branch beat a head whose ancestry is unknown")
+	}
+	td, headTd := chain.GetTd(main[2].Hash(), main[2].NumberU64()), chain.GetTd(head.Hash(), head.Number.Uint64())
+	td = new(big.Int).Add(td, main[3].Difficulty())
+	if chain.forkChoiceBeatsHead(main[3].Header(), td, headTd, head) {
+		t.Fatal("fork choice took main #4 over a longer head whose ancestry is unknown")
 	}
 }
