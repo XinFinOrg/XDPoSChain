@@ -18,9 +18,12 @@ package eth
 
 import (
 	"errors"
+	"math/big"
+	"sync/atomic"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/core/types"
 )
 
 func TestSignerGateFor(t *testing.T) {
@@ -53,9 +56,9 @@ func TestSignerStatusFor(t *testing.T) {
 	syncing := false
 	checked := 0
 	authorised := true
-	status := signerStatusFor(func() bool { return syncing }, func(common.Address) bool {
+	status := signerStatusFor(func() bool { return syncing }, func(*types.Header, common.Address) (bool, error) {
 		checked++
-		return authorised
+		return authorised, nil
 	})
 
 	syncing = true
@@ -86,15 +89,15 @@ func TestSignerStatusFor(t *testing.T) {
 func TestSignerChecksAdmitIgnoresSync(t *testing.T) {
 	candidate := common.HexToAddress("0x01")
 	stranger := common.HexToAddress("0x02")
-	isAuthorised := func(a common.Address) bool { return a == candidate }
+	isAuthorised := func(_ *types.Header, a common.Address) (bool, error) { return a == candidate, nil }
 
 	admit, status := signerChecks(func() bool { return true }, isAuthorised)
 
-	if !admit(candidate) {
-		t.Fatal("a syncing node rejected a candidate's special transaction")
+	if ok, err := admit(nil, candidate); err != nil || !ok {
+		t.Fatalf("a syncing node rejected a candidate's special transaction: ok=%v err=%v", ok, err)
 	}
-	if admit(stranger) {
-		t.Fatal("a syncing node admitted a special transaction from a non-candidate")
+	if ok, err := admit(nil, stranger); err != nil || ok {
+		t.Fatalf("a syncing node admitted a special transaction from a non-candidate: ok=%v err=%v", ok, err)
 	}
 	if ok, known := status(candidate); ok || known {
 		t.Fatalf("own status during a sync = (%v, %v), want (false, false)", ok, known)
@@ -158,5 +161,152 @@ func TestValidateMasternode(t *testing.T) {
 				t.Fatalf("status asked about %s, want the etherbase %s", asked, etherbase)
 			}
 		})
+	}
+}
+
+func TestSignerCheckForHeaderScopedAndCached(t *testing.T) {
+	signerA := common.HexToAddress("0x01")
+	signerB := common.HexToAddress("0x02")
+	stranger := common.HexToAddress("0x03")
+
+	hdr1 := &types.Header{Number: big.NewInt(10), Extra: []byte("h1")}
+	hdr2 := &types.Header{Number: big.NewInt(11), Extra: []byte("h2")}
+
+	var (
+		calls       atomic.Int64
+		curHdr      *types.Header = hdr1
+		lastQueried *types.Header
+	)
+	check := signerCheckFor(
+		func() bool { return false },
+		func(h *types.Header) ([]common.Address, error) {
+			calls.Add(1)
+			lastQueried = h
+			if h.Hash() == hdr1.Hash() {
+				return []common.Address{signerA}, nil
+			}
+			return []common.Address{signerB}, nil
+		},
+		func() *types.Header { return curHdr },
+	)
+
+	// Nil header falls back to currentHeader() (hdr1).
+	if ok, err := check(nil, signerA); err != nil || !ok {
+		t.Fatalf("check(nil, signerA) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if lastQueried.Hash() != hdr1.Hash() || calls.Load() != 1 {
+		t.Fatalf("after first lookup: hash=%s calls=%d, want hdr1 and 1", lastQueried.Hash(), calls.Load())
+	}
+
+	// Subsequent lookups at the same header hash hit the cache (even for different addresses).
+	if ok, err := check(hdr1, signerB); err != nil || ok {
+		t.Fatalf("check(hdr1, signerB) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := check(hdr1, stranger); err != nil || ok {
+		t.Fatalf("check(hdr1, stranger) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("cache miss on same header hash: calls = %d, want 1", calls.Load())
+	}
+
+	// Explicit new header invalidates the 1-entry cache and queries hdr2.
+	if ok, err := check(hdr2, signerB); err != nil || !ok {
+		t.Fatalf("check(hdr2, signerB) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := check(hdr2, signerA); err != nil || ok {
+		t.Fatalf("check(hdr2, signerA) = (%v, %v), want (false, nil)", ok, err)
+	}
+	if lastQueried.Hash() != hdr2.Hash() || calls.Load() != 2 {
+		t.Fatalf("after hdr2 lookup: hash=%s calls=%d, want hdr2 and 2", lastQueried.Hash(), calls.Load())
+	}
+
+	// Nil header with nil currentHeader() returns an error without calling getSigners.
+	curHdr = nil
+	if ok, err := check(nil, signerA); err == nil || ok {
+		t.Fatalf("check(nil, signerA) with nil head = (%v, %v), want (false, error)", ok, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("getSigners should not be called on nil head: calls = %d, want 2", calls.Load())
+	}
+}
+
+func TestSignerCheckForDoesNotCacheErrors(t *testing.T) {
+	signerA := common.HexToAddress("0x01")
+	hdr := &types.Header{Number: big.NewInt(20), Extra: []byte("transient")}
+	wantErr := errors.New("snapshot unavailable")
+
+	var (
+		fail  atomic.Bool
+		calls atomic.Int64
+	)
+	fail.Store(true)
+
+	check := signerCheckFor(
+		func() bool { return true },
+		func(h *types.Header) ([]common.Address, error) {
+			calls.Add(1)
+			if fail.Load() {
+				return nil, wantErr
+			}
+			return []common.Address{signerA}, nil
+		},
+		func() *types.Header { return hdr },
+	)
+
+	// First call returns error and must NOT cache it.
+	if ok, err := check(hdr, signerA); !errors.Is(err, wantErr) || ok {
+		t.Fatalf("first check = (%v, %v), want (false, %v)", ok, err, wantErr)
+	}
+
+	// Once snapshot recovers, calling again on the SAME header hash retries and succeeds.
+	fail.Store(false)
+	if ok, err := check(hdr, signerA); err != nil || !ok {
+		t.Fatalf("retry after error = (%v, %v), want (true, nil)", ok, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected error not to be cached (2 calls), got %d", calls.Load())
+	}
+
+	// Successful lookup IS cached.
+	if ok, err := check(hdr, signerA); err != nil || !ok {
+		t.Fatalf("cached check = (%v, %v), want (true, nil)", ok, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected cached hit after success (2 calls), got %d", calls.Load())
+	}
+}
+
+func TestSignerStatusAndAdmitOnSnapshotError(t *testing.T) {
+	candidate := common.HexToAddress("0x01")
+	snapErr := errors.New("missing snapshot")
+
+	for _, syncing := range []bool{false, true} {
+		admit, status := signerChecks(
+			func() bool { return syncing },
+			func(*types.Header, common.Address) (bool, error) { return false, snapErr },
+		)
+		if ok, err := admit(nil, candidate); !errors.Is(err, snapErr) || ok {
+			t.Fatalf("syncing=%v admit = (%v, %v), want (false, %v)", syncing, ok, err, snapErr)
+		}
+		if ok, known := status(candidate); ok || known {
+			t.Fatalf("syncing=%v status on snapshot error = (%v, %v), want (false, false)", syncing, ok, known)
+		}
+	}
+}
+
+// TestNoteUnknownSignerSkip checks that a sign slot skipped for an unknown
+// signer status counts as a syncing skip only while the node is syncing, so a
+// snapshot failure on a synced node does not show up as a sync.
+func TestNoteUnknownSignerSkip(t *testing.T) {
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(900)})
+
+	before := skippedSignatureSyncing.Snapshot().Count()
+	noteUnknownSignerSkip(func() bool { return false }, block)
+	if got := skippedSignatureSyncing.Snapshot().Count(); got != before {
+		t.Fatalf("snapshot failure on a synced node counted as syncing: count %d -> %d", before, got)
+	}
+	noteUnknownSignerSkip(func() bool { return true }, block)
+	if got := skippedSignatureSyncing.Snapshot().Count(); got != before+1 {
+		t.Fatalf("skip while syncing not counted: count %d -> %d, want %d", before, got, before+1)
 	}
 }

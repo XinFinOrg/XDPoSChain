@@ -325,3 +325,126 @@ func TestValidateSignTxForkBoundary(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateSpecialTxSignerCheck verifies that ValidationOptions.SignerCheck
+// distinguishes transient lookup failures (wrapping both ErrSpecialTxNotFromSigner
+// and ErrSignerCheckUnavailable) from confirmed non-signers (ErrSpecialTxNotFromSigner
+// only) and authorized signers (nil), for both sign and randomize special txs.
+func TestValidateSpecialTxSignerCheck(t *testing.T) {
+	t.Parallel()
+
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+	cfg := params.TestXDPoSMockChainConfig.Clone()
+	cfg.TIPSigningBlock = big.NewInt(0)
+	cfg.TIP2019Block = big.NewInt(0)
+	cfg.TIPSignTxRulesBlock = big.NewInt(0)
+	cfg.TIPRandomizeDisableBlock = big.NewInt(1000)
+	cfg.XDPoS.Epoch = 900
+
+	head := &types.Header{Number: big.NewInt(15), GasLimit: 8_000_000}
+	signer := types.LatestSigner(cfg)
+
+	signData := common.Hex2Bytes(common.HexSignMethod)
+	signData = append(signData, common.LeftPadBytes(big.NewInt(15).Bytes(), 32)...)
+	signData = append(signData, common.Hash{0x15}.Bytes()...)
+
+	signTx, err := types.SignTx(types.NewTransaction(0, common.BlockSignersBinary, common.Big0, 200_000, common.Big0, signData), signer, key)
+	if err != nil {
+		t.Fatalf("sign signTx: %v", err)
+	}
+	randData := append(common.Hex2Bytes(common.HexSetOpening), make([]byte, 32)...)
+	randTx, err := types.SignTx(types.NewTransaction(1, common.RandomizeSMCBinary, common.Big0, 200_000, common.Big0, randData), signer, key)
+	if err != nil {
+		t.Fatalf("sign randTx: %v", err)
+	}
+
+	errSnap := errors.New("snapshot unavailable")
+
+	for _, target := range []struct {
+		name string
+		tx   *types.Transaction
+	}{
+		{"sign tx", signTx},
+		{"randomize tx", randTx},
+	} {
+		t.Run(target.name, func(t *testing.T) {
+			t.Parallel()
+
+			cases := []struct {
+				name            string
+				signerCheck     func(common.Address) (bool, error)
+				notSigner       func(common.Address) bool
+				wantNotSigner   bool
+				wantUnavailable bool
+				wantCause       error
+			}{
+				{
+					name:            "transient error (false, err) wraps both sentinels",
+					signerCheck:     func(common.Address) (bool, error) { return false, errSnap },
+					wantNotSigner:   true,
+					wantUnavailable: true,
+					wantCause:       errSnap,
+				},
+				{
+					name:            "transient error (true, err) still fails closed with both sentinels",
+					signerCheck:     func(common.Address) (bool, error) { return true, errSnap },
+					wantNotSigner:   true,
+					wantUnavailable: true,
+					wantCause:       errSnap,
+				},
+				{
+					name:            "confirmed non-signer (false, nil) omits ErrSignerCheckUnavailable",
+					signerCheck:     func(common.Address) (bool, error) { return false, nil },
+					wantNotSigner:   true,
+					wantUnavailable: false,
+				},
+				{
+					name:            "authorized signer (true, nil) overrides NotSigner",
+					signerCheck:     func(common.Address) (bool, error) { return true, nil },
+					notSigner:       func(common.Address) bool { return true },
+					wantNotSigner:   false,
+					wantUnavailable: false,
+				},
+				{
+					name:            "nil SignerCheck falls back to NotSigner",
+					notSigner:       func(common.Address) bool { return true },
+					wantNotSigner:   true,
+					wantUnavailable: false,
+				},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+
+					err := ValidateTransaction(target.tx, head, signer, &ValidationOptions{
+						Config:      cfg,
+						Accept:      1 << types.LegacyTxType,
+						MaxSize:     target.tx.Size(),
+						MinTip:      common.Big0,
+						NotSigner:   tc.notSigner,
+						SignerCheck: tc.signerCheck,
+					})
+					if !tc.wantNotSigner {
+						if err != nil {
+							t.Fatalf("ValidateTransaction err = %v, want nil", err)
+						}
+						return
+					}
+					if !errors.Is(err, ErrSpecialTxNotFromSigner) {
+						t.Fatalf("err = %v, want errors.Is(ErrSpecialTxNotFromSigner)", err)
+					}
+					if gotUnavailable := errors.Is(err, ErrSignerCheckUnavailable); gotUnavailable != tc.wantUnavailable {
+						t.Fatalf("errors.Is(err, ErrSignerCheckUnavailable) = %v, want %v (err = %v)", gotUnavailable, tc.wantUnavailable, err)
+					}
+					if tc.wantCause != nil && !errors.Is(err, tc.wantCause) {
+						t.Fatalf("err = %v, want wrapped cause %v", err, tc.wantCause)
+					}
+				})
+			}
+		})
+	}
+}

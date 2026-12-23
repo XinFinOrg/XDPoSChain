@@ -119,6 +119,11 @@ func TestCheckSignTxFields(t *testing.T) {
 			if !errors.Is(err, tt.want) || (tt.want == nil && err != nil) {
 				t.Fatalf("err = %v, want %v", err, tt.want)
 			}
+			// Only a signed number beyond uint64 is out of range; a block past
+			// the lookahead may still become valid as the head advances.
+			if outOfRange := errors.Is(err, core.ErrSignTxBlockOutOfRange); outOfRange != (tt.name == "signed number beyond uint64") {
+				t.Fatalf("errors.Is(err, ErrSignTxBlockOutOfRange) = %v for %q (err %v)", outOfRange, tt.name, err)
+			}
 		})
 	}
 }

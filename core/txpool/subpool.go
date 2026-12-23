@@ -65,6 +65,12 @@ type LazyResolver interface {
 	Get(hash common.Hash) *types.Transaction
 }
 
+// SignerCheckFunc checks whether addr is an authorized signer at header (or the
+// current chain head when header is nil). A non-nil error indicates the signer
+// set could not be determined (for example, a transient snapshot load failure)
+// rather than confirming that addr is not a signer.
+type SignerCheckFunc func(header *types.Header, addr common.Address) (bool, error)
+
 // PendingFilter is a collection of filter rules to allow retrieving a subset
 // of transactions for announcement or mining.
 //
