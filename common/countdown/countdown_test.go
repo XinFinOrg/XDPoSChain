@@ -2,6 +2,7 @@ package countdown
 
 import (
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -253,6 +254,9 @@ func TestCountdownAllowsOneInFlightCallback(t *testing.T) {
 	const timeout = 20 * time.Millisecond
 
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
 	started := make(chan struct{}, 1)
 	var calls atomic.Int32
 
@@ -277,7 +281,7 @@ func TestCountdownAllowsOneInFlightCallback(t *testing.T) {
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("in-flight callbacks = %d, want 1", got)
 	}
-	close(release)
+	unblock()
 
 	deadline := time.After(time.Second)
 	for calls.Load() < 2 {

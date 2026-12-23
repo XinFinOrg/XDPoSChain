@@ -936,3 +936,28 @@ func mustEncode(t *testing.T, v interface{}) []byte {
 	}
 	return encoded
 }
+
+func TestEnqueueRejectsAfterTerm(t *testing.T) {
+	t.Parallel()
+
+	term := make(chan struct{})
+	close(term)
+	queue := make(chan int, 1)
+	// select picks at random among ready cases, so one attempt can pass by chance.
+	for i := 0; i < 1000; i++ {
+		if enqueue(term, queue, i) {
+			t.Fatalf("attempt %d: enqueue accepted an item after term was closed", i)
+		}
+	}
+	if n := len(queue); n != 0 {
+		t.Fatalf("queue length = %d after term was closed, want 0", n)
+	}
+
+	open := make(chan struct{})
+	if !enqueue(open, queue, 1) {
+		t.Fatal("enqueue rejected an item on a live peer with free queue space")
+	}
+	if enqueue(open, queue, 2) {
+		t.Fatal("enqueue accepted an item on a full queue")
+	}
+}

@@ -715,8 +715,14 @@ func (p *Peer) sendBroadcast(code uint64, data any) error {
 
 // enqueue offers one item to a per-peer broadcast queue. It returns false when
 // the peer is shutting down or the queue is full, and it never waits on the
-// network write.
+// network write. Termination is checked first: a select with both term closed
+// and queue space free picks at random, which would let a closed peer accept.
 func enqueue[T any](term <-chan struct{}, queue chan T, v T) bool {
+	select {
+	case <-term:
+		return false
+	default:
+	}
 	select {
 	case queue <- v:
 		return true
