@@ -167,7 +167,7 @@ func (t *table) Compact(start []byte, limit []byte) error {
 		start = append([]byte(t.prefix), start...)
 	}
 	// If no limit was specified, use the first element not matching the prefix
-	// as the limit.
+	// as the limit
 	if limit == nil {
 		limit = tableUpperBound(t.prefix)
 	} else {
