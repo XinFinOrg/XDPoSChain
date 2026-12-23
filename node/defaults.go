@@ -67,10 +67,12 @@ var DefaultConfig = Config{
 	BatchRequestLimit:    1000,
 	BatchResponseMaxSize: 25 * 1000 * 1000,
 	P2P: p2p.Config{
-		ListenAddr:  ":30303",
-		MaxPeers:    50,
-		NAT:         nat.Any(),
-		DiscoveryV5: true,
+		ListenAddr:           ":30303",
+		MaxPeers:             50,
+		MaxBrowserPeers:      100,
+		MaxBrowserPeersPerIP: 8,
+		NAT:                  nat.Any(),
+		DiscoveryV5:          true,
 	},
 }
 

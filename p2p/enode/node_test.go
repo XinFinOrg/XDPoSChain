@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/netip"
+	"strings"
 	"testing"
 	"testing/quick"
 
@@ -305,6 +306,244 @@ func TestNodeEndpoints(t *testing.T) {
 			}
 			if quic != wantQUIC || ok != wantOK {
 				t.Errorf("node has wrong QUIC endpoint %v (ok=%v), want %v (ok=%v)", quic, ok, wantQUIC, wantOK)
+			}
+		})
+	}
+}
+
+func TestNodeTCPEndpointMatchesAddressFamily(t *testing.T) {
+	id := HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc")
+	tests := []struct {
+		name string
+		set  func(*enr.Record)
+		want netip.AddrPort
+		ok   bool
+	}{
+		{
+			name: "ipv6-preferred-legacy-tcp-with-quic6",
+			set: func(r *enr.Record) {
+				r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+				r.Set(enr.IPv6Addr(netip.MustParseAddr("fd00::1")))
+				r.Set(enr.TCP(30303))
+				r.Set(enr.QUIC6(9001))
+			},
+			want: netip.MustParseAddrPort("[fd00::1]:30303"),
+			ok:   true,
+		},
+		{
+			name: "ipv6-preferred-legacy-ipv4-tcp",
+			set: func(r *enr.Record) {
+				r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+				r.Set(enr.IPv6Addr(netip.MustParseAddr("fd00::1")))
+				r.Set(enr.TCP(30303))
+			},
+			want: netip.MustParseAddrPort("[fd00::1]:30303"),
+			ok:   true,
+		},
+		{
+			name: "ipv6-preferred-ipv6-tcp",
+			set: func(r *enr.Record) {
+				r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+				r.Set(enr.IPv6Addr(netip.MustParseAddr("fd00::1")))
+				r.Set(enr.TCP(30303))
+				r.Set(enr.TCP6(30304))
+			},
+			want: netip.MustParseAddrPort("[fd00::1]:30304"),
+			ok:   true,
+		},
+		{
+			name: "ipv4-preferred-ipv6-tcp",
+			set: func(r *enr.Record) {
+				r.Set(enr.IPv4Addr(netip.MustParseAddr("8.8.8.8")))
+				r.Set(enr.IPv6Addr(netip.MustParseAddr("fd00::1")))
+				r.Set(enr.TCP6(30304))
+			},
+			want: netip.MustParseAddrPort("[fd00::1]:30304"),
+			ok:   true,
+		},
+		{
+			name: "ipv6-only-legacy-tcp",
+			set: func(r *enr.Record) {
+				r.Set(enr.IPv6Addr(netip.MustParseAddr("fd00::1")))
+				r.Set(enr.TCP(30303))
+			},
+			want: netip.MustParseAddrPort("[fd00::1]:30303"),
+			ok:   true,
+		},
+		{
+			name: "ipv6-preferred-explicit-zero-tcp6",
+			set: func(r *enr.Record) {
+				r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+				r.Set(enr.IPv6Addr(netip.MustParseAddr("fd00::1")))
+				r.Set(enr.TCP(30303))
+				r.Set(enr.TCP6(0))
+			},
+		},
+		{
+			name: "no-matching-address",
+			set: func(r *enr.Record) {
+				r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+				r.Set(enr.TCP6(30304))
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var r enr.Record
+			test.set(&r)
+			n := SignNull(&r, id)
+			got, ok := n.TCPEndpoint()
+			if got != test.want || ok != test.ok {
+				t.Errorf("TCP endpoint = %v (ok=%v), want %v (ok=%v)", got, ok, test.want, test.ok)
+			}
+		})
+	}
+}
+
+func TestNodeTCPEndpointParsedIPv6URL(t *testing.T) {
+	n, err := ParseV4("enode://1dd9d65c4552b5eb43d5ad55a2ee3f56c6cbc1c64a5c8d659f51fcd51bace24351232b8d7821617d2b29b54b81cdefb9b3e9c37d7fd5f63270bcc9e1a6f6a439@[2001:db8::1]:30303")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := netip.MustParseAddrPort("[2001:db8::1]:30303")
+	if got, ok := n.TCPEndpoint(); !ok || got != want {
+		t.Fatalf("TCP endpoint = %v (ok=%v), want %v", got, ok, want)
+	}
+}
+
+func TestNodeURLv4UsesTCPEndpoint(t *testing.T) {
+	id := HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc")
+	var r enr.Record
+	r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+	r.Set(enr.IPv6Addr(netip.MustParseAddr("fd00::1")))
+	r.Set(enr.TCP(30303))
+	r.Set(enr.QUIC6(9001))
+	n := SignNull(&r, id)
+	if got := n.URLv4(); !strings.Contains(got, "@[fd00::1]:30303") || strings.Contains(got, "127.0.0.1") {
+		t.Fatalf("URLv4 = %q, want IPv6 TCP endpoint", got)
+	}
+}
+
+func TestNodeURLv4UsesMatchingUDPPort(t *testing.T) {
+	id := HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc")
+	set := func(udp uint16) *Node {
+		var r enr.Record
+		r.Set(enr.IPv4Addr(netip.MustParseAddr("99.22.33.1")))
+		r.Set(enr.IPv6Addr(netip.MustParseAddr("fd00::1")))
+		r.Set(enr.TCP(30303))
+		r.Set(enr.UDP(udp))
+		r.Set(enr.UDP6(30304))
+		r.Set(enr.QUIC6(9001))
+		return SignNull(&r, id)
+	}
+	if got := set(30303).URLv4(); strings.Contains(got, "discport=") {
+		t.Fatalf("URLv4 = %q, want no differing IPv4 discovery port", got)
+	}
+	if got := set(30305).URLv4(); !strings.Contains(got, "@99.22.33.1:30303?discport=30305") ||
+		strings.Contains(got, "30304") {
+		t.Fatalf("URLv4 = %q, want IPv4 discovery port 30305", got)
+	}
+}
+
+func TestNodeUDPEndpointMatchesAddressFamily(t *testing.T) {
+	id := HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc")
+	tests := []struct {
+		name string
+		set  func(*enr.Record)
+		want netip.AddrPort
+		ok   bool
+	}{
+		{
+			name: "ipv6-preferred-legacy-udp-with-quic6",
+			set: func(r *enr.Record) {
+				r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+				r.Set(enr.IPv6Addr(netip.MustParseAddr("fd00::1")))
+				r.Set(enr.UDP(30304))
+				r.Set(enr.QUIC6(9001))
+			},
+			want: netip.MustParseAddrPort("[fd00::1]:30304"),
+			ok:   true,
+		},
+		{
+			name: "ipv6-only-legacy-udp",
+			set: func(r *enr.Record) {
+				r.Set(enr.IPv6Addr(netip.MustParseAddr("fd00::1")))
+				r.Set(enr.UDP(30304))
+			},
+			want: netip.MustParseAddrPort("[fd00::1]:30304"),
+			ok:   true,
+		},
+		{
+			name: "ipv6-preferred-explicit-zero-udp6",
+			set: func(r *enr.Record) {
+				r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+				r.Set(enr.IPv6Addr(netip.MustParseAddr("fd00::1")))
+				r.Set(enr.UDP(30304))
+				r.Set(enr.UDP6(0))
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var r enr.Record
+			test.set(&r)
+			n := SignNull(&r, id)
+			got, ok := n.UDPEndpoint()
+			if got != test.want || ok != test.ok {
+				t.Errorf("UDP endpoint = %v (ok=%v), want %v (ok=%v)", got, ok, test.want, test.ok)
+			}
+		})
+	}
+}
+
+func TestNodeQUICEndpointMixedFamilies(t *testing.T) {
+	id := HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc")
+	tests := []struct {
+		name string
+		set  func(*enr.Record)
+		want netip.AddrPort
+		ok   bool
+	}{
+		{
+			name: "ipv4-preferred-ipv6-quic",
+			set: func(r *enr.Record) {
+				r.Set(enr.IPv4Addr(netip.MustParseAddr("99.22.33.1")))
+				r.Set(enr.IPv6Addr(netip.MustParseAddr("fd00::1")))
+				r.Set(enr.QUIC6(9001))
+			},
+			want: netip.MustParseAddrPort("[fd00::1]:9001"),
+			ok:   true,
+		},
+		{
+			name: "ipv6-preferred-ipv4-quic",
+			set: func(r *enr.Record) {
+				r.Set(enr.IPv4Addr(netip.MustParseAddr("192.168.1.10")))
+				r.Set(enr.IPv6Addr(netip.MustParseAddr("2001:db8::1")))
+				r.Set(enr.QUIC(9002))
+			},
+			want: netip.MustParseAddrPort("192.168.1.10:9002"),
+			ok:   true,
+		},
+		{
+			name: "preferred-family-first",
+			set: func(r *enr.Record) {
+				r.Set(enr.IPv4Addr(netip.MustParseAddr("99.22.33.1")))
+				r.Set(enr.IPv6Addr(netip.MustParseAddr("fd00::1")))
+				r.Set(enr.QUIC(9003))
+				r.Set(enr.QUIC6(9004))
+			},
+			want: netip.MustParseAddrPort("99.22.33.1:9003"),
+			ok:   true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var r enr.Record
+			test.set(&r)
+			n := SignNull(&r, id)
+			got, ok := n.QUICEndpoint()
+			if got != test.want || ok != test.ok {
+				t.Errorf("QUIC endpoint = %v (ok=%v), want %v (ok=%v)", got, ok, test.want, test.ok)
 			}
 		})
 	}

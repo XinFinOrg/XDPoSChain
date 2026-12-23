@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"net/netip"
 	"reflect"
 	"sync"
 	"testing"
@@ -31,6 +32,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/internal/testlog"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
+	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 	"github.com/XinFinOrg/XDPoSChain/p2p/netutil"
 )
 
@@ -839,4 +841,78 @@ func (t *dialTestResolver) Resolve(n *enode.Node) *enode.Node {
 
 	t.calls = append(t.calls, n.ID())
 	return t.answers[n.ID()]
+}
+
+func TestTCPDialerUsesTransportEndpoint(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	defer ln.Close()
+	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+	var r enr.Record
+	r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+	r.Set(enr.IPv6Addr(netip.MustParseAddr("::1")))
+	r.Set(enr.TCP6(port))
+	node := enode.SignNull(&r, enode.HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc"))
+	accepted := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err == nil {
+			conn.Close()
+		}
+		accepted <- err
+	}()
+	d := tcpDialer{&net.Dialer{Timeout: time.Second}}
+	conn, err := d.Dial(context.Background(), node)
+	if err != nil {
+		t.Fatalf("dial via TCP endpoint: %v", err)
+	}
+	conn.Close()
+	select {
+	case err := <-accepted:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("listener did not accept the TCP endpoint dial")
+	}
+}
+
+func TestDialSchedulerCheckDialNetRestrictUsesTCPEndpoint(t *testing.T) {
+	t.Parallel()
+
+	restrict := new(netutil.Netlist)
+	restrict.Add("127.0.0.0/8")
+	state := &dialScheduler{
+		dialConfig: dialConfig{netRestrict: restrict},
+		dialing:    make(map[enode.ID]*dialTask),
+		peers:      make(map[enode.ID]struct{}),
+	}
+	var r enr.Record
+	r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+	r.Set(enr.IPv6Addr(netip.MustParseAddr("::1")))
+	r.Set(enr.TCP6(30303))
+	node := enode.SignNull(&r, enode.HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc"))
+	if err := state.checkDial(node); err != errNetRestrict {
+		t.Fatalf("checkDial error = %v, want %v for node whose TCP endpoint is outside netrestrict", err, errNetRestrict)
+	}
+}
+
+func TestDialSchedulerCheckDialUsesTCPEndpointForZeroLegacyPort(t *testing.T) {
+	t.Parallel()
+
+	state := &dialScheduler{
+		dialing: make(map[enode.ID]*dialTask),
+		peers:   make(map[enode.ID]struct{}),
+	}
+	var r enr.Record
+	r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+	r.Set(enr.IPv6Addr(netip.MustParseAddr("::1")))
+	r.Set(enr.TCP(0))
+	r.Set(enr.TCP6(30303))
+	node := enode.SignNull(&r, enode.HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc"))
+	if err := state.checkDial(node); err != nil {
+		t.Fatalf("checkDial rejected node with valid IPv6 TCP endpoint: %v", err)
+	}
 }

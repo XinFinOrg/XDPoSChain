@@ -29,10 +29,10 @@ import (
 // This test checks that --netrestrict is registered and reaches the node
 // configuration, and that an unparsable netrestrict list aborts at startup.
 func TestNetrestrictFlag(t *testing.T) {
-	const invalidCIDR = `Option "netrestrict": invalid CIDR address`
+	const invalidCIDR = `Option "netrestrict": netip.ParsePrefix`
 
 	XDC := runXDC(t, "--netrestrict", "10.0.0.0/8", "dumpconfig")
-	XDC.ExpectRegexp(`(?s)\[\[Node\.P2P\.NetRestrict\]\]\r?\nIP = "10\.0\.0\.0"`)
+	XDC.ExpectRegexp(`NetRestrict = \["10\.0\.0\.0/8"\]`)
 	XDC.WaitExit()
 	if have, want := XDC.ExitStatus(), 0; have != want {
 		t.Fatalf("exit error, have %d want %d", have, want)
@@ -59,9 +59,30 @@ func TestNetrestrictFlag(t *testing.T) {
 // config, while --port keeps the TCP listener on its own port.
 func TestDiscoveryPortFlag(t *testing.T) {
 	XDC := runXDC(t, "--port", "30333", "--discovery-port", "30344", "dumpconfig")
-	// Both addresses are adjacent in the dumped [Node.P2P] section, so match
-	// them in one regexp: ExpectRegexp reads ahead and cannot resume mid-word.
-	XDC.ExpectRegexp(`ListenAddr = ":30333"\r?\nDiscAddr = ":30344"`)
+	// The address fields are adjacent in the dumped [Node.P2P] section, so
+	// match them in one regexp: ExpectRegexp reads ahead and cannot resume
+	// mid-word.
+	XDC.ExpectRegexp(`ListenAddr = ":30333"\r?\nListenQUICAddr = ""\r?\nMaxBrowserPeers = 100\r?\nMaxBrowserPeersPerIP = 8\r?\nDiscAddr = ":30344"`)
+	XDC.WaitExit()
+	if have, want := XDC.ExitStatus(), 0; have != want {
+		t.Fatalf("exit error, have %d want %d", have, want)
+	}
+}
+
+// This test checks that --quic.port and --quic.maxbrowsers reach the p2p config.
+func TestQUICFlags(t *testing.T) {
+	XDC := runXDC(t, "--quic.port", "33444", "--quic.maxbrowsers", "17", "dumpconfig")
+	XDC.ExpectRegexp(`ListenQUICAddr = ":33444"\r?\nMaxBrowserPeers = 17\r?\nMaxBrowserPeersPerIP = 8`)
+	XDC.WaitExit()
+	if have, want := XDC.ExitStatus(), 0; have != want {
+		t.Fatalf("exit error, have %d want %d", have, want)
+	}
+}
+
+// This test checks that dumpconfig preserves explicit zero browser limits.
+func TestQUICZeroBrowserLimitDumpConfig(t *testing.T) {
+	XDC := runXDC(t, "--quic.maxbrowsers", "0", "dumpconfig")
+	XDC.ExpectRegexp(`MaxBrowserPeers = 0\r?\nMaxBrowserPeersPerIP = 8`)
 	XDC.WaitExit()
 	if have, want := XDC.ExitStatus(), 0; have != want {
 		t.Fatalf("exit error, have %d want %d", have, want)

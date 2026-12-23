@@ -185,10 +185,13 @@ func (n *Node) URLv4() string {
 		u.Host = nodeid
 	} else {
 		addr := net.TCPAddr{IP: n.IP(), Port: n.TCP()}
+		if ep, ok := n.TCPEndpoint(); ok {
+			addr = net.TCPAddr{IP: ep.Addr().AsSlice(), Port: int(ep.Port())}
+		}
 		u.User = url.User(nodeid)
 		u.Host = addr.String()
-		if n.UDP() != n.TCP() {
-			u.RawQuery = "discport=" + strconv.Itoa(n.UDP())
+		if udpPort := n.udpPortForIP(addr.IP); udpPort != addr.Port {
+			u.RawQuery = "discport=" + strconv.Itoa(udpPort)
 		}
 	}
 	return u.String()
