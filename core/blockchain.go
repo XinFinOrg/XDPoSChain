@@ -2666,6 +2666,14 @@ var testHookAfterReorg atomic.Pointer[func()]
 // the batch being built and its write; it is nil in production.
 var testHookBeforeReceiptBatch atomic.Pointer[func()]
 
+// testHookVerifyHeaders stands in for a failure of the engine's batch header verification. A
+// non-nil error it returns fails the batch's first header, both in the probe insertChain runs
+// before deciding on a rebuild and in the verification that follows. Tests use it to fail a
+// batch the way XDPoS does on an epoch switch over a gap block it cannot resolve, which the
+// XDPoS faker never does. The argument is the chain verifying, so a parallel test's chain is
+// not affected. It is nil in production.
+var testHookVerifyHeaders atomic.Pointer[func(bc *BlockChain, headers []*types.Header) error]
+
 // testHookBeforeTracerDrain runs in Stop after tracer admission is closed and the drain
 // wait is registered, just before Stop blocks on it. Tests use it to hold a lifecycle open
 // and know that Stop has reached the drain. The argument is the chain being stopped, so a
@@ -2960,6 +2968,22 @@ func (bc *BlockChain) headEventSince(events []interface{}, before *types.Header)
 	return events
 }
 
+// verifyHeaders runs the engine's batch header verification for insertChain, or the failure
+// testHookVerifyHeaders stands in for.
+func (bc *BlockChain) verifyHeaders(verifier consensus.ChainReader, headers []*types.Header, seals []bool) (chan<- struct{}, <-chan error) {
+	if hook := testHookVerifyHeaders.Load(); hook != nil {
+		if err := (*hook)(bc, headers); err != nil {
+			results := make(chan error, len(headers))
+			results <- err
+			for range headers[1:] {
+				results <- nil
+			}
+			return make(chan struct{}), results
+		}
+	}
+	return bc.engine.VerifyHeaders(verifier, headers, seals)
+}
+
 // verifyAgainstCanonicalChain runs the header verification the batch would go through anyway,
 // ahead of the rebuild decision, and reports whether every header passed. It uses the same
 // reader the import hands the engine, so the probe and the verification it precedes resolve
@@ -2967,7 +2991,7 @@ func (bc *BlockChain) headEventSince(events []interface{}, before *types.Header)
 // not a weaker stand-in. The caller reuses the pass, nothing being written between the two
 // runs, so the same headers are not put through the engine twice.
 func (bc *BlockChain) verifyAgainstCanonicalChain(verifier consensus.ChainReader, headers []*types.Header, seals []bool) error {
-	abort, results := bc.engine.VerifyHeaders(verifier, headers, seals)
+	abort, results := bc.verifyHeaders(verifier, headers, seals)
 	defer close(abort)
 
 	for range headers {
@@ -3534,7 +3558,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 		close(reused)
 		results = reused
 	} else {
-		abort, verifyResults := bc.engine.VerifyHeaders(verifier, headers, seals)
+		abort, verifyResults := bc.verifyHeaders(verifier, headers, seals)
 		defer close(abort)
 		results = verifyResults
 	}

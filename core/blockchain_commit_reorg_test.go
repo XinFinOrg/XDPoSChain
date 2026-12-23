@@ -17,6 +17,7 @@
 package core
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 	"time"
@@ -555,5 +556,71 @@ func TestCommittedBranchKeepsHeadWithUnwalkableAncestry(t *testing.T) {
 	td = new(big.Int).Add(td, main[3].Difficulty())
 	if chain.forkChoiceBeatsHead(main[3].Header(), td, headTd, head) {
 		t.Fatal("fork choice took main #4 over a longer head whose ancestry is unknown")
+	}
+}
+
+// TestInsertChainRebuildsLighterCommittedAncestorsBeforeVerifying covers the rebuild insertChain
+// runs before verifying a batch whose parent is stored without state. On XDPoS such a batch fails
+// verification when it opens an epoch whose gap block it reads by canonical number and the gap
+// block is off the canonical chain: it fails the same way in the verification that follows, so
+// it never reaches insertSideChain. The ancestors have to be rebuilt here, although they are
+// lighter than the head, because they are on the committed branch and the head is not.
+//
+// The XDPoS faker never fails that way, so testHookVerifyHeaders stands in for it: the batch
+// opening with main #4 fails while its parent is not canonical. The hook leaves the rebuild's own
+// batches alone: main #2 has the state root of the fork's #2', which is executed, so the rebuild
+// stops there and re-imports #3 alone, on a parent that is not canonical yet either.
+func TestInsertChainRebuildsLighterCommittedAncestorsBeforeVerifying(t *testing.T) {
+	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
+	t.Cleanup(chain.Stop)
+
+	// main is #1..#4, fork is #2'..#5' off #1. main #2 and #3 are written without executing
+	// them and the longer fork holds the head. #3 is left without state, which is what the probe
+	// needs; #2 has the state root of the executed #2', so its state is there anyway.
+	main, fork := makeSealedPrefixAndFork(t, cfg, genesis, engine, 4, 1, 4)
+	if n, err := chain.InsertChain(main[:1]); err != nil {
+		t.Fatalf("block %d: failed to insert main #1: %v", n, err)
+	}
+	if n, err := chain.InsertChain(fork); err != nil {
+		t.Fatalf("block %d: failed to insert the fork: %v", n, err)
+	}
+	writeStateless(t, chain, main[1:3])
+	if chain.HasFullState(main[2]) {
+		t.Fatal("precondition: main #3 is stored without state")
+	}
+	if head := chain.CurrentBlock(); head.Hash() != fork[3].Hash() {
+		t.Fatalf("precondition: head is #%d %x, want the fork's #5", head.Number.Uint64(), head.Hash())
+	}
+
+	// The engine commits main #2, off the canonical chain.
+	engine.EngineV2.SetHighestCommitBlockFaker(&types.BlockInfo{Number: main[1].Number(), Hash: main[1].Hash(), Round: 2})
+
+	errParentNotCanonical := errors.New("parent of batch is not canonical")
+	var failed int
+	hook := func(bc *BlockChain, headers []*types.Header) error {
+		if bc != chain {
+			return nil
+		}
+		first := headers[0]
+		if first.Hash() == main[3].Hash() && bc.GetCanonicalHash(first.Number.Uint64()-1) != first.ParentHash {
+			failed++
+			return errParentNotCanonical
+		}
+		return nil
+	}
+	testHookVerifyHeaders.Store(&hook)
+	t.Cleanup(func() { testHookVerifyHeaders.Store(nil) })
+
+	if n, err := chain.InsertChain(main[3:]); err != nil {
+		t.Fatalf("block %d: failed to insert main #4: %v", n, err)
+	}
+	if failed == 0 {
+		t.Fatal("precondition: the batch never failed verification, so the probe did not run")
+	}
+	if h := chain.CurrentBlock(); h.Hash() != main[3].Hash() {
+		t.Fatalf("unexpected head: have #%d %x, want main #4 on the committed branch", h.Number.Uint64(), h.Hash())
+	}
+	if hash := chain.GetCanonicalHash(main[1].NumberU64()); hash != main[1].Hash() {
+		t.Fatalf("the committed block is not canonical: have %x want %x", hash, main[1].Hash())
 	}
 }
