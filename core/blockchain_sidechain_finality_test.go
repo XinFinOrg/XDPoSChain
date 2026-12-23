@@ -191,3 +191,37 @@ func TestFreshBlockCommittedReorgRefusalIsLocal(t *testing.T) {
 		t.Fatalf("unexpected head: have #%d want the unchanged #%d", h.Number.Uint64(), head.Number.Uint64())
 	}
 }
+
+// TestHeadExtensionBelowCommittedIsRefused covers a head rewound below the committed block: a
+// fork off the new head reaches the committed height by extending the head, without a reorg,
+// and must still not put another block at that height.
+func TestHeadExtensionBelowCommittedIsRefused(t *testing.T) {
+	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
+	t.Cleanup(chain.Stop)
+
+	main, fork := makeSealedPrefixAndFork(t, cfg, genesis, engine, 2, 1, 2)
+	if n, err := chain.InsertChain(main); err != nil {
+		t.Fatalf("block %d: failed to insert into chain: %v", n, err)
+	}
+	engine.EngineV2.SetHighestCommitBlockFaker(&types.BlockInfo{Number: main[1].Number(), Hash: main[1].Hash()})
+	if err := chain.SetHead(1); err != nil {
+		t.Fatalf("failed to rewind the head: %v", err)
+	}
+	if h := chain.CurrentBlock(); h.Hash() != main[0].Hash() {
+		t.Fatalf("precondition: head is #%d, want #1", h.Number.Uint64())
+	}
+
+	_, err := chain.InsertChain(fork)
+	if !errors.Is(err, errCommittedReorg) {
+		t.Fatalf("unexpected error: have %v want %v", err, errCommittedReorg)
+	}
+	if !errors.Is(err, ErrLocalInsertRefused) || !chain.IsLocalInsertError(err) {
+		t.Fatalf("the refusal is not a local insert error: %v", err)
+	}
+	if h := chain.CurrentBlock(); h.Hash() != main[0].Hash() {
+		t.Fatalf("unexpected head: have #%d want the unchanged #1", h.Number.Uint64())
+	}
+	if hash := chain.GetCanonicalHash(fork[0].NumberU64()); hash == fork[0].Hash() {
+		t.Fatal("the fork block was made canonical at the committed height")
+	}
+}

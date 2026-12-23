@@ -2614,9 +2614,9 @@ var testHookAfterSingleBlockTrace atomic.Pointer[func(*BlockChain)]
 // not sit directly on top of current. reorg deliberately leaves the new head to its caller, so
 // this is the single place that writes the head after a reorg.
 //
-// The reorg error is returned unwrapped so each caller can classify it: writeBlockWithState
-// hands it back and the batch fails, and writeKnownBlock wraps a refused reorg in
-// ErrLocalInsertRefused and passes the two chain-inconsistency sentinels up untouched.
+// The error is returned unwrapped so each caller can classify it: writeBlockWithState and
+// writeKnownBlock both wrap errCommittedReorg in ErrLocalInsertRefused, and writeKnownBlock
+// passes the two chain-inconsistency sentinels up untouched.
 //
 // critMsg is the caller's own text for the log.Crit below, kept verbatim so the message a
 // halted node prints still says which adoption path reached the gap block.
@@ -2671,7 +2671,19 @@ func (bc *BlockChain) adoptHead(block *types.Block, current *types.Header, snap 
 		// side-block lookup must not interleave between this block's lookup write
 		// and the canonical markers it belongs to.
 		bc.txLookupLock.Lock()
+		// The head can trail the committed block, after a rewind below it, and then reaches
+		// the committed height by extension rather than by reorg, so the committed block is
+		// held and checked here as well.
+		committed, release := bc.holdCommittedBlock()
+		if committed != nil && committed.Number != nil && current.Number.Cmp(committed.Number) < 0 {
+			if err := refuseCommittedReorg(current, nil, []*types.Header{block.Header()}, committed); err != nil {
+				release()
+				bc.txLookupLock.Unlock()
+				return err
+			}
+		}
 		bc.writeHeadBlock(block, snap)
+		release()
 		bc.txLookupLock.Unlock()
 	}
 	// The events announce the rewrite, so they go out only once the head they describe is

@@ -1289,7 +1289,10 @@ func (x *XDPoS_v2) processQC(blockChainReader consensus.ChainReader, incomingQuo
 		if err != nil {
 			return err
 		}
-		if x.lockQuorumCert == nil || proposedBlockQuorumCert.ProposedBlockInfo.Round > x.lockQuorumCert.ProposedBlockInfo.Round {
+		// verifyHeader does not tie a header's QC to its parent outside a batch, so the
+		// embedded QC is the lock only if it certifies the parent.
+		if proposedBlockQuorumCert.ProposedBlockInfo.Hash == proposedBlockHeader.ParentHash &&
+			(x.lockQuorumCert == nil || proposedBlockQuorumCert.ProposedBlockInfo.Round > x.lockQuorumCert.ProposedBlockInfo.Round) {
 			x.lockQuorumCert = proposedBlockQuorumCert
 		}
 
@@ -1504,6 +1507,11 @@ func (x *XDPoS_v2) restoreCommittedBlock(chain consensus.ChainReader, head *type
 			if r0 >= 2 && r1 == r0-1 && r2 == r0-2 {
 				x.publishCommittedBlock(&types.BlockInfo{Number: grand.Number, Hash: grand.Hash(), Round: r2})
 				log.Info("[initial] Restored committed block", "number", grand.Number, "round", r2, "hash", grand.Hash())
+				// certified's own QC is checked for the same reason child's is: it is the lock
+				// only if it names parent.
+				if certifiedQC == nil || certifiedQC.ProposedBlockInfo == nil || certifiedQC.ProposedBlockInfo.Hash != parent.Hash() {
+					certifiedQC = nil
+				}
 				x.raiseToRestoredCommit(chain, qc, certifiedQC)
 				return
 			}
@@ -1514,7 +1522,8 @@ func (x *XDPoS_v2) restoreCommittedBlock(chain consensus.ChainReader, head *type
 
 // raiseToRestoredCommit sets highestQuorumCert, the lock and the round from the 3-chain that
 // restoreCommittedBlock just committed from: qc certifies the 3-chain's top block and
-// certifiedQC, the QC that block carries, is its lock. A certificate on the committed branch
+// certifiedQC, the QC that block carries, is its lock, or nil when that QC does not certify
+// the block below, which leaves the lock as it is. A certificate on the committed branch
 // is replaced only by a higher round; one off the committed branch is replaced whatever its
 // round. The round is never lowered. The caller holds x.lock.
 func (x *XDPoS_v2) raiseToRestoredCommit(chain consensus.ChainReader, qc, certifiedQC *types.QuorumCert) {
