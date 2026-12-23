@@ -51,6 +51,27 @@ func TestFoundationWalletAddrAtWithoutFork(t *testing.T) {
 	assert.Equal(t, common.Address{}, (&ChainConfig{}).FoundationWalletAddrAt(big.NewInt(1)))
 }
 
+// mainnetWithoutNewFoundationWallet returns the mainnet config as it was
+// before it declared newFoundationWalletAddr.
+func mainnetWithoutNewFoundationWallet() *ChainConfig {
+	cfg := XDCMainnetChainConfig.Clone()
+	cfg.XDPoS.NewFoundationWalletAddr = common.Address{}
+	return cfg
+}
+
+func TestBuiltInNetworksNewFoundationWalletAddr(t *testing.T) {
+	want := common.HexToAddress("xdce6b314e76Bd22Bd6917690504Fe5B15Ab8356662")
+	for name, cfg := range map[string]*ChainConfig{
+		"mainnet": XDCMainnetChainConfig,
+		"testnet": TestnetChainConfig,
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, want, cfg.XDPoS.NewFoundationWalletAddr)
+			assert.NotEqual(t, cfg.XDPoS.FoundationWalletAddr, cfg.XDPoS.NewFoundationWalletAddr)
+		})
+	}
+}
+
 func TestBuiltInNetworksKeepFoundationWallet(t *testing.T) {
 	for name, cfg := range map[string]*ChainConfig{
 		"mainnet": XDCMainnetChainConfig,
@@ -151,7 +172,7 @@ func TestFoundationWalletJSON(t *testing.T) {
 	assert.Equal(t, cfg.XDPoS.FoundationWalletAddr, decoded.XDPoS.FoundationWalletAddr)
 
 	// Configs without the rotation don't gain the keys.
-	plain, err := json.Marshal(XDCMainnetChainConfig)
+	plain, err := json.Marshal(mainnetWithoutNewFoundationWallet())
 	require.NoError(t, err)
 	assert.NotContains(t, string(plain), "tipFoundationWalletBlock")
 	assert.NotContains(t, string(plain), "newFoundationWalletAddr")
@@ -163,7 +184,7 @@ func TestFoundationWalletJSON(t *testing.T) {
 func TestFoundationWalletBackfill(t *testing.T) {
 	src := foundationRotationConfig(200_000_100)
 
-	legacy, err := json.Marshal(XDCMainnetChainConfig)
+	legacy, err := json.Marshal(mainnetWithoutNewFoundationWallet())
 	require.NoError(t, err)
 	var stored ChainConfig
 	require.NoError(t, json.Unmarshal(legacy, &stored))
