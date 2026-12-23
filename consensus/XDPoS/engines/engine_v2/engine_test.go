@@ -210,6 +210,15 @@ func TestVerifySyncInfoAndFindParentConcurrentWithCertUpdates(t *testing.T) {
 			Round: types.Round(5),
 		},
 	}
+	x.syncQCRound.Store(10)
+	x.syncTCRound.Store(10)
+
+	x.lock.Lock()
+	if verified, err := x.VerifySyncInfoMessage(chain, staleSyncInfo); err != nil || verified {
+		x.lock.Unlock()
+		t.Fatalf("VerifySyncInfoMessage under write lock = (%v, %v), want (false, nil)", verified, err)
+	}
+	x.lock.Unlock()
 
 	var wg sync.WaitGroup
 	start := make(chan struct{})
@@ -310,4 +319,38 @@ func TestVerifyVoteAndTimeoutConcurrentWithRoundUpdates(t *testing.T) {
 	})
 	close(start)
 	wg.Wait()
+}
+
+// processQC and processTC must store each new certificate's round in the
+// mirror VerifySyncInfoMessage reads without lock.
+func TestProcessCertsUpdateSyncRounds(t *testing.T) {
+	proposed := &types.Header{Number: big.NewInt(100)}
+	x := &XDPoS_v2{
+		config: &params.XDPoSConfig{
+			V2: &params.V2{SwitchBlock: big.NewInt(1000)},
+		},
+		currentRound: types.Round(100),
+		highestQuorumCert: &types.QuorumCert{
+			ProposedBlockInfo: &types.BlockInfo{Round: types.Round(1), Number: big.NewInt(1)},
+		},
+		highestTimeoutCert: &types.TimeoutCert{Round: types.Round(1)},
+	}
+	chain := &finalizeTestChain{config: params.TestChainConfig, parent: proposed}
+
+	qc := &types.QuorumCert{
+		ProposedBlockInfo: &types.BlockInfo{Hash: proposed.Hash(), Round: types.Round(7), Number: proposed.Number},
+	}
+	if err := x.processQC(chain, qc); err != nil {
+		t.Fatalf("processQC: %v", err)
+	}
+	if got := x.syncQCRound.Load(); got != 7 {
+		t.Errorf("syncQCRound = %d, want 7", got)
+	}
+
+	if err := x.processTC(chain, &types.TimeoutCert{Round: types.Round(9)}); err != nil {
+		t.Fatalf("processTC: %v", err)
+	}
+	if got := x.syncTCRound.Load(); got != 9 {
+		t.Errorf("syncTCRound = %d, want 9", got)
+	}
 }

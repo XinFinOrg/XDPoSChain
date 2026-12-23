@@ -78,6 +78,15 @@ func (x *XDPoS_v2) SetPropertiesFaker(highestQC *types.QuorumCert, highestTC *ty
 	defer x.lock.Unlock()
 	x.highestQuorumCert = highestQC
 	x.highestTimeoutCert = highestTC
+	var qcRound, tcRound types.Round
+	if highestQC != nil && highestQC.ProposedBlockInfo != nil {
+		qcRound = highestQC.ProposedBlockInfo.Round
+	}
+	if highestTC != nil {
+		tcRound = highestTC.Round
+	}
+	x.syncQCRound.Store(uint64(qcRound))
+	x.syncTCRound.Store(uint64(tcRound))
 }
 
 func (x *XDPoS_v2) HygieneVotePoolFaker() {
