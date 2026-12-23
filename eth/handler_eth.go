@@ -236,28 +236,28 @@ func (pm *handler) Handle(p *ethproto.Peer, packet ethproto.Packet, size uint32)
 
 		// The sender never resends a message it marked as known to us, so queue
 		// it while synchronising instead of dropping it.
-		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, bftConn{p.ID(), p}, hash, size, vote) {
+		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, bftConn{p.ID(), p.ConnID()}, hash, size, vote) {
 			break
 		}
-		pm.handleVote(bftConn{p.ID(), p}, vote, hash, size, false)
+		pm.handleVote(bftConn{p.ID(), p.ConnID()}, vote, hash, size, false)
 
 	case *ethproto.TimeoutPacket:
 		timeout := (*types.Timeout)(packet)
 		p.MarkTimeout(timeout.Hash())
 
-		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, bftConn{p.ID(), p}, timeout.Hash(), size, timeout) {
+		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, bftConn{p.ID(), p.ConnID()}, timeout.Hash(), size, timeout) {
 			break
 		}
-		pm.handleTimeout(bftConn{p.ID(), p}, timeout, size, false)
+		pm.handleTimeout(bftConn{p.ID(), p.ConnID()}, timeout, size, false)
 
 	case *ethproto.SyncInfoPacket:
 		syncInfo := (*types.SyncInfo)(packet)
 		p.MarkSyncInfo(syncInfo.Hash())
 
-		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, bftConn{p.ID(), p}, syncInfo.Hash(), size, syncInfo) {
+		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, bftConn{p.ID(), p.ConnID()}, syncInfo.Hash(), size, syncInfo) {
 			break
 		}
-		pm.handleSyncInfo(bftConn{p.ID(), p}, syncInfo, size, false)
+		pm.handleSyncInfo(bftConn{p.ID(), p.ConnID()}, syncInfo, size, false)
 	}
 	return nil
 }
@@ -307,7 +307,8 @@ func (pm *handler) handleSyncInfo(from bftConn, syncInfo *types.SyncInfo, size u
 // when a copy was admitted. Copies from two peers that pass the known check
 // at once may both be admitted; that costs a second verification and is
 // otherwise harmless. A live message is dropped if the lane is full, or the
-// peer is at maxPendingBFTMsgsPerPeer or maxPendingBFTBytesPerPeer.
+// peer is at maxPendingBFTMsgsPerPeer or maxPendingBFTBytesPerPeer, or at the
+// lane's own per-peer bound (maxPendingSyncInfosPerPeer for syncInfos).
 //
 // A replayed message, one queued during a sync, waits for room instead and
 // ignores the live bounds: its sender marked it known and will not send it

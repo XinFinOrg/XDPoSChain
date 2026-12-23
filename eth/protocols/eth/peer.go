@@ -204,6 +204,12 @@ func (p *Peer) ID() string {
 	return p.id
 }
 
+// ConnID returns the connection's process-unique id. Unlike ID, it differs
+// between two connections of the same node.
+func (p *Peer) ConnID() uint64 {
+	return p.conn
+}
+
 // Version retrieves the peer's negotiated protocol version.
 func (p *Peer) Version() uint {
 	return p.version

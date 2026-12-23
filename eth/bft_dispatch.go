@@ -5,7 +5,6 @@ import (
 	"sync"
 
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
-	ethproto "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/metrics"
 )
@@ -40,13 +39,20 @@ const (
 	maxPendingSyncInfoBytes = 64 * 1024 * 1024
 
 	// maxPendingBFTMsgsPerPeer and maxPendingBFTBytesPerPeer bound the live
-	// messages of one peer waiting or running, over both lanes, so one peer
-	// cannot fill a lane for everyone. An honest peer relays about one vote
-	// and one timeout per masternode per round, a few hundred at most on
-	// mainnet, and a backlog of votes of about 150 bytes and syncInfos of
-	// about 15 KiB, far below the byte bound.
+	// messages of one peer waiting or running, over both lanes. An honest
+	// peer relays about one vote and one timeout per masternode per round, a
+	// few hundred at most on mainnet, and a backlog of votes of about 150
+	// bytes and syncInfos of about 15 KiB, far below the byte bound.
 	maxPendingBFTMsgsPerPeer  = 512
 	maxPendingBFTBytesPerPeer = 2 * 1024 * 1024
+
+	// maxPendingSyncInfosPerPeer bounds the live syncInfos of one peer waiting
+	// or running. maxPendingBFTMsgsPerPeer is above maxPendingSyncInfos, so
+	// without it one peer could fill the syncInfo lane for everyone; with it,
+	// filling the lane takes maxPendingSyncInfos/maxPendingSyncInfosPerPeer
+	// peers. An honest peer relays about one syncInfo per round, so it
+	// reaches this only if the workers fall behind by dozens of rounds.
+	maxPendingSyncInfosPerPeer = 32
 )
 
 var (
@@ -63,33 +69,41 @@ const (
 )
 
 // bftLaneConfig sets a lane's workers and the bounds on its live jobs.
+// maxPeerMsgs bounds one peer's live jobs on the lane; 0 leaves only
+// maxPendingBFTMsgsPerPeer, over both lanes.
 type bftLaneConfig struct {
-	workers  int
-	maxMsgs  int
-	maxBytes uint64
+	workers     int
+	maxMsgs     int
+	maxBytes    uint64
+	maxPeerMsgs int
 }
 
 var (
 	bftVoteLaneConfig     = bftLaneConfig{workers: bftWorkers, maxMsgs: maxPendingBFTMsgs, maxBytes: maxPendingBFTBytes}
-	bftSyncInfoLaneConfig = bftLaneConfig{workers: bftSyncInfoWorkers, maxMsgs: maxPendingSyncInfos, maxBytes: maxPendingSyncInfoBytes}
+	bftSyncInfoLaneConfig = bftLaneConfig{workers: bftSyncInfoWorkers, maxMsgs: maxPendingSyncInfos, maxBytes: maxPendingSyncInfoBytes, maxPeerMsgs: maxPendingSyncInfosPerPeer}
 )
 
 // bftLane is a queue and its workers. msgs and bytes count its live jobs
-// waiting or running, under the dispatcher's lock. replaySlots holds one
-// token per replayed job waiting or running.
+// waiting or running, and peers counts them per peer, under the
+// dispatcher's lock. replaySlots holds one token per replayed job waiting or
+// running.
 type bftLane struct {
 	bftLaneConfig
 	jobs        chan bftJob
 	replaySlots chan struct{}
 	msgs        int
 	bytes       uint64
+	peers       map[string]int
 }
 
-// bftConn identifies the connection a message came on. conn tells apart two
-// connections of the same node id, a reconnect after a disconnect.
+// bftConn identifies the connection a message came on. conn, the
+// connection's process-unique id, tells apart two connections of the same
+// node id, a reconnect after a disconnect. It is an id rather than the
+// connection itself, so a message queued during a sync does not keep a
+// disconnected peer in memory.
 type bftConn struct {
 	peer string
-	conn *ethproto.Peer
+	conn uint64
 }
 
 // bftJob is one inbound BFT message waiting to be verified and handled.
@@ -134,7 +148,7 @@ type bftConnJobs struct {
 // many drains overlap: a further replay waits for a slot, not for live room.
 type bftDispatcher struct {
 	votes, syncInfos *bftLane
-	penalize         func(peer string, conn *ethproto.Peer)
+	penalize         func(peer string, conn uint64)
 
 	mu      sync.Mutex
 	pending map[string]bftLoad       // per peer, live jobs waiting or running
@@ -147,12 +161,13 @@ type bftDispatcher struct {
 // with replay slots for replayed messages and room for them in its queue
 // beyond its live bound. With replay 0, submitWait blocks until quit. penalize
 // disconnects a connection that sent an invalid message.
-func newBFTDispatcher(votes, syncInfos bftLaneConfig, replay int, penalize func(peer string, conn *ethproto.Peer)) *bftDispatcher {
+func newBFTDispatcher(votes, syncInfos bftLaneConfig, replay int, penalize func(peer string, conn uint64)) *bftDispatcher {
 	lane := func(cfg bftLaneConfig) *bftLane {
 		return &bftLane{
 			bftLaneConfig: cfg,
 			jobs:          make(chan bftJob, cfg.maxMsgs+replay),
 			replaySlots:   make(chan struct{}, replay),
+			peers:         make(map[string]int),
 		}
 	}
 	return &bftDispatcher{
@@ -204,9 +219,9 @@ func (d *bftDispatcher) loop(lane *bftLane, quit <-chan struct{}) {
 
 // submit queues run on the lane of kind for a live message of size bytes on
 // the wire from conn. It returns false, without queueing, when that would take
-// the peer past maxPendingBFTMsgsPerPeer or maxPendingBFTBytesPerPeer, or the
-// lane past its bounds. It never blocks, so a peer's message loop never waits
-// on verification.
+// the peer past maxPendingBFTMsgsPerPeer or maxPendingBFTBytesPerPeer, or past
+// the lane's maxPeerMsgs, or the lane past its bounds. It never blocks, so a
+// peer's message loop never waits on verification.
 func (d *bftDispatcher) submit(kind bftLaneKind, from bftConn, size uint32, run func() error) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -215,6 +230,7 @@ func (d *bftDispatcher) submit(kind bftLaneKind, from bftConn, size uint32, run 
 	load := d.pending[from.peer]
 	if load.msgs >= maxPendingBFTMsgsPerPeer ||
 		load.bytes+uint64(size) > maxPendingBFTBytesPerPeer ||
+		(lane.maxPeerMsgs > 0 && lane.peers[from.peer] >= lane.maxPeerMsgs) ||
 		lane.msgs >= lane.maxMsgs ||
 		lane.bytes+uint64(size) > lane.maxBytes {
 		return false
@@ -270,6 +286,7 @@ func (d *bftDispatcher) add(job bftJob) {
 		d.pending[job.from.peer] = load
 		job.lane.msgs++
 		job.lane.bytes += uint64(job.size)
+		job.lane.peers[job.from.peer]++
 	}
 	c := d.conns[job.from]
 	if c == nil {
@@ -312,6 +329,11 @@ func (d *bftDispatcher) release(job bftJob) {
 	if job.live {
 		job.lane.msgs--
 		job.lane.bytes -= uint64(job.size)
+		if n := job.lane.peers[job.from.peer] - 1; n <= 0 {
+			delete(job.lane.peers, job.from.peer)
+		} else {
+			job.lane.peers[job.from.peer] = n
+		}
 		load := d.pending[job.from.peer]
 		load.msgs--
 		load.bytes -= uint64(job.size)

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/big"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,7 +20,7 @@ import (
 
 func noop() error { return nil }
 
-func nopPenalize(string, *ethproto.Peer) {}
+func nopPenalize(string, uint64) {}
 
 // from is a message source with no connection, for tests that do not tell
 // connections of one id apart.
@@ -27,7 +28,7 @@ func from(peer string) bftConn { return bftConn{peer: peer} }
 
 // newTestDispatcher returns a dispatcher with the given vote lane and the
 // default syncInfo lane, with room for replay messages beyond the live bound.
-func newTestDispatcher(votes bftLaneConfig, replay int, penalize func(string, *ethproto.Peer)) *bftDispatcher {
+func newTestDispatcher(votes bftLaneConfig, replay int, penalize func(string, uint64)) *bftDispatcher {
 	return newBFTDispatcher(votes, bftSyncInfoLaneConfig, replay, penalize)
 }
 
@@ -64,6 +65,34 @@ func TestBFTDispatcherBoundsPerPeer(t *testing.T) {
 	}
 	if !d.submit(bftVoteLane, from("honest"), 0, noop) {
 		t.Fatal("another peer refused while one peer is at its limit")
+	}
+}
+
+// TestBFTDispatcherBoundsPerPeerSyncInfoLane checks that one peer cannot fill
+// the syncInfo lane: it is held to maxPendingSyncInfosPerPeer there, well
+// below the lane bound, while another peer's syncInfo and its own votes are
+// still admitted.
+func TestBFTDispatcherBoundsPerPeerSyncInfoLane(t *testing.T) {
+	if maxPendingSyncInfosPerPeer >= maxPendingSyncInfos {
+		t.Fatalf("maxPendingSyncInfosPerPeer = %d, want below the lane bound %d", maxPendingSyncInfosPerPeer, maxPendingSyncInfos)
+	}
+	d := newTestDispatcher(bftVoteLaneConfig, 0, nopPenalize) // not started: nothing drains
+	for i := 0; i < maxPendingSyncInfosPerPeer; i++ {
+		if !d.submit(bftSyncInfoLane, from("flood"), 200, noop) {
+			t.Fatalf("syncInfo %d refused below the peer's lane limit", i)
+		}
+	}
+	if d.submit(bftSyncInfoLane, from("flood"), 200, noop) {
+		t.Fatal("syncInfo over the peer's lane limit accepted")
+	}
+	if !d.submit(bftSyncInfoLane, from("honest"), 15*1024, noop) {
+		t.Fatal("another peer's syncInfo refused while one peer is at its lane limit")
+	}
+	if !d.submit(bftVoteLane, from("flood"), 150, noop) {
+		t.Fatal("the syncInfo lane limit refused a vote")
+	}
+	if n := d.syncInfos.peers["flood"]; n != maxPendingSyncInfosPerPeer {
+		t.Fatalf("flood syncInfos counted = %d, want %d: a refused message must not be counted", n, maxPendingSyncInfosPerPeer)
 	}
 }
 
@@ -195,7 +224,7 @@ func TestBFTDispatcherPenalizesUnrecoverableSignature(t *testing.T) {
 		}
 	}
 	// One worker, held by a gate, so the queue order is fixed.
-	d := newTestDispatcher(bftLaneConfig{workers: 1, maxMsgs: maxPendingBFTMsgs, maxBytes: maxPendingBFTBytes}, 0, func(peer string, _ *ethproto.Peer) {
+	d := newTestDispatcher(bftLaneConfig{workers: 1, maxMsgs: maxPendingBFTMsgs, maxBytes: maxPendingBFTBytes}, 0, func(peer string, _ uint64) {
 		mu.Lock()
 		penalized = append(penalized, peer)
 		mu.Unlock()
@@ -243,16 +272,16 @@ func TestBFTDispatcherPenalizesReconnect(t *testing.T) {
 
 	var (
 		mu        sync.Mutex
-		penalized []*ethproto.Peer
+		penalized []uint64
 	)
-	d := newTestDispatcher(bftLaneConfig{workers: 2, maxMsgs: maxPendingBFTMsgs, maxBytes: maxPendingBFTBytes}, 0, func(_ string, conn *ethproto.Peer) {
+	d := newTestDispatcher(bftLaneConfig{workers: 2, maxMsgs: maxPendingBFTMsgs, maxBytes: maxPendingBFTBytes}, 0, func(_ string, conn uint64) {
 		mu.Lock()
 		penalized = append(penalized, conn)
 		mu.Unlock()
 	})
 	d.start(quit)
 
-	first, second := bftConn{"attacker", new(ethproto.Peer)}, bftConn{"attacker", new(ethproto.Peer)}
+	first, second := bftConn{"attacker", 1}, bftConn{"attacker", 2}
 	slow, running := make(chan struct{}), make(chan struct{})
 	d.submit(bftVoteLane, first, 0, func() error { close(running); <-slow; return nil })
 	<-running
@@ -297,7 +326,7 @@ func TestBFTDispatcherDoesNotPenalizeOtherErrors(t *testing.T) {
 	quit := make(chan struct{})
 	defer close(quit)
 	var penalized atomic.Int32
-	d := newTestDispatcher(bftVoteLaneConfig, 0, func(string, *ethproto.Peer) { penalized.Add(1) })
+	d := newTestDispatcher(bftVoteLaneConfig, 0, func(string, uint64) { penalized.Add(1) })
 	d.start(quit)
 
 	for _, err := range []error{
@@ -380,6 +409,9 @@ func TestBFTDispatcherReleasesCounters(t *testing.T) {
 	}
 	if n := len(d.votes.replaySlots); n != 0 {
 		t.Fatalf("after draining: %d replay slots held, want 0", n)
+	}
+	if len(d.votes.peers) != 0 || len(d.syncInfos.peers) != 0 {
+		t.Fatalf("after draining: lane peers votes %v, syncInfos %v, want none", d.votes.peers, d.syncInfos.peers)
 	}
 }
 
@@ -619,6 +651,51 @@ func TestHandleVoteRefusedLiveThenReplay(t *testing.T) {
 	}
 }
 
+// TestHandleVoteMarksKnownAfterAdmission checks that a live vote is not
+// marked known before it is admitted: while its submit waits for the
+// dispatcher, a copy relayed by another peer, or replayed, must not see it as
+// known, since the live copy may yet be refused.
+func TestHandleVoteMarksKnownAfterAdmission(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	defer pm.Stop()
+
+	vote := farVote(3)
+	hash := vote.Hash()
+
+	pm.bftDispatch.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pm.handleVote(from("peer"), vote, hash, 150, false)
+	}()
+	waitBlockedIn(t, "eth.(*bftDispatcher).submit(")
+	known := pm.knownVotes.Contains(hash)
+	pm.bftDispatch.mu.Unlock()
+	<-done
+
+	if known {
+		t.Fatal("a live vote was known before it was admitted")
+	}
+	if !pm.knownVotes.Contains(hash) {
+		t.Fatal("an admitted vote is not known")
+	}
+}
+
+// waitBlockedIn waits until some goroutine's stack shows it inside fn, a
+// function name as runtime.Stack prints it.
+func waitBlockedIn(t *testing.T, fn string) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(string(buf[:runtime.Stack(buf, true)]), fn) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("no goroutine reached %s", fn)
+}
+
 // TestHandleSyncInfoDuplicates checks copies of one syncInfo from many
 // peers: of copies arriving at once, at least one is admitted and the
 // syncInfo is known, and a copy arriving after that is skipped. Copies that
@@ -737,11 +814,11 @@ func TestBFTPenaltyIgnoresStaleConnection(t *testing.T) {
 		t.Fatal("peer did not register")
 	}
 
-	pm.bftDispatch.penalize(id, new(ethproto.Peer))
+	pm.bftDispatch.penalize(id, 0) // connection ids start at 1
 	if pm.peers.Peer(id) == nil {
 		t.Fatal("a stale connection's penalty removed the current one")
 	}
-	pm.bftDispatch.penalize(id, tp.peer.Peer)
+	pm.bftDispatch.penalize(id, tp.peer.ConnID())
 	if pm.peers.Peer(id) != nil {
 		t.Fatal("the current connection's penalty did not remove it")
 	}

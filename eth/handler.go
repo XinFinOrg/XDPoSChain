@@ -211,8 +211,8 @@ func newHandler(config *handlerConfig) (*handler, error) {
 		knownTimeouts:  lru.NewCache[common.Hash, struct{}](ethproto.MaxKnownTimeout),
 		bftQueue:       newBFTQueue(),
 	}
-	manager.bftDispatch = newBFTDispatcher(bftVoteLaneConfig, bftSyncInfoLaneConfig, maxQueuedBFTMsgs, func(id string, conn *ethproto.Peer) {
-		manager.removePeerIfCurrent(id, func(p *peer) bool { return p.Peer == conn })
+	manager.bftDispatch = newBFTDispatcher(bftVoteLaneConfig, bftSyncInfoLaneConfig, maxQueuedBFTMsgs, func(id string, conn uint64) {
+		manager.removePeerIfCurrent(id, func(p *peer) bool { return p.ConnID() == conn })
 	})
 	// Figure out whether to allow fast sync or not
 	mode := config.Sync
