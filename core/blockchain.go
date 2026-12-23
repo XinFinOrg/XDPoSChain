@@ -2614,9 +2614,10 @@ var testHookAfterSingleBlockTrace atomic.Pointer[func(*BlockChain)]
 // not sit directly on top of current. reorg deliberately leaves the new head to its caller, so
 // this is the single place that writes the head after a reorg.
 //
-// The error is returned unwrapped so each caller can classify it: writeBlockWithState and
-// writeKnownBlock both wrap errCommittedReorg in ErrLocalInsertRefused, and writeKnownBlock
-// passes the two chain-inconsistency sentinels up untouched.
+// The error is returned unwrapped so each caller can classify it: writeBlockWithState wraps
+// errCommittedReorg in ErrLocalInsertRefused and keeps both matchable with errors.Is;
+// writeKnownBlock passes the two chain-inconsistency sentinels up untouched and turns any
+// other error into ErrLocalInsertRefused carrying only its text.
 //
 // critMsg is the caller's own text for the log.Crit below, kept verbatim so the message a
 // halted node prints still says which adoption path reached the gap block.
