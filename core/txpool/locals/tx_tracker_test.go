@@ -29,6 +29,7 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/ethash"
+	"github.com/XinFinOrg/XDPoSChain/consensus/misc/eip1559"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool"
@@ -1038,4 +1039,88 @@ func TestTxTrackerTrackAllRandomizeReplacementAcrossFork(t *testing.T) {
 			t.Fatalf("post-fork BlockSigners must still replace unconditionally: got %v want %v", kept, signZero.Hash())
 		}
 	})
+}
+
+// TestTxTrackerHoldsBackBelowBaseFeeRandomizeAfterFork covers a chain where
+// EIP-1559 is active before Gas50x, so the pending base fee sits above the
+// gas-price floor. A randomize tx priced between the two is swept at the fork;
+// pool admission does not check the base fee, so recheck must hold it back or
+// it would re-enter pending unminable and stall the sender's nonce.
+func TestTxTrackerHoldsBackBelowBaseFeeRandomizeAfterFork(t *testing.T) {
+	const fork = 5
+	cfg := params.TestChainConfig.Clone()
+	cfg.TIPRandomizeDisableBlock = big.NewInt(fork)
+	cfg.Gas50xBlock = big.NewInt(1000) // keep the pre-Gas50x floor for the whole test
+	cfg.TIPBaseFeeBurnBlock = nil      // must not precede Gas50x
+
+	gspec := &core.Genesis{
+		Config:  cfg,
+		Alloc:   types.GenesisAlloc{address: {Balance: new(big.Int).Set(funds)}},
+		BaseFee: big.NewInt(params.InitialBaseFee),
+	}
+	signer := types.LatestSigner(cfg)
+	_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 6, func(int, *core.BlockGen) {})
+
+	db := rawdb.NewMemoryDatabase()
+	chain, err := core.NewBlockChain(db, nil, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	legacyPool := legacypool.New(legacypool.DefaultConfig, chain)
+	pool, err := txpool.New(0, chain, []txpool.SubPool{legacyPool})
+	if err != nil {
+		t.Fatalf("failed to create txpool: %v", err)
+	}
+	defer pool.Close()
+
+	if n, err := chain.InsertChain(blocks[:3]); err != nil {
+		t.Fatalf("failed to insert pre-fork block %d: %v", n, err)
+	}
+	if err := pool.Sync(); err != nil {
+		t.Fatalf("failed to sync txpool pre-fork: %v", err)
+	}
+	tracker := New("", time.Minute, cfg, pool)
+
+	postFork := big.NewInt(fork)
+	floor := params.GetMinGasPrice(postFork, cfg)
+	baseFee := eip1559.CalcBaseFeeForBlockNumber(cfg, postFork)
+	if baseFee == nil || baseFee.Cmp(new(big.Int).Add(floor, common.Big1)) <= 0 {
+		t.Fatalf("test setup: need floor < price < base fee, floor=%v baseFee=%v", floor, baseFee)
+	}
+	price := new(big.Int).Add(floor, common.Big1)
+
+	randTx, err := types.SignTx(
+		types.NewTransaction(0, common.RandomizeSMCBinary, common.Big0, 100_000, price, nil),
+		signer, key,
+	)
+	if err != nil {
+		t.Fatalf("failed to sign randomize tx: %v", err)
+	}
+	if err := pool.Add([]*types.Transaction{randTx}, true)[0]; err != nil {
+		t.Fatalf("pre-fork randomize tx rejected: %v", err)
+	}
+	tracker.Track(randTx)
+
+	// Cross the fork: the sweep drops the tx for its fee cap below the base fee.
+	if n, err := chain.InsertChain(blocks[3:4]); err != nil {
+		t.Fatalf("failed to insert fork-crossing block %d: %v", n, err)
+	}
+	if err := pool.Sync(); err != nil {
+		t.Fatalf("failed to sync txpool post-fork: %v", err)
+	}
+	if pool.Has(randTx.Hash()) {
+		t.Fatal("below-base-fee randomize tx survived fork-crossing sweep")
+	}
+
+	if resubmits := tracker.recheck(false); len(resubmits) != 0 {
+		t.Fatalf("recheck re-injected a below-base-fee randomize tx post-fork: %v", resubmits)
+	}
+	tracker.mu.Lock()
+	_, stillTracked := tracker.all[randTx.Hash()]
+	tracker.mu.Unlock()
+	if !stillTracked {
+		t.Fatal("held-back randomize tx must stay tracked")
+	}
 }
