@@ -589,7 +589,7 @@ func TestCreateTransactionSignRandomizeFollowsOnchainNonce(t *testing.T) {
 // TestCreateTransactionSignStopsRandomizeBeforeTIPRandomizeDisable checks that a
 // node derives the randomize cutoff from the consuming checkpoint
 // (block + (Epoch - checkNumber)) so secret and opening always run as a complete
-// pair or not at all, cleans up any stale randomize key in chainDb when disabled,
+// pair or not at all, keeps an outstanding randomize key until the fork is reached,
 // and handles checkNumber == 0 and Epoch == 0 without panicking.
 func TestCreateTransactionSignStopsRandomizeBeforeTIPRandomizeDisable(t *testing.T) {
 	ks := keystore.NewKeyStore(t.TempDir(), keystore.LightScryptN, keystore.LightScryptP)
@@ -705,28 +705,31 @@ func TestCreateTransactionSignStopsRandomizeBeforeTIPRandomizeDisable(t *testing
 		}
 	})
 
-	t.Run("stale randomize key in chainDb is deleted when disabled", func(t *testing.T) {
+	t.Run("outstanding randomize key is kept until the fork is reached", func(t *testing.T) {
 		for _, tc := range []struct {
-			name   string
-			fork   int64
-			number int64
+			name     string
+			fork     int64
+			number   int64
+			wantKept bool
 		}{
-			{"at checkpoint in secret window", checkpoint, secretBlock},
-			{"mid-epoch before checkpoint in opening window", 860, openingBlock},
+			{"fork ahead at checkpoint, secret window", checkpoint, secretBlock, true},
+			{"fork ahead mid-epoch, opening window", 860, openingBlock, true},
+			{"fork reached mid-epoch", 860, 870, false},
+			{"fork reached in a later epoch", checkpoint, int64(epoch) + secretBlock, false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				chainConfig, pool, subpool, manager, addr := newHarness(t, big.NewInt(tc.fork), epoch)
 				db := rawdb.NewMemoryDatabase()
 				rawdb.WriteRandomize(db, []byte("stale-randomize-key-0123456789ab"))
 				if !rawdb.HasRandomize(db) {
-					t.Fatal("test setup: stale randomize key was not written")
+					t.Fatal("test setup: randomize key was not written")
 				}
 
 				if err := CreateTransactionSign(chainConfig, pool, manager, types.NewBlockWithHeader(&types.Header{Number: big.NewInt(tc.number)}), db, addr); err != nil {
 					t.Fatalf("CreateTransactionSign returned error: %v", err)
 				}
-				if rawdb.HasRandomize(db) {
-					t.Fatal("stale randomize key was not deleted from chainDb when randomize is disabled")
+				if got := rawdb.HasRandomize(db); got != tc.wantKept {
+					t.Fatalf("randomize key kept = %v, want %v", got, tc.wantKept)
 				}
 				if len(subpool.added) != 1 {
 					t.Fatalf("pool received %d txs, want 1 (BlockSigners only)", len(subpool.added))
@@ -735,6 +738,45 @@ func TestCreateTransactionSignStopsRandomizeBeforeTIPRandomizeDisable(t *testing
 					t.Fatalf("tx goes to %v, want BlockSigners", to)
 				}
 			})
+		}
+	})
+
+	// A still-future fork may be rescheduled. Suppressing randomize while the
+	// fork is ahead must not lose the key an already-submitted secret needs.
+	t.Run("postponing a future fork still opens the submitted secret", func(t *testing.T) {
+		chainConfig, pool, subpool, manager, addr := newHarness(t, nil, epoch)
+		db := rawdb.NewMemoryDatabase()
+
+		// Secret at 810 with no fork scheduled.
+		if err := CreateTransactionSign(chainConfig, pool, manager, types.NewBlockWithHeader(&types.Header{Number: big.NewInt(secretBlock)}), db, addr); err != nil {
+			t.Fatalf("CreateTransactionSign(secret block %d) returned error: %v", secretBlock, err)
+		}
+		if len(subpool.added) != 2 || !rawdb.HasRandomize(db) {
+			t.Fatalf("test setup: secret not submitted (txs=%d, key=%v)", len(subpool.added), rawdb.HasRandomize(db))
+		}
+
+		// Fork scheduled at 860 while the head is below it: block 840 suppresses.
+		chainConfig.TIPRandomizeDisableBlock = big.NewInt(860)
+		subpool.added = nil
+		if err := CreateTransactionSign(chainConfig, pool, manager, types.NewBlockWithHeader(&types.Header{Number: big.NewInt(840)}), db, addr); err != nil {
+			t.Fatalf("CreateTransactionSign(block 840) returned error: %v", err)
+		}
+		if len(subpool.added) != 1 {
+			t.Fatalf("block 840: pool received %d txs, want 1 (BlockSigners only)", len(subpool.added))
+		}
+
+		// The fork is postponed to 2000 before it is reached: the opening at 850
+		// must still go out with the kept key.
+		chainConfig.TIPRandomizeDisableBlock = big.NewInt(2000)
+		subpool.added = nil
+		if err := CreateTransactionSign(chainConfig, pool, manager, types.NewBlockWithHeader(&types.Header{Number: big.NewInt(openingBlock)}), db, addr); err != nil {
+			t.Fatalf("CreateTransactionSign(opening block %d) returned error: %v", openingBlock, err)
+		}
+		if len(subpool.added) != 2 {
+			t.Fatalf("opening pass: pool received %d txs, want 2", len(subpool.added))
+		}
+		if to := subpool.added[1].To(); to == nil || *to != common.RandomizeSMCBinary {
+			t.Fatalf("opening pass: second tx goes to %v, want RandomizeSMC", to)
 		}
 	})
 
