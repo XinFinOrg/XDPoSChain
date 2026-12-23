@@ -126,7 +126,10 @@ func CreateTransactionSign(chainConfig *params.ChainConfig, pool SignTxPool, man
 		// mid-epoch fork and no zero-price randomize tx can land after the fork.
 		nextCheckpoint := new(big.Int).Add(block.Number(), new(big.Int).SetUint64(epoch-checkNumber))
 		if chainConfig.IsTIPRandomizeDisable(nextCheckpoint) {
-			if rawdb.HasRandomize(chainDb) {
+			// Keep an outstanding key while the fork is still ahead: a still-future
+			// fork may be rescheduled, which re-enables the opening this key backs.
+			// Once the fork is reached its schedule can no longer change.
+			if chainConfig.IsTIPRandomizeDisable(block.Number()) && rawdb.HasRandomize(chainDb) {
 				rawdb.DeleteRandomize(chainDb)
 			}
 			return nil
