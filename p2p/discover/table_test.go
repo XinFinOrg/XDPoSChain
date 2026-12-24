@@ -29,7 +29,10 @@ import (
 	"testing/quick"
 	"time"
 
+	"github.com/XinFinOrg/XDPoSChain/common/mclock"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
+	"github.com/XinFinOrg/XDPoSChain/internal/testlog"
+	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 	"github.com/XinFinOrg/XDPoSChain/p2p/netutil"
@@ -51,106 +54,109 @@ func TestTable_pingReplace(t *testing.T) {
 }
 
 func testPingReplace(t *testing.T, newNodeIsResponding, lastInBucketIsResponding bool) {
+	simclock := new(mclock.Simulated)
 	transport := newPingRecorder()
-	tab, db := newTestTable(transport)
+	tab, db := newTestTable(transport, Config{
+		Clock: simclock,
+		Log:   testlog.Logger(t, log.LevelTrace),
+	})
 	defer db.Close()
 	defer tab.close()
 
 	<-tab.initDone
 
 	// Fill up the sender's bucket.
-	pingKey, _ := crypto.HexToECDSA("45a915e4d060149eb4365960e6a7a45f334393093061116b197e3240065ff2d8")
-	pingSender := wrapNode(enode.NewV4(&pingKey.PublicKey, net.IP{127, 0, 0, 1}, 99, 99))
-	last := fillBucket(tab, pingSender)
+	replacementNodeKey, _ := crypto.HexToECDSA("45a915e4d060149eb4365960e6a7a45f334393093061116b197e3240065ff2d8")
+	replacementNode := wrapNode(enode.NewV4(&replacementNodeKey.PublicKey, net.IP{127, 0, 0, 1}, 99, 99))
+	last := fillBucket(tab, replacementNode.ID())
+	tab.mutex.Lock()
+	nodeEvents := newNodeEventRecorder(128)
+	tab.nodeAddedHook = nodeEvents.nodeAdded
+	tab.nodeRemovedHook = nodeEvents.nodeRemoved
+	tab.mutex.Unlock()
 
-	// Add the sender as if it just pinged us. Revalidate should replace the last node in
-	// its bucket if it is unresponsive. Revalidate again to ensure that
+	// The revalidation process should replace
+	// this node in the bucket if it is unresponsive.
 	transport.dead[last.ID()] = !lastInBucketIsResponding
-	transport.dead[pingSender.ID()] = !newNodeIsResponding
-	tab.addSeenNode(pingSender)
-	tab.doRevalidate(make(chan struct{}, 1))
-	tab.doRevalidate(make(chan struct{}, 1))
+	transport.dead[replacementNode.ID()] = !newNodeIsResponding
 
-	if !transport.pinged[last.ID()] {
-		// Oldest node in bucket is pinged to see whether it is still alive.
-		t.Error("table did not ping last node in bucket")
+	// Add replacement node to table.
+	tab.addFoundNode(replacementNode)
+
+	t.Log("last:", last.ID())
+	t.Log("replacement:", replacementNode.ID())
+
+	// Wait until the last node was pinged.
+	waitForRevalidationPing(t, transport, tab, last.ID())
+
+	if !lastInBucketIsResponding {
+		if !nodeEvents.waitNodeAbsent(last.ID(), 2*time.Second) {
+			t.Error("last node was not removed")
+		}
+		if !nodeEvents.waitNodePresent(replacementNode.ID(), 2*time.Second) {
+			t.Error("replacement node was not added")
+		}
+
+		// If a replacement is expected, we also need to wait until the replacement node
+		// was pinged and added/removed.
+		waitForRevalidationPing(t, transport, tab, replacementNode.ID())
+		if !newNodeIsResponding {
+			if !nodeEvents.waitNodeAbsent(replacementNode.ID(), 2*time.Second) {
+				t.Error("replacement node was not removed")
+			}
+		}
 	}
 
+	// Check bucket content.
 	tab.mutex.Lock()
 	defer tab.mutex.Unlock()
 	wantSize := bucketSize
 	if !lastInBucketIsResponding && !newNodeIsResponding {
 		wantSize--
 	}
-	if l := len(tab.bucket(pingSender.ID()).entries); l != wantSize {
-		t.Errorf("wrong bucket size after bond: got %d, want %d", l, wantSize)
+	bucket := tab.bucket(replacementNode.ID())
+	if l := len(bucket.entries); l != wantSize {
+		t.Errorf("wrong bucket size after revalidation: got %d, want %d", l, wantSize)
 	}
-	if found := contains(tab.bucket(pingSender.ID()).entries, last.ID()); found != lastInBucketIsResponding {
-		t.Errorf("last entry found: %t, want: %t", found, lastInBucketIsResponding)
+	if ok := contains(bucket.entries, last.ID()); ok != lastInBucketIsResponding {
+		t.Errorf("revalidated node found: %t, want: %t", ok, lastInBucketIsResponding)
 	}
 	wantNewEntry := newNodeIsResponding && !lastInBucketIsResponding
-	if found := contains(tab.bucket(pingSender.ID()).entries, pingSender.ID()); found != wantNewEntry {
-		t.Errorf("new entry found: %t, want: %t", found, wantNewEntry)
+	if ok := contains(bucket.entries, replacementNode.ID()); ok != wantNewEntry {
+		t.Errorf("replacement node found: %t, want: %t", ok, wantNewEntry)
 	}
 }
 
-func TestBucket_bumpNoDuplicates(t *testing.T) {
-	t.Parallel()
-	cfg := &quick.Config{
-		MaxCount: 1000,
-		Rand:     rand.New(rand.NewSource(time.Now().Unix())),
-		Values: func(args []reflect.Value, rand *rand.Rand) {
-			// generate a random list of nodes. this will be the content of the bucket.
-			n := rand.Intn(bucketSize-1) + 1
-			nodes := make([]*node, n)
-			for i := range nodes {
-				nodes[i] = nodeAtDistance(enode.ID{}, 200, intIP(200))
-			}
-			args[0] = reflect.ValueOf(nodes)
-			// generate random bump positions.
-			bumps := make([]int, rand.Intn(100))
-			for i := range bumps {
-				bumps[i] = rand.Intn(len(nodes))
-			}
-			args[1] = reflect.ValueOf(bumps)
-		},
-	}
+// waitForRevalidationPing waits until a PING message is sent to a node with the given id.
+func waitForRevalidationPing(t *testing.T, transport *pingRecorder, tab *Table, id enode.ID) *enode.Node {
+	t.Helper()
 
-	prop := func(nodes []*node, bumps []int) (ok bool) {
-		tab, db := newTestTable(newPingRecorder())
-		defer db.Close()
-		defer tab.close()
-
-		b := &bucket{entries: make([]*node, len(nodes))}
-		copy(b.entries, nodes)
-		for i, pos := range bumps {
-			tab.bumpInBucket(b, b.entries[pos])
-			if hasDuplicates(b.entries) {
-				t.Logf("bucket has duplicates after %d/%d bumps:", i+1, len(bumps))
-				for _, n := range b.entries {
-					t.Logf("  %p", n)
-				}
-				return false
-			}
+	simclock := tab.cfg.Clock.(*mclock.Simulated)
+	maxAttempts := tab.len() * 8
+	for i := 0; i < maxAttempts; i++ {
+		simclock.Run(tab.cfg.PingInterval * slowRevalidationFactor)
+		p := transport.waitPing(2 * time.Second)
+		if p == nil {
+			continue
 		}
-		checkIPLimitInvariant(t, tab)
-		return true
+		if id == (enode.ID{}) || p.ID() == id {
+			return p
+		}
 	}
-	if err := quick.Check(prop, cfg); err != nil {
-		t.Error(err)
-	}
+	t.Fatalf("Table did not ping node %v (%d attempts)", id, maxAttempts)
+	return nil
 }
 
 // This checks that the table-wide IP limit is applied correctly.
 func TestTable_IPLimit(t *testing.T) {
 	transport := newPingRecorder()
-	tab, db := newTestTable(transport)
+	tab, db := newTestTable(transport, Config{})
 	defer db.Close()
 	defer tab.close()
 
 	for i := 0; i < tableIPLimit+1; i++ {
 		n := nodeAtDistance(tab.self().ID(), i, net.IP{172, 0, 1, byte(i)})
-		tab.addSeenNode(n)
+		tab.addFoundNode(n)
 	}
 	if tab.len() > tableIPLimit {
 		t.Errorf("too many nodes in table")
@@ -161,14 +167,14 @@ func TestTable_IPLimit(t *testing.T) {
 // This checks that the per-bucket IP limit is applied correctly.
 func TestTable_BucketIPLimit(t *testing.T) {
 	transport := newPingRecorder()
-	tab, db := newTestTable(transport)
+	tab, db := newTestTable(transport, Config{})
 	defer db.Close()
 	defer tab.close()
 
 	d := 3
 	for i := 0; i < bucketIPLimit+1; i++ {
 		n := nodeAtDistance(tab.self().ID(), d, net.IP{172, 0, 1, byte(i)})
-		tab.addSeenNode(n)
+		tab.addFoundNode(n)
 	}
 	if tab.len() > bucketIPLimit {
 		t.Errorf("too many nodes in table")
@@ -207,17 +213,13 @@ func checkIPLimitInvariant(t *testing.T, tab *Table) {
 func TestTable_findnodeByID(t *testing.T) {
 	t.Parallel()
 
-	// The table only reads the database, and the timers that write to it
-	// cannot fire within one iteration, so a single one can be shared.
-	db, _ := enode.OpenDB("")
-	defer db.Close()
-
 	test := func(test *closeTest) bool {
 		// for any node table, Target and N
 		transport := newPingRecorder()
-		tab := newTestTableWithDB(transport, db)
+		tab, db := newTestTable(transport, Config{})
+		defer db.Close()
 		defer tab.close()
-		fillTable(tab, test.All)
+		fillTable(tab, test.All, true)
 
 		// check that closest(Target, N) returns nodes
 		result := tab.findnodeByID(test.Target, test.N, false).entries
@@ -265,41 +267,6 @@ func TestTable_findnodeByID(t *testing.T) {
 	}
 }
 
-func TestTable_ReadRandomNodesGetAll(t *testing.T) {
-	cfg := &quick.Config{
-		MaxCount: 200,
-		Rand:     rand.New(rand.NewSource(time.Now().Unix())),
-		Values: func(args []reflect.Value, rand *rand.Rand) {
-			args[0] = reflect.ValueOf(make([]*enode.Node, rand.Intn(1000)))
-		},
-	}
-	test := func(buf []*enode.Node) bool {
-		transport := newPingRecorder()
-		tab, db := newTestTable(transport)
-		defer db.Close()
-		defer tab.close()
-		<-tab.initDone
-
-		for i := 0; i < len(buf); i++ {
-			ld := cfg.Rand.Intn(len(tab.buckets))
-			fillTable(tab, []*node{nodeAtDistance(tab.self().ID(), ld, intIP(ld))})
-		}
-		gotN := tab.ReadRandomNodes(buf)
-		if gotN != tab.len() {
-			t.Errorf("wrong number of nodes, got %d, want %d", gotN, tab.len())
-			return false
-		}
-		if hasDuplicates(wrapNodes(buf[:gotN])) {
-			t.Errorf("result contains duplicates")
-			return false
-		}
-		return true
-	}
-	if err := quick.Check(test, cfg); err != nil {
-		t.Error(err)
-	}
-}
-
 type closeTest struct {
 	Self   enode.ID
 	Target enode.ID
@@ -323,8 +290,8 @@ func (*closeTest) Generate(rand *rand.Rand, size int) reflect.Value {
 	return reflect.ValueOf(t)
 }
 
-func TestTable_addVerifiedNode(t *testing.T) {
-	tab, db := newTestTable(newPingRecorder())
+func TestTable_addInboundNode(t *testing.T) {
+	tab, db := newTestTable(newPingRecorder(), Config{})
 	<-tab.initDone
 	defer db.Close()
 	defer tab.close()
@@ -332,65 +299,410 @@ func TestTable_addVerifiedNode(t *testing.T) {
 	// Insert two nodes.
 	n1 := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 1})
 	n2 := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 2})
-	tab.addSeenNode(n1)
-	tab.addSeenNode(n2)
+	tab.addFoundNode(n1)
+	tab.addFoundNode(n2)
+	checkBucketContent(t, tab, []*enode.Node{n1.Node, n2.Node})
 
-	// Verify bucket content:
-	bcontent := []*node{n1, n2}
-	if !reflect.DeepEqual(tab.bucket(n1.ID()).entries, bcontent) {
-		t.Fatalf("wrong bucket content: %v", tab.bucket(n1.ID()).entries)
-	}
-
-	// Add a changed version of n2.
+	// Add a changed version of n2. The bucket should be updated.
 	newrec := n2.Record()
 	newrec.Set(enr.IP{99, 99, 99, 99})
-	newn2 := wrapNode(enode.SignNull(newrec, n2.ID()))
-	tab.addVerifiedNode(newn2)
+	n2v2 := enode.SignNull(newrec, n2.ID())
+	tab.addInboundNode(wrapNode(n2v2))
+	checkBucketContent(t, tab, []*enode.Node{n1.Node, n2v2})
 
-	// Check that bucket is updated correctly.
-	newBcontent := []*node{newn2, n1}
-	if !reflect.DeepEqual(tab.bucket(n1.ID()).entries, newBcontent) {
-		t.Fatalf("wrong bucket content after update: %v", tab.bucket(n1.ID()).entries)
-	}
+	// Try updating n2 without sequence number change. The update is accepted
+	// because it's inbound.
+	newrec = n2.Record()
+	newrec.Set(enr.IP{100, 100, 100, 100})
+	newrec.SetSeq(n2.Seq())
+	n2v3 := enode.SignNull(newrec, n2.ID())
+	tab.addInboundNode(wrapNode(n2v3))
+	checkBucketContent(t, tab, []*enode.Node{n1.Node, n2v3})
+}
+
+func TestTable_addFoundNode(t *testing.T) {
+	tab, db := newTestTable(newPingRecorder(), Config{})
+	<-tab.initDone
+	defer db.Close()
+	defer tab.close()
+
+	// Insert two nodes.
+	n1 := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 1})
+	n2 := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 2})
+	tab.addFoundNode(n1)
+	tab.addFoundNode(n2)
+	checkBucketContent(t, tab, []*enode.Node{n1.Node, n2.Node})
+
+	// Add a changed version of n2. The bucket should be updated.
+	newrec := n2.Record()
+	newrec.Set(enr.IP{99, 99, 99, 99})
+	n2v2 := enode.SignNull(newrec, n2.ID())
+	tab.addFoundNode(wrapNode(n2v2))
+	checkBucketContent(t, tab, []*enode.Node{n1.Node, n2v2})
+
+	// Try updating n2 without a sequence number change.
+	// The update should not be accepted.
+	newrec = n2.Record()
+	newrec.Set(enr.IP{100, 100, 100, 100})
+	newrec.SetSeq(n2.Seq())
+	n2v3 := enode.SignNull(newrec, n2.ID())
+	tab.addFoundNode(wrapNode(n2v3))
+	checkBucketContent(t, tab, []*enode.Node{n1.Node, n2v2})
+}
+
+// This test checks that discv4 nodes can update their own endpoint via PING.
+func TestTable_addInboundNodeUpdateV4Accept(t *testing.T) {
+	tab, db := newTestTable(newPingRecorder(), Config{})
+	<-tab.initDone
+	defer db.Close()
+	defer tab.close()
+
+	// Add a v4 node.
+	key, _ := crypto.HexToECDSA("dd3757a8075e88d0f2b1431e7d3c5b1562e1c0aab9643707e8cbfcc8dae5cfe3")
+	n1 := enode.NewV4(&key.PublicKey, net.IP{88, 77, 66, 1}, 9000, 9000)
+	tab.addInboundNode(wrapNode(n1))
+	checkBucketContent(t, tab, []*enode.Node{n1})
+
+	// Add an updated version with changed IP.
+	// The update will be accepted because it is inbound.
+	n1v2 := enode.NewV4(&key.PublicKey, net.IP{99, 99, 99, 99}, 9000, 9000)
+	tab.addInboundNode(wrapNode(n1v2))
+	checkBucketContent(t, tab, []*enode.Node{n1v2})
+}
+
+// This test checks that discv4 node entries will NOT be updated when a
+// changed record is found.
+func TestTable_addFoundNodeV4UpdateReject(t *testing.T) {
+	tab, db := newTestTable(newPingRecorder(), Config{})
+	<-tab.initDone
+	defer db.Close()
+	defer tab.close()
+
+	// Add a v4 node.
+	key, _ := crypto.HexToECDSA("dd3757a8075e88d0f2b1431e7d3c5b1562e1c0aab9643707e8cbfcc8dae5cfe3")
+	n1 := enode.NewV4(&key.PublicKey, net.IP{88, 77, 66, 1}, 9000, 9000)
+	tab.addFoundNode(wrapNode(n1))
+	checkBucketContent(t, tab, []*enode.Node{n1})
+
+	// Add an updated version with changed IP.
+	// The update won't be accepted because it isn't inbound.
+	n1v2 := enode.NewV4(&key.PublicKey, net.IP{99, 99, 99, 99}, 9000, 9000)
+	tab.addFoundNode(wrapNode(n1v2))
+	checkBucketContent(t, tab, []*enode.Node{n1})
+}
+
+func checkBucketContent(t *testing.T, tab *Table, nodes []*enode.Node) {
+	t.Helper()
+
+	func() {
+		tab.mutex.Lock()
+		defer tab.mutex.Unlock()
+
+		b := tab.bucket(nodes[0].ID())
+		if !reflect.DeepEqual(unwrapNodes(b.entries), nodes) {
+			t.Log("wrong bucket content. have nodes:")
+			for _, n := range b.entries {
+				t.Logf("  %v (seq=%v, ip=%v)", n.ID(), n.Seq(), n.IP())
+			}
+			t.Log("want nodes:")
+			for _, n := range nodes {
+				t.Logf("  %v (seq=%v, ip=%v)", n.ID(), n.Seq(), n.IP())
+			}
+			t.FailNow()
+		}
+	}()
+
+	// Also check IP limits.
 	checkIPLimitInvariant(t, tab)
 }
 
-func TestTable_addSeenNode(t *testing.T) {
-	tab, db := newTestTable(newPingRecorder())
+// This test checks that refresh seed insertion is routed through the table loop
+// while the loop is running.
+func TestTable_refreshSeedNodes(t *testing.T) {
+	transport := newPingRecorder()
+	tab, db := newTestTable(transport, Config{Clock: new(mclock.Simulated)})
 	<-tab.initDone
 	defer db.Close()
 	defer tab.close()
 
-	// Insert two nodes.
-	n1 := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 1})
-	n2 := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 2})
-	tab.addSeenNode(n1)
-	tab.addSeenNode(n2)
-
-	// Verify bucket content:
-	bcontent := []*node{n1, n2}
-	if !reflect.DeepEqual(tab.bucket(n1.ID()).entries, bcontent) {
-		t.Fatalf("wrong bucket content: %v", tab.bucket(n1.ID()).entries)
+	seed := nodeAtDistance(tab.self().ID(), 255, net.IP{77, 88, 99, 1})
+	if err := db.UpdateNode(seed.Node); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastPongReceived(seed.ID(), seed.IP(), time.Now()); err != nil {
+		t.Fatal(err)
 	}
 
-	// Add a changed version of n2.
-	newrec := n2.Record()
-	newrec.Set(enr.IP{99, 99, 99, 99})
-	newn2 := wrapNode(enode.SignNull(newrec, n2.ID()))
-	tab.addSeenNode(newn2)
+	tab.refreshSeedNodes()
 
-	// Check that bucket content is unchanged.
-	if !reflect.DeepEqual(tab.bucket(n1.ID()).entries, bcontent) {
-		t.Fatalf("wrong bucket content after update: %v", tab.bucket(n1.ID()).entries)
+	if tab.getNode(seed.ID()) == nil {
+		t.Fatal("seed node not added to table")
 	}
-	checkIPLimitInvariant(t, tab)
+	waitForRevalidationPing(t, transport, tab, seed.ID())
+}
+
+// This test checks that bootstrap nodes not matching the netrestrict list are
+// kept out of the nursery.
+func TestTableBootnodesNetRestrict(t *testing.T) {
+	restrict, err := netutil.ParseNetlist("10.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	allowed := enode.NewV4(&newkey().PublicKey, net.IP{10, 1, 2, 3}, 30303, 30303)
+	filtered := enode.NewV4(&newkey().PublicKey, net.IP{192, 168, 1, 1}, 30303, 30303)
+	tab, err := newTable(newPingRecorder(), db, Config{
+		NetRestrict: restrict,
+		Bootnodes:   []*enode.Node{allowed, filtered},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tab.nursery) != 1 || tab.nursery[0].ID() != allowed.ID() {
+		t.Fatalf("wrong nursery: have %d nodes, want only %v", len(tab.nursery), allowed.ID())
+	}
+}
+
+// This test checks that seed queries return fresh wrappers for nursery nodes.
+func TestTable_seedNodesNursery(t *testing.T) {
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	boot := enode.NewV4(&newkey().PublicKey, net.IP{10, 1, 2, 3}, 30303, 30303)
+	tab, err := newTable(newPingRecorder(), db, Config{Bootnodes: []*enode.Node{boot}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := tab.seedNodes()
+	second := tab.seedNodes()
+	if len(first) != 1 || len(second) != 1 {
+		t.Fatalf("wrong seed count: got %d and %d, want 1 and 1", len(first), len(second))
+	}
+	if first[0] == second[0] {
+		t.Fatal("nursery node reused across seed queries")
+	}
+	if first[0].ID() != boot.ID() || second[0].ID() != boot.ID() {
+		t.Fatalf("wrong seed ids: got %v and %v, want %v", first[0].ID(), second[0].ID(), boot.ID())
+	}
+}
+
+// This test checks that waitForNodes does not block addFoundNode.
+// See https://github.com/ethereum/go-ethereum/issues/34881.
+func TestTable_waitForNodesLocking(t *testing.T) {
+	transport := newPingRecorder()
+	tab, db := newTestTable(transport, Config{})
+	defer db.Close()
+	defer tab.close()
+	<-tab.initDone
+
+	// waitForNodes will never reach this count, so it stays subscribed
+	// to nodeFeed and looping for the duration of the test.
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	defer cancelWait()
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		tab.waitForNodes(waitCtx, 1<<20)
+	}()
+
+	// Call addFoundNode in loop to send to the feed.
+	addDone := make(chan struct{})
+	go func() {
+		defer close(addDone)
+		for i := range 10000 {
+			d := 240 + (i % 17)
+			n := nodeAtDistance(tab.self().ID(), d, intIP(i))
+			tab.addFoundNode(n)
+		}
+	}()
+
+	select {
+	case <-addDone:
+		cancelWait()
+		<-waitDone
+	case <-time.After(10 * time.Second):
+		t.Fatal("deadlock detected: add loop did not finish within 10s")
+	}
+}
+
+// This test checks the return conditions of waitForNodes.
+func TestTable_waitForNodes(t *testing.T) {
+	t.Run("Populated", func(t *testing.T) {
+		tab, db := newTestTable(newPingRecorder(), Config{})
+		defer db.Close()
+		defer tab.close()
+		<-tab.initDone
+		tab.addFoundNode(nodeAtDistance(tab.self().ID(), 240, intIP(1)))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := tab.waitForNodes(ctx, tab.len()); err != nil {
+			t.Fatalf("waitForNodes returned error: %v", err)
+		}
+	})
+
+	t.Run("WaitsForInsertion", func(t *testing.T) {
+		tab, db := newTestTable(newPingRecorder(), Config{})
+		defer db.Close()
+		defer tab.close()
+		<-tab.initDone
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		want := tab.len() + 1
+		go func() { done <- tab.waitForNodes(ctx, want) }()
+		select {
+		case err := <-done:
+			t.Fatalf("waitForNodes returned before the table filled: %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		tab.addFoundNode(nodeAtDistance(tab.self().ID(), 240, intIP(1)))
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("waitForNodes returned error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("waitForNodes did not return after the table filled")
+		}
+	})
+
+	t.Run("Canceled", func(t *testing.T) {
+		tab, db := newTestTable(newPingRecorder(), Config{})
+		defer db.Close()
+		defer tab.close()
+		<-tab.initDone
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		launched := make(chan struct{})
+		go func() {
+			close(launched)
+			done <- tab.waitForNodes(ctx, 1<<20)
+		}()
+		<-launched
+		cancel()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("waitForNodes returned %v, want %v", err, context.Canceled)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("waitForNodes did not return after cancel")
+		}
+	})
+
+	t.Run("Closed", func(t *testing.T) {
+		tab, db := newTestTable(newPingRecorder(), Config{})
+		defer db.Close()
+		<-tab.initDone
+		tab.close() // closing twice panics, so this subtest has no deferred close
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := tab.waitForNodes(ctx, 1<<20); !errors.Is(err, errClosed) {
+			t.Fatalf("waitForNodes returned %v, want %v", err, errClosed)
+		}
+	})
+}
+
+// This test checks that canceling the waitForNodes context while nodes are being added
+// does not block addFoundNode.
+func TestTable_waitForNodesCancelLocking(t *testing.T) {
+	transport := newPingRecorder()
+	tab, db := newTestTable(transport, Config{})
+	defer func() {
+		// tab.close() waits for the table loop, which cannot exit while the
+		// deadlock this test looks for is present. Keep the DB open as well so
+		// still-running senders are not left writing to a closed database.
+		if t.Failed() {
+			return
+		}
+		tab.close()
+		db.Close()
+	}()
+	<-tab.initDone
+
+	// waitForNodes will never reach this count, so it stays subscribed until cancel.
+	waitCtx, cancelWait := context.WithCancel(context.Background())
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- tab.waitForNodes(waitCtx, 1<<20)
+	}()
+	// Give the waiter a chance to subscribe. The subscription cannot be observed
+	// from outside; without this hint a cancel landing before it turns the test
+	// into a no-op.
+	time.Sleep(5 * time.Millisecond)
+
+	// Wait until every sender has completed an add, so the cancel below overlaps
+	// with feed traffic instead of racing the goroutine start.
+	const senders = 8
+	var wg sync.WaitGroup
+	started := make(chan struct{}, senders)
+	for g := 0; g < senders; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 500; i++ {
+				d := 240 + (i % 17)
+				ip := net.IP{10, byte(i >> 8), byte(i), byte(g + 1)}
+				n := nodeAtDistance(tab.self().ID(), d, ip)
+				tab.addFoundNode(n)
+				if i == 0 {
+					started <- struct{}{}
+				}
+				// Fail the find request enough times to remove the node again,
+				// keeping add/remove feed traffic flowing like the old delete call.
+				for range maxFindnodeFailures {
+					tab.trackRequest(n, false, nil)
+				}
+			}
+		}(g)
+	}
+	for i := 0; i < senders; i++ {
+		select {
+		case <-started:
+		case <-time.After(10 * time.Second):
+			t.Fatal("senders did not start within 10s")
+		}
+	}
+	cancelWait()
+
+	addDone := make(chan struct{})
+	go func() { wg.Wait(); close(addDone) }()
+	select {
+	case <-addDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("deadlock detected: addFoundNode did not finish after waitForNodes cancel")
+	}
+	select {
+	case err := <-waitDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waitForNodes returned %v, want %v", err, context.Canceled)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("deadlock detected: waitForNodes did not return after cancel")
+	}
 }
 
 // This test checks that ENR updates happen during revalidation. If a node in the table
 // announces a new sequence number, the new record should be pulled.
 func TestTable_revalidateSyncRecord(t *testing.T) {
 	transport := newPingRecorder()
-	tab, db := newTestTable(transport)
+	tab, db := newTestTable(transport, Config{
+		Clock: new(mclock.Simulated),
+		Log:   testlog.Logger(t, log.LevelTrace),
+	})
 	<-tab.initDone
 	defer db.Close()
 	defer tab.close()
@@ -400,14 +712,18 @@ func TestTable_revalidateSyncRecord(t *testing.T) {
 	r.Set(enr.IP(net.IP{127, 0, 0, 1}))
 	id := enode.ID{1}
 	n1 := wrapNode(enode.SignNull(&r, id))
-	tab.addSeenNode(n1)
+	tab.addFoundNode(n1)
 
 	// Update the node record.
 	r.Set(enr.WithEntry("foo", "bar"))
 	n2 := enode.SignNull(&r, id)
 	transport.updateRecord(n2)
 
-	tab.doRevalidate(make(chan struct{}, 1))
+	// Wait for revalidation. We wait for the node to be revalidated two times
+	// in order to synchronize with the update in the able.
+	waitForRevalidationPing(t, transport, tab, n2.ID())
+	waitForRevalidationPing(t, transport, tab, n2.ID())
+
 	intable := tab.getNode(id)
 	if !reflect.DeepEqual(intable, n2) {
 		t.Fatalf("table contains old record with seq %d, want seq %d", intable.Seq(), n2.Seq())
@@ -496,225 +812,4 @@ func newkey() *ecdsa.PrivateKey {
 		panic("couldn't generate key: " + err.Error())
 	}
 	return key
-}
-
-// This test checks that bootstrap nodes not matching the netrestrict list are
-// kept out of the nursery.
-func TestTableBootnodesNetRestrict(t *testing.T) {
-	restrict, err := netutil.ParseNetlist("10.0.0.0/8")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := enode.OpenDB("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	allowed := enode.NewV4(&newkey().PublicKey, net.IP{10, 1, 2, 3}, 30303, 30303)
-	filtered := enode.NewV4(&newkey().PublicKey, net.IP{192, 168, 1, 1}, 30303, 30303)
-	tab, err := newTable(newPingRecorder(), db, Config{
-		NetRestrict: restrict,
-		Bootnodes:   []*enode.Node{allowed, filtered},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(tab.nursery) != 1 || tab.nursery[0].ID() != allowed.ID() {
-		t.Fatalf("wrong nursery: have %d nodes, want only %v", len(tab.nursery), allowed.ID())
-	}
-}
-
-// This test checks that waitForNodes does not block addSeenNode.
-// See https://github.com/ethereum/go-ethereum/issues/34881.
-func TestTable_waitForNodesLocking(t *testing.T) {
-	transport := newPingRecorder()
-	tab, db := newTestTable(transport)
-	defer db.Close()
-	defer tab.close()
-	<-tab.initDone
-
-	// waitForNodes will never reach this count, so it stays subscribed
-	// to nodeFeed and looping for the duration of the test.
-	waitCtx, cancelWait := context.WithCancel(context.Background())
-	defer cancelWait()
-	waitDone := make(chan struct{})
-	go func() {
-		defer close(waitDone)
-		tab.waitForNodes(waitCtx, 1<<20)
-	}()
-
-	// Call addSeenNode in loop to send to the feed.
-	addDone := make(chan struct{})
-	go func() {
-		defer close(addDone)
-		for i := range 10000 {
-			d := 240 + (i % 17)
-			n := nodeAtDistance(tab.self().ID(), d, intIP(i))
-			tab.addSeenNode(n)
-		}
-	}()
-
-	select {
-	case <-addDone:
-		cancelWait()
-		<-waitDone
-	case <-time.After(10 * time.Second):
-		t.Fatal("deadlock detected: add loop did not finish within 10s")
-	}
-}
-
-// This test checks the return conditions of waitForNodes.
-func TestTable_waitForNodes(t *testing.T) {
-	t.Run("Populated", func(t *testing.T) {
-		tab, db := newTestTable(newPingRecorder())
-		defer db.Close()
-		defer tab.close()
-		<-tab.initDone
-		tab.addSeenNode(nodeAtDistance(tab.self().ID(), 240, intIP(1)))
-
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := tab.waitForNodes(ctx, tab.len()); err != nil {
-			t.Fatalf("waitForNodes returned error: %v", err)
-		}
-	})
-
-	t.Run("WaitsForInsertion", func(t *testing.T) {
-		tab, db := newTestTable(newPingRecorder())
-		defer db.Close()
-		defer tab.close()
-		<-tab.initDone
-
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		done := make(chan error, 1)
-		want := tab.len() + 1
-		go func() { done <- tab.waitForNodes(ctx, want) }()
-		select {
-		case err := <-done:
-			t.Fatalf("waitForNodes returned before the table filled: %v", err)
-		case <-time.After(50 * time.Millisecond):
-		}
-		tab.addSeenNode(nodeAtDistance(tab.self().ID(), 240, intIP(1)))
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("waitForNodes returned error: %v", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("waitForNodes did not return after the table filled")
-		}
-	})
-
-	t.Run("Canceled", func(t *testing.T) {
-		tab, db := newTestTable(newPingRecorder())
-		defer db.Close()
-		defer tab.close()
-		<-tab.initDone
-
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan error, 1)
-		launched := make(chan struct{})
-		go func() {
-			close(launched)
-			done <- tab.waitForNodes(ctx, 1<<20)
-		}()
-		<-launched
-		cancel()
-
-		select {
-		case err := <-done:
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("waitForNodes returned %v, want %v", err, context.Canceled)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("waitForNodes did not return after cancel")
-		}
-	})
-
-	t.Run("Closed", func(t *testing.T) {
-		tab, db := newTestTable(newPingRecorder())
-		defer db.Close()
-		<-tab.initDone
-		tab.close() // closing twice panics, so this subtest has no deferred close
-
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := tab.waitForNodes(ctx, 1<<20); !errors.Is(err, errClosed) {
-			t.Fatalf("waitForNodes returned %v, want %v", err, errClosed)
-		}
-	})
-}
-
-// This test checks that canceling the waitForNodes context while nodes are being added
-// does not block addSeenNode.
-func TestTable_waitForNodesCancelLocking(t *testing.T) {
-	transport := newPingRecorder()
-	tab, db := newTestTable(transport)
-	defer db.Close()
-	defer func() {
-		// tab.close() waits for the table loop, which cannot exit while the
-		// deadlock this test looks for is present.
-		if !t.Failed() {
-			tab.close()
-		}
-	}()
-	<-tab.initDone
-
-	// waitForNodes will never reach this count, so it stays subscribed until cancel.
-	waitCtx, cancelWait := context.WithCancel(context.Background())
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- tab.waitForNodes(waitCtx, 1<<20)
-	}()
-	// Give the waiter a chance to subscribe. The subscription cannot be observed
-	// from outside; without this hint a cancel landing before it turns the test
-	// into a no-op.
-	time.Sleep(5 * time.Millisecond)
-
-	// Wait until every sender has completed an add, so the cancel below overlaps
-	// with feed traffic instead of racing the goroutine start.
-	const senders = 8
-	var wg sync.WaitGroup
-	started := make(chan struct{}, senders)
-	for g := 0; g < senders; g++ {
-		wg.Add(1)
-		go func(g int) {
-			defer wg.Done()
-			for i := 0; i < 2000; i++ {
-				d := 240 + (i % 17)
-				n := nodeAtDistance(tab.self().ID(), d, intIP(g*10000+i))
-				tab.addSeenNode(n)
-				if i == 0 {
-					started <- struct{}{}
-				}
-				tab.delete(n)
-			}
-		}(g)
-	}
-	for i := 0; i < senders; i++ {
-		select {
-		case <-started:
-		case <-time.After(10 * time.Second):
-			t.Fatal("senders did not start within 10s")
-		}
-	}
-	cancelWait()
-
-	addDone := make(chan struct{})
-	go func() { wg.Wait(); close(addDone) }()
-	select {
-	case <-addDone:
-	case <-time.After(10 * time.Second):
-		t.Fatal("deadlock detected: addSeenNode did not finish after waitForNodes cancel")
-	}
-	select {
-	case err := <-waitDone:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("waitForNodes returned %v, want %v", err, context.Canceled)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("deadlock detected: waitForNodes did not return after cancel")
-	}
 }

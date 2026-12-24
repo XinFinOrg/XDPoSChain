@@ -20,6 +20,7 @@
     "tipXDCXLendingBlock": 23779191,
     "tipXDCXCancellationFeeBlock": 23779191,
     "tipTRC21FeeBlock": 23779191,
+    "tipBaseFeeBurnBlock": 87065000,
     "gas50xBlock": 56828700,
     "gas2500xBlock": 83600000,
     "berlinBlock": 61290000,

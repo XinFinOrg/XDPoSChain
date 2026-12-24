@@ -32,8 +32,8 @@ func TestConfigWithDefaultsPingInterval(t *testing.T) {
 		interval time.Duration
 		want     time.Duration
 	}{
-		{"zero", 0, revalidateInterval},
-		{"negative", -time.Second, revalidateInterval},
+		{"zero", 0, 3 * time.Second},
+		{"negative", -time.Second, 3 * time.Second},
 		{"custom", 5 * time.Second, 5 * time.Second},
 	}
 	for _, test := range tests {
@@ -52,8 +52,8 @@ func TestConfigWithDefaultsPingInterval(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tab.pingInterval != test.want {
-				t.Fatalf("table pingInterval = %v, want %v", tab.pingInterval, test.want)
+			if tab.cfg.PingInterval != test.want {
+				t.Fatalf("table config PingInterval = %v, want %v", tab.cfg.PingInterval, test.want)
 			}
 		})
 	}

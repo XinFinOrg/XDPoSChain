@@ -61,3 +61,23 @@ func TestAutoDiscRace(t *testing.T) {
 		}
 	}
 }
+
+func TestExtIPAddMappingDefaultPort(t *testing.T) {
+	ip := ExtIP(net.ParseIP("203.0.113.1"))
+	for _, ext := range []Interface{ip, &ip} {
+		port, err := ext.AddMapping("tcp", 0, 30303, "test", time.Minute)
+		if err != nil {
+			t.Fatalf("AddMapping failed: %v", err)
+		}
+		if port != 30303 {
+			t.Fatalf("got port %d, want 30303", port)
+		}
+		port, err = ext.AddMapping("tcp", 30304, 30303, "test", time.Minute)
+		if err != nil {
+			t.Fatalf("AddMapping with explicit port failed: %v", err)
+		}
+		if port != 30304 {
+			t.Fatalf("got port %d, want 30304", port)
+		}
+	}
+}

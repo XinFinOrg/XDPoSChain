@@ -625,7 +625,7 @@ func TestTransaction_RoundTripRpcJSON(t *testing.T) {
 		tx, err := types.SignNewTx(key, signer, txdata)
 		require.NoErrorf(t, err, "test %d: signing failed", i)
 
-		rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, config)
+		rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, signer)
 		data, err := json.Marshal(rpcTx)
 		require.NoErrorf(t, err, "test %d: rpc marshal failed", i)
 
@@ -2650,7 +2650,7 @@ func TestNewRPCTransactionLegacyMined(t *testing.T) {
 	require.NoError(t, err)
 
 	blockHash := common.HexToHash("0x1234")
-	rpcTx := newRPCTransaction(tx, blockHash, 99, 0, 1, big.NewInt(10), config)
+	rpcTx := newRPCTransaction(tx, blockHash, 99, 0, 1, big.NewInt(10), types.MakeSigner(config, big.NewInt(99)))
 	require.NotNil(t, rpcTx)
 	require.NotNil(t, rpcTx.BlockHash)
 	require.Equal(t, blockHash, *rpcTx.BlockHash)
@@ -2682,7 +2682,7 @@ func TestNewRPCTransactionLegacyPending(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, config)
+	rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, types.LatestSigner(config))
 	require.NotNil(t, rpcTx)
 	require.Nil(t, rpcTx.BlockHash)
 	require.Nil(t, rpcTx.BlockNumber)
@@ -2713,7 +2713,7 @@ func TestNewRPCTransactionDynamicPending(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, big.NewInt(10), config)
+	rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, big.NewInt(10), types.LatestSigner(config))
 	require.NotNil(t, rpcTx)
 	require.Nil(t, rpcTx.BlockHash)
 	require.Nil(t, rpcTx.BlockNumber)
@@ -2746,7 +2746,7 @@ func TestNewRPCTransactionAccessListPending(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, config)
+	rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, types.LatestSigner(config))
 	require.NotNil(t, rpcTx)
 	require.EqualValues(t, types.AccessListTxType, rpcTx.Type)
 	require.Equal(t, (*hexutil.Big)(tx.GasPrice()), rpcTx.GasPrice)
@@ -2779,7 +2779,7 @@ func TestNewRPCTransactionDynamicMinedFeeCapClamp(t *testing.T) {
 	require.NoError(t, err)
 
 	blockHash := common.HexToHash("0x5678")
-	rpcTx := newRPCTransaction(tx, blockHash, 1200, 0, 0, big.NewInt(20), config)
+	rpcTx := newRPCTransaction(tx, blockHash, 1200, 0, 0, big.NewInt(20), types.MakeSigner(config, big.NewInt(1200)))
 	require.NotNil(t, rpcTx)
 	require.NotNil(t, rpcTx.BlockHash)
 	require.Equal(t, blockHash, *rpcTx.BlockHash)
@@ -6939,6 +6939,36 @@ func TestNewRPCPendingTransactionWithCurrentHeader(t *testing.T) {
 	require.Equal(t, (*hexutil.Big)(tx.GasFeeCap()), rpcTx.GasPrice)
 	require.Equal(t, (*hexutil.Big)(tx.GasFeeCap()), rpcTx.GasFeeCap)
 	require.Equal(t, (*hexutil.Big)(tx.GasTipCap()), rpcTx.GasTipCap)
+}
+
+// TestNewRPCPendingTransactionSetCodeBeforePrague tests that a queued SetCode
+// transaction keeps its sender after a rewind moved the head before Prague.
+func TestNewRPCPendingTransactionSetCodeBeforePrague(t *testing.T) {
+	t.Parallel()
+
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	config := *params.TestChainConfig
+	config.PragueBlock = big.NewInt(100)
+
+	to := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	tx := types.MustSignNewTx(key, types.NewPragueSigner(config.ChainID), &types.SetCodeTx{
+		ChainID:   uint256.MustFromBig(config.ChainID),
+		Nonce:     0,
+		GasTipCap: uint256.NewInt(1),
+		GasFeeCap: uint256.NewInt(2),
+		Gas:       21000,
+		To:        to,
+		Value:     uint256.NewInt(0),
+	})
+	current := &types.Header{Number: big.NewInt(10), GasLimit: 10_000_000, BaseFee: big.NewInt(10)}
+
+	if _, err := types.Sender(types.MakeSigner(&config, current.Number), tx); err == nil {
+		t.Fatal("expected the pre-Prague block signer to reject the SetCode transaction")
+	}
+	rpcTx := NewRPCPendingTransaction(tx, current, &config)
+	require.Equal(t, from, rpcTx.From)
 }
 
 // TestNewRPCPendingTransactionLegacyNilCurrent tests new rpc pending transaction legacy nil current.
