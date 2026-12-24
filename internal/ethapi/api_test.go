@@ -8360,3 +8360,119 @@ func TestXDPoSOnlyRPCsRejectMissingXDPoSConfig(t *testing.T) {
 		t.Fatalf("GetCheckpointFromEpoch with XDPoS config: have (%d, %d, %v), want (900, 2, nil)", block, epoch, err)
 	}
 }
+
+// TestSubmitTransactionTIPRandomizeDisable verifies that SubmitTransaction
+// judges special-transaction rejection at head.Number + 1 (PendingBlockNumber):
+// RandomizeSMC (0x90) is rejected before TIPRandomizeDisable with the updated
+// error message and allowed once head.Number + 1 >= TIPRandomizeDisableBlock,
+// while BlockSigners (0x89) is always rejected.
+func TestSubmitTransactionTIPRandomizeDisable(t *testing.T) {
+	t.Parallel()
+
+	key, err := crypto.HexToECDSA("8a1f9a8f95be41cd7ccb6168179afb4504aefe388d1e14474d32c45c72ce7b7a")
+	require.NoError(t, err)
+
+	const (
+		fork           = int64(100)
+		wantSpecialErr = "don't allow special transactions (to BlockSigners, or to RandomizeSMC before TIPRandomizeDisable) via API"
+	)
+
+	tests := []struct {
+		name      string
+		forkBlock *big.Int
+		head      *types.Header
+		to        common.Address
+		wantAllow bool
+	}{
+		{
+			name:      "randomize pre-fork rejected (head+1 == fork-1)",
+			forkBlock: big.NewInt(fork),
+			head:      &types.Header{Number: big.NewInt(fork - 2)},
+			to:        common.RandomizeSMCBinary,
+			wantAllow: false,
+		},
+		{
+			name:      "randomize exact fork boundary allowed (head+1 == fork)",
+			forkBlock: big.NewInt(fork),
+			head:      &types.Header{Number: big.NewInt(fork - 1)},
+			to:        common.RandomizeSMCBinary,
+			wantAllow: true,
+		},
+		{
+			name:      "randomize post-fork allowed (head+1 > fork)",
+			forkBlock: big.NewInt(fork),
+			head:      &types.Header{Number: big.NewInt(fork)},
+			to:        common.RandomizeSMCBinary,
+			wantAllow: true,
+		},
+		{
+			name:      "randomize unscheduled fork rejected",
+			forkBlock: nil,
+			head:      &types.Header{Number: big.NewInt(fork + 10)},
+			to:        common.RandomizeSMCBinary,
+			wantAllow: false,
+		},
+		{
+			name:      "randomize nil current block rejected without panic",
+			forkBlock: big.NewInt(fork),
+			head:      nil,
+			to:        common.RandomizeSMCBinary,
+			wantAllow: false,
+		},
+		{
+			name:      "block signers pre-fork rejected",
+			forkBlock: big.NewInt(fork),
+			head:      &types.Header{Number: big.NewInt(fork - 2)},
+			to:        common.BlockSignersBinary,
+			wantAllow: false,
+		},
+		{
+			name:      "block signers exact fork boundary rejected",
+			forkBlock: big.NewInt(fork),
+			head:      &types.Header{Number: big.NewInt(fork - 1)},
+			to:        common.BlockSignersBinary,
+			wantAllow: false,
+		},
+		{
+			name:      "block signers post-fork rejected",
+			forkBlock: big.NewInt(fork),
+			head:      &types.Header{Number: big.NewInt(fork + 10)},
+			to:        common.BlockSignersBinary,
+			wantAllow: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			base := newBackendMock()
+			base.config.TIPRandomizeDisableBlock = tc.forkBlock
+			base.current = tc.head
+			backend := &sendTxBackendMock{backendMock: base}
+
+			to := tc.to
+			tx, err := types.SignNewTx(key, types.LatestSigner(backend.ChainConfig()), &types.LegacyTx{
+				Nonce:    1,
+				GasPrice: big.NewInt(common.DefaultMinGasPrice),
+				Gas:      100_000,
+				To:       &to,
+				Value:    common.Big0,
+			})
+			require.NoError(t, err)
+
+			hash, err := SubmitTransaction(t.Context(), backend, tx)
+			if tc.wantAllow {
+				require.NoError(t, err)
+				require.Equal(t, tx.Hash(), hash)
+				require.NotNil(t, backend.lastTx)
+				require.Equal(t, tx.Hash(), backend.lastTx.Hash())
+			} else {
+				require.Error(t, err)
+				require.ErrorContains(t, err, wantSpecialErr)
+				require.Equal(t, common.Hash{}, hash)
+				require.Nil(t, backend.lastTx)
+			}
+		})
+	}
+}

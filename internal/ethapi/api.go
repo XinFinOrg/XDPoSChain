@@ -38,6 +38,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
+	"github.com/XinFinOrg/XDPoSChain/core/txpool"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
@@ -2048,8 +2049,12 @@ func (s *TransactionAPI) sign(addr common.Address, tx *types.Transaction) (*type
 
 // SubmitTransaction is a helper function that submits tx to txPool and logs a message.
 func SubmitTransaction(ctx context.Context, b Backend, tx *types.Transaction) (common.Hash, error) {
-	if tx.IsSpecialTransaction() {
-		return common.Hash{}, errors.New("don't allow transaction sent to BlockSigners & RandomizeSMC smart contract via API")
+	var headNum *big.Int
+	if head := b.CurrentBlock(); head != nil {
+		headNum = head.Number
+	}
+	if tx.IsSpecialTransaction(b.ChainConfig(), txpool.PendingBlockNumber(headNum)) {
+		return common.Hash{}, errors.New("don't allow special transactions (to BlockSigners, or to RandomizeSMC before TIPRandomizeDisable) via API")
 	}
 
 	// If the transaction fee cap is already specified, ensure the

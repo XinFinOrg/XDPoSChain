@@ -147,6 +147,7 @@ func TestCloneChainConfigDeepCopiesMigratedForkBlocks(t *testing.T) {
 		TIPProportionalRewardBlock:  big.NewInt(220),
 		TIPFoundationWalletBlock:    big.NewInt(230),
 		TIPValidatorOrderBlock:      big.NewInt(240),
+		TIPRandomizeDisableBlock:    big.NewInt(250),
 	}
 	clone := original.Clone()
 	if clone == nil {

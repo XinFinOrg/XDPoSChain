@@ -448,7 +448,7 @@ func TestWorkerPacksSubLegacyBaseTxAfterAmsterdam(t *testing.T) {
 	}
 	txs, specialTxs := newTransactionsByPriceAndNonce(worker.current.signer, map[common.Address][]*txpool.LazyTransaction{
 		from: {lazy(transfer), lazy(call)},
-	}, nil, header.BaseFee)
+	}, nil, header.BaseFee, worker.chainConfig, header.Number)
 
 	worker.current.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, txs, specialTxs, chain, &event.Feed{})
 	if worker.current.tcount != 2 {
@@ -565,7 +565,7 @@ func TestWorkerSkipsTxBeyondAvailableGas(t *testing.T) {
 	}
 	txs, specialTxs := newTransactionsByPriceAndNonce(worker.current.signer, map[common.Address][]*txpool.LazyTransaction{
 		from: {lazy(first), lazy(second)},
-	}, nil, worker.current.header.BaseFee)
+	}, nil, worker.current.header.BaseFee, worker.chainConfig, worker.current.header.Number)
 
 	worker.current.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, txs, specialTxs, chain, &event.Feed{})
 
@@ -639,7 +639,7 @@ func TestWorkerKeepsNativeTxBeyondAvailableGas(t *testing.T) {
 	// First batch: only the transfer, which leaves the shared pool below minTxGas.
 	txs, specialTxs := newTransactionsByPriceAndNonce(worker.current.signer, map[common.Address][]*txpool.LazyTransaction{
 		from: {lazy(transfer, 1)},
-	}, nil, worker.current.header.BaseFee)
+	}, nil, worker.current.header.BaseFee, worker.chainConfig, worker.current.header.Number)
 	worker.current.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, txs, specialTxs, chain, &event.Feed{})
 	if worker.current.tcount != 1 {
 		t.Fatalf("packed %d transactions in the first batch, want 1", worker.current.tcount)
@@ -652,7 +652,7 @@ func TestWorkerKeepsNativeTxBeyondAvailableGas(t *testing.T) {
 	txs, specialTxs = newTransactionsByPriceAndNonce(worker.current.signer, map[common.Address][]*txpool.LazyTransaction{
 		from:       {lazy(evm, 100_000_000_000)},
 		nativeFrom: {lazy(native, 1)},
-	}, nil, worker.current.header.BaseFee)
+	}, nil, worker.current.header.BaseFee, worker.chainConfig, worker.current.header.Number)
 	if head := txs.Peek(); head == nil || head.Hash != evm.Hash() {
 		t.Fatalf("precondition: the unaffordable EVM transaction is not the heap head")
 	}
@@ -699,7 +699,7 @@ func TestWorkerSkipsStaleNonceBeforeGas(t *testing.T) {
 	}
 	txs, specialTxs := newTransactionsByPriceAndNonce(worker.current.signer, map[common.Address][]*txpool.LazyTransaction{
 		from: {lazy(stale), lazy(next)},
-	}, nil, worker.current.header.BaseFee)
+	}, nil, worker.current.header.BaseFee, worker.chainConfig, worker.current.header.Number)
 
 	worker.current.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, txs, specialTxs, chain, &event.Feed{})
 
@@ -1363,7 +1363,7 @@ func TestWorkerPacksEmptyTransactionWithoutGas(t *testing.T) {
 	lazy := &txpool.LazyTransaction{Hash: tx.Hash(), Tx: tx, Time: time.Now(), GasFeeCap: uint256.NewInt(1), GasTipCap: uint256.NewInt(1), Gas: tx.Gas()}
 	txs, specialTxs := newTransactionsByPriceAndNonce(worker.current.signer, map[common.Address][]*txpool.LazyTransaction{
 		from: {lazy},
-	}, nil, header.BaseFee)
+	}, nil, header.BaseFee, worker.chainConfig, header.Number)
 	if len(specialTxs) != 0 {
 		t.Fatalf("empty-route transaction was classified as special: %v", specialTxs)
 	}
@@ -1508,7 +1508,7 @@ func commitFailedThenTransfer(t *testing.T, worker *worker, chain *core.BlockCha
 	txs, specialTxs := newTransactionsByPriceAndNonce(worker.current.signer, map[common.Address][]*txpool.LazyTransaction{
 		failingFrom:  {lazy(failing)},
 		transferFrom: {lazy(transfer)},
-	}, nil, worker.current.header.BaseFee)
+	}, nil, worker.current.header.BaseFee, worker.chainConfig, worker.current.header.Number)
 
 	worker.current.commitTransactions(new(event.TypeMux), feeCapacity, txs, specialTxs, chain, &event.Feed{})
 	if len(worker.current.txs) != 1 || worker.current.txs[0].Hash() != transfer.Hash() {

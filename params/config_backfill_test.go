@@ -149,6 +149,7 @@ func TestForEachChainConfigForkBlockCoversStandardAndXDCForks(t *testing.T) {
 		"TIPProportionalRewardBlock",
 		"TIPFoundationWalletBlock",
 		"TIPValidatorOrderBlock",
+		"TIPRandomizeDisableBlock",
 	}
 
 	if !reflect.DeepEqual(got, want) {
