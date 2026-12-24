@@ -54,11 +54,15 @@ type session struct {
 	writeKey     []byte
 	readKey      []byte
 	nonceCounter uint32
+	confirmed    bool
 }
+
+// Session is an established encryption session.
+type Session = session
 
 // keysFlipped returns a copy of s with the read and write keys flipped.
 func (s *session) keysFlipped() *session {
-	return &session{s.readKey, s.writeKey, s.nonceCounter}
+	return &session{writeKey: s.readKey, readKey: s.writeKey, nonceCounter: s.nonceCounter}
 }
 
 func NewSessionCache(maxItems int, clock mclock.Clock) *SessionCache {
@@ -93,14 +97,6 @@ func (sc *SessionCache) nextNonce(s *session) (Nonce, error) {
 func (sc *SessionCache) session(id enode.ID, addr string) *session {
 	s, _ := sc.sessions.Get(sessionID{id, addr})
 	return s
-}
-
-// readKey returns the current read key for the given node.
-func (sc *SessionCache) readKey(id enode.ID, addr string) []byte {
-	if s := sc.session(id, addr); s != nil {
-		return s.readKey
-	}
-	return nil
 }
 
 // storeNewSession stores new encryption keys in the cache.

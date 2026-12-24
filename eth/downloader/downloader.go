@@ -59,7 +59,6 @@ var (
 	ttlScaling       = 3                        // Constant scaling factor for RTT -> TTL conversion
 	ttlLimit         = time.Minute              // Maximum TTL allowance to prevent reaching crazy timeouts
 
-	qosTuningPeers   = 5    // Number of peers to tune based on (best peers)
 	qosConfidenceCap = 10   // Number of peers above which not to modify RTT confidence
 	qosTuningImpact  = 0.25 // Impact that a new tuning target has on the previous value
 
@@ -150,12 +149,12 @@ type Downloader struct {
 	pivotGapLock    sync.RWMutex // Protects pivotGapNumbers
 
 	// Channels
-	headerCh      chan dataPack        // Channel receiving inbound block headers
-	bodyCh        chan dataPack        // Channel receiving inbound block bodies
-	receiptCh     chan dataPack        // Channel receiving inbound receipts
-	bodyWakeCh    chan bool            // Channel to signal the block body fetcher of new tasks
-	receiptWakeCh chan bool            // Channel to signal the receipt fetcher of new tasks
-	headerProcCh  chan []*types.Header // Channel to feed the header processor new tasks
+	headerCh      chan dataPack    // Channel receiving inbound block headers
+	bodyCh        chan dataPack    // Channel receiving inbound block bodies
+	receiptCh     chan dataPack    // Channel receiving inbound receipts
+	bodyWakeCh    chan bool        // Channel to signal the block body fetcher of new tasks
+	receiptWakeCh chan bool        // Channel to signal the receipt fetcher of new tasks
+	headerProcCh  chan *headerTask // Channel to feed the header processor new tasks
 
 	// for stateFetcher
 	stateSyncStart chan *stateSync
@@ -266,7 +265,7 @@ func New(stateDb ethdb.Database, mux *event.TypeMux, chain BlockChain, lightchai
 		receiptCh:           make(chan dataPack, 1),
 		bodyWakeCh:          make(chan bool, 1),
 		receiptWakeCh:       make(chan bool, 1),
-		headerProcCh:        make(chan []*types.Header, 1),
+		headerProcCh:        make(chan *headerTask, 1),
 		quitCh:              make(chan struct{}),
 		stateCh:             make(chan dataPack),
 		stateSyncStart:      make(chan *stateSync),
@@ -303,10 +302,17 @@ func (d *Downloader) SetPivotBlock(number uint64, hash common.Hash, root common.
 }
 
 // gapPivotNumbers returns the gap blocks below a fast sync pivot whose snapshots the
-// epoch switches after the pivot read: N - N%Epoch - Gap and every later gap block
+// blocks after the pivot read: (N - N%Epoch - 2*Epoch) - Gap and every later gap block
 // below N. Blocks below the pivot are never executed, so these snapshots have to be
 // built from state synced for them. It returns nil when XDPoS is not configured or
 // the schedule designates no gap block.
+//
+// The list starts two epochs before the pivot's epoch, not at it. An epoch switch only
+// reads the snapshot of the gap block just before it, but the reward checkpoint pays
+// the epoch two switches back and, from TIPTieredReward, reads that epoch's standby
+// pool from its own gap snapshot. For the first checkpoint after the pivot that epoch
+// switch lies below the pivot, and a v2 epoch spans at most Epoch blocks (a round per
+// block at least), so it is less than 2*Epoch blocks below N.
 func (d *Downloader) gapPivotNumbers(number uint64) []uint64 {
 	cfg := d.blockchain.Config().XDPoS
 	if cfg == nil {
@@ -318,10 +324,10 @@ func (d *Downloader) gapPivotNumbers(number uint64) []uint64 {
 	}
 	epoch, gap := cfg.Epoch, cfg.Gap
 	epochBase := number - number%epoch
-	// The epoch start anchors the list, unless it sits within the first gap of the
-	// chain: the pivot is then inside the first epoch and the trigger itself is the
-	// smallest gap height strictly below it. This is deliberately not
-	// GapBlockNumber's answer, which reports 0 for that shape; SetPivotBlock walks
+	epochBase -= min(epochBase, 2*epoch)
+	// That epoch start anchors the list, unless it sits within the first gap of the
+	// chain: the trigger itself is then the smallest gap height. This is deliberately
+	// not GapBlockNumber's answer, which reports 0 for that shape; SetPivotBlock walks
 	// the list to sync the snapshots those heights carry, and 0 carries none.
 	baseGap := trigger
 	if epochBase >= gap {
@@ -798,7 +804,7 @@ func (d *Downloader) Terminate() {
 func (d *Downloader) fetchHeight(p *peerConnection, hash common.Hash) (*types.Header, error) {
 	// xdc/166 answers through the per-request sink, so fetch the head directly.
 	if p.version >= eth.XDC166 {
-		headers, err := d.fetchHeadersByHash(p, hash, 1, 0, false)
+		headers, _, err := d.fetchHeadersByHash(p, hash, 1, 0, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1123,6 +1129,22 @@ func (d *Downloader) findAncestor(p *peerConnection, remoteHeader *types.Header)
 	return start, nil
 }
 
+// delayReorgProtectedHeaders withholds the trailing reorg-protection delay
+// from a batch, or returns it whole when withholding every header would stall
+// the fetch loop.
+func delayReorgProtectedHeaders(logger log.Logger, tag string, head uint64, headers []*types.Header) []*types.Header {
+	if len(headers) == 0 || head+uint64(reorgProtThreshold) >= headers[len(headers)-1].Number.Uint64() {
+		return headers
+	}
+	n := len(headers)
+	if n <= reorgProtHeaderDelay {
+		logger.Debug(tag+" reorg protection skipped: would remove all headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n)
+		return headers
+	}
+	logger.Debug(tag+" reorg protection delaying headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n, "delaying", reorgProtHeaderDelay, "remaining", n-reorgProtHeaderDelay)
+	return headers[:n-reorgProtHeaderDelay]
+}
+
 // fetchHeaders keeps retrieving headers concurrently from the number
 // requested, until no more are returned, potentially throttling on the way. To
 // facilitate concurrency but still protect against malicious nodes sending bad
@@ -1204,21 +1226,23 @@ func (d *Downloader) fetchHeaders(p *peerConnection, from uint64, pivot uint64) 
 				}
 			}
 			headers := packet.(*headerPack).headers
+			hashes := packet.(*headerPack).hashes
 
 			// If we received a skeleton batch, resolve internals concurrently
 			if skeleton {
-				filled, proced, err := d.fillHeaderSkeleton(p, from, headers)
+				filled, hashset, proced, err := d.fillHeaderSkeleton(p, from, headers)
 				if err != nil {
 					p.log.Debug("Skeleton chain invalid", "err", err)
 					return fmt.Errorf("%w: %v", errInvalidChain, err)
 				}
 				headers = filled[proced:]
+				hashes = hashset[proced:]
 				from += uint64(proced)
 			} else {
 				// If we're closing in on the chain head, but haven't yet reached it, delay
 				// the last few headers so mini reorgs on the head don't cause invalid hash
 				// chain errors.
-				if n := len(headers); n > 0 {
+				if len(headers) > 0 {
 					// Retrieve the current head we're at
 					head := uint64(0)
 					if mode == LightSync {
@@ -1229,25 +1253,18 @@ func (d *Downloader) fetchHeaders(p *peerConnection, from uint64, pivot uint64) 
 							head = full
 						}
 					}
-					// If the head is way older than this batch, delay the last few headers
-					if head+uint64(reorgProtThreshold) < headers[n-1].Number.Uint64() {
-						delay := reorgProtHeaderDelay
-						// Only apply the delay if there are headers remaining after cutting,
-						// to avoid looping forever without making progress.
-						if n > delay {
-							p.log.Debug("[fetchHeaders] reorg protection delaying headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n, "delaying", delay, "remaining", n-delay)
-							headers = headers[:n-delay]
-						} else {
-							p.log.Debug("[fetchHeaders] reorg protection skipped: would remove all headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n)
-						}
-					}
+					headers = delayReorgProtectedHeaders(p.log, "[fetchHeaders]", head, headers)
+					hashes = hashes[:len(headers)]
 				}
 			}
 			// Insert all the new headers and fetch the next batch
 			if len(headers) > 0 {
 				p.log.Trace("Scheduling new headers", "count", len(headers), "from", from)
 				select {
-				case d.headerProcCh <- headers:
+				case d.headerProcCh <- &headerTask{
+					headers: headers,
+					hashes:  hashes,
+				}:
 				case <-d.cancelCh:
 					return errCanceled
 				}
@@ -1308,7 +1325,7 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 		return hash == headHash
 	}
 
-	getHeaders := func(from uint64) ([]*types.Header, error) {
+	getHeaders := func(from uint64) ([]*types.Header, []common.Hash, error) {
 		if skeleton {
 			p.log.Trace("Fetching skeleton headers", "count", MaxHeaderFetch, "from", from)
 			return d.fetchHeadersByNumber(p, from+uint64(MaxHeaderFetch)-1, MaxSkeletonSize, MaxHeaderFetch-1, false)
@@ -1317,7 +1334,7 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 		return d.fetchHeadersByNumber(p, from, MaxHeaderFetch, 0, false)
 	}
 	for {
-		headers, err := getHeaders(from)
+		headers, hashes, err := getHeaders(from)
 		switch err {
 		case nil:
 		case errCanceled:
@@ -1386,12 +1403,13 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 			}
 		}
 		if skeleton {
-			filled, proced, err := d.fillHeaderSkeleton(p, from, headers)
+			filled, hashset, proced, err := d.fillHeaderSkeleton(p, from, headers)
 			if err != nil {
 				p.log.Debug("Skeleton chain invalid", "err", err)
 				return fmt.Errorf("%w: %v", errInvalidChain, err)
 			}
 			headers = filled[proced:]
+			hashes = hashset[proced:]
 			from += uint64(proced)
 		} else {
 			// A malicious peer may withhold advertised headers indefinitely. A
@@ -1403,7 +1421,7 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 			}
 			// Delay the last headers near the head so mini reorgs do not break
 			// hash continuity.
-			if n := len(headers); n > 0 {
+			if len(headers) > 0 {
 				head := uint64(0)
 				if mode == LightSync {
 					head = d.lightchain.CurrentHeader().Number.Uint64()
@@ -1413,21 +1431,17 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 						head = full
 					}
 				}
-				if head+uint64(reorgProtThreshold) < headers[n-1].Number.Uint64() {
-					delay := reorgProtHeaderDelay
-					if n > delay {
-						p.log.Debug("[fetchHeaders166] reorg protection delaying headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n, "delaying", delay, "remaining", n-delay)
-						headers = headers[:n-delay]
-					} else {
-						p.log.Debug("[fetchHeaders166] reorg protection skipped: would remove all headers", "localHead", head, "lastHeaderNum", headers[n-1].Number.Uint64(), "threshold", reorgProtThreshold, "totalReceived", n)
-					}
-				}
+				headers = delayReorgProtectedHeaders(p.log, "[fetchHeaders166]", head, headers)
+				hashes = hashes[:len(headers)]
 			}
 		}
 		if len(headers) > 0 {
 			p.log.Trace("Scheduling new headers", "count", len(headers), "from", from)
 			select {
-			case d.headerProcCh <- headers:
+			case d.headerProcCh <- &headerTask{
+				headers: headers,
+				hashes:  hashes,
+			}:
 			case <-d.cancelCh:
 				return errCanceled
 			}
@@ -1453,7 +1467,7 @@ func (d *Downloader) fetchHeaders166(p *peerConnection, from uint64, pivot uint6
 //
 // The method returs the entire filled skeleton and also the number of headers
 // already forwarded for processing.
-func (d *Downloader) fillHeaderSkeleton(p *peerConnection, from uint64, skeleton []*types.Header) ([]*types.Header, int, error) {
+func (d *Downloader) fillHeaderSkeleton(p *peerConnection, from uint64, skeleton []*types.Header) ([]*types.Header, []common.Hash, int, error) {
 	log.Debug("Filling up skeleton", "from", from)
 	d.queue.ScheduleSkeleton(from, skeleton)
 
@@ -1468,7 +1482,7 @@ func (d *Downloader) fillHeaderSkeleton(p *peerConnection, from uint64, skeleton
 		var (
 			deliver = func(packet dataPack) (int, error) {
 				pack := packet.(*headerPack)
-				return d.queue.DeliverHeaders(pack.peerId, pack.headers, d.headerProcCh)
+				return d.queue.DeliverHeaders(pack.peerId, pack.headers, pack.hashes, d.headerProcCh)
 			}
 			expire  = func() map[string]int { return d.queue.ExpireHeaders(d.requestTTL()) }
 			reserve = func(p *peerConnection, count int) (*fetchRequest, bool, bool) {
@@ -1486,8 +1500,8 @@ func (d *Downloader) fillHeaderSkeleton(p *peerConnection, from uint64, skeleton
 	}
 	log.Debug("Skeleton fill terminated", "err", err)
 
-	filled, proced := d.queue.RetrieveHeaders()
-	return filled, proced, err
+	filled, hashes, proced := d.queue.RetrieveHeaders()
+	return filled, hashes, proced, err
 }
 
 // fetchBodies iteratively downloads the scheduled block bodies, taking any
@@ -1499,7 +1513,7 @@ func (d *Downloader) fetchBodies(from uint64) error {
 	var (
 		deliver = func(packet dataPack) (int, error) {
 			pack := packet.(*bodyPack)
-			return d.queue.DeliverBodies(pack.peerId, pack.transactions, pack.uncles)
+			return d.queue.DeliverBodies(pack.peerId, pack.transactions, pack.txHashes, pack.uncles, pack.uncleHashes)
 		}
 		expire   = func() map[string]int { return d.queue.ExpireBodies(d.requestTTL()) }
 		fetch    = func(p *peerConnection, req *fetchRequest) error { return p.FetchBodies(req) }
@@ -1523,7 +1537,7 @@ func (d *Downloader) fetchReceipts(from uint64) error {
 	var (
 		deliver = func(packet dataPack) (int, error) {
 			pack := packet.(*receiptPack)
-			return d.queue.DeliverReceipts(pack.peerId, pack.receipts)
+			return d.queue.DeliverReceipts(pack.peerId, pack.receipts, pack.hashes)
 		}
 		expire   = func() map[string]int { return d.queue.ExpireReceipts(d.requestTTL()) }
 		fetch    = func(p *peerConnection, req *fetchRequest) error { return p.FetchReceipts(req) }
@@ -1766,7 +1780,9 @@ func (d *Downloader) processHeaders(origin uint64, pivot uint64, td *big.Int) er
 		// can trail the headers the peer already delivered. A bailing peer
 		// never advances it, keeping the stalling-peer detection intact.
 		lastInserted *types.Header
+		timer        = time.NewTimer(time.Second)
 	)
+	defer timer.Stop()
 	defer func() {
 		if len(rollback) > 0 {
 			// Flatten the headers and roll them back
@@ -1801,9 +1817,9 @@ func (d *Downloader) processHeaders(origin uint64, pivot uint64, td *big.Int) er
 			rollbackErr = errCanceled
 			return errCanceled
 
-		case headers := <-d.headerProcCh:
+		case task := <-d.headerProcCh:
 			// Terminate header processing if we synced up
-			if len(headers) == 0 {
+			if task == nil || len(task.headers) == 0 {
 				// Notify everyone that headers are fully processed
 				for _, ch := range []chan bool{d.bodyWakeCh, d.receiptWakeCh} {
 					select {
@@ -1850,6 +1866,8 @@ func (d *Downloader) processHeaders(origin uint64, pivot uint64, td *big.Int) er
 				return nil
 			}
 			// Otherwise split the chunk of headers into batches and process them
+			headers, hashes := task.headers, task.hashes
+
 			gotHeaders = true
 			for len(headers) > 0 {
 				// Terminate if something failed in between processing chunks
@@ -1864,31 +1882,32 @@ func (d *Downloader) processHeaders(origin uint64, pivot uint64, td *big.Int) er
 				if limit > len(headers) {
 					limit = len(headers)
 				}
-				chunk := headers[:limit]
+				chunkHeaders := headers[:limit]
+				chunkHashes := hashes[:limit]
 				// In case of header only syncing, validate the chunk immediately
 				if mode == FastSync || mode == LightSync {
 					// Collect the yet unknown headers to mark them as uncertain
 					unknown := make([]*types.Header, 0, len(headers))
-					for _, header := range chunk {
-						if !d.lightchain.HasHeader(header.Hash(), header.Number.Uint64()) {
+					for i, header := range chunkHeaders {
+						if !d.lightchain.HasHeader(chunkHashes[i], header.Number.Uint64()) {
 							unknown = append(unknown, header)
 						}
 					}
 					// If we're importing pure headers, verify with frequency=0.
 					// It's okay since in InsertChain, headers are verified again (full verify)
 					frequency := fsHeaderCheckFrequency
-					if n, err := d.lightchain.InsertHeaderChain(chunk, frequency); err != nil {
+					if n, err := d.lightchain.InsertHeaderChain(chunkHeaders, frequency); err != nil {
 						rollbackErr = err
 						// If some headers were inserted, add them too to the rollback list
 						if n > 0 {
-							rollback = append(rollback, chunk[:n]...)
+							rollback = append(rollback, chunkHeaders[:n]...)
 						}
 						// A local condition says nothing about the peer that served the headers, so
 						// it must not become the errInvalidChain that drops it. See localInsertFailure.
 						if d.blockchain.IsLocalInsertError(err) {
-							return d.localInsertFailure(localInsertStop{where: whereHeaders, from: chunk[0].Number, index: n}, err)
+							return d.localInsertFailure(localInsertStop{where: whereHeaders, from: chunkHeaders[0].Number, index: n}, err)
 						}
-						log.Debug("Invalid header encountered", "number", chunk[n].Number, "hash", chunk[n].Hash(), "parent", chunk[n].ParentHash, "err", err)
+						log.Debug("Invalid header encountered", "number", chunkHeaders[n].Number, "hash", chunkHashes[n], "parent", chunkHeaders[n].ParentHash, "err", err)
 						return fmt.Errorf("%w: %w", errInvalidChain, err)
 					}
 					// All verifications passed, store newly found uncertain headers
@@ -1896,27 +1915,35 @@ func (d *Downloader) processHeaders(origin uint64, pivot uint64, td *big.Int) er
 					if len(rollback) > fsHeaderSafetyNet {
 						rollback = append(rollback[:0], rollback[len(rollback)-fsHeaderSafetyNet:]...)
 					}
-					lastInserted = chunk[len(chunk)-1]
+					lastInserted = chunkHeaders[len(chunkHeaders)-1]
 				}
 				// Unless we're doing light chains, schedule the headers for associated content retrieval
 				if mode == FullSync || mode == FastSync {
 					// If we've reached the allowed number of pending headers, stall a bit
 					for d.queue.PendingBlocks() >= maxQueuedHeaders || d.queue.PendingReceipts() >= maxQueuedHeaders {
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						timer.Reset(time.Second)
 						select {
 						case <-d.cancelCh:
 							rollbackErr = errCanceled
 							return errCanceled
-						case <-time.After(time.Second):
+						case <-timer.C:
 						}
 					}
 					// Otherwise insert the headers for content retrieval
-					inserts := d.queue.Schedule(chunk, origin)
-					if len(inserts) != len(chunk) {
-						rollbackErr = fmt.Errorf("stale headers: len inserts %v len(chunk) %v", len(inserts), len(chunk))
+					inserts := d.queue.Schedule(chunkHeaders, chunkHashes, origin)
+					if len(inserts) != len(chunkHeaders) {
+						rollbackErr = fmt.Errorf("stale headers: len inserts %v len(chunk) %v", len(inserts), len(chunkHeaders))
 						return fmt.Errorf("%w: stale headers", errBadPeer)
 					}
 				}
 				headers = headers[limit:]
+				hashes = hashes[limit:]
 				origin += uint64(limit)
 			}
 
@@ -1927,7 +1954,7 @@ func (d *Downloader) processHeaders(origin uint64, pivot uint64, td *big.Int) er
 			}
 			d.syncStatsLock.Unlock()
 
-			// Signal the content downloaders of the availablility of new tasks
+			// Signal the content downloaders of the availability of new tasks
 			for _, ch := range []chan bool{d.bodyWakeCh, d.receiptWakeCh} {
 				select {
 				case ch <- true:
@@ -2294,7 +2321,9 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 	var (
 		oldPivot *fetchResult   // Locked in pivot block, might change eventually
 		oldTail  []*fetchResult // Downloaded content after the pivot
+		timer    = time.NewTimer(time.Second)
 	)
+	defer timer.Stop()
 	for {
 		// Wait for the next batch of downloaded data to be available, and if the pivot
 		// block became stale, move the goalpost
@@ -2362,6 +2391,13 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 				oldPivot = P
 			}
 			// Wait for completion, occasionally checking for pivot staleness
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(time.Second)
 			select {
 			case <-sync.done:
 				if sync.err != nil {
@@ -2401,12 +2437,15 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 						return err
 					}
 				}
+				if err := d.generatePivotGapSnapshot(P.Header); err != nil {
+					return err
+				}
 				if err := d.commitPivotBlock(P); err != nil {
 					return err
 				}
 				oldPivot = nil
 
-			case <-time.After(time.Second):
+			case <-timer.C:
 				oldTail = afterP
 				continue
 			}
@@ -2451,27 +2490,53 @@ func (d *Downloader) syncGapPivots(P *fetchResult, gapNumbers []uint64, pendingG
 		if !ok {
 			return fmt.Errorf("gap pivot block hash %d not found", gapNum)
 		}
-		statedb, err := state.New(root, state.NewDatabase(d.stateDB))
-		if err != nil {
-			log.Error("Failed to create state for gap pivot snapshot", "number", gapNum, "root", root, "err", err)
+		if err := d.storeGapSnapshot(gapNum, gapHash, root); err != nil {
 			return err
 		}
-		snap, err := d.generateSnapshot(statedb, gapNum, gapHash)
-		if err != nil {
-			// Abort fast sync instead of persisting an empty or partial
-			// snapshot that would permanently mask the gap. A normal chain
-			// always has masternode candidates at a gap block, so this
-			// failure means the gap block state itself is abnormal: retrying
-			// fast sync hits the same block again. The operator must resync
-			// with a clean data directory or restore valid gap block state
-			// before fast sync can complete.
-			log.Error("Failed to generate snapshot for gap pivot", "number", gapNum, "hash", gapHash, "err", err)
-			return err
-		}
-		log.Info("Gap pivot snapshot generated", "number", gapNum, "hash", gapHash.Hex(), "candidates", len(snap.NextEpochCandidates))
 		syncedGaps[gapNum] = true
 	}
 	log.Info("All gap pivot state syncs complete", "count", len(gapNumbers))
+	return nil
+}
+
+// generatePivotGapSnapshot persists the V2 masternode snapshot of the fast-sync
+// pivot itself when it lands directly on a V2 gap block. gapPivotNumbers only
+// lists gap blocks strictly below the pivot, and commitPivotBlock does not
+// execute the pivot block, so without this step the pivot's already-synced
+// state would never yield a snapshot before full sync begins at P+1.
+func (d *Downloader) generatePivotGapSnapshot(header *types.Header) error {
+	chainCfg := d.blockchain.Config()
+	if chainCfg == nil || chainCfg.XDPoS == nil {
+		return nil
+	}
+	cfg := chainCfg.XDPoS
+	if !cfg.IsGapBlock(header.Number.Uint64()) || cfg.BlockConsensusVersion(header.Number) != params.ConsensusEngineVersion2 {
+		return nil
+	}
+	return d.storeGapSnapshot(header.Number.Uint64(), header.Hash(), header.Root)
+}
+
+// storeGapSnapshot opens the already-synced state trie at root and persists
+// the derived V2 masternode snapshot for the gap block.
+func (d *Downloader) storeGapSnapshot(number uint64, hash, root common.Hash) error {
+	statedb, err := state.New(root, state.NewDatabase(d.stateDB))
+	if err != nil {
+		log.Error("Failed to create state for gap pivot snapshot", "number", number, "root", root, "err", err)
+		return err
+	}
+	snap, err := d.generateSnapshot(statedb, number, hash)
+	if err != nil {
+		// Abort fast sync instead of persisting an empty or partial
+		// snapshot that would permanently mask the gap. A normal chain
+		// always has masternode candidates at a gap block, so this
+		// failure means the gap block state itself is abnormal: retrying
+		// fast sync hits the same block again. The operator must resync
+		// with a clean data directory or restore valid gap block state
+		// before fast sync can complete.
+		log.Error("Failed to generate snapshot for gap pivot", "number", number, "hash", hash, "err", err)
+		return err
+	}
+	log.Info("Gap pivot snapshot generated", "number", number, "hash", hash.Hex(), "candidates", len(snap.NextEpochCandidates))
 	return nil
 }
 
@@ -2573,22 +2638,101 @@ func (d *Downloader) commitPivotBlock(result *fetchResult) error {
 // DeliverHeaders injects a new batch of block headers received from a remote
 // node into the download schedule.
 func (d *Downloader) DeliverHeaders(id string, headers []*types.Header) (err error) {
-	return d.deliver(id, d.headerCh, &headerPack{id, headers}, headerInMeter, headerDropMeter)
+	// Header replies are not always queue-scheduled: the sync origin answers the
+	// skeleton and head probes through this path. Keep the frame intact for the
+	// delivery meters and the queue's length check, and hash every header since
+	// one Keccak is cheap even beyond MaxHeaderFetch.
+	packet := &headerPack{peerId: id, headers: headers}
+	cancel, err := d.deliveryCancel(packet, headerInMeter, headerDropMeter)
+	if err != nil {
+		return err
+	}
+	packet.hashes = make([]common.Hash, len(headers))
+	for i, header := range headers {
+		packet.hashes[i] = header.Hash()
+	}
+	return d.deliverWithCancel(id, d.headerCh, packet, headerInMeter, headerDropMeter, cancel)
 }
 
 // DeliverBodies injects a new batch of block bodies received from a remote node.
 func (d *Downloader) DeliverBodies(id string, transactions [][]*types.Transaction, uncles [][]*types.Header) (err error) {
-	return d.deliver(id, d.bodyCh, &bodyPack{id, transactions, uncles}, bodyInMeter, bodyDropMeter)
+	packet := &bodyPack{peerId: id, transactions: transactions, uncles: uncles}
+	cancel, err := d.deliveryCancel(packet, bodyInMeter, bodyDropMeter)
+	if err != nil {
+		return err
+	}
+	// Hash only the prefix the pending request can validate: an overlong reply
+	// must not force trie work on data the queue discards.
+	limit, err := d.deliveryRequestLimit(packet, bodyType, bodyInMeter, bodyDropMeter)
+	if err != nil {
+		return err
+	}
+	packet.txHashes = make([]common.Hash, limit)
+	packet.uncleHashes = make([]common.Hash, limit)
+	hasher := trie.NewStackTrie(nil)
+	for i := 0; i < limit; i++ {
+		packet.txHashes[i] = types.DeriveSha(types.Transactions(transactions[i]), hasher)
+		packet.uncleHashes[i] = types.CalcUncleHash(uncles[i])
+	}
+	return d.deliverWithCancel(id, d.bodyCh, packet, bodyInMeter, bodyDropMeter, cancel)
 }
 
 // DeliverReceipts injects a new batch of receipts received from a remote node.
 func (d *Downloader) DeliverReceipts(id string, receipts [][]*types.Receipt) (err error) {
-	return d.deliver(id, d.receiptCh, &receiptPack{id, receipts}, receiptInMeter, receiptDropMeter)
+	packet := &receiptPack{peerId: id, receipts: receipts}
+	cancel, err := d.deliveryCancel(packet, receiptInMeter, receiptDropMeter)
+	if err != nil {
+		return err
+	}
+	// See DeliverBodies: cap hashing at the requested prefix
+	limit, err := d.deliveryRequestLimit(packet, receiptType, receiptInMeter, receiptDropMeter)
+	if err != nil {
+		return err
+	}
+	packet.hashes = make([]common.Hash, limit)
+	hasher := trie.NewStackTrie(nil)
+	for i := 0; i < limit; i++ {
+		packet.hashes[i] = types.DeriveSha(types.Receipts(receipts[i]), hasher)
+	}
+	return d.deliverWithCancel(id, d.receiptCh, packet, receiptInMeter, receiptDropMeter, cancel)
 }
 
 // DeliverNodeData injects a new batch of node state data received from a remote node.
 func (d *Downloader) DeliverNodeData(id string, data [][]byte) (err error) {
 	return d.deliver(id, d.stateCh, &statePack{id, data}, stateInMeter, stateDropMeter)
+}
+
+// deliveryRequestLimit returns how many packet items the pending queue request
+// can validate, or errNoFetchesPending when there is none. The rejection marks
+// the meters like deliverWithCancel so it is counted once.
+func (d *Downloader) deliveryRequestLimit(packet dataPack, kind uint, inMeter, dropMeter *metrics.Meter) (int, error) {
+	limit := d.queue.PendingRequest(packet.PeerId(), kind)
+	if limit < 0 {
+		inMeter.Mark(int64(packet.Items()))
+		dropMeter.Mark(int64(packet.Items()))
+		return 0, errNoFetchesPending
+	}
+	if items := packet.Items(); items < limit {
+		limit = items
+	}
+	return limit, nil
+}
+
+// deliveryCancel returns the active sync's cancellation channel for a packet
+// that still needs local preprocessing, or errNoSyncActive when none is active.
+// The rejection marks the meters like deliverWithCancel so it is counted once.
+func (d *Downloader) deliveryCancel(packet dataPack, inMeter, dropMeter *metrics.Meter) (<-chan struct{}, error) {
+	cancel := d.cancelSignal()
+	if cancel != nil {
+		select {
+		case <-cancel:
+		default:
+			return cancel, nil
+		}
+	}
+	inMeter.Mark(int64(packet.Items()))
+	dropMeter.Mark(int64(packet.Items()))
+	return nil, errNoSyncActive
 }
 
 // deliver injects a new batch of data received from a remote node.

@@ -21,11 +21,24 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/p2p/simulations/pipes"
 	"github.com/davecgh/go-spew/spew"
 )
+
+func TestMsgWriteTimeout(t *testing.T) {
+	if got := msgWriteTimeout(Msg{}); got != frameWriteTimeout {
+		t.Fatalf("default timeout = %v, want %v", got, frameWriteTimeout)
+	}
+	if got := msgWriteTimeout(Msg{WriteTimeout: time.Second}); got != time.Second {
+		t.Fatalf("short timeout = %v, want %v", got, time.Second)
+	}
+	if got := msgWriteTimeout(Msg{WriteTimeout: frameWriteTimeout + time.Second}); got != frameWriteTimeout {
+		t.Fatalf("capped timeout = %v, want %v", got, frameWriteTimeout)
+	}
+}
 
 func TestProtocolHandshake(t *testing.T) {
 	var (

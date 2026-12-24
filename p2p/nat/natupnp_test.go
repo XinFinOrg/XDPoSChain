@@ -17,15 +17,23 @@
 package nat
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/huin/goupnp"
+	"github.com/huin/goupnp/dcps/internetgateway2"
 	"github.com/huin/goupnp/httpu"
+	"github.com/huin/goupnp/soap"
 )
 
 func TestUPNP_DDWRT(t *testing.T) {
@@ -171,6 +179,197 @@ func TestUPNP_DDWRT(t *testing.T) {
 	wantURL := "http://" + dev.listener.Addr().String() + "/InternetGatewayDevice.xml"
 	if upnp.dev.URLBaseStr != wantURL {
 		t.Errorf("upnp.dev.URLBaseStr mismatch: got %q, want %q", upnp.dev.URLBaseStr, wantURL)
+	}
+}
+
+type fakeUPnPClient struct {
+	addErrors   []error
+	addPorts    []uint16
+	intPorts    []uint16
+	deletePorts []uint16
+}
+
+func (c *fakeUPnPClient) GetExternalIPAddress() (string, error) {
+	return "203.0.113.1", nil
+}
+
+func (c *fakeUPnPClient) GetNATRSIPStatus() (bool, bool, error) {
+	return false, true, nil
+}
+
+func (c *fakeUPnPClient) AddPortMapping(_ string, extport uint16, _ string, intport uint16, _ string, _ bool, _ string, _ uint32) error {
+	c.addPorts = append(c.addPorts, extport)
+	c.intPorts = append(c.intPorts, intport)
+	if i := len(c.addPorts) - 1; i < len(c.addErrors) {
+		return c.addErrors[i]
+	}
+	return nil
+}
+
+func (c *fakeUPnPClient) DeletePortMapping(_ string, extport uint16, _ string) error {
+	c.deletePorts = append(c.deletePorts, extport)
+	return nil
+}
+
+func newTestUPnP(t *testing.T, client upnpClient) *upnp {
+	t.Helper()
+	return &upnp{
+		dev:     &goupnp.RootDevice{URLBase: url.URL{Scheme: "http", Host: "127.0.0.1:1900"}},
+		service: "test",
+		client:  client,
+	}
+}
+
+func TestUPNPAddMapping(t *testing.T) {
+	t.Run("initial request preserves existing mapping", func(t *testing.T) {
+		client := &fakeUPnPClient{}
+		n := newTestUPnP(t, client)
+		port, err := n.AddMapping("tcp", 0, 30303, "test", time.Minute)
+		if err != nil {
+			t.Fatalf("AddMapping failed: %v", err)
+		}
+		if port != 30303 {
+			t.Errorf("wrong mapped port: got %d, want 30303", port)
+		}
+		if len(client.deletePorts) != 0 {
+			t.Errorf("unexpected delete calls: %v", client.deletePorts)
+		}
+		if len(client.addPorts) != 1 || client.addPorts[0] != 30303 || client.intPorts[0] != 30303 {
+			t.Errorf("wrong add calls: external %v, internal %v", client.addPorts, client.intPorts)
+		}
+	})
+
+	t.Run("refresh deletes explicit external port", func(t *testing.T) {
+		client := &fakeUPnPClient{}
+		n := newTestUPnP(t, client)
+		port, err := n.AddMapping("tcp", 30304, 30303, "test", time.Minute)
+		if err != nil {
+			t.Fatalf("AddMapping failed: %v", err)
+		}
+		if port != 30304 {
+			t.Errorf("wrong mapped port: got %d, want 30304", port)
+		}
+		if len(client.deletePorts) != 1 || client.deletePorts[0] != 30304 {
+			t.Errorf("wrong delete calls: %v", client.deletePorts)
+		}
+		if len(client.addPorts) != 1 || client.addPorts[0] != 30304 || client.intPorts[0] != 30303 {
+			t.Errorf("wrong add calls: external %v, internal %v", client.addPorts, client.intPorts)
+		}
+	})
+}
+
+func TestUPNPAddMappingFallback(t *testing.T) {
+	t.Run("preferred port succeeds", func(t *testing.T) {
+		client := &fakeUPnPClient{}
+		n := newTestUPnP(t, client)
+		port, err := n.AddMapping("tcp", 0, 30303, "test", time.Minute)
+		if err != nil {
+			t.Fatalf("AddMapping failed: %v", err)
+		}
+		if len(client.addPorts) != 1 || client.addPorts[0] != 30303 || port != 30303 {
+			t.Fatalf("preferred port was not used: calls %v, returned %d", client.addPorts, port)
+		}
+	})
+
+	t.Run("random port retries succeed", func(t *testing.T) {
+		portInUse := errors.New("port in use")
+		client := &fakeUPnPClient{addErrors: []error{portInUse, portInUse}}
+		n := newTestUPnP(t, client)
+		port, err := n.AddMapping("tcp", 0, 30303, "test", time.Minute)
+		if err != nil {
+			t.Fatalf("AddMapping failed: %v", err)
+		}
+		if len(client.addPorts) != 3 {
+			t.Fatalf("wrong number of attempts: got %d, want 3", len(client.addPorts))
+		}
+		if client.addPorts[0] != 30303 {
+			t.Errorf("first attempt used port %d, want 30303", client.addPorts[0])
+		}
+		for _, p := range client.addPorts[1:] {
+			if p < 10000 {
+				t.Errorf("retry used non-random port %d", p)
+			}
+		}
+		if port != client.addPorts[2] {
+			t.Errorf("returned port %d, want fallback port %d", port, client.addPorts[2])
+		}
+		if len(client.deletePorts) != 0 {
+			t.Errorf("unexpected delete calls: %v", client.deletePorts)
+		}
+	})
+
+	t.Run("exhausted retries return error", func(t *testing.T) {
+		portInUse := errors.New("port in use")
+		client := &fakeUPnPClient{addErrors: []error{portInUse, portInUse, portInUse, portInUse}}
+		n := newTestUPnP(t, client)
+		port, err := n.AddMapping("tcp", 0, 30303, "test", time.Minute)
+		if !errors.Is(err, portInUse) {
+			t.Fatalf("wrong error: got %v, want %v", err, portInUse)
+		}
+		if port != 30303 {
+			t.Errorf("returned port %d, want requested port 30303", port)
+		}
+		if len(client.addPorts) != 4 {
+			t.Errorf("wrong number of attempts: got %d, want 4", len(client.addPorts))
+		}
+		if client.addPorts[0] != 30303 {
+			t.Errorf("first attempt used port %d, want 30303", client.addPorts[0])
+		}
+		for _, p := range client.addPorts[1:] {
+			if p < 10000 {
+				t.Errorf("retry used non-random port %d", p)
+			}
+		}
+		if len(client.deletePorts) != 0 {
+			t.Errorf("unexpected delete calls: %v", client.deletePorts)
+		}
+	})
+}
+
+func TestUPNPAddMappingIGDv2ReturnsAssignedPort(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		actions []string
+		bodies  []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		actions = append(actions, r.Header.Get("SOAPACTION"))
+		bodies = append(bodies, string(body))
+		mu.Unlock()
+		io.WriteString(w, `<?xml version="1.0"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+<s:Body><u:AddAnyPortMappingResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:2">
+<NewReservedPort>40002</NewReservedPort>
+</u:AddAnyPortMappingResponse></s:Body></s:Envelope>`)
+	}))
+	defer srv.Close()
+
+	endpoint, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &internetgateway2.WANIPConnection2{
+		ServiceClient: goupnp.ServiceClient{
+			SOAPClient: &soap.SOAPClient{EndpointURL: *endpoint},
+		},
+	}
+	n := newTestUPnP(t, client)
+	port, err := n.AddMapping("tcp", 0, 30303, "test", time.Minute)
+	if err != nil {
+		t.Fatalf("AddMapping failed: %v", err)
+	}
+	if port != 40002 {
+		t.Errorf("wrong mapped port: got %d, want 40002", port)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(actions) != 1 || !strings.Contains(actions[0], "#AddAnyPortMapping") {
+		t.Fatalf("wrong SOAP actions: %v", actions)
+	}
+	if len(bodies) != 1 || !strings.Contains(bodies[0], "<NewExternalPort>30303</NewExternalPort>") {
+		t.Errorf("request did not use preferred external port: %s", bodies[0])
 	}
 }
 

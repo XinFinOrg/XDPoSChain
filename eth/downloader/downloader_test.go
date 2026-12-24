@@ -39,6 +39,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/event"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/metrics"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/trie"
 )
@@ -494,7 +495,7 @@ func (dlp *downloadTesterPeer) Head() (common.Hash, *big.Int) {
 // same request pointer the fetcher tracks.
 func (dlp *downloadTesterPeer) replyPacket(res interface{}, sink chan *eth.Response) (*eth.Request, error) {
 	req := &eth.Request{Peer: dlp.id, Sent: time.Now()}
-	packet := &eth.Response{Req: req, Res: res, Time: 1, Done: make(chan error, 1)}
+	packet := &eth.Response{Req: req, Res: res, Meta: responseMeta(res), Time: 1, Done: make(chan error, 1)}
 
 	// The sink is unbuffered and the sync may end before the consumer reads
 	// the reply; pair the send with its cancellation signal so the producer
@@ -507,6 +508,38 @@ func (dlp *downloadTesterPeer) replyPacket(res interface{}, sink chan *eth.Respo
 		}
 	}()
 	return req, nil
+}
+
+func responseMeta(res interface{}) interface{} {
+	switch res := res.(type) {
+	case *eth.BlockHeadersPacket:
+		hashes := make([]common.Hash, len(*res))
+		for i, header := range *res {
+			hashes[i] = header.Hash()
+		}
+		return hashes
+
+	case *eth.BlockBodiesPacket:
+		var (
+			txsHashes   = make([]common.Hash, len(*res))
+			uncleHashes = make([]common.Hash, len(*res))
+		)
+		hasher := trie.NewStackTrie(nil)
+		for i, body := range *res {
+			txsHashes[i] = types.DeriveSha(types.Transactions(body.Transactions), hasher)
+			uncleHashes[i] = types.CalcUncleHash(body.Uncles)
+		}
+		return [][]common.Hash{txsHashes, uncleHashes}
+
+	case *eth.ReceiptsPacket:
+		hasher := trie.NewStackTrie(nil)
+		hashes := make([]common.Hash, len(*res))
+		for i, receipt := range *res {
+			hashes[i] = types.DeriveSha(types.Receipts(receipt), hasher)
+		}
+		return hashes
+	}
+	return nil
 }
 
 // replyHeaders routes a header response through the xdc/166 sink or the legacy
@@ -1450,8 +1483,8 @@ func testForkedSync(t *testing.T, protocol uint, mode SyncMode) {
 	assertOwnForkedChain(t, tester, testChainBase.len(), []int{chainA.len(), chainB.len()})
 }
 
-// Tests that synchronising against a much shorter but much heavyer fork works
-// corrently and is not dropped.
+// Tests that synchronising against a much shorter but much heavier fork works
+// correctly and is not dropped.
 func TestHeavyForkedSync100Full(t *testing.T)  { testHeavyForkedSync(t, xdc100, FullSync) }
 func TestHeavyForkedSync100Fast(t *testing.T)  { testHeavyForkedSync(t, xdc100, FastSync) }
 func TestHeavyForkedSync164Full(t *testing.T)  { testHeavyForkedSync(t, xdc164, FullSync) }
@@ -1587,6 +1620,192 @@ func TestInactiveDownloader100(t *testing.T) {
 	}
 	if err := tester.downloader.DeliverReceipts("bad peer", [][]*types.Receipt{}); err != errNoSyncActive {
 		t.Errorf("error mismatch: have %v, want %v", err, errNoSyncActive)
+	}
+}
+
+func TestDeliveryCancelInactive(t *testing.T) {
+	d := &Downloader{}
+
+	var (
+		inMeter   = metrics.NewInactiveMeter()
+		dropMeter = metrics.NewInactiveMeter()
+		packet    = &headerPack{headers: make([]*types.Header, 2)}
+	)
+	if _, err := d.deliveryCancel(packet, inMeter, dropMeter); !errors.Is(err, errNoSyncActive) {
+		t.Fatalf("error mismatch: have %v, want %v", err, errNoSyncActive)
+	}
+	if have, want := inMeter.Snapshot().Count(), int64(2); have != want {
+		t.Fatalf("in meter count mismatch: have %d, want %d", have, want)
+	}
+	if have, want := dropMeter.Snapshot().Count(), int64(2); have != want {
+		t.Fatalf("drop meter count mismatch: have %d, want %d", have, want)
+	}
+}
+
+func TestDeliveryCancelActive(t *testing.T) {
+	cancel := make(chan struct{})
+	d := &Downloader{cancelCh: cancel}
+
+	var (
+		inMeter   = metrics.NewInactiveMeter()
+		dropMeter = metrics.NewInactiveMeter()
+		packet    = &receiptPack{receipts: make([][]*types.Receipt, 3)}
+	)
+	got, err := d.deliveryCancel(packet, inMeter, dropMeter)
+	if err != nil {
+		t.Fatalf("active delivery rejected: %v", err)
+	}
+	if got != cancel {
+		t.Fatal("active delivery returned the wrong cancellation channel")
+	}
+	if inMeter.Snapshot().Count() != 0 || dropMeter.Snapshot().Count() != 0 {
+		t.Fatal("active delivery accounted meters before deliverWithCancel")
+	}
+}
+
+func TestDeliveryCancelClosed(t *testing.T) {
+	cancel := make(chan struct{})
+	close(cancel)
+	d := &Downloader{cancelCh: cancel}
+
+	var (
+		inMeter   = metrics.NewInactiveMeter()
+		dropMeter = metrics.NewInactiveMeter()
+		packet    = &bodyPack{transactions: make([][]*types.Transaction, 4), uncles: make([][]*types.Header, 4)}
+	)
+	if _, err := d.deliveryCancel(packet, inMeter, dropMeter); !errors.Is(err, errNoSyncActive) {
+		t.Fatalf("error mismatch: have %v, want %v", err, errNoSyncActive)
+	}
+	if have, want := inMeter.Snapshot().Count(), int64(4); have != want {
+		t.Fatalf("in meter count mismatch: have %d, want %d", have, want)
+	}
+	if have, want := dropMeter.Snapshot().Count(), int64(4); have != want {
+		t.Fatalf("drop meter count mismatch: have %d, want %d", have, want)
+	}
+}
+
+func TestDeliverUnsolicited(t *testing.T) {
+	cancel := make(chan struct{})
+	q := newQueue(10, 10)
+	q.Prepare(1, FastSync)
+	d := &Downloader{queue: q, bodyCh: make(chan dataPack, 1), receiptCh: make(chan dataPack, 1), cancelCh: cancel}
+
+	peer := dummyPeer("peer-1")
+	if err := d.DeliverBodies(peer.id, make([][]*types.Transaction, 4), make([][]*types.Header, 4)); !errors.Is(err, errNoFetchesPending) {
+		t.Fatalf("body delivery error = %v, want %v", err, errNoFetchesPending)
+	}
+	if err := d.DeliverReceipts(peer.id, make([][]*types.Receipt, 4)); !errors.Is(err, errNoFetchesPending) {
+		t.Fatalf("receipt delivery error = %v, want %v", err, errNoFetchesPending)
+	}
+	select {
+	case packet := <-d.bodyCh:
+		t.Fatalf("unsolicited bodies delivered: %v", packet)
+	default:
+	}
+	select {
+	case packet := <-d.receiptCh:
+		t.Fatalf("unsolicited receipts delivered: %v", packet)
+	default:
+	}
+}
+
+func TestDeliverBodiesHashesRequestedPrefix(t *testing.T) {
+	headers := chain.headers()[:8]
+	q, peer, req, txs, _, uncles, _ := reserveBodyBatch(t, headers)
+
+	txs = append(txs, txs[len(txs)-1], txs[len(txs)-1])
+	uncles = append(uncles, uncles[len(uncles)-1], uncles[len(uncles)-1])
+
+	d := &Downloader{queue: q, bodyCh: make(chan dataPack, 1), cancelCh: make(chan struct{})}
+	if err := d.DeliverBodies(peer.id, txs, uncles); err != nil {
+		t.Fatalf("delivery failed: %v", err)
+	}
+	pack := (<-d.bodyCh).(*bodyPack)
+	if len(pack.transactions) != len(txs) {
+		t.Fatalf("delivered %d bodies, want the whole packet of %d", len(pack.transactions), len(txs))
+	}
+	if len(pack.txHashes) != len(req.Headers) || len(pack.uncleHashes) != len(req.Headers) {
+		t.Fatalf("hashed %d/%d bodies, want %d", len(pack.txHashes), len(pack.uncleHashes), len(req.Headers))
+	}
+	for i, header := range req.Headers {
+		if pack.txHashes[i] != header.TxHash || pack.uncleHashes[i] != header.UncleHash {
+			t.Fatalf("body %d hash mismatch", i)
+		}
+	}
+	accepted, err := q.DeliverBodies(peer.id, pack.transactions, pack.txHashes, pack.uncles, pack.uncleHashes)
+	if err != nil || accepted != len(req.Headers) {
+		t.Fatalf("queue delivery failed: accepted %d/%d, err %v", accepted, len(req.Headers), err)
+	}
+}
+
+func TestDeliverReceiptsHashesRequestedPrefix(t *testing.T) {
+	blocks, receipts := makeChain(8, 0, testGenesis, false)
+	headers := make([]*types.Header, len(blocks))
+	for i, block := range blocks {
+		headers[i] = block.Header()
+	}
+
+	q := newQueue(10, 10)
+	q.Prepare(1, FastSync)
+	q.Schedule(headers, headersToHashes(headers), 1)
+
+	peer := dummyPeer("peer-1")
+	req, _, _ := q.ReserveReceipts(peer, len(headers))
+	if req == nil {
+		t.Fatal("failed to reserve receipts")
+	}
+	rcs := make([][]*types.Receipt, 0, len(req.Headers)+2)
+	for _, header := range req.Headers {
+		rcs = append(rcs, receipts[header.Number.Uint64()-1])
+	}
+	rcs = append(rcs, rcs[len(rcs)-1], rcs[len(rcs)-1])
+
+	d := &Downloader{queue: q, receiptCh: make(chan dataPack, 1), cancelCh: make(chan struct{})}
+	if err := d.DeliverReceipts(peer.id, rcs); err != nil {
+		t.Fatalf("delivery failed: %v", err)
+	}
+	pack := (<-d.receiptCh).(*receiptPack)
+	if len(pack.receipts) != len(rcs) {
+		t.Fatalf("delivered %d receipts, want the whole packet of %d", len(pack.receipts), len(rcs))
+	}
+	if len(pack.hashes) != len(req.Headers) {
+		t.Fatalf("hashed %d receipts, want %d", len(pack.hashes), len(req.Headers))
+	}
+	for i, header := range req.Headers {
+		if pack.hashes[i] != header.ReceiptHash {
+			t.Fatalf("receipt %d hash mismatch", i)
+		}
+	}
+	accepted, err := q.DeliverReceipts(peer.id, pack.receipts, pack.hashes)
+	if err != nil || accepted != len(req.Headers) {
+		t.Fatalf("queue delivery failed: accepted %d/%d, err %v", accepted, len(req.Headers), err)
+	}
+}
+
+// Clipping the reply would undercount the delivery meters and hide an overlong
+// skeleton fill from the queue's length check.
+func TestDeliverHeadersKeepsExcess(t *testing.T) {
+	blocks, _ := makeChain(MaxHeaderFetch+4, 0, testGenesis, false)
+	headers := make([]*types.Header, len(blocks))
+	for i, block := range blocks {
+		headers[i] = block.Header()
+	}
+
+	d := &Downloader{headerCh: make(chan dataPack, 1), cancelCh: make(chan struct{})}
+	if err := d.DeliverHeaders("peer-1", headers); err != nil {
+		t.Fatalf("delivery failed: %v", err)
+	}
+	pack := (<-d.headerCh).(*headerPack)
+	if len(pack.headers) != len(headers) {
+		t.Fatalf("delivered %d headers, want %d", len(pack.headers), len(headers))
+	}
+	if len(pack.hashes) != len(headers) {
+		t.Fatalf("hashed %d headers, want %d", len(pack.hashes), len(headers))
+	}
+	for i, header := range pack.headers {
+		if pack.hashes[i] != header.Hash() {
+			t.Fatalf("header %d hash mismatch", i)
+		}
 	}
 }
 
@@ -2893,26 +3112,17 @@ func TestRemoteHeaderRequestSpan(t *testing.T) {
 	}
 }
 
-// Tests that synchronisation succeeds when the peer is slightly ahead but within
-// a range that triggers reorg protection AND causes the skeleton to fail (so
-// full-fetch mode is used, returning very few headers per request).
+// Tests that full-fetch sync makes progress when reorg protection would cut
+// every header in the last batch (ethereum/go-ethereum#17839).
 //
-// This is a regression test for a bug introduced in ethereum/go-ethereum#17839:
-// when the peer is between (reorgProtThreshold, MaxHeaderFetch) blocks ahead,
-// the skeleton request returns 0 headers (peer doesn't have the skeleton range),
-// the downloader falls back to full-fetch. On the last batch only 1-2 headers
-// remain; the reorg-protection delay cuts ALL of them (delay=min(2,n)=n,
-// remaining=0), and the downloader retries every fsHeaderContCheck forever
-// without making progress.
+// In production the stall was permanent because block insertion was blocked by
+// the BFT consensus engine (which itself waited for sync to finish), keeping
+// CurrentBlock low; gap=51 matches that report (local=3,807,570,
+// peer=3,807,621).
 //
-// In production the bug manifested as a permanent stall because block insertion
-// was blocked by the BFT consensus engine (which itself waited for sync to
-// finish), keeping CurrentBlock low. We simulate that condition here by using
-// chainInsertHook to pause insertion long enough that CurrentBlock cannot
-// advance between header-fetch retries.
-//
-// Concretely: gap=51 matches the real-world scenario observed in production
-// (local=3,807,570, peer=3,807,621, localHead+48=3,807,618 < 3,807,621).
+// The test blocks the first insertion until the fetcher requests the block past
+// the peer's head: only the fixed path can issue that request while CurrentBlock
+// is low.
 func TestReorgProtectionDoesNotStallSync100Full(t *testing.T) {
 	testReorgProtectionDoesNotStallSync(t, xdc100, FullSync)
 }
@@ -2933,6 +3143,8 @@ func testReorgProtectionDoesNotStallSync(t *testing.T, protocol uint, mode SyncM
 	// last batch, but < MaxHeaderFetch (192) so the skeleton fails and
 	// full-fetch is used. The critical cases are gap=49 and gap=50 where the
 	// final batch has exactly 2 headers and delay=min(2,2)=2 cuts all of them.
+	// Keep every gap below MaxHeaderFetch: skeleton fill requests are
+	// indistinguishable from full fetches in withheldTrailingHeaders.
 	gaps := []int{
 		reorgProtThreshold + 1,                        // 49: final batch = 2 headers, delay cuts all
 		reorgProtThreshold + 2,                        // 50: final batch = 2 headers, delay cuts all
@@ -2968,41 +3180,56 @@ func testReorgProtectionDoesNotStallSync(t *testing.T, protocol uint, mode SyncM
 				tester.ownChainTd[hash] = td
 			}
 
-			// Delay only the FIRST block-insertion call to keep CurrentBlock low
-			// while fetchHeaders makes its second header request. This reproduces
-			// the key condition of the bug:
-			//
-			//   1. fetchHeaders delivers a first batch (gap-2 headers).
-			//   2. fetchHeaders immediately retries; the last batch has only 2
-			//      headers. The reorg-protection check fires because
-			//      localHead+threshold < peerHead, and delay=min(2,2)=2 would
-			//      cut ALL remaining headers. Without the fix this causes a
-			//      fsHeaderContCheck retry loop that resolves only once
-			//      CurrentBlock advances – which requires the first insertion
-			//      batch to finish.
-			//   3. With insertDelay > fsHeaderContCheck the retry happens before
-			//      CurrentBlock can advance, so the loop iterates at least once.
-			//
-			// Only the first hook call sleeps; subsequent calls are instant.
-			// This avoids compounding delays when there are multiple insertion
-			// batches (e.g. gap=191 may produce two batches: 189 then 2 blocks).
-			//
-			// Timeline (D = insertDelay, R = fsHeaderContCheck):
-			//   WITHOUT fix: D (first insert) + R (one retry) = D + R
-			//   WITH fix:    D (first insert, all headers already queued) ≈ D
-			//
-			// timeout = D + R/2 sits between the two, so fix passes, bug fails.
-			insertDelay := 4 * fsHeaderContCheck         // e.g. 2 s
-			timeout := insertDelay + fsHeaderContCheck/2 // e.g. 2.25 s
+			// Hold the first insertion until the fetcher requests the block past
+			// the peer's head: only the fixed path can queue the headers and issue
+			// that request while insertion is blocked. A fixed sleep raced with
+			// the retry tick.
+			const stallTimeout = 10 * time.Second
+
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			defer unblock()
 
 			var firstHookDone uint32
 			tester.downloader.chainInsertHook = func(_ []*fetchResult) {
 				if atomic.CompareAndSwapUint32(&firstHookDone, 0, 1) {
-					time.Sleep(insertDelay)
+					// Also exit on cancellation: a failing fetcher makes
+					// d.Cancel() wait on cancelWg, which includes this insert.
+					select {
+					case <-release:
+					case <-tester.downloader.cancelSignal():
+					}
 				}
 			}
 
 			tester.newPeer("peer", protocol, peerChain)
+
+			// Record each request with its amount: only a whole batch can be
+			// cut, while ancestor probes ask for one header and skeleton
+			// requests are strided.
+			pastHead := peerChain.headBlock().Number().Uint64() + 1
+			progressed := make(chan struct{})
+			var progressOnce sync.Once
+			var (
+				reqMu   sync.Mutex
+				origins []headerRequest
+			)
+			tester.peers["peer"].requestHook = func(origin uint64, amount int, skip int, reverse bool) {
+				if skip != 0 {
+					return // skeleton and ancestor-span requests
+				}
+				reqMu.Lock()
+				origins = append(origins, headerRequest{origin: origin, amount: amount})
+				reqMu.Unlock()
+
+				// The skeleton phase probes origin+MaxHeaderFetch-1, which for
+				// gap=MaxHeaderFetch-1 is pastHead long before any header is
+				// fetched or accepted.
+				if origin == pastHead {
+					progressOnce.Do(func() { close(progressed) })
+				}
+			}
 
 			done := make(chan error, 1)
 			go func() {
@@ -3010,17 +3237,120 @@ func testReorgProtectionDoesNotStallSync(t *testing.T, protocol uint, mode SyncM
 			}()
 
 			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatalf("sync failed (gap=%d, mode=%v): %v", gap, mode, err)
+			case <-progressed:
+				unblock()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatalf("sync failed (gap=%d, mode=%v): %v", gap, mode, err)
+					}
+				case <-time.After(stallTimeout):
+					t.Fatalf("sync did not finish within %v after insertion was released (gap=%d, mode=%v)",
+						stallTimeout, gap, mode)
 				}
-			case <-time.After(timeout):
-				t.Fatalf("sync timed out after %v (gap=%d, mode=%v): "+
-					"reorg protection is cutting all headers on last batch and stalling the downloader",
-					timeout, gap, mode)
+			case err := <-done:
+				unblock()
+				if err != nil {
+					t.Fatalf("sync failed before requesting the block past the peer's head (gap=%d, mode=%v): %v",
+						gap, mode, err)
+				}
+				t.Fatalf("sync finished before requesting the block past the peer's head (gap=%d, mode=%v)",
+					gap, mode)
+			case <-time.After(stallTimeout):
+				unblock()
+				t.Fatalf("no progress for %v (gap=%d, mode=%v): "+
+					"reorg protection is cutting all headers on the last batch and stalling the downloader",
+					stallTimeout, gap, mode)
 			}
 
 			assertOwnChain(t, tester, peerChain.len())
+
+			reqMu.Lock()
+			recorded := slices.Clone(origins)
+			reqMu.Unlock()
+			if !withheldTrailingHeaders(recorded, uint64(peerChain.len()-1)) {
+				t.Fatalf("reorg protection never withheld a trailing header (gap=%d, mode=%v): requests %v",
+					gap, mode, recorded)
+			}
+		})
+	}
+}
+
+type headerRequest struct {
+	origin uint64
+	amount int
+}
+
+// withheldTrailingHeaders reports whether a full-fetch reply was followed by a
+// request starting inside it, i.e. the delay withheld its trailing headers.
+func withheldTrailingHeaders(requests []headerRequest, remoteHead uint64) bool {
+	var (
+		previous uint64
+		seen     bool
+	)
+	for _, req := range requests {
+		if req.amount != MaxHeaderFetch {
+			continue
+		}
+		if seen && previous <= remoteHead {
+			reply := uint64(MaxHeaderFetch)
+			if remaining := remoteHead + 1 - previous; remaining < reply {
+				reply = remaining
+			}
+			if reply > uint64(reorgProtHeaderDelay) && req.origin < previous+reply {
+				return true
+			}
+		}
+		previous, seen = req.origin, true
+	}
+	return false
+}
+
+func TestWithheldTrailingHeaders(t *testing.T) {
+	const remoteHead = 1057
+	full := MaxHeaderFetch
+	tests := []struct {
+		name     string
+		requests []headerRequest
+		want     bool
+	}{
+		{
+			name:     "delayed batch",
+			requests: []headerRequest{{origin: 1009, amount: full}, {origin: 1056, amount: full}},
+			want:     true,
+		},
+		{
+			name:     "undelayed batch",
+			requests: []headerRequest{{origin: 1009, amount: full}, {origin: 1058, amount: full}},
+			want:     false,
+		},
+		{
+			name:     "ancestor probe before the first batch",
+			requests: []headerRequest{{origin: 1008, amount: 1}, {origin: 1009, amount: full}, {origin: 1058, amount: full}},
+			want:     false,
+		},
+		{
+			name:     "probe between two batches",
+			requests: []headerRequest{{origin: 1009, amount: full}, {origin: 1030, amount: 1}, {origin: 1056, amount: full}},
+			want:     true,
+		},
+		{
+			// A fully withheld batch retries at the same origin, not a truncation
+			name:     "retry of a batch that was fully withheld",
+			requests: []headerRequest{{origin: 1056, amount: full}, {origin: 1056, amount: full}},
+			want:     false,
+		},
+		{
+			name:     "skeleton-sized request",
+			requests: []headerRequest{{origin: 1009, amount: MaxSkeletonSize}, {origin: 1056, amount: full}},
+			want:     false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := withheldTrailingHeaders(tt.requests, remoteHead); got != tt.want {
+				t.Fatalf("withheldTrailingHeaders(%v, %d): got %v, want %v", tt.requests, remoteHead, got, tt.want)
+			}
 		})
 	}
 }
@@ -3058,7 +3388,7 @@ func TestSetPivotBlockStoresFields(t *testing.T) {
 //
 // With TestXDPoSMockChainConfig (Epoch=900, Gap=450):
 //
-//	epochBase = pivot - pivot%900
+//	epochBase = pivot - pivot%900 - 2*900  (0 when that underflows)
 //	baseGap   = epochBase-450  (or 900-450=450 when epochBase < 450)
 //	gaps      = { baseGap + 900*i  |  i=0,1,…  while value < pivot }
 func TestSetPivotBlockGapCalculation(t *testing.T) {
@@ -3079,20 +3409,17 @@ func TestSetPivotBlockGapCalculation(t *testing.T) {
 		{pivot: 450, wantGaps: nil},
 		// first gap (450) is below pivot for the first time
 		{pivot: 451, wantGaps: []uint64{450}},
-		// pivot at exact epoch boundary (900): only gap at 450
-		// epochBase=900, baseGap=900-450=450; 450<900→add, 1350≥900→stop
+		// the list starts at the trigger (450) until the pivot passes 3599
 		{pivot: 900, wantGaps: []uint64{450}},
-		// pivot at baseGap+epoch (1350): 450<1350→add, 1350≥1350→stop
 		{pivot: 1350, wantGaps: []uint64{450}},
-		// pivot just above 1350: both 450 and 1350 qualify
-		// epochBase=900, baseGap=450; 450<1351→add, 1350<1351→add, 2250≥1351→stop
 		{pivot: 1351, wantGaps: []uint64{450, 1350}},
-		// pivot at 2*epoch (1800): epochBase=1800, baseGap=1800-450=1350;
-		// 1350<1800→add, 2250≥1800→stop → only [1350]
-		{pivot: 1800, wantGaps: []uint64{1350}},
-		// pivot just above 2250 to get two gaps in a different epoch window:
-		// epochBase=1800, baseGap=1350; 1350<2251→add, 2250<2251→add, 3150≥2251→stop
-		{pivot: 2251, wantGaps: []uint64{1350, 2250}},
+		{pivot: 1800, wantGaps: []uint64{450, 1350}},
+		{pivot: 2251, wantGaps: []uint64{450, 1350, 2250}},
+		{pivot: 2700, wantGaps: []uint64{450, 1350, 2250}},
+		{pivot: 3600, wantGaps: []uint64{1350, 2250, 3150}},
+		// Apothem pivot from the v3.0.0-testnet-2 report: the checkpoint after it
+		// (85912455) rewards the epoch of 85910668, whose gap block is 85909950.
+		{pivot: 85911566, wantGaps: []uint64{85909050, 85909950, 85910850}},
 	}
 
 	for _, tc := range tests {

@@ -23,6 +23,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/consensus/clique"
 	"github.com/XinFinOrg/XDPoSChain/consensus/misc"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
@@ -92,6 +93,10 @@ type XDPoS_v2 struct {
 	lockQuorumCert     *types.QuorumCert
 	highestTimeoutCert *types.TimeoutCert
 	highestCommitBlock *types.BlockInfo
+	// votedRoundErr is set when the highest voted round persisted by an
+	// earlier run cannot be read. The round is then unknown, and sendVote
+	// refuses to vote while it is set. Protected by lock.
+	votedRoundErr error
 
 	latestReward         map[string]interface{}
 	latestRewardBlocknum uint64
@@ -184,6 +189,16 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		highestVotedRound:  types.Round(0),
 		highestCommitBlock: nil,
 		ForensicsProcessor: NewForensics(),
+	}
+	// Resume from the highest round this node voted in before a restart, so
+	// that it does not vote in that round again. A record that cannot be read
+	// leaves the round unknown: the node keeps running but refuses to vote
+	// (see sendVote) rather than reading it as "never voted".
+	if round, err := rawdb.ReadXdposV2HighestVotedRound(db); err != nil {
+		engine.votedRoundErr = err
+		log.Error(votedRoundUnknownMsg, "err", err)
+	} else {
+		engine.highestVotedRound = types.Round(round)
 	}
 	// Add callback to the timer
 	timeoutTimer.OnTimeoutFn = engine.OnCountdownTimeout
@@ -279,6 +294,26 @@ func (x *XDPoS_v2) Initial(chain consensus.ChainReader, header *types.Header) er
 	if gapChain, ok := chain.(GapStateReader); ok {
 		x.RepairGapSnapshots(gapChain)
 	}
+	return nil
+}
+
+// ResetHighestVotedRound forgets the highest round this node has voted in, on
+// disk and in memory, including a record that could not be read. Only the
+// operator rollback at startup (--set-head) calls it: after a coordinated
+// rollback the network votes again in rounds this node may already have voted
+// in, and a kept record would refuse those votes until the rounds catch up.
+// Automatic rewinds must not call it, since the rounds this node voted in are
+// still live for the rest of the network.
+func (x *XDPoS_v2) ResetHighestVotedRound() error {
+	x.lock.Lock()
+	defer x.lock.Unlock()
+
+	if err := rawdb.DeleteXdposV2HighestVotedRound(x.db); err != nil {
+		return err
+	}
+	log.Warn("Cleared the highest voted round", "previous", x.highestVotedRound, "unreadable", x.votedRoundErr != nil)
+	x.highestVotedRound = 0
+	x.votedRoundErr = nil
 	return nil
 }
 
@@ -1477,13 +1512,25 @@ func (x *XDPoS_v2) GetPenalties(chain consensus.ChainReader, header *types.Heade
 	return epochSwitchInfo.Penalties
 }
 
-func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.Header) []common.Address {
+// GetStandbynodes reads the gap snapshot again instead of trusting
+// epochSwitchInfo.Standbynodes, which is cached empty when the snapshot was
+// missing (e.g. below the fast-sync pivot). A missing snapshot is an error, not
+// an empty pool: the reward checkpoint pays protectors and observers from it,
+// and paying no one would diverge from the network's state root.
+func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.Header) ([]common.Address, error) {
 	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{header}, header.Hash())
 	if err != nil {
-		log.Error("[GetStandbynodes] Adaptor v2 getEpochSwitchInfo has error", "err", err)
-		return []common.Address{}
+		return nil, err
 	}
-	return epochSwitchInfo.Standbynodes
+	number := epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()
+	if number == 0 {
+		return []common.Address{}, nil
+	}
+	snap, err := x.getSnapshot(chain, number, false)
+	if err != nil {
+		return nil, fmt.Errorf("cannot derive the standby pool of epoch switch block %d: %w", number, err)
+	}
+	return standbynodesFromSnapshot(snap, epochSwitchInfo.Masternodes, epochSwitchInfo.Penalties), nil
 }
 
 // Calculate masternodes for a block number and parent hash. In V2, truncating candidates[:MaxMasternodes] is done in this function.

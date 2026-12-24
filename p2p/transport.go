@@ -19,6 +19,7 @@ package p2p
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -88,8 +89,9 @@ func (t *rlpxTransport) WriteMsg(msg Msg) error {
 		return err
 	}
 
-	// Write the message.
-	t.conn.SetWriteDeadline(time.Now().Add(frameWriteTimeout))
+	// Write the message. Propagation can ask for a shorter deadline so a peer
+	// that stops reading is dropped without waiting out the full frame timeout.
+	t.conn.SetWriteDeadline(time.Now().Add(msgWriteTimeout(msg)))
 	size, err := t.conn.Write(msg.Code, t.wbuf.Bytes())
 	if err != nil {
 		return err
@@ -103,6 +105,15 @@ func (t *rlpxTransport) WriteMsg(msg Msg) error {
 		metrics.GetOrRegisterMeter(m+"/packets", nil).Mark(1)
 	}
 	return nil
+}
+
+// msgWriteTimeout is how long a write may block. A positive WriteTimeout
+// shorter than the frame timeout replaces it; anything else keeps the default.
+func msgWriteTimeout(msg Msg) time.Duration {
+	if msg.WriteTimeout <= 0 {
+		return frameWriteTimeout
+	}
+	return min(msg.WriteTimeout, frameWriteTimeout)
 }
 
 func (t *rlpxTransport) close(err error) {
@@ -156,7 +167,7 @@ func readProtocolHandshake(rw MsgReader) (*protoHandshake, error) {
 		return nil, err
 	}
 	if msg.Size > baseProtocolMaxMsgSize {
-		return nil, fmt.Errorf("message too big")
+		return nil, errors.New("message too big")
 	}
 	if msg.Code == discMsg {
 		// Disconnect before protocol handshake is valid according to the

@@ -46,6 +46,8 @@ const (
 	hashLimit    = 256 // Maximum number of unique blocks a peer may have announced
 	blockLimit   = 64  // Maximum number of unique blocks a peer may have delivered
 
+	maxAnnounceRetries = 3 // Maximum times a refused delivery is re-armed
+
 	// maxFutureBlockSeconds bounds how far ahead of the local clock a propagated
 	// block's timestamp may be before the block is dropped instead of awaited. It
 	// matches core.maxTimeFutureBlocks, the window in which the chain parks a block
@@ -189,6 +191,8 @@ type blockAnnounce struct {
 
 	origin string // Identifier of the peer originating the notification
 
+	retries int // Allowance-refusal retries
+
 	fetchHeader headerRequesterFn // Fetcher function to retrieve the header of an announced block
 	fetchBodies bodyRequesterFn   // Fetcher function to retrieve the body of an announced block
 }
@@ -263,6 +267,7 @@ type BlockFetcher struct {
 	fetching   map[common.Hash]*blockAnnounce   // Announced blocks, currently fetching
 	fetched    map[common.Hash][]*blockAnnounce // Blocks with headers fetched, scheduled for body retrieval
 	completing map[common.Hash]*blockAnnounce   // Blocks with headers, currently body-completing
+	fetchTimer *time.Timer                      // Fetch timer of the running loop, nil before Start
 
 	// Block cache
 	queue  *prque.Prque[int64, *blockInject] // Queue containing the import operations (block number sorted)
@@ -487,6 +492,7 @@ func (f *BlockFetcher) loop() {
 	// Iterate the block fetching until a quit is requested
 	fetchTimer := time.NewTimer(0)
 	completeTimer := time.NewTimer(0)
+	f.fetchTimer = fetchTimer
 
 	for {
 		// Clean up any expired block fetches
@@ -567,19 +573,12 @@ func (f *BlockFetcher) loop() {
 				}
 				f.forgetHash(notification.hash)
 			}
-			f.announces[notification.origin] = count
-			f.announced[notification.hash] = append(f.announced[notification.hash], notification)
-			if f.announceChangeHook != nil && len(f.announced[notification.hash]) == 1 {
-				f.announceChangeHook(notification.hash, true)
-			}
-			if len(f.announced) == 1 {
-				f.rescheduleFetch(fetchTimer)
-			}
+			f.scheduleAnnounce(notification)
 
 		case op := <-f.inject:
 			// A direct block insertion was requested, try and fill any pending gaps
 			blockBroadcastInMeter.Mark(1)
-			f.enqueue(op.origin, op.block)
+			f.enqueue(op.origin, op.block, nil)
 
 		case hash := <-f.done:
 			// A pending import finished, remove all traces of the notification
@@ -777,7 +776,7 @@ func (f *BlockFetcher) loop() {
 			// Schedule the header-only blocks for import
 			for _, block := range complete {
 				if announce := f.completing[block.Hash()]; announce != nil {
-					f.enqueue(announce.origin, block)
+					f.enqueue(announce.origin, block, announce)
 				}
 			}
 
@@ -843,7 +842,7 @@ func (f *BlockFetcher) loop() {
 			// Schedule the retrieved blocks for ordered import
 			for _, block := range blocks {
 				if announce := f.completing[block.Hash()]; announce != nil {
-					f.enqueue(announce.origin, block)
+					f.enqueue(announce.origin, block, announce)
 				}
 			}
 		}
@@ -883,8 +882,9 @@ func (f *BlockFetcher) rescheduleComplete(complete *time.Timer) {
 }
 
 // enqueue schedules a new future import operation, if the block to be imported
-// has not yet been seen.
-func (f *BlockFetcher) enqueue(peer string, block *types.Block) {
+// has not yet been seen. attempt is the completing announce that retrieved the
+// block, or nil for a direct broadcast.
+func (f *BlockFetcher) enqueue(peer string, block *types.Block, attempt *blockAnnounce) {
 	hash := block.Hash()
 	if f.knowns.Contains(hash) {
 		log.Trace("Discarded propagated block, known block", "peer", peer, "number", block.Number(), "hash", hash, "limit", blockLimit)
@@ -894,10 +894,10 @@ func (f *BlockFetcher) enqueue(peer string, block *types.Block) {
 	// Ensure the peer isn't DOSing us
 	count := f.queues[peer] + 1
 	if count > blockLimit {
-		log.Debug("Discarded propagated block, exceeded allowance", "peer", peer, "number", block.Number(), "hash", hash, "limit", blockLimit)
+		log.Debug("Refused block, exceeded allowance", "peer", peer, "number", block.Number(), "hash", hash, "limit", blockLimit)
 		blockBroadcastDOSMeter.Mark(1)
 		f.reportDrop(peer, hash, dropReasonAllowance)
-		f.forgetHash(hash)
+		f.retryAnnounce(peer, hash, attempt)
 		return
 	}
 	// Discard any past or too distant blocks, using the same overflow-safe
@@ -927,6 +927,54 @@ func (f *BlockFetcher) enqueue(peer string, block *types.Block) {
 	} else {
 		f.reportDrop(peer, hash, dropReasonDuplicate)
 	}
+}
+
+// scheduleAnnounce records an announcement and arms the fetch timer for the first
+// pending hash.
+func (f *BlockFetcher) scheduleAnnounce(announce *blockAnnounce) {
+	f.announces[announce.origin]++
+	f.announced[announce.hash] = append(f.announced[announce.hash], announce)
+	if f.announceChangeHook != nil && len(f.announced[announce.hash]) == 1 {
+		f.announceChangeHook(announce.hash, true)
+	}
+	if f.fetchTimer != nil && len(f.announced) == 1 {
+		f.rescheduleFetch(f.fetchTimer)
+	}
+}
+
+// retryAnnounce re-arms a refused delivery that is still the active completing
+// request, bounded by maxAnnounceRetries and the peer's announce limit.
+func (f *BlockFetcher) retryAnnounce(peer string, hash common.Hash, attempt *blockAnnounce) {
+	if attempt == nil {
+		// A refused broadcast has no attempt to retry. Drop header state so it
+		// cannot block later announcements, but keep an outstanding body request.
+		body := f.completing[hash]
+		f.forgetHash(hash)
+		if body != nil {
+			f.completing[hash] = body
+		}
+		return
+	}
+	announce := f.completing[hash]
+	if announce == nil || announce != attempt || announce.origin != peer {
+		return
+	}
+	delete(f.completing, hash)
+	if announce.retries >= maxAnnounceRetries {
+		log.Debug("Dropped block retry, delivery refused too often", "peer", peer, "number", announce.number, "hash", hash, "retries", announce.retries)
+		return
+	}
+	if f.announces[peer] >= hashLimit {
+		log.Debug("Dropped block retry, peer exceeded outstanding announces", "peer", peer, "limit", hashLimit)
+		blockAnnounceDOSMeter.Mark(1)
+		return
+	}
+	if !IsPlausibleAnnouncement(announce.number, f.chainHeight()) {
+		return
+	}
+	announce.retries++
+	announce.time = time.Now()
+	f.scheduleAnnounce(announce)
 }
 
 // finishImport hands the import result back to the loop. The loop returns on quit

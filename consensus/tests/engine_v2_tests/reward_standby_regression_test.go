@@ -160,7 +160,8 @@ func TestGetSigningTxCountUsesHistoricalStandbynodes(t *testing.T) {
 	round4500, err := adaptor.EngineV2.GetRoundNumber(header4500)
 	assert.Nil(t, err)
 	currentConfig := adaptor.EngineV2.Config(uint64(round4500))
-	standbyPool := adaptor.EngineV2.GetStandbynodes(blockchain, header2700)
+	standbyPool, err := adaptor.EngineV2.GetStandbynodes(blockchain, header2700)
+	assert.NoError(t, err)
 	protectorEnd := min(currentConfig.MaxProtectorNodes, len(standbyPool))
 	observerEnd := min(protectorEnd+currentConfig.MaxObserverNodes, len(standbyPool))
 	expectedProtector := standbyPool[:protectorEnd]
