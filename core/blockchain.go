@@ -1286,6 +1286,16 @@ func (bc *BlockChain) VerifyFastSyncEpochSwitch(header *types.Header) (bool, err
 	return true, nil
 }
 
+// RejectEpochSwitch: see HeaderChain.RejectEpochSwitch.
+func (bc *BlockChain) RejectEpochSwitch(header *types.Header) error {
+	return bc.hc.RejectEpochSwitch(header)
+}
+
+// RejectedEpochSwitchAncestor: see HeaderChain.RejectedEpochSwitchAncestor.
+func (bc *BlockChain) RejectedEpochSwitchAncestor(header *types.Header) *types.Header {
+	return bc.hc.RejectedEpochSwitchAncestor(header)
+}
+
 var fastSyncEpochSwitchVerdicts = []error{
 	utils.ErrValidatorsNotLegit,
 	utils.ErrPenaltiesNotLegit,

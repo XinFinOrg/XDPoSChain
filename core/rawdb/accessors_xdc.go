@@ -111,6 +111,28 @@ func DeleteXdposSnapshot(db ethdb.KeyValueWriter, hash common.Hash) {
 	}
 }
 
+func WriteRejectedEpochSwitch(db ethdb.KeyValueWriter, number uint64, hash common.Hash) error {
+	return db.Put(rejectedEpochSwitchKey(number, hash), []byte{1})
+}
+
+// ReadRejectedEpochSwitches returns the number of each recorded epoch switch, by hash.
+func ReadRejectedEpochSwitches(db ethdb.Iteratee) (map[common.Hash]uint64, error) {
+	keyLen := len(rejectedEpochSwitchPrefix) + 8 + common.HashLength
+	it := db.NewIterator(rejectedEpochSwitchPrefix, nil)
+	defer it.Release()
+
+	rejected := make(map[common.Hash]uint64)
+	for it.Next() {
+		key := it.Key()
+		if len(key) != keyLen {
+			continue
+		}
+		number := binary.BigEndian.Uint64(key[len(rejectedEpochSwitchPrefix):])
+		rejected[common.BytesToHash(key[len(rejectedEpochSwitchPrefix)+8:])] = number
+	}
+	return rejected, it.Error()
+}
+
 // ReadSectionHead retrieves the last block hash of a processed section
 // from the database.
 func ReadSectionHead(db ethdb.KeyValueReader, section uint64) common.Hash {

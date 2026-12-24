@@ -109,6 +109,14 @@ type downloadTester struct {
 	// chain has no consensus engine, so it reports no epoch switch otherwise.
 	verifyEpochSwitch func(*types.Header) (bool, error)
 
+	// rejectedEpochSwitches holds the headers RejectEpochSwitch recorded, by hash.
+	rejectedEpochSwitches map[common.Hash]*types.Header
+
+	// retainRolledBack makes Rollback move only the head markers and keep the rolled-back
+	// headers, blocks and receipts, as BlockChain.Rollback does. A later import of a kept
+	// header moves the markers back up.
+	retainRolledBack bool
+
 	// proposedBlocks records the headers handed to the proposed-block callback.
 	proposedBlocks []*types.Header
 
@@ -307,6 +315,9 @@ func (dl *downloadTester) InsertHeaderChain(headers []*types.Header, checkFreq i
 	for i, header := range headers {
 		hash := hashes[i]
 		if dl.getHeaderByHash(hash) != nil {
+			if dl.retainRolledBack && !slices.Contains(dl.ownHashes, hash) {
+				dl.ownHashes = append(dl.ownHashes, hash)
+			}
 			continue
 		}
 		if dl.getHeaderByHash(header.ParentHash) == nil {
@@ -403,6 +414,32 @@ func (dl *downloadTester) IsLocalInsertError(err error) bool {
 	return core.IsLocalInsertError(err)
 }
 
+// RejectEpochSwitch records header in memory.
+func (dl *downloadTester) RejectEpochSwitch(header *types.Header) error {
+	dl.lock.Lock()
+	defer dl.lock.Unlock()
+	if dl.rejectedEpochSwitches == nil {
+		dl.rejectedEpochSwitches = make(map[common.Hash]*types.Header)
+	}
+	dl.rejectedEpochSwitches[header.Hash()] = header
+	return nil
+}
+
+// RejectedEpochSwitchAncestor walks the ancestry of header through the simulated chain.
+func (dl *downloadTester) RejectedEpochSwitchAncestor(header *types.Header) *types.Header {
+	dl.lock.RLock()
+	defer dl.lock.RUnlock()
+	for h := header; h != nil; h = dl.ownHeaders[h.ParentHash] {
+		if rejected, ok := dl.rejectedEpochSwitches[h.Hash()]; ok {
+			return rejected
+		}
+		if h.Number.Sign() == 0 {
+			break
+		}
+	}
+	return nil
+}
+
 // VerifyFastSyncEpochSwitch forwards to verifyEpochSwitch when a test sets it.
 func (dl *downloadTester) VerifyFastSyncEpochSwitch(header *types.Header) (bool, error) {
 	if dl.verifyEpochSwitch == nil {
@@ -419,6 +456,9 @@ func (dl *downloadTester) Rollback(hashes []common.Hash) {
 	for i := len(hashes) - 1; i >= 0; i-- {
 		if dl.ownHashes[len(dl.ownHashes)-1] == hashes[i] {
 			dl.ownHashes = dl.ownHashes[:len(dl.ownHashes)-1]
+		}
+		if dl.retainRolledBack {
+			continue
 		}
 		delete(dl.ownChainTd, hashes[i])
 		delete(dl.ownHeaders, hashes[i])

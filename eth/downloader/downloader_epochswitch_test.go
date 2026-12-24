@@ -28,12 +28,12 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
-// Chain layout shared by most tests below (Epoch=900, Gap=450, V2 from block 901):
+// Chain layout shared by most tests below (Epoch=900, Gap=450, V2 from genesis):
 //
 //	chain:  1200 blocks, automatic pivot = 1200-1-64 = 1135
-//	gaps:   gapPivotNumbers(1135) = [450], the gap block of every block in 900-1799; it is
-//	        also the bootstrap gap block, GapBlockNumber(900)
-//	window: the V2 headers 901-1135, cut at TIPValidatorOrderBlock
+//	gaps:   gapPivotNumbers(1135) = [450], the gap block of every block in 900-1799, and the
+//	        bootstrap gap block 0 of every block in 1-899
+//	window: the V2 headers 1-1135, cut at TIPValidatorOrderBlock
 const epochSwitchChainLen = 1200
 
 var epochSwitchPivot = uint64(epochSwitchChainLen - 1 - fsMinFullBlocks)
@@ -85,6 +85,7 @@ func newEpochSwitchTester(t *testing.T, forkBlock, switchBlock *big.Int, chainLe
 	tester.configOverride = cfg
 	recorder := &epochSwitchRecorder{fail: fail}
 	tester.verifyEpochSwitch = recorder.verify
+	tester.retainRolledBack = true
 
 	chain := testChainBase.shorten(chainLen)
 	tester.newPeer("peer", xdc166, chain)
@@ -94,7 +95,7 @@ func newEpochSwitchTester(t *testing.T, forkBlock, switchBlock *big.Int, chainLe
 // TestFastSyncVerifiesEpochSwitchesBelowPivot checks which headers below the pivot fast
 // sync hands to the full check before it commits the pivot: none while the fork is
 // unscheduled or above the pivot, otherwise every V2 header from the fork, or from the
-// first synced gap block, up to the pivot.
+// window start, up to the pivot.
 func TestFastSyncVerifiesEpochSwitchesBelowPivot(t *testing.T) {
 	t.Parallel()
 
@@ -107,14 +108,13 @@ func TestFastSyncVerifiesEpochSwitchesBelowPivot(t *testing.T) {
 		{name: "fork above the pivot", forkBlock: new(big.Int).SetUint64(epochSwitchPivot + 1), want: nil},
 		{name: "fork at the pivot", forkBlock: new(big.Int).SetUint64(epochSwitchPivot), want: []uint64{epochSwitchPivot}},
 		{name: "fork inside the window", forkBlock: big.NewInt(1100), want: descending(epochSwitchPivot, 1100)},
-		// From genesis the walk still starts at the window, and stops above the last V1
-		// block: the V2 snapshot does not govern V1 headers.
-		{name: "fork from genesis", forkBlock: big.NewInt(0), want: descending(epochSwitchPivot, 901)},
+		// From genesis the walk starts at the window and stops above the genesis block.
+		{name: "fork from genesis", forkBlock: big.NewInt(0), want: descending(epochSwitchPivot, 1)},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			tester, chain, recorder := newEpochSwitchTester(t, test.forkBlock, nil, epochSwitchChainLen, nil)
+			tester, chain, recorder := newEpochSwitchTester(t, test.forkBlock, big.NewInt(0), epochSwitchChainLen, nil)
 			defer tester.terminate()
 
 			if err := tester.sync("peer", nil, FastSync); err != nil {
@@ -165,11 +165,29 @@ func TestFastSyncVerifiesBootstrapEpochSwitch(t *testing.T) {
 	}
 }
 
+// TestFastSyncSkipsFirstV2EpochAfterV1 covers a chain that switches from V1 to V2 at block 900.
+// Every header of its first V2 epoch reads gap block 450, a V1 block: fast sync derives that
+// snapshot from state, while full sync rebuilds it from the V2 switch header, so none of those
+// headers is checked.
+func TestFastSyncSkipsFirstV2EpochAfterV1(t *testing.T) {
+	t.Parallel()
+	tester, _, recorder := newEpochSwitchTester(t, big.NewInt(901), nil, epochSwitchChainLen, nil)
+	defer tester.terminate()
+
+	if err := tester.sync("peer", nil, FastSync); err != nil {
+		t.Fatalf("fast sync failed: %v", err)
+	}
+	assertOwnChain(t, tester, epochSwitchChainLen)
+	if have := recorder.numbers(); len(have) != 0 {
+		t.Fatalf("verified headers = %v, want none", have)
+	}
+}
+
 // TestFastSyncRejectsBadEpochSwitchBelowPivot checks the verdict of the full check on an
 // epoch switch below the pivot: a header the engine rejects ends the cycle as an invalid
-// chain, Synchronise drops the peer, and the chain is rolled back below the rejected header
-// so no later cycle reuses it. A local condition of this node ends the cycle, keeps the peer
-// and the headers. Neither commits the pivot.
+// chain, Synchronise drops the peer, the rejection is recorded, and the head markers are rolled
+// back below the rejected header. A local condition of this node ends the cycle, keeps the
+// peer and records nothing. Neither commits the pivot.
 func TestFastSyncRejectsBadEpochSwitchBelowPivot(t *testing.T) {
 	t.Parallel()
 
@@ -180,15 +198,15 @@ func TestFastSyncRejectsBadEpochSwitchBelowPivot(t *testing.T) {
 		wantErr      error
 		wantLocal    bool
 		wantDrop     bool
-		wantRollback bool
+		wantRejected bool
 	}{
-		{name: "rejected header", err: errOrder, wantErr: errInvalidChain, wantLocal: false, wantDrop: true, wantRollback: true},
-		{name: "local condition", err: consensus.ErrMissingCanonicalGapHeader, wantErr: errLocalInsertFailure, wantLocal: true, wantDrop: false, wantRollback: false},
+		{name: "rejected header", err: errOrder, wantErr: errInvalidChain, wantLocal: false, wantDrop: true, wantRejected: true},
+		{name: "local condition", err: consensus.ErrMissingCanonicalGapHeader, wantErr: errLocalInsertFailure, wantLocal: true, wantDrop: false, wantRejected: false},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			tester, chain, _ := newEpochSwitchTester(t, big.NewInt(901), nil, epochSwitchChainLen, map[uint64]error{901: test.err})
+			tester, chain, _ := newEpochSwitchTester(t, big.NewInt(901), big.NewInt(0), epochSwitchChainLen, map[uint64]error{901: test.err})
 			defer tester.terminate()
 
 			// Synchronise rather than tester.sync: the peer drop is decided there.
@@ -211,16 +229,54 @@ func TestFastSyncRejectsBadEpochSwitchBelowPivot(t *testing.T) {
 				t.Fatalf("pivot %d committed despite a failed epoch switch below it", epochSwitchPivot)
 			}
 			tester.lock.RLock()
-			_, kept = tester.ownHeaders[chain.headerm[chain.chain[901]].Hash()]
+			_, recorded := tester.rejectedEpochSwitches[chain.headerm[chain.chain[901]].Hash()]
 			tester.lock.RUnlock()
-			if rolledBack := !kept; rolledBack != test.wantRollback {
-				t.Fatalf("epoch switch 901 rolled back = %v, want %v", rolledBack, test.wantRollback)
+			if recorded != test.wantRejected {
+				t.Fatalf("epoch switch 901 recorded as rejected = %v, want %v", recorded, test.wantRejected)
 			}
-			if test.wantRollback {
+			// The header worker may roll back its own unverified headers when any cycle fails,
+			// so only the rejection is held to moving the markers below 901.
+			if test.wantRejected {
 				if head := tester.CurrentHeader().Number.Uint64(); head >= 901 {
 					t.Fatalf("head header after the rollback = %d, want below 901", head)
 				}
+				if head := tester.CurrentSnapBlock().Number.Uint64(); head >= 901 {
+					t.Fatalf("head snap block after the rollback = %d, want below 901", head)
+				}
 			}
 		})
+	}
+}
+
+// TestFastSyncRefusesPivotAboveRejectedEpochSwitch checks that a rejection outlives its cycle:
+// once epoch switch 901 is rejected, a later sync of the same chain from another peer is
+// refused before the pivot is committed, although the full check passes 901 on that sync,
+// as it would for a switch outside a later window.
+func TestFastSyncRefusesPivotAboveRejectedEpochSwitch(t *testing.T) {
+	t.Parallel()
+	errOrder := errors.New("validators not legit")
+	tester, chain, recorder := newEpochSwitchTester(t, big.NewInt(901), big.NewInt(0), epochSwitchChainLen, map[uint64]error{901: errOrder})
+	defer tester.terminate()
+
+	head := chain.headBlock()
+	if err := tester.downloader.Synchronise("peer", head.Hash(), chain.td(head.Hash()), FastSync); !errors.Is(err, errOrder) {
+		t.Fatalf("first fast sync error = %v, want %v", err, errOrder)
+	}
+	recorder.lock.Lock()
+	recorder.fail = nil
+	visited := len(recorder.visited)
+	recorder.lock.Unlock()
+
+	tester.newPeer("peer2", xdc166, chain)
+	err := tester.downloader.Synchronise("peer2", head.Hash(), chain.td(head.Hash()), FastSync)
+	if !errors.Is(err, errInvalidChain) {
+		t.Fatalf("second fast sync error = %v, want %v", err, errInvalidChain)
+	}
+	if have := len(recorder.numbers()); have != visited {
+		t.Fatalf("second fast sync checked %d more headers, want the recorded rejection to refuse it first", have-visited)
+	}
+	pivotHash := chain.headerm[chain.chain[epochSwitchPivot]].Hash()
+	if _, ok := tester.ownBlocks[pivotHash]; ok {
+		t.Fatalf("pivot %d committed above a rejected epoch switch", epochSwitchPivot)
 	}
 }

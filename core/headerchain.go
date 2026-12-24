@@ -23,6 +23,7 @@ import (
 	"math"
 	"math/big"
 	mrand "math/rand"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -94,6 +95,10 @@ type HeaderChain struct {
 
 	procInterrupt func() bool
 
+	// Loaded from the database in NewHeaderChain, so a rejection outlives a restart.
+	rejectedEpochSwitches map[common.Hash]uint64
+	rejectedLock          sync.RWMutex
+
 	rand   *mrand.Rand
 	engine consensus.Engine
 }
@@ -121,6 +126,9 @@ func NewHeaderChain(chainDb ethdb.Database, config *params.ChainConfig, engine c
 	hc.genesisHeader = hc.GetHeaderByNumber(0)
 	if hc.genesisHeader == nil {
 		return nil, ErrNoGenesis
+	}
+	if hc.rejectedEpochSwitches, err = rawdb.ReadRejectedEpochSwitches(chainDb); err != nil {
+		return nil, fmt.Errorf("failed to read the rejected epoch switches: %w", err)
 	}
 
 	hc.currentHeader.Store(hc.genesisHeader)
@@ -322,6 +330,9 @@ func (hc *HeaderChain) ValidateHeaderChain(chain []*types.Header, checkFreq int)
 		if BadHashes[header.Hash()] {
 			return i, ErrDenylistedHash
 		}
+		if hc.isRejectedEpochSwitch(header.Hash()) {
+			return i, fmt.Errorf("%w: epoch switch %d rejected by an earlier fast sync", ErrDenylistedHash, header.Number)
+		}
 		// Otherwise wait for headers checks and ensure they pass
 		if err := <-results; err != nil {
 			return i, err
@@ -450,6 +461,48 @@ func (hc *HeaderChain) InsertHeaderChain(chain []*types.Header, writeHeader WhCa
 	log.Info("Imported new block headers", context...)
 
 	return 0, nil
+}
+
+// RejectEpochSwitch records header, an epoch switch the full check rejected during fast sync.
+// ValidateHeaderChain refuses it from then on. The record is kept in memory first, so this
+// process refuses the header even when the returned error says the database did not store it;
+// only a stored record outlives a restart.
+func (hc *HeaderChain) RejectEpochSwitch(header *types.Header) error {
+	number, hash := header.Number.Uint64(), header.Hash()
+	hc.rejectedLock.Lock()
+	hc.rejectedEpochSwitches[hash] = number
+	hc.rejectedLock.Unlock()
+	return rawdb.WriteRejectedEpochSwitch(hc.chainDb, number, hash)
+}
+
+func (hc *HeaderChain) isRejectedEpochSwitch(hash common.Hash) bool {
+	hc.rejectedLock.RLock()
+	defer hc.rejectedLock.RUnlock()
+	_, ok := hc.rejectedEpochSwitches[hash]
+	return ok
+}
+
+// RejectedEpochSwitchAncestor returns an epoch switch RejectEpochSwitch recorded that header
+// is or descends from, or nil if there is none.
+func (hc *HeaderChain) RejectedEpochSwitchAncestor(header *types.Header) *types.Header {
+	hc.rejectedLock.RLock()
+	rejected := make(map[common.Hash]uint64, len(hc.rejectedEpochSwitches))
+	for hash, number := range hc.rejectedEpochSwitches {
+		rejected[hash] = number
+	}
+	hc.rejectedLock.RUnlock()
+
+	number := header.Number.Uint64()
+	for hash, rejectedNumber := range rejected {
+		if rejectedNumber > number {
+			continue
+		}
+		maxNonCanonical := number - rejectedNumber
+		if ancestor, _ := hc.GetAncestor(header.Hash(), number, number-rejectedNumber, &maxNonCanonical); ancestor == hash {
+			return hc.GetHeader(hash, rejectedNumber)
+		}
+	}
+	return nil
 }
 
 // GetAncestor retrieves the Nth ancestor of a given block. It assumes that
