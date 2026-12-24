@@ -166,7 +166,7 @@ func TestClassifyInsertErrUnwraps(t *testing.T) {
 			// so procFutureBlocks has to evict the block rather than re-run the refusal every
 			// tick.
 			name: "refused reorg",
-			err:  fmt.Errorf("download: %w", fmt.Errorf("%w: %v", ErrLocalInsertRefused, errors.New("stop reorg, blockchain is under forking attack"))),
+			err:  fmt.Errorf("download: %w", fmt.Errorf("%w: %w", ErrLocalInsertRefused, errCommittedReorg)),
 			want: insertErrClass{local: true},
 		},
 		{

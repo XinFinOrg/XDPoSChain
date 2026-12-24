@@ -82,6 +82,9 @@ var (
 	blockReorgAddMeter  = metrics.NewRegisteredMeter("chain/reorg/add", nil)
 	blockReorgDropMeter = metrics.NewRegisteredMeter("chain/reorg/drop", nil)
 
+	// Reorgs that moved the head onto the XDPoS committed branch.
+	blockReorgCommittedMeter = metrics.NewRegisteredMeter("chain/reorg/committed", nil)
+
 	// Blocks a futureBlocksLoop pass took out of the queue for good: the queue is the only
 	// place a parked block lives, so this counts the blocks that have to be delivered again.
 	blockFutureEvictMeter = metrics.NewRegisteredMeter("chain/futureblocks/evictions", nil)
@@ -2494,6 +2497,11 @@ func (bc *BlockChain) forkChoiceBeatsHead(header *types.Header, td, headTd *big.
 // heights below it still name the header-only branch. Reading the committed height there would
 // roll back a head that carries the commit, or keep a head that does not. header may also be a
 // block not yet stored, whose parent is.
+//
+// The reorg this causes can lower the head as far as the committed block, and has no depth bound:
+// past one, the node would stay off its own committed block until that branch became the heavier
+// one. It never drops an earlier commit the head's branch carries, because the engine refuses a
+// QC that conflicts with its commit; a node that restored no commit at startup has no such floor.
 func (bc *BlockChain) committedBranchBeatsHead(header, head *types.Header) bool {
 	if header == nil || head == nil {
 		return false
@@ -2897,16 +2905,16 @@ func (bc *BlockChain) writeKnownBlock(block *types.Block) (adopted *types.Block,
 	}
 	if err := bc.adoptHead(block, current, nil, "Fail to update masternodes during writeKnownBlock"); err != nil {
 		// The two chain-inconsistency sentinels pass through as they are: reorg raises them for
-		// a record of this node's own chain that it could not read, and wrapping them below
-		// would leave only ErrLocalInsertRefused behind. DescribeLocalInsertFailure answers
-		// "the local chain is inconsistent" for these and "cannot be imported" for a refusal,
-		// and an operator has to see which of the two this node is in.
+		// a record of this node's own chain that it could not read, and wrapped below they would
+		// match ErrLocalInsertRefused first. DescribeLocalInsertFailure answers "the local chain
+		// is inconsistent" for these and "cannot be imported" for a refusal, and an operator has
+		// to see which of the two this node is in.
 		if errors.Is(err, errInvalidOldChain) || errors.Is(err, errInvalidNewChain) {
 			return nil, false, err
 		}
 		// The blocks are already on disk and were executed before; a reorg this node refuses
 		// says nothing about the peer that served them.
-		return nil, false, fmt.Errorf("%w: %v", ErrLocalInsertRefused, err)
+		return nil, false, fmt.Errorf("%w: %w", ErrLocalInsertRefused, err)
 	}
 	// Mirror the head side effects of the canonical import path.
 	bc.UpdateBlocksHashCache(block)
@@ -5399,6 +5407,11 @@ func (bc *BlockChain) reorgLocked(oldHead, newHead *types.Header, committed *typ
 		blockReorgAddMeter.Mark(int64(len(newChain)))
 		blockReorgDropMeter.Mark(int64(len(oldChain)))
 		blockReorgMeter.Mark(1)
+		// refuseCommittedReorg passed, so a new chain that replaces the block at the committed
+		// height puts the committed block there.
+		if committed != nil && committed.Number != nil && headerAtNumber(oldChain, committed.Number) != nil {
+			blockReorgCommittedMeter.Mark(1)
+		}
 	} else if len(newChain) > 0 {
 		// Special case happens in the post merge stage that current head is
 		// the ancestor of new head while these two blocks are not consecutive

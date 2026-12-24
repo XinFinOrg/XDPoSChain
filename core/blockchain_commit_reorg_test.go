@@ -624,3 +624,201 @@ func TestInsertChainRebuildsLighterCommittedAncestorsBeforeVerifying(t *testing.
 		t.Fatalf("the committed block is not canonical: have %x want %x", hash, main[1].Hash())
 	}
 }
+
+// The fork the head left still wins fork choice on total difficulty, so only refuseCommittedReorg
+// keeps the head from going back and forth. The refusal has to be local on every path that adopts
+// a block, or the downloader drops the peer that served the fork.
+func TestCommittedBranchKeepsHeadAgainstHeavierFork(t *testing.T) {
+	// fork[3] is stored and executed before the first delivery, fork[4] is not.
+	tests := []struct {
+		name   string
+		insert func(chain *BlockChain, fork []*types.Block) error
+	}{
+		{"fresh block in a batch", func(chain *BlockChain, fork []*types.Block) error {
+			_, err := chain.InsertChain(fork[4:])
+			return err
+		}},
+		{"fresh single block", func(chain *BlockChain, fork []*types.Block) error {
+			return chain.InsertBlock(fork[4])
+		}},
+		{"known block in a batch", func(chain *BlockChain, fork []*types.Block) error {
+			_, err := chain.InsertChain(fork[3:4])
+			return err
+		}},
+		{"known single block", func(chain *BlockChain, fork []*types.Block) error {
+			return chain.InsertBlock(fork[3])
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
+			t.Cleanup(chain.Stop)
+
+			// main is #1..#5, fork is #2'..#6' off #1. The fork's #5' takes the head from main
+			// #3, the engine commits main #2, and main #4 moves the head back.
+			main, fork := makeSealedPrefixAndFork(t, cfg, genesis, engine, 5, 1, 5)
+			if n, err := chain.InsertChain(main[:3]); err != nil {
+				t.Fatalf("block %d: failed to insert the main chain: %v", n, err)
+			}
+			if n, err := chain.InsertChain(fork[:4]); err != nil {
+				t.Fatalf("block %d: failed to insert the fork: %v", n, err)
+			}
+			if head := chain.CurrentBlock(); head.Hash() != fork[3].Hash() {
+				t.Fatalf("precondition: head is #%d %x, want the fork's #5", head.Number.Uint64(), head.Hash())
+			}
+			engine.EngineV2.SetHighestCommitBlockFaker(&types.BlockInfo{Number: main[1].Number(), Hash: main[1].Hash(), Round: 2})
+			if n, err := chain.InsertChain(main[3:4]); err != nil {
+				t.Fatalf("block %d: failed to insert main #4: %v", n, err)
+			}
+			if head := chain.CurrentBlock(); head.Hash() != main[3].Hash() {
+				t.Fatalf("precondition: head is #%d %x, want main #4 on the committed branch", head.Number.Uint64(), head.Hash())
+			}
+
+			// The second delivery finds the block stored by the first one.
+			for i := 1; i <= 2; i++ {
+				err := tt.insert(chain, fork)
+				if !errors.Is(err, errCommittedReorg) {
+					t.Fatalf("delivery %d: unexpected error: have %v want %v", i, err, errCommittedReorg)
+				}
+				if !errors.Is(err, ErrLocalInsertRefused) || !chain.IsLocalInsertError(err) {
+					t.Fatalf("delivery %d: the refusal is not a local insert error: %v", i, err)
+				}
+				if head := chain.CurrentBlock(); head.Hash() != main[3].Hash() {
+					t.Fatalf("delivery %d: unexpected head: have #%d %x, want the unchanged main #4", i, head.Number.Uint64(), head.Hash())
+				}
+			}
+			for _, block := range fork[3:] {
+				if rawdb.ReadBadBlock(chain.db, block.Hash()) != nil {
+					t.Fatalf("the refused block #%d was recorded as a bad block", block.NumberU64())
+				}
+			}
+
+			if n, err := chain.InsertChain(main[4:]); err != nil {
+				t.Fatalf("block %d: failed to insert main #5: %v", n, err)
+			}
+			assertCanonical(t, chain, main)
+		})
+	}
+}
+
+// The committed block itself, delivered again, is the furthest the committed-branch rule can lower
+// the head.
+func TestCommittedBlockLowersHead(t *testing.T) {
+	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
+	t.Cleanup(chain.Stop)
+
+	// main is #1..#4, fork is #2'..#5' off #1. main #1..#3 go in first, then the longer fork
+	// takes the head.
+	main, fork := makeSealedPrefixAndFork(t, cfg, genesis, engine, 4, 1, 4)
+	before := blockReorgCommittedMeter.Snapshot().Count()
+	if n, err := chain.InsertChain(main[:3]); err != nil {
+		t.Fatalf("block %d: failed to insert the main chain: %v", n, err)
+	}
+	if n, err := chain.InsertChain(fork); err != nil {
+		t.Fatalf("block %d: failed to insert the fork: %v", n, err)
+	}
+	if head := chain.CurrentBlock(); head.Hash() != fork[3].Hash() {
+		t.Fatalf("precondition: head is #%d %x, want the fork's #5", head.Number.Uint64(), head.Hash())
+	}
+	if after := blockReorgCommittedMeter.Snapshot().Count(); after != before {
+		t.Fatalf("a reorg without a committed block was counted: %d -> %d", before, after)
+	}
+
+	engine.EngineV2.SetHighestCommitBlockFaker(&types.BlockInfo{Number: main[1].Number(), Hash: main[1].Hash(), Round: 2})
+	if n, err := chain.InsertChain(main[1:2]); err != nil {
+		t.Fatalf("block %d: failed to insert the committed main #2: %v", n, err)
+	}
+	assertCanonical(t, chain, main[:2])
+	for n := uint64(3); n <= 5; n++ {
+		if hash := chain.GetCanonicalHash(n); hash != (common.Hash{}) {
+			t.Fatalf("#%d %x is still canonical above the head", n, hash)
+		}
+	}
+	if after := blockReorgCommittedMeter.Snapshot().Count(); after != before+1 {
+		t.Fatalf("the reorg onto the committed branch was not counted once: %d -> %d", before, after)
+	}
+
+	if n, err := chain.InsertChain(main[2:]); err != nil {
+		t.Fatalf("block %d: failed to insert the rest of the main chain: %v", n, err)
+	}
+	assertCanonical(t, chain, main)
+	if after := blockReorgCommittedMeter.Snapshot().Count(); after != before+1 {
+		t.Fatalf("a block extending the committed branch was counted: %d -> %d", before+1, after)
+	}
+}
+
+// Without the committed block's header, a descendant cannot be shown to be on its branch, and fork
+// choice falls back to total difficulty. The engine only commits blocks it can read, so this takes
+// a header lost after the commit.
+func TestCommittedBranchWithoutStoredCommit(t *testing.T) {
+	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
+	t.Cleanup(chain.Stop)
+
+	// main is #1..#4, fork is #2'..#5' off #1. Only main #1 and the fork are stored.
+	main, fork := makeSealedPrefixAndFork(t, cfg, genesis, engine, 4, 1, 4)
+	if n, err := chain.InsertChain(main[:1]); err != nil {
+		t.Fatalf("block %d: failed to insert main #1: %v", n, err)
+	}
+	if n, err := chain.InsertChain(fork); err != nil {
+		t.Fatalf("block %d: failed to insert the fork: %v", n, err)
+	}
+	head := chain.CurrentBlock()
+	committed := &types.BlockInfo{Number: main[1].Number(), Hash: main[1].Hash(), Round: 2}
+	engine.EngineV2.SetHighestCommitBlockFaker(committed)
+
+	if onBranch, ok := chain.onCommittedBranch(main[2].Header(), committed); onBranch || ok {
+		t.Fatalf("main #3 on a commit that is not stored: have %v (ok %v), want unknown", onBranch, ok)
+	}
+	headTd := chain.GetTd(head.Hash(), head.Number.Uint64())
+	if chain.forkChoiceBeatsHead(main[2].Header(), new(big.Int).Sub(headTd, common.Big1), headTd, head) {
+		t.Fatal("a lighter block beat the head on a commit that is not stored")
+	}
+	if !chain.forkChoiceBeatsHead(main[2].Header(), new(big.Int).Add(headTd, common.Big1), headTd, head) {
+		t.Fatal("a heavier block did not beat the head on total difficulty")
+	}
+
+	if n, err := chain.InsertChain(main[1:2]); err != nil {
+		t.Fatalf("block %d: failed to insert the committed main #2: %v", n, err)
+	}
+	assertCanonical(t, chain, main[:2])
+}
+
+// A rewind to the last block with state can leave the head below the committed height. Such a head
+// cannot carry the commit, so a block that does beats it.
+func TestCommittedBranchWithHeadBelowCommit(t *testing.T) {
+	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
+	t.Cleanup(chain.Stop)
+
+	// main is #1..#3, fork is #2'..#4' off #1. The head is main #2, and the engine commits the
+	// fork's #3', stored without state.
+	main, fork := makeSealedPrefixAndFork(t, cfg, genesis, engine, 3, 1, 3)
+	if n, err := chain.InsertChain(main[:2]); err != nil {
+		t.Fatalf("block %d: failed to insert the main chain: %v", n, err)
+	}
+	writeStateless(t, chain, fork[:2])
+	head := chain.CurrentBlock()
+	if head.Hash() != main[1].Hash() {
+		t.Fatalf("precondition: head is #%d %x, want main #2", head.Number.Uint64(), head.Hash())
+	}
+	engine.EngineV2.SetHighestCommitBlockFaker(&types.BlockInfo{Number: fork[1].Number(), Hash: fork[1].Hash(), Round: 3})
+
+	for _, tt := range []struct {
+		name  string
+		block *types.Block
+		want  bool
+	}{
+		{"the committed block", fork[1], true},
+		{"its child", fork[2], true},
+		{"its parent, below the committed height", fork[0], false},
+		{"another block at the committed height", main[2], false},
+	} {
+		if have := chain.committedBranchBeatsHead(tt.block.Header(), head); have != tt.want {
+			t.Fatalf("%s beats the head: have %v, want %v", tt.name, have, tt.want)
+		}
+	}
+
+	if n, err := chain.InsertChain(fork[2:]); err != nil {
+		t.Fatalf("block %d: failed to insert the fork's #4': %v", n, err)
+	}
+	assertCanonical(t, chain, append([]*types.Block{main[0]}, fork...))
+}
