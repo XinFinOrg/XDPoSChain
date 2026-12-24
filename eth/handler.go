@@ -165,7 +165,8 @@ type handler struct {
 	knownVotes     *lru.Cache[common.Hash, struct{}]
 	knownSyncInfos *lru.Cache[common.Hash, struct{}]
 	knownTimeouts  *lru.Cache[common.Hash, struct{}]
-	bftQueue       *bftQueue // BFT messages received while synchronising
+	bftQueue       *bftQueue      // BFT messages received while synchronising
+	bftDispatch    *bftDispatcher // runs inbound BFT messages on bounded workers
 }
 
 // handlerConfig configures a chain handler. It is a named struct rather than a
@@ -210,6 +211,9 @@ func newHandler(config *handlerConfig) (*handler, error) {
 		knownTimeouts:  lru.NewCache[common.Hash, struct{}](ethproto.MaxKnownTimeout),
 		bftQueue:       newBFTQueue(),
 	}
+	manager.bftDispatch = newBFTDispatcher(bftVoteLaneConfig, bftSyncInfoLaneConfig, maxQueuedBFTMsgs, func(id string, conn uint64) {
+		manager.removePeerIfCurrent(id, func(p *peer) bool { return p.ConnID() == conn })
+	})
 	// Figure out whether to allow fast sync or not
 	mode := config.Sync
 	if mode == downloader.FastSync && config.Chain.CurrentBlock().Number.Sign() > 0 {
@@ -241,7 +245,10 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	}
 
 	// Construct the different synchronisation mechanisms
-	manager.downloader = downloader.New(config.Database, manager.eventMux, config.Chain, nil, manager.removePeerIfCurrent, handleProposedBlock)
+	dropPeer := func(id string, expected downloader.Peer) {
+		manager.removePeerIfCurrent(id, func(p *peer) bool { return expected != nil && downloader.Peer(p) == expected })
+	}
+	manager.downloader = downloader.New(config.Database, manager.eventMux, config.Chain, nil, dropPeer, handleProposedBlock)
 
 	validator := func(header *types.Header) error {
 		return config.Engine.VerifyHeader(config.Chain, header, true)
@@ -415,14 +422,15 @@ func (pm *handler) removePeer(id string) {
 	}
 }
 
-// removePeerIfCurrent claims removal only if the peer is still the connection
-// the downloader judged; a reconnect may have reused the id.
-func (pm *handler) removePeerIfCurrent(id string, expected downloader.Peer) {
-	peer := pm.peers.Peer(id)
-	if peer == nil || expected == nil || downloader.Peer(peer) != expected {
+// removePeerIfCurrent claims removal only if the peer registered under id is
+// still the connection a verdict was about, as current reports; a reconnect
+// may have reused the id. It then unregisters and disconnects the peer.
+func (pm *handler) removePeerIfCurrent(id string, current func(*peer) bool) {
+	p := pm.peers.Peer(id)
+	if p == nil || !current(p) {
 		return
 	}
-	pm.removeConn(peer)
+	pm.removeConn(p)
 }
 
 // registerDownloaderPeer registers the peer with the downloader, undoing the
@@ -463,6 +471,9 @@ func (pm *handler) Start(maxPeers int) {
 	pm.minedBlockSub = pm.eventMux.Subscribe(core.NewMinedBlockEvent{})
 	go pm.minedBroadcastLoop()
 
+	// verify and handle inbound votes, timeouts and syncInfos
+	pm.bftDispatch.start(pm.quitSync)
+
 	// start sync handlers
 	go pm.syncer()
 
@@ -497,6 +508,12 @@ func (pm *handler) Stop() {
 
 	// Wait for all peer handler goroutines and the loops to come down.
 	pm.wg.Wait()
+
+	// Wait for the BFT workers too: a job still verifying a message uses the
+	// engine and the chain database, which the caller closes once Stop
+	// returns. The caller stops the blockchain before calling Stop, so a job
+	// may still be running while that stop is in progress.
+	pm.bftDispatch.wait()
 
 	log.Info("Ethereum protocol stopped")
 }

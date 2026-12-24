@@ -1060,7 +1060,7 @@ func TestHandleVoteToleratesIncompleteVote(t *testing.T) {
 		{"missing proposed block info", incomplete, known},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pm.handleVote("peer", tc.vote, tc.hash)
+			pm.handleVote(from("peer"), tc.vote, tc.hash, 0, false)
 		})
 	}
 }
@@ -1091,7 +1091,8 @@ func TestRemovePeerIfCurrentIgnoresReconnect(t *testing.T) {
 	if err := pm.peers.Register(newPeer); err != nil {
 		t.Fatalf("failed to register reconnect: %v", err)
 	}
-	pm.removePeerIfCurrent(newPeer.ID(), downloader.Peer(oldPeer))
+	expected := downloader.Peer(oldPeer)
+	pm.removePeerIfCurrent(newPeer.ID(), func(p *peer) bool { return downloader.Peer(p) == expected })
 
 	if got := pm.peers.Peer(newPeer.ID()); got != newPeer {
 		t.Fatalf("old verdict removed the reconnected peer")

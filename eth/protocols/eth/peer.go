@@ -132,9 +132,10 @@ type Peer struct {
 
 	tipNumber uint64 // Highest block number announced by the peer (live network high-water mark)
 
-	// Inbound NewBlockHashes announcement budget, touched only by the peer's message loop
-	announceTokens float64
-	announceRefill time.Time
+	// Inbound budgets, touched only by the peer's message loop
+	announceBudget inboundBudget // NewBlockHashes announcements
+	bftBudget      inboundBudget // votes and timeouts
+	syncInfoBudget inboundBudget
 
 	knownBlocks     mapset.Set[common.Hash] // Set of block hashes known to be known by this peer
 	queuedBlocks    chan *propEvent         // Queue of blocks to broadcast to the peer
@@ -225,6 +226,12 @@ func (p *Peer) Close() {
 // ID retrieves the peer's unique identifier.
 func (p *Peer) ID() string {
 	return p.id
+}
+
+// ConnID returns the connection's process-unique id. Unlike ID, it differs
+// between two connections of the same node.
+func (p *Peer) ConnID() uint64 {
+	return p.conn
 }
 
 // Version retrieves the peer's negotiated protocol version.
@@ -946,20 +953,40 @@ func (p *Peer) String() string {
 	)
 }
 
+// spendAnnounceBudget takes n announcements from the peer's budget, and
+// reports whether it had them.
 func (p *Peer) spendAnnounceBudget(n int) bool {
-	now := time.Now()
-	if p.announceRefill.IsZero() {
-		p.announceTokens = maxAnnounceBurst
-	} else if refilled := p.announceTokens + now.Sub(p.announceRefill).Seconds()*maxAnnounceRate; refilled < maxAnnounceBurst {
-		p.announceTokens = refilled
-	} else {
-		p.announceTokens = maxAnnounceBurst
-	}
-	p.announceRefill = now
+	return p.announceBudget.spendN(float64(n), maxAnnounceRate, maxAnnounceBurst)
+}
 
-	if p.announceTokens < float64(n) {
+// inboundBudget is a token bucket for one kind of inbound message. Its zero
+// value is a full bucket. It is not safe for concurrent use: each peer's
+// message loop owns its budgets.
+type inboundBudget struct {
+	tokens float64
+	refill time.Time
+}
+
+// spend takes one token from a bucket of burst refilled at rate per second,
+// and reports whether there was one.
+func (b *inboundBudget) spend(rate, burst float64) bool {
+	return b.spendN(1, rate, burst)
+}
+
+// spendN takes n tokens from a bucket of burst refilled at rate per second,
+// and reports whether there were n. Nothing is taken when there were not.
+func (b *inboundBudget) spendN(n, rate, burst float64) bool {
+	now := time.Now()
+	if b.refill.IsZero() {
+		b.tokens = burst
+	} else {
+		b.tokens = min(burst, b.tokens+now.Sub(b.refill).Seconds()*rate)
+	}
+	b.refill = now
+
+	if b.tokens < n {
 		return false
 	}
-	p.announceTokens -= float64(n)
+	b.tokens -= n
 	return true
 }

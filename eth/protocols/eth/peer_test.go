@@ -881,7 +881,7 @@ func TestAsyncSendVoteDropsWhenPeerFallsBehind(t *testing.T) {
 	start := time.Now()
 	queued, dropped := 0, 0
 	for i := range maxQueuedVotes + 8 {
-		if peer.AsyncSendVote(testVote(uint64(i))) {
+		if peer.AsyncSendVote(testVote(int64(i))) {
 			queued++
 		} else {
 			dropped++
@@ -916,14 +916,6 @@ func newVoteTestPeer(t *testing.T) (*p2p.MsgPipeRW, *Peer) {
 		closePeerAndWait(t, peer)
 	})
 	return app, peer
-}
-
-func testVote(n uint64) *types.Vote {
-	return &types.Vote{
-		ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{byte(n)}, Round: types.Round(n), Number: big.NewInt(int64(n))},
-		Signature:         types.Signature{byte(n)},
-		GapNumber:         n,
-	}
 }
 
 // mustEncode RLP-encodes the given value or fails the test.
