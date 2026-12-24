@@ -35,16 +35,24 @@ func TestBuiltInNetworksLeaveTIPRandomizeDisableUnset(t *testing.T) {
 	}
 }
 
-// TestTIPRandomizeDisableIsOutsideTheForkOrder checks that the fork is accepted
-// at any height, including alongside independently scheduled Prague, Osaka, and
-// Amsterdam forks: a linear position would order it against unrelated forks.
+// TestTIPRandomizeDisableIsOutsideTheForkOrder checks that the fork is not
+// ordered against unrelated forks such as Prague, Osaka, and Amsterdam, while
+// remaining valid after XDPoS.V2.SwitchBlock (or from block 0 when SwitchBlock
+// is 0 or XDPoS is unset).
 func TestTIPRandomizeDisableIsOutsideTheForkOrder(t *testing.T) {
-	for _, block := range []int64{0, 1, 1 << 40} {
+	mainnetSwitch := XDCMainnetChainConfig.XDPoS.V2.SwitchBlock.Int64()
+	for _, block := range []int64{mainnetSwitch + 1, 1 << 40} {
 		cfg := XDCMainnetChainConfig.Clone()
 		cfg.TIPRandomizeDisableBlock = big.NewInt(block)
 		require.NoError(t, cfg.CheckConfigForkOrder(), "mainnet block %d", block)
 	}
-	// Verify unordered placement before, between, and after Prague/Osaka/Amsterdam.
+	for _, block := range []int64{0, 1, 1 << 40} {
+		cfg := LocalnetChainConfig.Clone()
+		cfg.TIPRandomizeDisableBlock = big.NewInt(block)
+		require.NoError(t, cfg.CheckConfigForkOrder(), "localnet (SwitchBlock=0) block %d", block)
+	}
+	// Verify unordered placement before, between, and after Prague/Osaka/Amsterdam
+	// both without XDPoS and on an XDPoS chain once past V2.SwitchBlock.
 	base := TestChainConfig.Clone()
 	base.PragueBlock = big.NewInt(1_000)
 	base.OsakaBlock = big.NewInt(2_000)
@@ -54,9 +62,45 @@ func TestTIPRandomizeDisableIsOutsideTheForkOrder(t *testing.T) {
 		cfg.TIPRandomizeDisableBlock = big.NewInt(block)
 		require.NoError(t, cfg.CheckConfigForkOrder(), "with Prague/Osaka/Amsterdam at block %d", block)
 	}
+	xdposBase := XDCMainnetChainConfig.Clone()
+	const forkAnchor = int64(200_000_000)
+	xdposBase.PragueBlock = big.NewInt(forkAnchor)
+	xdposBase.OsakaBlock = big.NewInt(forkAnchor + 1_000)
+	xdposBase.AmsterdamBlock = big.NewInt(forkAnchor + 2_000)
+	for _, block := range []int64{mainnetSwitch + 1, forkAnchor - 500, forkAnchor, forkAnchor + 500, forkAnchor + 1_000, forkAnchor + 1_500, forkAnchor + 2_000, forkAnchor + 3_000} {
+		cfg := xdposBase.Clone()
+		cfg.TIPRandomizeDisableBlock = big.NewInt(block)
+		require.NoError(t, cfg.CheckConfigForkOrder(), "xdpos with Prague/Osaka/Amsterdam at block %d", block)
+	}
 	ForEachChainConfigForkOrderBlock(XDCMainnetChainConfig, func(name string, _ *big.Int, _ bool) {
 		assert.NotEqual(t, "TIPRandomizeDisableBlock", name)
 	})
+}
+
+func TestTIPRandomizeDisableRequiresAfterV2SwitchBlock(t *testing.T) {
+	for name, base := range map[string]*ChainConfig{
+		"mainnet": XDCMainnetChainConfig,
+		"testnet": TestnetChainConfig,
+		"devnet":  DevnetChainConfig,
+	} {
+		switchBlock := base.XDPoS.V2.SwitchBlock.Int64()
+		for _, block := range []int64{-1, 0, 1, switchBlock - 1, switchBlock} {
+			cfg := base.Clone()
+			cfg.TIPRandomizeDisableBlock = big.NewInt(block)
+			err := cfg.CheckConfigForkOrder()
+			require.ErrorIs(t, err, ErrWrongForkSwitchOrder, "%s block %d (SwitchBlock=%d)", name, block, switchBlock)
+			assert.Contains(t, err.Error(), `set "tipRandomizeDisableBlock" to null`)
+		}
+		okCfg := base.Clone()
+		okCfg.TIPRandomizeDisableBlock = big.NewInt(switchBlock + 1)
+		require.NoError(t, okCfg.CheckConfigForkOrder(), "%s SwitchBlock+1", name)
+	}
+
+	// Localnet starts on v2 from genesis (SwitchBlock == 0): block 0 is valid,
+	// only negative heights are rejected.
+	negLocal := LocalnetChainConfig.Clone()
+	negLocal.TIPRandomizeDisableBlock = big.NewInt(-1)
+	require.ErrorIs(t, negLocal.CheckConfigForkOrder(), ErrWrongForkSwitchOrder)
 }
 
 func TestTIPRandomizeDisableCompatibility(t *testing.T) {
