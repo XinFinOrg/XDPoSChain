@@ -139,6 +139,9 @@ func (n ExtIP) String() string              { return fmt.Sprintf("ExtIP(%v)", ne
 // These do nothing.
 
 func (ExtIP) AddMapping(protocol string, extport, intport int, name string, lifetime time.Duration) (uint16, error) {
+	if extport == 0 {
+		extport = intport
+	}
 	return uint16(extport), nil
 }
 func (ExtIP) DeleteMapping(string, int, int) error { return nil }
