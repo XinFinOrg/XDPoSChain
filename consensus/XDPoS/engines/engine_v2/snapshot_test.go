@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -420,8 +422,9 @@ func TestBuildSnapshotFromStateReturnsStateReadError(t *testing.T) {
 
 func TestRepairGapCandidates(t *testing.T) {
 	x := newRepairEngine(rawdb.NewMemoryDatabase())
-	// Gap block G=1350 backs heads in [1800, 2700); it must stay a candidate
-	// across that whole span plus the margin on either side.
+	// Under TIPTieredReward, an epoch switch after head reads the standby pool
+	// of the reward checkpoint two epochs back, so the candidate window spans
+	// from (head - head%Epoch - 2*Epoch) - Gap through the latest gap <= head.
 	tests := []struct {
 		head uint64
 		want []uint64
@@ -432,21 +435,68 @@ func TestRepairGapCandidates(t *testing.T) {
 		{head: 1350, want: []uint64{450, 1350}},
 		{head: 1799, want: []uint64{450, 1350}},
 		{head: 1800, want: []uint64{450, 1350}},
-		{head: 2250, want: []uint64{1350, 2250}},
-		{head: 2699, want: []uint64{1350, 2250}},
-		{head: 3150, want: []uint64{2250, 3150}},
+		{head: 2250, want: []uint64{450, 1350, 2250}},
+		{head: 2699, want: []uint64{450, 1350, 2250}},
+		{head: 2700, want: []uint64{450, 1350, 2250}},
+		{head: 3150, want: []uint64{450, 1350, 2250, 3150}},
+		{head: 3599, want: []uint64{450, 1350, 2250, 3150}},
+		{head: 3600, want: []uint64{1350, 2250, 3150}},
+		{head: 4050, want: []uint64{1350, 2250, 3150, 4050}},
+		// Head one block before the reward checkpoint at 85,912,455 needs the
+		// gap 85,909,950 two epochs back (latest - 2*epoch), and a head at the
+		// next gap 85,912,650 still needs it (latest - 3*epoch).
+		{head: 85_912_454, want: []uint64{85_909_950, 85_910_850, 85_911_750}},
+		{head: 85_912_650, want: []uint64{85_909_950, 85_910_850, 85_911_750, 85_912_650}},
 	}
 	for _, tt := range tests {
 		got := x.repairGapCandidates(tt.head)
-		if len(got) != len(tt.want) {
+		if !slices.Equal(got, tt.want) {
 			t.Fatalf("head %d: got %v, want %v", tt.head, got, tt.want)
 		}
-		for i := range got {
-			if got[i] != tt.want[i] {
-				t.Fatalf("head %d: got %v, want %v", tt.head, got, tt.want)
-			}
-		}
 	}
+
+	// Asymmetric schedules pin gap vs trigger separation and boundary ratios.
+	asymmetric := []struct {
+		name  string
+		epoch uint64
+		gap   uint64
+		head  uint64
+		want  []uint64
+	}{
+		{name: "small_gap_before_trigger", epoch: 900, gap: 100, head: 3700, want: []uint64{1700, 2600, 3500}},
+		{name: "small_gap_at_trigger", epoch: 900, gap: 100, head: 4400, want: []uint64{1700, 2600, 3500, 4400}},
+		{name: "gap_one", epoch: 10, gap: 1, head: 39, want: []uint64{9, 19, 29, 39}},
+		{name: "gap_epoch_minus_one", epoch: 10, gap: 9, head: 31, want: []uint64{1, 11, 21, 31}},
+		{name: "minimal_epoch_two", epoch: 2, gap: 1, head: 7, want: []uint64{1, 3, 5, 7}},
+		{name: "max_uint64_before_trigger", epoch: 900, gap: 450, head: math.MaxUint64, want: []uint64{
+			math.MaxUint64 - math.MaxUint64%900 - 2*900 - 450,
+			math.MaxUint64 - math.MaxUint64%900 - 900 - 450,
+			math.MaxUint64 - math.MaxUint64%900 - 450,
+		}},
+		{name: "max_uint64_at_trigger", epoch: 10, gap: 5, head: math.MaxUint64, want: []uint64{
+			math.MaxUint64 - 30,
+			math.MaxUint64 - 20,
+			math.MaxUint64 - 10,
+			math.MaxUint64,
+		}},
+	}
+	for _, tt := range asymmetric {
+		t.Run(tt.name, func(t *testing.T) {
+			eng := newRepairEngine(rawdb.NewMemoryDatabase())
+			eng.config.Epoch = tt.epoch
+			eng.config.Gap = tt.gap
+			if got := eng.repairGapCandidates(tt.head); !slices.Equal(got, tt.want) {
+				t.Fatalf("repairGapCandidates(%d) = %v, want %v", tt.head, got, tt.want)
+			}
+		})
+	}
+
+	t.Run("nil_config", func(t *testing.T) {
+		eng := &XDPoS_v2{}
+		if got := eng.repairGapCandidates(3600); got != nil {
+			t.Fatalf("repairGapCandidates(3600) with nil config = %v, want nil", got)
+		}
+	})
 }
 
 // TestGetSnapshotRejectsUnsetEpoch pins the guard on the modulo branch: an unset
@@ -520,6 +570,45 @@ func TestRepairGapSnapshotsChecksBothCandidates(t *testing.T) {
 
 	for _, gapNum := range []uint64{1350, 2250} {
 		assertSnapshotStored(t, db, gapHash(t, chain, gapNum), []common.Address{candidate})
+	}
+}
+
+func TestRepairGapSnapshotsRepairsTwoEpochBackTieredRewardGaps(t *testing.T) {
+	candidate := common.Address{0x1}
+	for _, tt := range []struct {
+		name         string
+		head         uint64
+		wantGaps     []uint64
+		outsideV2Gap uint64
+	}{
+		{
+			name:         "before_gap_block_three_candidates",
+			head:         4700,
+			wantGaps:     []uint64{2250, 3150, 4050},
+			outsideV2Gap: 1350,
+		},
+		{
+			name:         "after_gap_block_four_candidates",
+			head:         5100,
+			wantGaps:     []uint64{2250, 3150, 4050, 4950},
+			outsideV2Gap: 1350,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			x, chain, db := newRepairFixture(t, tt.head, []common.Address{candidate}, []*big.Int{big.NewInt(10)})
+
+			x.RepairGapSnapshots(chain)
+
+			for _, gapNum := range tt.wantGaps {
+				assertSnapshotStored(t, db, gapHash(t, chain, gapNum), []common.Address{candidate})
+			}
+			if _, err := loadSnapshot(db, gapHash(t, chain, tt.outsideV2Gap)); err == nil {
+				t.Fatalf("outside-window v2 gap %d was unexpectedly repaired", tt.outsideV2Gap)
+			}
+			if chain.stateCalls != len(tt.wantGaps) {
+				t.Fatalf("stateCalls = %d, want %d", chain.stateCalls, len(tt.wantGaps))
+			}
+		})
 	}
 }
 
