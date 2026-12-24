@@ -28,10 +28,11 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
-// Chain layout shared by the tests below (Epoch=900, Gap=450, V2 from block 901):
+// Chain layout shared by most tests below (Epoch=900, Gap=450, V2 from block 901):
 //
 //	chain:  1200 blocks, automatic pivot = 1200-1-64 = 1135
-//	gaps:   gapPivotNumbers(1135) = [450], the gap block of every block in 900-1799
+//	gaps:   gapPivotNumbers(1135) = [450], the gap block of every block in 900-1799; it is
+//	        also the bootstrap gap block, GapBlockNumber(900)
 //	window: the V2 headers 901-1135, cut at TIPValidatorOrderBlock
 const epochSwitchChainLen = 1200
 
@@ -71,16 +72,21 @@ func descending(hi, lo uint64) []uint64 {
 	return out
 }
 
-func newEpochSwitchTester(t *testing.T, forkBlock *big.Int, fail map[uint64]error) (*downloadTester, *testChain, *epochSwitchRecorder) {
+// newEpochSwitchTester syncs from a chain of chainLen blocks; a nil switchBlock keeps the mock
+// config's V2 switch block, 900.
+func newEpochSwitchTester(t *testing.T, forkBlock, switchBlock *big.Int, chainLen int, fail map[uint64]error) (*downloadTester, *testChain, *epochSwitchRecorder) {
 	t.Helper()
 	tester := newTester()
 	cfg := params.TestXDPoSMockChainConfig.Clone()
 	cfg.TIPValidatorOrderBlock = forkBlock
+	if switchBlock != nil {
+		cfg.XDPoS.V2.SwitchBlock = switchBlock
+	}
 	tester.configOverride = cfg
 	recorder := &epochSwitchRecorder{fail: fail}
 	tester.verifyEpochSwitch = recorder.verify
 
-	chain := testChainBase.shorten(epochSwitchChainLen)
+	chain := testChainBase.shorten(chainLen)
 	tester.newPeer("peer", xdc166, chain)
 	return tester, chain, recorder
 }
@@ -101,14 +107,14 @@ func TestFastSyncVerifiesEpochSwitchesBelowPivot(t *testing.T) {
 		{name: "fork above the pivot", forkBlock: new(big.Int).SetUint64(epochSwitchPivot + 1), want: nil},
 		{name: "fork at the pivot", forkBlock: new(big.Int).SetUint64(epochSwitchPivot), want: []uint64{epochSwitchPivot}},
 		{name: "fork inside the window", forkBlock: big.NewInt(1100), want: descending(epochSwitchPivot, 1100)},
-		// From genesis the walk still starts at the first synced gap block, and stops at the
-		// last V1 block: the V2 snapshot does not govern V1 headers.
+		// From genesis the walk still starts at the window, and stops above the last V1
+		// block: the V2 snapshot does not govern V1 headers.
 		{name: "fork from genesis", forkBlock: big.NewInt(0), want: descending(epochSwitchPivot, 901)},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			tester, chain, recorder := newEpochSwitchTester(t, test.forkBlock, nil)
+			tester, chain, recorder := newEpochSwitchTester(t, test.forkBlock, nil, epochSwitchChainLen, nil)
 			defer tester.terminate()
 
 			if err := tester.sync("peer", nil, FastSync); err != nil {
@@ -126,28 +132,63 @@ func TestFastSyncVerifiesEpochSwitchesBelowPivot(t *testing.T) {
 	}
 }
 
+// TestFastSyncVerifiesBootstrapEpochSwitch covers a chain whose V2 starts in epoch 0, as
+// localnet's does. Its first epoch switch is block 1, and every header of that epoch reads
+// the bootstrap snapshot, gap block 0, which gapPivotNumbers never lists. The walk has to
+// reach block 1 both when gap block 450 is synced (pivot 535) and when no gap block is
+// (pivot 235).
+func TestFastSyncVerifiesBootstrapEpochSwitch(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		chainLen int
+	}{
+		{name: "pivot after the first gap block", chainLen: 600},
+		{name: "pivot before the first gap block", chainLen: 300},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			tester, _, recorder := newEpochSwitchTester(t, big.NewInt(1), big.NewInt(0), test.chainLen, nil)
+			defer tester.terminate()
+
+			if err := tester.sync("peer", nil, FastSync); err != nil {
+				t.Fatalf("fast sync failed: %v", err)
+			}
+			assertOwnChain(t, tester, test.chainLen)
+			pivot := uint64(test.chainLen - 1 - fsMinFullBlocks)
+			if have, want := recorder.numbers(), descending(pivot, 1); !slices.Equal(have, want) {
+				t.Fatalf("verified headers = %v, want %v", have, want)
+			}
+		})
+	}
+}
+
 // TestFastSyncRejectsBadEpochSwitchBelowPivot checks the verdict of the full check on an
 // epoch switch below the pivot: a header the engine rejects ends the cycle as an invalid
-// chain and Synchronise drops the peer, while a local condition of this node ends it and
-// keeps the peer. Neither commits the pivot.
+// chain, Synchronise drops the peer, and the chain is rolled back below the rejected header
+// so no later cycle reuses it. A local condition of this node ends the cycle, keeps the peer
+// and the headers. Neither commits the pivot.
 func TestFastSyncRejectsBadEpochSwitchBelowPivot(t *testing.T) {
 	t.Parallel()
 
 	errOrder := errors.New("validators not legit")
 	tests := []struct {
-		name      string
-		err       error
-		wantErr   error
-		wantLocal bool
-		wantDrop  bool
+		name         string
+		err          error
+		wantErr      error
+		wantLocal    bool
+		wantDrop     bool
+		wantRollback bool
 	}{
-		{name: "rejected header", err: errOrder, wantErr: errInvalidChain, wantLocal: false, wantDrop: true},
-		{name: "local condition", err: consensus.ErrMissingCanonicalGapHeader, wantErr: errLocalInsertFailure, wantLocal: true, wantDrop: false},
+		{name: "rejected header", err: errOrder, wantErr: errInvalidChain, wantLocal: false, wantDrop: true, wantRollback: true},
+		{name: "local condition", err: consensus.ErrMissingCanonicalGapHeader, wantErr: errLocalInsertFailure, wantLocal: true, wantDrop: false, wantRollback: false},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			tester, chain, _ := newEpochSwitchTester(t, big.NewInt(901), map[uint64]error{901: test.err})
+			tester, chain, _ := newEpochSwitchTester(t, big.NewInt(901), nil, epochSwitchChainLen, map[uint64]error{901: test.err})
 			defer tester.terminate()
 
 			// Synchronise rather than tester.sync: the peer drop is decided there.
@@ -168,6 +209,17 @@ func TestFastSyncRejectsBadEpochSwitchBelowPivot(t *testing.T) {
 			pivotHash := chain.headerm[chain.chain[epochSwitchPivot]].Hash()
 			if _, ok := tester.ownBlocks[pivotHash]; ok {
 				t.Fatalf("pivot %d committed despite a failed epoch switch below it", epochSwitchPivot)
+			}
+			tester.lock.RLock()
+			_, kept = tester.ownHeaders[chain.headerm[chain.chain[901]].Hash()]
+			tester.lock.RUnlock()
+			if rolledBack := !kept; rolledBack != test.wantRollback {
+				t.Fatalf("epoch switch 901 rolled back = %v, want %v", rolledBack, test.wantRollback)
+			}
+			if test.wantRollback {
+				if head := tester.CurrentHeader().Number.Uint64(); head >= 901 {
+					t.Fatalf("head header after the rollback = %d, want below 901", head)
+				}
 			}
 		})
 	}
