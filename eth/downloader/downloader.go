@@ -2437,7 +2437,7 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 						return err
 					}
 				}
-				if err := d.generatePivotGapSnapshot(P.Header); err != nil {
+				if err := d.generatePivotGapSnapshot(P.Header, afterP); err != nil {
 					return err
 				}
 				if err := d.commitPivotBlock(P); err != nil {
@@ -2490,7 +2490,7 @@ func (d *Downloader) syncGapPivots(P *fetchResult, gapNumbers []uint64, pendingG
 		if !ok {
 			return fmt.Errorf("gap pivot block hash %d not found", gapNum)
 		}
-		if err := d.storeGapSnapshot(gapNum, gapHash, root); err != nil {
+		if err := d.storeGapSnapshot(gapNum, gapHash, root, P.Header); err != nil {
 			return err
 		}
 		syncedGaps[gapNum] = true
@@ -2504,7 +2504,7 @@ func (d *Downloader) syncGapPivots(P *fetchResult, gapNumbers []uint64, pendingG
 // lists gap blocks strictly below the pivot, and commitPivotBlock does not
 // execute the pivot block, so without this step the pivot's already-synced
 // state would never yield a snapshot before full sync begins at P+1.
-func (d *Downloader) generatePivotGapSnapshot(header *types.Header) error {
+func (d *Downloader) generatePivotGapSnapshot(header *types.Header, afterP []*fetchResult) error {
 	chainCfg := d.blockchain.Config()
 	if chainCfg == nil || chainCfg.XDPoS == nil {
 		return nil
@@ -2513,18 +2513,28 @@ func (d *Downloader) generatePivotGapSnapshot(header *types.Header) error {
 	if !cfg.IsGapBlock(header.Number.Uint64()) || cfg.BlockConsensusVersion(header.Number) != params.ConsensusEngineVersion2 {
 		return nil
 	}
-	return d.storeGapSnapshot(header.Number.Uint64(), header.Hash(), header.Root)
+	pivot := header
+	if chainCfg.IsSubnet() {
+		// A subnet gap snapshot reads next-epoch penalties from gap+1,
+		// which lies one block above the pivot itself.
+		if len(afterP) > 0 && afterP[0].Header.Number.Uint64() == header.Number.Uint64()+1 {
+			pivot = afterP[0].Header
+		} else if head := d.blockchain.CurrentHeader(); head != nil && head.Number.Uint64() > header.Number.Uint64() {
+			pivot = head
+		}
+	}
+	return d.storeGapSnapshot(header.Number.Uint64(), header.Hash(), header.Root, pivot)
 }
 
 // storeGapSnapshot opens the already-synced state trie at root and persists
 // the derived V2 masternode snapshot for the gap block.
-func (d *Downloader) storeGapSnapshot(number uint64, hash, root common.Hash) error {
+func (d *Downloader) storeGapSnapshot(number uint64, hash, root common.Hash, pivot *types.Header) error {
 	statedb, err := state.New(root, state.NewDatabase(d.stateDB))
 	if err != nil {
 		log.Error("Failed to create state for gap pivot snapshot", "number", number, "root", root, "err", err)
 		return err
 	}
-	snap, err := d.generateSnapshot(statedb, number, hash)
+	snap, err := d.generateSnapshot(statedb, number, hash, pivot)
 	if err != nil {
 		// Abort fast sync instead of persisting an empty or partial
 		// snapshot that would permanently mask the gap. A normal chain
@@ -2857,9 +2867,27 @@ func (d *Downloader) requestTTL() time.Duration {
 }
 
 // generateSnapshot derives the masternode snapshot of a gap block from the
-// given state, stores it and returns it.
-func (d *Downloader) generateSnapshot(statedb *state.StateDB, number uint64, hash common.Hash) (*engine_v2.SnapshotV2, error) {
-	snap, err := engine_v2.BuildSnapshotFromState(statedb, number, hash)
+// given state, stores it and returns it. pivot is the sync pivot the gap block
+// is an ancestor of.
+//
+// A subnet snapshot also holds the next-epoch penalties, which cannot be
+// recomputed here: that walks the bodies of the epoch before the gap block,
+// which fast sync has not imported yet. They are taken from the block after
+// the gap block instead, which published them.
+func (d *Downloader) generateSnapshot(statedb *state.StateDB, number uint64, hash common.Hash, pivot *types.Header) (*engine_v2.SnapshotV2, error) {
+	var (
+		snap *engine_v2.SnapshotV2
+		err  error
+	)
+	if d.blockchain != nil && d.blockchain.Config().IsSubnet() {
+		next := d.localAncestor(pivot, number+1)
+		if next == nil || next.ParentHash != hash {
+			return nil, fmt.Errorf("subnet gap pivot %d (%s): the next block, which publishes the penalties, is not available locally", number, hash.Hex())
+		}
+		snap, err = engine_v2.BuildSubnetSnapshotFromState(statedb, number, hash, common.ExtractAddressFromBytes(next.Penalties))
+	} else {
+		snap, err = engine_v2.BuildSnapshotFromState(statedb, number, hash)
+	}
 	if err != nil {
 		return nil, err
 	}

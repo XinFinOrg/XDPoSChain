@@ -45,6 +45,11 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 	if header.Number == nil {
 		return utils.ErrUnknownBlock
 	}
+	// The layout is part of the block hash, so a subnet only accepts subnet
+	// headers and any other chain only legacy ones.
+	if header.Subnet != x.config.IsSubnet {
+		return utils.ErrInvalidHeaderLayout
+	}
 
 	if len(header.Validator) == 0 {
 		// This should never happen, if it does, then it means the peer is sending us invalid data.
@@ -150,7 +155,6 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 		// if fullVerify, verify masternodes and penalties; else use them inside header
 		if fullVerify {
 			localMasterNodes, localPenalties, err := x.calcMasternodes(chain, header.Number, header.ParentHash, round)
-			masterNodes = localMasterNodes
 			if err != nil {
 				log.Error("[verifyHeader] Fail to calculate master nodes list with penalty", "Number", header.Number, "Hash", header.Hash())
 				return err
@@ -166,9 +170,20 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 				}
 				return utils.ErrValidatorsNotLegit
 			}
+			// On a subnet, use the validated header.Validators order for the
+			// leader check so fullVerify=true matches fullVerify=false and
+			// subsequent blocks in the epoch. Non-subnet chains keep the
+			// computed localMasterNodes order.
+			if x.config.IsSubnet {
+				masterNodes = validatorsAddress
+			} else {
+				masterNodes = localMasterNodes
+			}
 
+			// A subnet epoch switch carries no penalties, which the gap block
+			// rules below enforce.
 			penaltiesAddress := common.ExtractAddressFromBytes(header.Penalties)
-			if !utils.CompareSignersLists(localPenalties, penaltiesAddress) {
+			if !x.config.IsSubnet && !utils.CompareSignersLists(localPenalties, penaltiesAddress) {
 				for i, addr := range localPenalties {
 					log.Warn("[verifyHeader] localPenalties", "i", i, "addr", addr.Hex())
 				}
@@ -185,7 +200,7 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 			log.Warn("[verifyHeader] Validators shall not have values in non-epochSwitch block", "Hash", header.Hash(), "Number", header.Number, "header.Validators", header.Validators)
 			return utils.ErrInvalidFieldInNonEpochSwitch
 		}
-		if len(header.Penalties) != 0 {
+		if len(header.Penalties) != 0 && !x.config.IsSubnet {
 			log.Warn("[verifyHeader] Penalties shall not have values in non-epochSwitch block", "Hash", header.Hash(), "Number", header.Number, "header.Penalties", header.Penalties)
 			return utils.ErrInvalidFieldInNonEpochSwitch
 		}
@@ -214,6 +229,15 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 	if masterNodes[leaderIndex] != validatorAddress {
 		log.Warn("[verifyHeader] Invalid blocker proposer, not its turn", "curIndex", curIndex, "leaderIndex", leaderIndex, "Hash", header.Hash().Hex(), "masterNodes[leaderIndex]", masterNodes[leaderIndex], "validatorAddress", validatorAddress)
 		return utils.ErrNotItsTurn
+	}
+
+	// Check subnet fields after the seal and leader turn so a forged or
+	// off-turn header cannot return ErrGapSnapshotUnavailable and trigger
+	// pruned-ancestor rebuilds.
+	if x.config.IsSubnet {
+		if err := x.verifySubnetHeader(chain, header, fullVerify); err != nil {
+			return err
+		}
 	}
 
 	// Only a full verification is a verdict worth remembering: the cache does not record the

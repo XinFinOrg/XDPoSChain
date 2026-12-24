@@ -482,10 +482,10 @@ func TestHashChainConfigSemanticGoldenVectors(t *testing.T) {
 		cfg  *params.ChainConfig
 		want string
 	}{
-		{name: "nil", cfg: nil, want: "0a6361b3a802f55cd5ae06101c88a1e216320fe11cc0cfe1d791eed08a1200fd"},
-		{name: "testnet", cfg: params.TestnetChainConfig.Clone(), want: "7fd64f8b2da364f24082d4396b1f098514063ebe6168096b28e423c8bf2dad7f"},
-		{name: "mainnet", cfg: params.XDCMainnetChainConfig.Clone(), want: "99b3ea44e1117e76581d8da328e5ddb7137b2bb6c40afe04a5155de5564320f2"},
-		{name: "testnet-berlin-drift", cfg: testnetBerlinDrift, want: "8c4b852cec32e08e3c73e2ea76265d1faa2068ec1e4dc1c78b856a0770921892"},
+		{name: "nil", cfg: nil, want: "e545d395bb3fd971f91bf9a2b6722831df704efae6c1aa9da0989ed0970b77bb"},
+		{name: "testnet", cfg: params.TestnetChainConfig.Clone(), want: "2ce9c1d36a673117c20df29bfac572325a8c00edb9deb2cc086d4b037f01cf08"},
+		{name: "mainnet", cfg: params.XDCMainnetChainConfig.Clone(), want: "51f2cfa8af920800d0eaa942646b8c99bb09fc3a16b3d17415d7f67d27771eda"},
+		{name: "testnet-berlin-drift", cfg: testnetBerlinDrift, want: "b4c11b8262608a010eb9e638a3eb16d7faa243bebbade43d435f2d1b55966d3b"},
 	}
 
 	for _, test := range tests {

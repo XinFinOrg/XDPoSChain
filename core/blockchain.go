@@ -2622,7 +2622,7 @@ func (bc *BlockChain) adoptHead(block *types.Block, current *types.Header, snap 
 			return fmt.Errorf("failed to open the state of gap block %d (%s) for the masternode update: %w",
 				block.NumberU64(), block.Hash().Hex(), err)
 		}
-		derived, err := bc.nextEpochSnapshotOf(statedb, block.NumberU64(), block.Hash())
+		derived, err := bc.nextEpochSnapshotOf(statedb, block.Header())
 		if err != nil {
 			return err
 		}
@@ -2905,7 +2905,7 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	// which is why the derivation happens now rather than after the commit.
 	var snap *engine_v2.SnapshotV2
 	if canonical && bc.needsNextEpochSnapshot(block.Number()) {
-		derived, err := bc.nextEpochSnapshotOf(state, block.NumberU64(), block.Hash())
+		derived, err := bc.nextEpochSnapshotOf(state, block.Header())
 		if err != nil {
 			return NonStatTy, err
 		}
@@ -3344,14 +3344,46 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 	// every header passed: those are this import's results, and running again would repeat it.
 	verificationDone := false
 	if num := chain[0].NumberU64(); num > 0 {
-		if parent := bc.GetHeader(chain[0].ParentHash(), num-1); parent != nil && !bc.HasState(parent.Root) {
+		if parent := bc.GetHeader(chain[0].ParentHash(), num-1); bc.ancestorNeedsRebuild(parent) {
 			if probeErr := bc.verifyAgainstCanonicalChain(verifier, headers, seals); probeErr != nil {
 				before := bc.CurrentBlock()
-				headTd, tdErr := bc.headTd(before)
-				if tdErr != nil {
-					return 0, nil, nil, tdErr
+				var (
+					rebuiltEvents []interface{}
+					rebuiltLogs   []*types.Log
+					rebuildErr    error
+				)
+				if bc.chainConfig.IsSubnet() {
+					// On a subnet the rebuild is not gated on this batch outweighing the head
+					// when the probe failed for want of a gap snapshot:
+					// the block after a gap block verifies its NextValidators against the
+					// snapshot built from that gap block's state, and full sync cuts a fork
+					// right after every gap block and right before every epoch switch
+					// (splitBlocksForVerification). The segment right above a stateless gap
+					// block can therefore be lighter than the head while the heavier tip sits
+					// in a later segment, which is only fetched once this one is imported;
+					// gating here would fail the same segment on every retry. The ancestors are
+					// imported through insertChain, which keeps them as a side chain unless they
+					// outweigh the head, so fork choice is unchanged. Any other probe failure,
+					// such as a bad seal, is left to the verification below, so a junk block
+					// on a stateless side block cannot make this node re-execute its
+					// ancestors. A parent without a total difficulty record is left there too:
+					// the verification reports the missing record the way every other read of
+					// it does. A non-canonical parent at or below the canonical committed block
+					// is skipped as well, since a fork below finality can never be adopted.
+					if parentNum := parent.Number.Uint64(); errors.Is(probeErr, consensus.ErrGapSnapshotUnavailable) && bc.GetTd(parent.Hash(), parentNum) != nil {
+						committed, ok := bc.canonicalCommittedNumber()
+						if !ok || parentNum > committed || bc.GetCanonicalHash(parentNum) == parent.Hash() {
+							rebuiltEvents, rebuiltLogs, rebuildErr = bc.rebuildPrunedAncestors(parent)
+						}
+					}
+				} else {
+					headTd, tdErr := bc.headTd(before)
+					if tdErr != nil {
+						return 0, nil, nil, tdErr
+					}
+					// Other chains keep the gate on the stored parent total difficulty.
+					rebuiltEvents, rebuiltLogs, rebuildErr = bc.reimportPrunedAncestors(parent, headTd, bc.GetTd(parent.Hash(), parent.Number.Uint64()))
 				}
-				rebuiltEvents, rebuiltLogs, rebuildErr := bc.reimportPrunedAncestors(parent, headTd, bc.GetTd(parent.Hash(), parent.Number.Uint64()))
 				// The rebuild imports the ancestors through the normal path, so it can move the
 				// head before this batch is verified. Its head event is left to the deferred
 				// announcement below; whatever else it reported travels with this batch's events.
@@ -4153,6 +4185,25 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ve
 	return it.index, events, logs, nil
 }
 
+// ancestorNeedsRebuild reports whether a stored ancestor header lacks execution
+// artifacts required to verify a descendant: normally its state trie root, plus
+// stored receipts for unexecuted non-canonical sidechain blocks on pre-TIPSigning
+// subnets (whose comeback check validates receipt status even if the state root
+// happens to resolve through a canonical block at a different height).
+func (bc *BlockChain) ancestorNeedsRebuild(h *types.Header) bool {
+	if h == nil {
+		return false
+	}
+	if !bc.HasState(h.Root) {
+		return true
+	}
+	return bc.chainConfig.IsSubnet() &&
+		!bc.chainConfig.IsTIPSigning(h.Number) &&
+		h.Number.Sign() > 0 &&
+		!bc.HasExecutedBlock(h.Hash(), h.Number.Uint64()) &&
+		bc.GetCanonicalHash(h.Number.Uint64()) != h.Hash()
+}
+
 // reimportPrunedAncestors re-executes from and the stored ancestors behind it that carry no
 // state, so that a block on top of the rebuilt range has a state to be verified and executed
 // against.
@@ -4168,12 +4219,13 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ve
 // the caller's verification, which reports the missing record the way every other read of it
 // does.
 //
-// insertChain calls this before verifying a batch, when verifying that batch against the chain
-// as it stands failed and the reason can be the stored ancestors it sits on: XDPoS reads
-// ancestors by canonical number (the gap block of an epoch switch, through the snapshot walk),
-// so a batch sitting on stored ancestors without state fails there before insertSideChain - the
-// path that rebuilds them after a scan - is ever reached. insertSideChain calls it once its
-// scan is done, which is where the rebuild used to live.
+// insertChain calls this (on a subnet, rebuildPrunedAncestors) before verifying a batch, when
+// verifying that batch against the chain as it stands failed and the reason can be the stored
+// ancestors it sits on: XDPoS reads ancestors by canonical number (the gap block of an epoch
+// switch, through the snapshot walk), so a batch sitting on stored ancestors without state
+// fails there before insertSideChain - the path that rebuilds them after a scan - is ever
+// reached. insertSideChain calls it once its scan is done, which is where the rebuild used to
+// live.
 //
 // Only headers are kept while the range is gathered - a full block per ancestor would be
 // memory heavy - and the blocks are read back in batches, exactly as the sidechain import
@@ -4183,10 +4235,24 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header, localTd, exter
 	if from == nil {
 		return nil, nil, localConditionf("segment has no stored ancestor")
 	}
-	if bc.HasState(from.Root) {
+	if !bc.ancestorNeedsRebuild(from) {
 		return nil, nil, nil
 	}
 	if localTd == nil || externTd == nil || localTd.Cmp(externTd) > 0 {
+		return nil, nil, nil
+	}
+	return bc.rebuildPrunedAncestors(from)
+}
+
+// rebuildPrunedAncestors is reimportPrunedAncestors without the total difficulty gate: it
+// re-executes from and the stored ancestors behind it that carry no state, whatever their
+// weight against the head. insertChain calls it directly for a batch that cannot be verified
+// before those ancestors have state on a subnet.
+func (bc *BlockChain) rebuildPrunedAncestors(from *types.Header) (events []interface{}, logs []*types.Log, err error) {
+	if from == nil {
+		return nil, nil, localConditionf("segment has no stored ancestor")
+	}
+	if !bc.ancestorNeedsRebuild(from) {
 		return nil, nil, nil
 	}
 	// Gather all the pruned hashes (full blocks may be memory heavy)
@@ -4195,7 +4261,7 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header, localTd, exter
 		numbers []uint64
 	)
 	parent := from
-	for parent != nil && !bc.HasState(parent.Root) {
+	for parent != nil && bc.ancestorNeedsRebuild(parent) {
 		hashes = append(hashes, parent.Hash())
 		numbers = append(numbers, parent.Number.Uint64())
 
@@ -5128,7 +5194,7 @@ func (bc *BlockChain) reorgLocked(oldHead, newHead *types.Header) ([]*types.Bloc
 			// this node, not of the blocks.
 			return nil, nil, localConditionf("failed to open state of gap block %d (%s) for the masternode update: %w", header.Number.Uint64(), header.Hash().Hex(), err)
 		}
-		snap, err := bc.nextEpochSnapshotOf(statedb, header.Number.Uint64(), header.Hash())
+		snap, err := bc.nextEpochSnapshotOf(statedb, header)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -5534,8 +5600,21 @@ func (bc *BlockChain) needsNextEpochSnapshot(number *big.Int) bool {
 // read fails the derivation instead of producing a set that belongs to another
 // block. The ready line is not logged here: deriving is not yet storing, and it
 // is writeHeadBlock that reports the set once its batch is on disk.
-func (bc *BlockChain) nextEpochSnapshotOf(statedb *state.StateDB, number uint64, hash common.Hash) (*engine_v2.SnapshotV2, error) {
-	snap, err := engine_v2.BuildSnapshotFromState(statedb, number, hash)
+//
+// A subnet also computes the penalties of the next epoch here, from the blocks
+// before the gap block, which the engine reaches through the header: they are
+// published with the candidates in the block after the gap block.
+func (bc *BlockChain) nextEpochSnapshotOf(statedb *state.StateDB, header *types.Header) (*engine_v2.SnapshotV2, error) {
+	number, hash := header.Number.Uint64(), header.Hash()
+	var (
+		snap *engine_v2.SnapshotV2
+		err  error
+	)
+	if engine, ok := bc.engine.(*XDPoS.XDPoS); ok && engine.EngineV2 != nil {
+		snap, err = engine.EngineV2.BuildGapSnapshot(bc, statedb, header)
+	} else {
+		snap, err = engine_v2.BuildSnapshotFromState(statedb, number, hash)
+	}
 	if err != nil {
 		// The set is read off state this node committed itself, so the failure is a condition
 		// of this node rather than a fault of the blocks: reported as local so the downloader
