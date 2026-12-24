@@ -1550,7 +1550,7 @@ func TestXDCNetworkConfigsGatherForks(t *testing.T) {
 		{
 			name:   "DevnetChainConfig",
 			config: DevnetChainConfig,
-			want:   []uint64{2700, 25000, 50000, 1218600, 1782900},
+			want:   []uint64{2700, 25000, 50000, 1218600, 1782900, 2178900},
 		},
 	}
 

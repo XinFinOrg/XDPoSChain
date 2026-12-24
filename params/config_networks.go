@@ -523,7 +523,7 @@ var (
 		TIPEpochHalvingBlock:        nil,
 		TIPProportionalRewardBlock:  big.NewInt(50000),
 		TIPFoundationWalletBlock:    nil,
-		TIPValidatorOrderBlock:      nil,
+		TIPValidatorOrderBlock:      big.NewInt(2178900),
 		TRC21IssuerSMC:              common.HexToAddress("0x8c0faeb5C6bEd2129b8674F262Fd45c4e9468bee"),
 		XDCXListingSMC:              common.HexToAddress("0xDE34dD0f536170993E8CFF639DdFfCF1A85D3E53"),
 		RelayerRegistrationSMC:      common.HexToAddress("0x16c63b79f9C8784168103C0b74E6A59EC2de4a02"),
