@@ -852,6 +852,23 @@ func (c *ChainConfig) checkConfigForkOrder(withHints, skipXDPoSSchedule bool) er
 				return fmt.Errorf("invalid chain config: %w", err)
 			}
 		}
+		if c.TIPRandomizeDisableBlock != nil && c.XDPoS.V2.SwitchBlock.Sign() >= 0 {
+			// XDPoS v1 checkpoints (up through V2.SwitchBlock when SwitchBlock > 0)
+			// still derive validator ordering from the randomize contract, and
+			// CreateTransactionSign stops emitting secrets/openings for any
+			// checkpoint at or after TIPRandomizeDisableBlock. Require the fork
+			// strictly after V2.SwitchBlock whenever a v1 era exists, while
+			// allowing block 0 on v2-from-genesis chains (SwitchBlock == 0).
+			if c.XDPoS.V2.SwitchBlock.Sign() > 0 {
+				if c.TIPRandomizeDisableBlock.Cmp(c.XDPoS.V2.SwitchBlock) <= 0 {
+					return fmt.Errorf("invalid chain config: %w: XDPoS.V2.SwitchBlock %v >= TIPRandomizeDisableBlock %v: declare TIPRandomizeDisableBlock after XDPoS.V2.SwitchBlock%s",
+						ErrWrongForkSwitchOrder, c.XDPoS.V2.SwitchBlock, c.TIPRandomizeDisableBlock, unsetHint("TIPRandomizeDisableBlock"))
+				}
+			} else if c.TIPRandomizeDisableBlock.Sign() < 0 {
+				return fmt.Errorf("invalid chain config: %w: TIPRandomizeDisableBlock %v < 0: declare TIPRandomizeDisableBlock at or after 0%s",
+					ErrWrongForkSwitchOrder, c.TIPRandomizeDisableBlock, unsetHint("TIPRandomizeDisableBlock"))
+			}
+		}
 	}
 	return nil
 }

@@ -251,12 +251,12 @@ var chainConfigForkOrderSpecialCaseRules = func() []chainConfigForkOrderSpecialC
 	return rules
 }()
 
-// chainConfigUnorderedForkFieldNames lists the XDC forks that have no ordering
-// dependency on any other fork. They sit outside the linear order and no
-// special-case rule constrains them, so CheckConfigForkOrder accepts them at
-// any height. A linear position would force a network to schedule them against
-// unrelated forks such as Prague or Osaka. The compatibility scan still covers
-// them through chainConfigCompatibilityInsertionDefs.
+// chainConfigUnorderedForkFieldNames lists the XDC forks that sit outside the
+// linear fork order and special-case fork-pair rules, so a network is not
+// forced to schedule them against unrelated forks such as Prague or Osaka.
+// Consensus-specific constraints (for example TIPRandomizeDisableBlock after
+// XDPoS.V2.SwitchBlock) are still enforced in CheckConfigForkOrder, and the
+// compatibility scan covers them through chainConfigCompatibilityInsertionDefs.
 var chainConfigUnorderedForkFieldNames = func() map[string]struct{} {
 	fieldNames := map[string]struct{}{
 		"TIPValidatorOrderBlock":   {},
