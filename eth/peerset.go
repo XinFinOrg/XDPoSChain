@@ -83,6 +83,21 @@ func (ps *peerSet) Unregister(id string) error {
 	return nil
 }
 
+// UnregisterConn removes p only if p itself is the connection registered under
+// its ID. Another connection registered under the same ID is left in place and
+// errNotRegistered is returned.
+func (ps *peerSet) UnregisterConn(p *peer) error {
+	ps.lock.Lock()
+	defer ps.lock.Unlock()
+
+	if ps.peers[p.ID()] != p {
+		return errNotRegistered
+	}
+	delete(ps.peers, p.ID())
+	p.Close()
+	return nil
+}
+
 // Peer retrieves the registered peer with the given id.
 func (ps *peerSet) Peer(id string) *peer {
 	ps.lock.RLock()
