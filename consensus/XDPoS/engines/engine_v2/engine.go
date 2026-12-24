@@ -1563,17 +1563,22 @@ func (x *XDPoS_v2) restoreCommittedBlock(chain consensus.ChainReader, head *type
 // raiseToRestoredCommit sets highestQuorumCert, the lock and the round from the 3-chain that
 // restoreCommittedBlock just committed from: qc certifies the 3-chain's top block and
 // certifiedQC, the QC that block carries, is its lock, or nil when that QC does not certify
-// the block below, which leaves the lock as it is. A certificate on the committed branch
-// is replaced only by a higher round; one off the committed branch is replaced whatever its
-// round. The round is never lowered. The caller holds x.lock.
+// the block below. A certificate on the committed branch is replaced only by a higher round;
+// one off the committed branch is replaced whatever its round, and a lock off it is cleared
+// when certifiedQC is nil. The round is never lowered. The caller holds x.lock.
 func (x *XDPoS_v2) raiseToRestoredCommit(chain consensus.ChainReader, qc, certifiedQC *types.QuorumCert) {
 	replacedHighestQC := false
 	if qc.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round || x.certifiesOffCommit(chain, x.highestQuorumCert) {
 		x.highestQuorumCert = qc
 		replacedHighestQC = true
 	}
+	// A lock off the commit can be above highestQuorumCert's round, and verifyVotingRule would
+	// then refuse the proposals built on highestQuorumCert.
+	if x.certifiesOffCommit(chain, x.lockQuorumCert) {
+		x.lockQuorumCert = nil
+	}
 	if certifiedQC != nil && certifiedQC.ProposedBlockInfo != nil &&
-		(x.lockQuorumCert == nil || certifiedQC.ProposedBlockInfo.Round > x.lockQuorumCert.ProposedBlockInfo.Round || x.certifiesOffCommit(chain, x.lockQuorumCert)) {
+		(x.lockQuorumCert == nil || certifiedQC.ProposedBlockInfo.Round > x.lockQuorumCert.ProposedBlockInfo.Round) {
 		x.lockQuorumCert = certifiedQC
 	}
 	if qc.ProposedBlockInfo.Round >= x.currentRound {

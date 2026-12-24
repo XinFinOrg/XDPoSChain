@@ -13,6 +13,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // restartEngine starts a fresh v2 engine over the chain and initialises it from the head, the
@@ -294,8 +295,8 @@ func TestRestartReplacesQCOffRestoredCommit(t *testing.T) {
 // offParentQCChain builds main blocks 901..905 at rounds 1..5, a fork block 905' off 904 at
 // round 5, then 906 on 905 at round 6 carrying the QC for 905' instead of for 905, which
 // single-header verification lets through, and 907 at round 7 certifying 906. The QC of 907
-// commits 904 from the 3-chain 904, 905, 906; the QC 906 carries certifies a block off that
-// commit. It returns the chain, 905', 906 and 907.
+// commits 904 from the 3-chain 904, 905, 906; the QC 906 carries certifies 905', a child of
+// that commit but not the parent of 906. It returns the chain, 905', 906 and 907.
 func offParentQCChain(t *testing.T) (*core.BlockChain, *types.Block, *types.Block, *types.Block, common.Address, func(accounts.Account, []byte) ([]byte, error)) {
 	t.Helper()
 	blockchain, _, block905, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 905, params.TestXDPoSMockChainConfig, nil)
@@ -386,4 +387,45 @@ func TestRestartDoesNotLockOnQCOffRestoredCommit(t *testing.T) {
 	if lock != nil {
 		assert.NotEqual(t, fork.Hash(), lock.ProposedBlockInfo.Hash)
 	}
+}
+
+func TestOffCommitLockIsClearedWithoutReplacement(t *testing.T) {
+	t.Parallel()
+	blockchain, _, block906, block907, signer, signFn := offParentQCChain(t)
+
+	// 902'' and 903'' fork off 901 at rounds 10 and 12, so the QC 903'' carries is at round 10.
+	blockCoinBase := "0x111000000000000000000000000000000123"
+	fork := blockchain.GetBlockByNumber(901)
+	for i, round := range []int64{10, 12} {
+		fork = CreateBlock(blockchain, params.TestXDPoSMockChainConfig, fork, 902+i, round, blockCoinBase, signer, signFn, nil, nil, "")
+		require.NoError(t, blockchain.InsertBlock(fork))
+	}
+
+	// 908 extends 907 but carries a QC for 903''.
+	head, err := createBlockFromHeader(blockchain, &types.Header{
+		Root:       block907.Root(),
+		Number:     big.NewInt(908),
+		ParentHash: block907.Hash(),
+		Coinbase:   common.HexToAddress(blockCoinBase),
+		Extra:      generateV2Extra(15, fork, signer, signFn, nil),
+	}, nil, signer, signFn, params.TestXDPoSMockChainConfig)
+	require.NoError(t, err)
+	require.NoError(t, blockchain.InsertBlock(head))
+	require.Equal(t, head.Hash(), blockchain.CurrentBlock().Hash())
+
+	check := func(name string, engine *engine_v2.XDPoS_v2) {
+		_, lock, highestQC, _, _, committed := engine.GetPropertiesFaker()
+		require.NotNil(t, committed, name)
+		assert.Equal(t, blockchain.GetHeaderByNumber(904).Hash(), committed.Hash, name)
+		assert.Equal(t, block906.Hash(), highestQC.ProposedBlockInfo.Hash, name)
+		assert.Nil(t, lock, name)
+	}
+	check("restart", restartEngine(t, blockchain))
+
+	block909 := CreateBlock(blockchain, params.TestXDPoSMockChainConfig, head, 909, 16, blockCoinBase, signer, signFn, nil, nil, "")
+	require.NoError(t, blockchain.InsertBlock(block909))
+	engine := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+	engine.SetHighestCommitBlockFaker(&types.BlockInfo{Number: block909.Number(), Hash: block909.Hash(), Round: 16})
+	require.NoError(t, blockchain.SetHead(908))
+	check("rewind", engine)
 }
