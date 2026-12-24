@@ -3,6 +3,7 @@ package countdown
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/core/types"
@@ -22,6 +23,10 @@ type CountdownTimer struct {
 	initilised     bool
 	stopped        bool // Set by StopTimer: the timer never starts again
 	durationHelper TimeoutDurationHelper
+	// timeoutInFlight is set while OnTimeoutFn is running. A new expiry does not
+	// start another callback until this one returns, so a stalled signer cannot
+	// pile callbacks up.
+	timeoutInFlight atomic.Bool
 	// Triggered when the countdown timer timeout for the `timeoutDuration` period, it will pass current timestamp to the callback function
 	OnTimeoutFn func(time time.Time, i interface{}) error
 }
@@ -114,15 +119,21 @@ func (t *CountdownTimer) startTimer(i interface{}, currentRound, highestRound ty
 			close(t.donec)
 			return
 		case <-timer.C:
-			log.Debug("Countdown time reached!")
-			go func() {
-				err := t.OnTimeoutFn(time.Now(), i)
-				if err != nil {
-					log.Error("OnTimeoutFn error", "error", err)
-				}
-				log.Debug("OnTimeoutFn processed")
-			}()
-			timer.Reset(t.durationHelper.GetTimeoutDuration(currentRound, highestRound))
+			duration := t.durationHelper.GetTimeoutDuration(currentRound, highestRound)
+			if t.timeoutInFlight.CompareAndSwap(false, true) {
+				log.Debug("Countdown time reached!")
+				go func() {
+					defer t.timeoutInFlight.Store(false)
+					err := t.OnTimeoutFn(time.Now(), i)
+					if err != nil {
+						log.Error("OnTimeoutFn error", "error", err)
+					}
+					log.Debug("OnTimeoutFn processed")
+				}()
+			} else {
+				log.Debug("Countdown timeout skipped, callback already in flight")
+			}
+			timer.Reset(duration)
 		case info := <-t.resetc:
 			currentRound = info.currentRound
 			highestRound = info.highestRound

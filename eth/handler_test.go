@@ -182,6 +182,106 @@ outer:
 	}
 }
 
+// TestBroadcastVoteDoesNotWaitOnSlowPeer checks that a peer which stops reading
+// cannot hold a vote broadcast. The call has to return while that peer's write
+// is still blocked, and a peer that does read still receives the vote.
+func TestBroadcastVoteDoesNotWaitOnSlowPeer(t *testing.T) {
+	var (
+		evmux  = new(event.TypeMux)
+		pow    = ethash.NewFaker()
+		db     = rawdb.NewMemoryDatabase()
+		config = params.TestChainConfig.Clone()
+		gspec  = &core.Genesis{Config: config}
+	)
+	gspec.MustCommit(db)
+	blockchain, err := core.NewBlockChain(db, nil, gspec, pow, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create new blockchain: %v", err)
+	}
+	defer blockchain.Stop()
+	pm, err := newHandler(&handlerConfig{
+		Database:    db,
+		Chain:       blockchain,
+		TxPool:      &testTxPool{pool: make(map[common.Hash]*types.Transaction)},
+		Network:     ethconfig.Defaults.NetworkId,
+		Sync:        downloader.FullSync,
+		EventMux:    evmux,
+		ChainConfig: config,
+		Engine:      pow,
+	})
+	if err != nil {
+		t.Fatalf("failed to start test handler: %v", err)
+	}
+	pm.Start(1000)
+	defer pm.Stop()
+
+	const slowPeers = 4
+	peers := make([]*testPeer, 0, slowPeers+1)
+	for i := range slowPeers + 1 {
+		peer, _ := newTestPeer(fmt.Sprintf("peer %d", i), int(ethproto.XDC100), pm, true)
+		defer peer.close()
+		peers = append(peers, peer)
+	}
+	reader := peers[len(peers)-1]
+	for deadline := time.Now().Add(10 * time.Second); pm.peers.Len() < len(peers); {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout waiting for peer registration: have %d, want %d", pm.peers.Len(), len(peers))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	vote := &types.Vote{
+		ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0x11}, Round: 1, Number: big.NewInt(2)},
+		Signature:         types.Signature{0x22},
+		GapNumber:         3,
+	}
+	got := make(chan error, 1)
+	go func() {
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case <-deadline:
+				got <- fmt.Errorf("timed out waiting for the vote")
+				return
+			default:
+			}
+			msg, err := reader.app.ReadMsg()
+			if err != nil {
+				got <- err
+				return
+			}
+			if msg.Code != ethproto.VoteMsg {
+				_ = msg.Discard()
+				continue
+			}
+			got <- nil
+			return
+		}
+	}()
+
+	returned := make(chan struct{})
+	go func() {
+		pm.BroadcastVote(vote)
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("BroadcastVote blocked on a peer that is not reading")
+	}
+	// ReadMsg blocks until a message arrives or the pipe closes, so the reader's
+	// own deadline cannot fire on its own. Bound the wait here; failing lets the
+	// deferred peer cleanup close the pipe and release the reader.
+	select {
+	case err := <-got:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reader peer never received the vote")
+	}
+}
+
 // Tests that a propagated malformed block (uncles or transactions don't match
 // with the hashes in the header) gets discarded and not broadcast forward.
 func TestBroadcastMalformedBlock164(t *testing.T) {
@@ -411,6 +511,62 @@ func TestHandlerRemovePeerConcurrent(t *testing.T) {
 	pm.downloader.UnregisterPeer(tp.ID())
 }
 
+// TestRemoveConnSkipsReplacedConnection checks that removing a stale connection,
+// as a broadcast's failed send (removeConn) or handle()'s deferred cleanup
+// (unregisterConn) does, leaves the newer connection registered under the same
+// node ID in the peer set and the downloader, and that the registered
+// connection itself is still removed.
+func TestRemoveConnSkipsReplacedConnection(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	defer pm.chain.Stop() // runs after pm.Stop
+	defer pm.Stop()
+
+	var id enode.ID
+	rand.Read(id[:])
+	newConn := func(name string) *peer {
+		app, net := p2p.MsgPipe()
+		t.Cleanup(func() { app.Close() })
+		p := &peer{
+			Peer: ethproto.NewPeer(ethproto.XDC165, p2p.NewPeer(id, name, nil), net, pm.txpool.Get),
+		}
+		t.Cleanup(p.Close)
+		return p
+	}
+	stale, current := newConn("stale"), newConn("current")
+	if err := pm.peers.Register(current); err != nil {
+		t.Fatalf("failed to register current connection: %v", err)
+	}
+	if err := pm.registerDownloaderPeer(current); err != nil {
+		t.Fatalf("failed to register current connection with the downloader: %v", err)
+	}
+
+	for name, remove := range map[string]func(*peer){
+		"removeConn":     pm.removeConn,
+		"unregisterConn": pm.unregisterConn,
+	} {
+		remove(stale)
+		if pm.peers.Peer(current.ID()) != current {
+			t.Fatalf("%s of a stale connection dropped the registered one", name)
+		}
+		if current.removed.Load() {
+			t.Fatalf("%s of a stale connection claimed the registered one's removal", name)
+		}
+		if err := pm.downloader.RegisterPeer(current.ID(), current.Version(), current); err == nil {
+			t.Fatalf("%s of a stale connection unregistered the current one from the downloader", name)
+		}
+	}
+
+	pm.removeConn(current)
+	if pm.peers.Peer(current.ID()) != nil {
+		t.Fatal("registered connection survived its own removal")
+	}
+	// The downloader entry went with it, so the node ID can register again.
+	if err := pm.downloader.RegisterPeer(current.ID(), current.Version(), current); err != nil {
+		t.Fatalf("downloader kept the removed connection: %v", err)
+	}
+	pm.downloader.UnregisterPeer(current.ID())
+}
+
 // TestHandlerUnregisterPeerCleanup verifies that unregisterPeer removes the peer
 // from every set and is idempotent.
 func TestHandlerUnregisterPeerCleanup(t *testing.T) {
@@ -562,6 +718,105 @@ func TestHandlerRemovePeerDisconnects(t *testing.T) {
 		}
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("removePeer did not disconnect the peer")
+	}
+}
+
+// TestBroadcastVoteRemovesPeerWithFullQueue checks that BroadcastVote drops a
+// peer whose vote queue is full: the peer leaves the peer set and is
+// disconnected, since it is not reading as fast as consensus produces votes.
+func TestBroadcastVoteRemovesPeerWithFullQueue(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	defer pm.chain.Stop() // runs after pm.Stop
+	defer pm.Stop()
+
+	tp, _ := newTestPeerPipe("slow-peer", int(ethproto.XDC165), pm, true)
+	defer tp.close()
+	waitForPeerRegistration(t, pm, tp.ID())
+
+	// Hand the writer one vote and receive it on the app side without reading
+	// the payload. MsgPipe then keeps the writer blocked in WriteMsg, so it
+	// cannot dequeue again and free a slot after the queue-full check below.
+	if !tp.peer.AsyncSendVote(&types.Vote{
+		ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0x03}, Round: 1 << 21, Number: big.NewInt(1 << 21)},
+		GapNumber:         1 << 21,
+	}) {
+		t.Fatal("initial vote was not queued")
+	}
+	writeBlocked := make(chan error, 1)
+	go func() {
+		for {
+			msg, err := tp.app.ReadMsg()
+			if err != nil {
+				writeBlocked <- err
+				return
+			}
+			if msg.Code == ethproto.VoteMsg {
+				writeBlocked <- nil // leave the payload unread
+				return
+			}
+			if err := msg.Discard(); err != nil {
+				writeBlocked <- err
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-writeBlocked:
+		if err != nil {
+			t.Fatalf("waiting for initial vote write: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("initial vote write did not start")
+	}
+
+	// The writer cannot drain another vote. Stop at the first rejection; the
+	// bound keeps a broken queue cap from looping forever.
+	full := false
+	for i := range 1 << 16 {
+		vote := &types.Vote{
+			ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0x01}, Round: types.Round(i), Number: big.NewInt(int64(i))},
+			GapNumber:         uint64(i),
+		}
+		if !tp.peer.AsyncSendVote(vote) {
+			full = true
+			break
+		}
+	}
+	if !full {
+		t.Fatal("vote queue never filled")
+	}
+	if pm.peers.Peer(tp.ID()) != tp.peer {
+		t.Fatal("filling the queue removed the peer before the broadcast")
+	}
+
+	// A vote the peer has not seen, so PeersWithoutVote selects it.
+	pm.BroadcastVote(&types.Vote{
+		ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0x02}, Round: 1 << 20, Number: big.NewInt(1 << 20)},
+		Signature:         types.Signature{0x02},
+	})
+	if pm.peers.Peer(tp.ID()) != nil {
+		t.Fatal("peer with a full vote queue is still registered after BroadcastVote")
+	}
+	// Disconnect closes the attached test pipe, so ReadMsg returns ErrPipeClosed
+	// once the message the blocked broadcast loop is writing has been drained.
+	readErr := make(chan error, 1)
+	go func() {
+		for {
+			msg, err := tp.app.ReadMsg()
+			if err != nil {
+				readErr <- err
+				return
+			}
+			_ = msg.Discard()
+		}
+	}()
+	select {
+	case err := <-readErr:
+		if err != p2p.ErrPipeClosed {
+			t.Fatalf("unexpected read error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("BroadcastVote did not disconnect the peer with a full queue")
 	}
 }
 
