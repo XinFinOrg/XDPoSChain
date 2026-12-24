@@ -34,6 +34,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/eth/downloader"
 	ethproto "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
 	"github.com/XinFinOrg/XDPoSChain/event"
+	"github.com/XinFinOrg/XDPoSChain/internal/testshort"
 	"github.com/XinFinOrg/XDPoSChain/p2p"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
 	"github.com/XinFinOrg/XDPoSChain/params"
@@ -205,6 +206,7 @@ func TestForkIDSplit(t *testing.T) {
 func TestRecvTransactions100(t *testing.T) { testRecvTransactions(t, int(ethproto.XDC100)) }
 func TestRecvTransactions164(t *testing.T) { testRecvTransactions(t, int(ethproto.XDC164)) }
 func TestRecvTransactions165(t *testing.T) { testRecvTransactions(t, int(ethproto.XDC165)) }
+func TestRecvTransactions166(t *testing.T) { testRecvTransactions(t, int(ethproto.XDC166)) }
 
 func testRecvTransactions(t *testing.T, protocol int) {
 	txAdded := make(chan []*types.Transaction)
@@ -234,6 +236,7 @@ func testRecvTransactions(t *testing.T, protocol int) {
 func TestSendTransactions100(t *testing.T) { testSendTransactions(t, int(ethproto.XDC100)) }
 func TestSendTransactions164(t *testing.T) { testSendTransactions(t, int(ethproto.XDC164)) }
 func TestSendTransactions165(t *testing.T) { testSendTransactions(t, int(ethproto.XDC165)) }
+func TestSendTransactions166(t *testing.T) { testSendTransactions(t, int(ethproto.XDC166)) }
 
 func testSendTransactions(t *testing.T, protocol int) {
 	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
@@ -283,7 +286,7 @@ func testSendTransactions(t *testing.T, protocol int) {
 						callback(tx.Hash())
 					}
 				}
-			case ethproto.XDC165:
+			case ethproto.XDC165, ethproto.XDC166:
 				msg, err := p.app.ReadMsg()
 				if err != nil {
 					t.Errorf("%v: read error: %v", p.Peer, err)
@@ -302,6 +305,11 @@ func testSendTransactions(t *testing.T, protocol int) {
 						callback(h)
 					}
 				}
+			default:
+				// A protocol version added without a case here would otherwise
+				// leave forAllHashes nil and panic in the loop below.
+				t.Errorf("%v: unsupported protocol version %d", p.Peer, protocol)
+				return
 			}
 			forAllHashes(func(hash common.Hash) {
 				seentx, want := seen[hash]
@@ -325,8 +333,23 @@ func testSendTransactions(t *testing.T, protocol int) {
 	wg.Wait()
 }
 
-func TestTransactionPropagation(t *testing.T)  { testSyncTransaction(t, true) }
-func TestTransactionAnnouncement(t *testing.T) { testSyncTransaction(t, false) }
+func TestTransactionPropagation(t *testing.T) { testSyncTransaction(t, true) }
+func TestTransactionAnnouncement(t *testing.T) {
+	testshort.Skip(t)
+	testSyncTransaction(t, false)
+}
+
+// txSyncIdleTimeout is how long the fetcher may go without delivering a single
+// transaction before the test gives up. It bounds liveness, not latency: the
+// batch only has to keep moving, so a slow worker shuffling 1024 transactions
+// cannot fail the test the way a fixed total budget does.
+const txSyncIdleTimeout = 10 * time.Second
+
+// txSyncTotalTimeout caps the whole wait. The idle timer alone would let a
+// fetcher that keeps trickling a transaction just under the idle limit keep the
+// test alive until the package timeout kills the run, which reports a panic
+// instead of the count that got through.
+const txSyncTotalTimeout = 2 * time.Minute
 
 func testSyncTransaction(t *testing.T, propagation bool) {
 	// Create a handler for transaction fetcher and sender
@@ -357,18 +380,27 @@ func testSyncTransaction(t *testing.T, propagation bool) {
 	}
 	pmSender.txpool.Add(alltxs, false)
 
+	idle := time.NewTimer(txSyncIdleTimeout)
+	defer idle.Stop()
+	total := time.NewTimer(txSyncTotalTimeout)
+	defer total.Stop()
+
 	var got int
-	timeout := time.After(time.Second)
-loop:
 	for {
 		select {
 		case ev := <-newTxs:
 			got += len(ev.Txs)
-			if got == 1024 {
-				break loop
+			if got == len(alltxs) {
+				return
 			}
-		case <-timeout:
-			t.Fatal("Failed to retrieve all transaction")
+			if got > len(alltxs) {
+				t.Fatalf("Failed to retrieve all transactions: got %d, want %d (duplicate or unexpected transactions)", got, len(alltxs))
+			}
+			idle.Reset(txSyncIdleTimeout)
+		case <-idle.C:
+			t.Fatalf("Failed to retrieve all transactions: got %d, want %d", got, len(alltxs))
+		case <-total.C:
+			t.Fatalf("Failed to retrieve all transactions: got %d, want %d after %v", got, len(alltxs), txSyncTotalTimeout)
 		}
 	}
 }

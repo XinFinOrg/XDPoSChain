@@ -75,7 +75,7 @@ func checkNodes(t *testing.T, nodes []*Node, wantLen int) {
 		t.Errorf("slice has %d nodes, want %d", len(nodes), wantLen)
 		return
 	}
-	seen := make(map[ID]bool)
+	seen := make(map[ID]bool, len(nodes))
 	for i, e := range nodes {
 		if e == nil {
 			t.Errorf("nil node at index %d", i)
@@ -134,6 +134,40 @@ func TestFairMixNextFromAll(t *testing.T) {
 	}
 }
 
+// This test checks that Next waits for the selected source's own timeout
+// instead of the configured mixer timeout.
+func TestFairMixPerSourceTimeout(t *testing.T) {
+	const (
+		mixTimeout = 2 * time.Second
+		srcTimeout = 2 * time.Millisecond
+	)
+	mix := NewFairMix(mixTimeout)
+	defer mix.Close()
+	mix.AddSource(CycleNodes([]*Node{testNode(1, 1)})) // always delivers
+	mix.AddSource(make(blockingIter))                  // never delivers
+
+	mix.mu.Lock()
+	mix.sources[1].timeout = srcTimeout
+	mix.mu.Unlock()
+
+	// pickSource increments m.last (initially zero) before indexing, so the
+	// first pick is sources[1], the blocking source.
+	start := time.Now()
+	if !mix.Next() {
+		t.Fatal("Next returned false")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Next waited %v, want about %v (the per-source timeout)", elapsed, srcTimeout)
+	}
+
+	mix.mu.Lock()
+	got := mix.sources[1].timeout
+	mix.mu.Unlock()
+	if got != srcTimeout/2 {
+		t.Fatalf("source timeout = %v, want %v", got, srcTimeout/2)
+	}
+}
+
 // This test ensures FairMix works for Next with no sources.
 func TestFairMixEmpty(t *testing.T) {
 	var (
@@ -175,6 +209,13 @@ func TestFairMixRemoveSource(t *testing.T) {
 	mix.AddSource(CycleNodes([]*Node{wantNode}))
 	n := <-sig
 
+	// The mixer may have picked the source added above before reaching the closed
+	// one, which is only dropped by a later Next call. Two sources rotate in
+	// order, so one more call reaches it. Reading the list here is safe: the
+	// mixer goroutine already returned from Next and changes happen under lock.
+	for i := 0; i < 2 && len(mix.sources) != 1; i++ {
+		mix.Next()
+	}
 	if len(mix.sources) != 1 {
 		t.Fatalf("have %d sources, want one", len(mix.sources))
 	}

@@ -47,6 +47,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/eth/downloader"
 	"github.com/XinFinOrg/XDPoSChain/eth/ethconfig"
+	"github.com/XinFinOrg/XDPoSChain/eth/fetcher"
 	"github.com/XinFinOrg/XDPoSChain/eth/filters"
 	"github.com/XinFinOrg/XDPoSChain/eth/gasprice"
 	"github.com/XinFinOrg/XDPoSChain/eth/hooks"
@@ -57,6 +58,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/internal/ethapi"
 	"github.com/XinFinOrg/XDPoSChain/internal/version"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/metrics"
 	"github.com/XinFinOrg/XDPoSChain/miner"
 	"github.com/XinFinOrg/XDPoSChain/node"
 	"github.com/XinFinOrg/XDPoSChain/p2p"
@@ -105,6 +107,11 @@ type Ethereum struct {
 	lock    sync.RWMutex // Protects the variadic fields (e.g. gas price and etherbase)
 	XDCX    *XDCx.XDCX
 	Lending *XDCxlending.Lending
+
+	// signerStatus reports whether an address is an authorised signer at the
+	// current head, and whether that answer is known. Nil unless the chain runs
+	// XDPoS. See signerStatusFor.
+	signerStatus func(common.Address) (authorised, known bool)
 }
 
 // New creates a new Ethereum object (including the
@@ -132,8 +139,10 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 	}
 	// Resolve the effective chain config before constructing the consensus engine.
 	// NewBlockChainResolved reuses the chain config resolved above and applies any
-	// required rewind while opening the chain.
-	chainConfig, genesisHash, compatErr, err := core.SetupGenesisBlockWithOverride(chainDb, config.Genesis, config.AllowBuiltInCustomRecovery)
+	// required rewind while opening the chain. The mismatch policy is resolved
+	// here as well, so it can authorize adopting an updated built-in config
+	// before the terminal built-in conflict would otherwise stop startup.
+	chainConfig, genesisHash, compatErr, err := core.SetupGenesisBlockWithPolicy(chainDb, config.Genesis, config.AllowBuiltInCustomRecovery, core.ChainConfigMismatchPolicy(config.ChainConfigMismatchPolicy))
 	if err != nil {
 		return nil, err
 	}
@@ -295,6 +304,15 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 			return nil, fmt.Errorf("fail to rollback: target=%d, current=%d, err: %w", rollbackTarget, currentNumber, err)
 		}
 		log.Warn("Rollback completed", "target", rollbackTarget)
+		// An explicit rollback is how the masternodes recover together: each
+		// rewinds and votes again in rounds it may already have voted in, so the
+		// highest voted round is cleared here. Only here: automatic rewinds
+		// (startup repair, config rewinds, debug_setHead) keep it.
+		if engine, ok := eth.blockchain.Engine().(*XDPoS.XDPoS); ok {
+			if err := engine.EngineV2.ResetHighestVotedRound(); err != nil {
+				return nil, fmt.Errorf("fail to clear the highest voted round after rollback to %d: %w", rollbackTarget, err)
+			}
+		}
 	}
 
 	if engine, ok := eth.blockchain.Engine().(*XDPoS.XDPoS); ok {
@@ -367,9 +385,6 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 	}
 	eth.APIBackend.gpo = gasprice.NewOracle(eth.APIBackend, config.GPO, config.Miner.GasPrice)
 
-	// Set global ipc endpoint.
-	eth.blockchain.IPCEndpoint = stack.IPCEndpoint()
-
 	if chainConfig.XDPoS != nil {
 		c := eth.engine.(*XDPoS.XDPoS)
 		signHook := func(block *types.Block) error {
@@ -378,11 +393,15 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 				log.Error("Cannot get etherbase for append m2 header", "err", err)
 				return fmt.Errorf("etherbase missing: %v", err)
 			}
-			ok := eth.txPool.IsSigner(eb)
-			if !ok {
-				return nil
+			signSlot := block.NumberU64()%common.MergeSignRange == 0 || !chainConfig.IsTIP2019(block.Number())
+			if !eth.canSign(eb) {
+				if _, known := eth.signerStatus(eb); signSlot && !known {
+					skippedSignatureSyncing.Inc(1)
+					log.Debug("Skipped block signature: node is syncing", "number", block.Number(), "hash", block.Hash())
+				}
+				return fetcher.ErrSignatureSkipped
 			}
-			if block.NumberU64()%common.MergeSignRange == 0 || !chainConfig.IsTIP2019(block.Number()) {
+			if signSlot {
 				// The state half of the proposed-block gate, shared with the
 				// fetcher's consensus callback: a block whose state this node
 				// cannot open is not voted for, so no signature may go out for
@@ -390,7 +409,7 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 				// nothing pay nothing.
 				if !eth.handler.proposedBlockStateReady(block.Header()) {
 					log.Debug("skipped block signature: state not executed", "hash", block.Hash(), "number", block.Number())
-					return nil
+					return fetcher.ErrSignatureSkipped
 				}
 				if err := contracts.CreateTransactionSign(chainConfig, eth.txPool, eth.accountManager, block, chainDb, eb); err != nil {
 					return fmt.Errorf("fail to create tx sign for importing block: %v", err)
@@ -447,17 +466,14 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 			return eth.Downloader().Synchronising()
 		}
 
-		isSigner := func(address common.Address) bool {
-			// During sync the head snapshot isn't built yet, so IsAuthorisedAddress
-			// would fail and spam "[IsAuthorisedAddress] Can't get snapshot". The
-			// signer check is meaningless before the chain is synced, so skip it; it
-			// is re-evaluated normally once syncing completes.
-			if eth.Downloader().Synchronising() {
-				return false
-			}
+		admit, status := signerChecks(eth.Downloader().Synchronising, func(address common.Address) bool {
 			return c.IsAuthorisedAddress(eth.blockchain, eth.blockchain.CurrentHeader(), address)
-		}
-		eth.txPool.SetSigner(isSigner)
+		})
+		eth.signerStatus = status
+		eth.txPool.SetSigner(admit)
+		// Gate parking on the same check the sign hook starts with: a node that
+		// cannot sign would only build parked entries and report their drops.
+		eth.handler.blockFetcher.SetSignerGate(signerGateFor(eth.Etherbase, eth.canSign))
 	}
 	// Start the RPC service
 	eth.netRPCService = ethapi.NewNetAPI(eth.p2pServer, eth.NetVersion())
@@ -467,6 +483,64 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 	stack.RegisterProtocols(eth.Protocols())
 	stack.RegisterLifecycle(eth)
 	return eth, nil
+}
+
+// signerChecks splits the signer question by who asks it.
+//
+// admit is the txpool's test: is the sender of a special transaction a signer?
+// That is a fact about the sender, not about this node, so it does not depend on
+// this node's sync state. A syncing node that answered false here would reject
+// every candidate's sign transaction, and announce-once propagation would never
+// offer it again.
+//
+// status is this node's own question, see signerStatusFor.
+func signerChecks(syncing func() bool, isAuthorised func(common.Address) bool) (admit func(common.Address) bool, status func(common.Address) (authorised, known bool)) {
+	return isAuthorised, signerStatusFor(syncing, isAuthorised)
+}
+
+// signerStatusFor builds the test this node runs on itself before it signs a
+// block or decides whether to stake. While the downloader is syncing, the head
+// snapshot may not be built yet, so IsAuthorisedAddress would fail and spam the
+// log: the answer is unknown and known is false. What an unknown answer means is
+// up to the caller: signing and parking treat it as "no", the staking loop keeps
+// its current state. It must never be read as "not a signer" by a caller that
+// changes state on it.
+func signerStatusFor(syncing func() bool, isAuthorised func(common.Address) bool) func(common.Address) (authorised, known bool) {
+	return func(address common.Address) (bool, bool) {
+		if syncing() {
+			return false, false
+		}
+		return isAuthorised(address), true
+	}
+}
+
+// canSign reports whether address may sign a block now: it must be an authorised
+// signer, and the answer must be known, which it is not during a sync.
+func (e *Ethereum) canSign(address common.Address) bool {
+	if e.signerStatus == nil {
+		return false
+	}
+	authorised, known := e.signerStatus(address)
+	return known && authorised
+}
+
+// skippedSignatureSyncing counts sign slots skipped because the node was syncing.
+var skippedSignatureSyncing = metrics.NewRegisteredCounter("eth/skipped-signature-syncing", nil)
+
+// signerGateFor reports whether parking is worthwhile for this node: a node that
+// cannot sign would only build entries and report their drops. canSign answers
+// false for the whole run of a sync, so a syncing node parks nothing:
+// the parked deadline is shorter than a full sync, an entry booked now would
+// expire before the sync ends, and the sign hook would skip every attempt in
+// between. The sign hook re-checks before it signs.
+func signerGateFor(etherbase func() (common.Address, error), isSigner func(common.Address) bool) func() bool {
+	return func() bool {
+		eb, err := etherbase()
+		if err != nil {
+			return false
+		}
+		return isSigner(eb)
+	}
 }
 
 // rollbackHeadNumber reports the head block number recorded on disk, before the
@@ -614,25 +688,19 @@ func (e *Ethereum) SetEtherbase(etherbase common.Address) {
 	e.miner.SetEtherbase(etherbase)
 }
 
-// ValidateMasternode checks if node's address is in set of masternodes
-func (e *Ethereum) ValidateMasternode() (bool, error) {
+// ValidateMasternode reports whether the node's etherbase is an authorised signer
+// at the current head. known is false while the downloader is syncing: the
+// answer is unknown then, and the caller must not read it as "not a masternode".
+func (e *Ethereum) ValidateMasternode() (authorised, known bool, err error) {
 	eb, err := e.Etherbase()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	if e.blockchain.Config().XDPoS != nil {
-		//check if miner's wallet is in set of validators
-		c := e.engine.(*XDPoS.XDPoS)
-
-		authorized := c.IsAuthorisedAddress(e.blockchain, e.blockchain.CurrentHeader(), eb)
-		if !authorized {
-			//This miner doesn't belong to set of validators
-			return false, nil
-		}
-	} else {
-		return false, errors.New("only verify masternode permission in XDPoS protocol")
+	if e.signerStatus == nil {
+		return false, false, errors.New("only verify masternode permission in XDPoS protocol")
 	}
-	return true, nil
+	authorised, known = e.signerStatus(eb)
+	return authorised, known, nil
 }
 
 func (e *Ethereum) StartStaking(local bool) error {
@@ -731,6 +799,12 @@ func (e *Ethereum) Stop() error {
 	log.Info("Stopping Ethereum miner start")
 	e.miner.Stop()
 	log.Info("Ethereum miner stopped")
+
+	log.Info("Stopping Ethereum consensus engine")
+	if err := e.engine.Close(); err != nil {
+		log.Error("Ethereum consensus engine stop failed", "err", err)
+	}
+	log.Info("Ethereum consensus engine stopped")
 
 	log.Info("Stopping Ethereum eventMux start")
 	e.eventMux.Stop()

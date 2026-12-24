@@ -51,6 +51,8 @@ var (
 	testChainConfig = func() *params.ChainConfig {
 		cfg := params.MergedTestChainConfig.Clone()
 		cfg.Gas50xBlock = big.NewInt(1_000_000_000)
+		// The inherited burn fork at 0 would precede the Gas50x tier this fixture schedules
+		cfg.TIPBaseFeeBurnBlock = nil
 		return cfg
 	}()
 	gspec = &core.Genesis{
@@ -353,5 +355,17 @@ func TestDecodeRewardFileSkipsNonRewardEntries(t *testing.T) {
 
 	if _, err := decodeRewardFile([]byte(`[]`)); err == nil {
 		t.Fatal("expected a non-object reward file to fail")
+	}
+}
+
+// TestGetVotersRewardsWithoutXDPoSEngine pins the engine guard of
+// GetVotersRewards: a backend whose engine is not XDPoS has no voters to
+// report, and the type assertion must not panic.
+func TestGetVotersRewardsWithoutXDPoSEngine(t *testing.T) {
+	t.Parallel()
+
+	backend := &EthAPIBackend{eth: &Ethereum{engine: ethash.NewFaker()}}
+	if rewards := backend.GetVotersRewards(common.Address{}); rewards != nil {
+		t.Fatalf("GetVotersRewards with a non-XDPoS engine: have %v, want nil", rewards)
 	}
 }

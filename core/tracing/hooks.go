@@ -121,6 +121,10 @@ type (
 	// GasChangeHook is invoked when the gas changes.
 	GasChangeHook = func(old, new uint64, reason GasChangeReason)
 
+	// GasChangeHookV2 is invoked when any gas dimension changes, including the
+	// EIP-8037 state dimension.
+	GasChangeHookV2 = func(old, new Gas, reason GasChangeReason)
+
 	/*
 		- Chain events -
 	*/
@@ -137,6 +141,12 @@ type (
 
 	// BlockEndHook is called after executing a block.
 	BlockEndHook = func(err error)
+
+	// BlockCommittedHook is called after the import of a traced block has a commit
+	// outcome. err is nil when the block was written or adopted, and non-nil when the
+	// attempt left it unstored. It runs after BlockEndHook, so a tracer that publishes
+	// per-block state can wait for the commit instead of publishing at execution end.
+	BlockCommittedHook = func(hash common.Hash, err error)
 
 	// SkippedBlockHook indicates a block was skipped during processing
 	// due to it being known previously. This can happen e.g. when recovering
@@ -194,18 +204,20 @@ type (
 
 type Hooks struct {
 	// VM events
-	OnTxStart   TxStartHook
-	OnTxEnd     TxEndHook
-	OnEnter     EnterHook
-	OnExit      ExitHook
-	OnOpcode    OpcodeHook
-	OnFault     FaultHook
-	OnGasChange GasChangeHook
+	OnTxStart     TxStartHook
+	OnTxEnd       TxEndHook
+	OnEnter       EnterHook
+	OnExit        ExitHook
+	OnOpcode      OpcodeHook
+	OnFault       FaultHook
+	OnGasChange   GasChangeHook
+	OnGasChangeV2 GasChangeHookV2
 	// Chain events
 	OnBlockchainInit    BlockchainInitHook
 	OnClose             CloseHook
 	OnBlockStart        BlockStartHook
 	OnBlockEnd          BlockEndHook
+	OnBlockCommitted    BlockCommittedHook
 	OnSkippedBlock      SkippedBlockHook
 	OnGenesisBlock      GenesisBlockHook
 	OnSystemCallStart   OnSystemCallStartHook
@@ -220,6 +232,26 @@ type Hooks struct {
 	OnLog           LogHook
 	// Block hash read
 	OnBlockHashRead BlockHashReadHook
+}
+
+// HasGasHook reports whether any gas-change hook is registered.
+func (h *Hooks) HasGasHook() bool {
+	return h != nil && (h.OnGasChangeV2 != nil || h.OnGasChange != nil)
+}
+
+// EmitGasChange dispatches a gas change, preferring the V2 hook and falling
+// back to the V1 hook with the regular dimension only. Only one is invoked.
+func (h *Hooks) EmitGasChange(old, new Gas, reason GasChangeReason) {
+	if h == nil || reason == GasChangeIgnored {
+		return
+	}
+	if h.OnGasChangeV2 != nil {
+		h.OnGasChangeV2(old, new, reason)
+		return
+	}
+	if h.OnGasChange != nil {
+		h.OnGasChange(old.Regular, new.Regular, reason)
+	}
 }
 
 // BalanceChangeReason is used to indicate the reason for a balance change, useful
@@ -285,6 +317,13 @@ const (
 	BalanceChangeRevert BalanceChangeReason = 15
 )
 
+// Gas is the multi-dimensional gas vector introduced by EIP-8037. State is
+// always zero before Amsterdam.
+type Gas struct {
+	Regular uint64
+	State   uint64
+}
+
 // GasChangeReason is used to indicate the reason for a gas change, useful
 // for tracing and reporting.
 //
@@ -308,8 +347,9 @@ const (
 	// this generates an increase in gas. There is at most one of such gas change per transaction.
 	GasChangeTxRefunds GasChangeReason = 3
 	// GasChangeTxLeftOverReturned is the amount of gas left over at the end of transaction's execution that will be returned
-	// to the chain. This change will always be a negative change as we "drain" left over gas towards 0. If there was no gas
-	// left at the end of execution, no such even will be emitted. The returned gas's value in Wei is returned to caller.
+	// to the account. This change will always be a negative change as we "drain" left over gas towards 0. If there was no gas
+	// left at the end of execution, no such even will be emitted. For native-fee transactions, the returned gas's value in Wei
+	// is returned to the sender; for TRC21 token-fee transactions, no Wei is returned, but the event is still emitted.
 	// There is at most one of such gas change per transaction.
 	GasChangeTxLeftOverReturned GasChangeReason = 4
 
@@ -342,6 +382,10 @@ const (
 	// GasChangeTxDataFloor is the amount of extra gas the transaction has to pay to reach the minimum gas requirement for the
 	// transaction data. This change will always be a negative change.
 	GasChangeTxDataFloor GasChangeReason = 19
+
+	// GasChangeRefundAccountCreation represents the cancellation of a
+	// pre-charged account-creation cost when no account is created.
+	GasChangeRefundAccountCreation GasChangeReason = 20
 
 	// GasChangeIgnored is a special value that can be used to indicate that the gas change should be ignored as
 	// it will be "manually" tracked by a direct emit of the gas change event.

@@ -22,6 +22,7 @@ import (
 )
 
 func TestShouldSendVoteMsgAndCommitGrandGrandParentBlock(t *testing.T) {
+	t.Parallel()
 	// Block 901 is the first v2 block with round of 1
 	blockchain, _, currentBlock, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 901, params.TestXDPoSMockChainConfig, nil)
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
@@ -37,12 +38,11 @@ func TestShouldSendVoteMsgAndCommitGrandGrandParentBlock(t *testing.T) {
 		t.Fatal("Fail propose proposedBlock handler", err)
 	}
 
-	voteMsg := <-engineV2.BroadcastCh
-	poolSize := engineV2.GetVotePoolSizeFaker(voteMsg.(*types.Vote))
+	voteMsg := expectVote(t, engineV2.BroadcastCh, 5*time.Second)
+	poolSize := engineV2.GetVotePoolSizeFaker(voteMsg)
 
 	assert.Equal(t, poolSize, 1)
-	assert.NotNil(t, voteMsg)
-	assert.Equal(t, currentBlock.Hash(), voteMsg.(*types.Vote).ProposedBlockInfo.Hash)
+	assert.Equal(t, currentBlock.Hash(), voteMsg.ProposedBlockInfo.Hash)
 
 	round, _, highestQC, _, _, _ := engineV2.GetPropertiesFaker()
 	// Shoud trigger setNewRound
@@ -61,8 +61,7 @@ func TestShouldSendVoteMsgAndCommitGrandGrandParentBlock(t *testing.T) {
 		t.Fatal("Fail propose proposedBlock handler", err)
 	}
 	// Trigger send vote again but for a new round
-	voteMsg = <-engineV2.BroadcastCh
-	assert.NotNil(t, voteMsg)
+	voteMsg = expectVote(t, engineV2.BroadcastCh, 5*time.Second)
 	round, _, highestQC, _, _, _ = engineV2.GetPropertiesFaker()
 	// Shoud trigger setNewRound
 	assert.Equal(t, types.Round(2), round)
@@ -79,8 +78,7 @@ func TestShouldSendVoteMsgAndCommitGrandGrandParentBlock(t *testing.T) {
 		t.Fatal("Fail propose proposedBlock handler", err)
 	}
 	// Trigger send vote again but for a new round
-	voteMsg = <-engineV2.BroadcastCh
-	assert.NotNil(t, voteMsg)
+	voteMsg = expectVote(t, engineV2.BroadcastCh, 5*time.Second)
 	round, _, highestQC, _, _, highestCommitBlock := engineV2.GetPropertiesFaker()
 	// Shoud NOT trigger setNewRound as the new block parent QC is round 1 but the currentRound is already 2
 	assert.Equal(t, types.Round(3), round)
@@ -98,8 +96,7 @@ func TestShouldSendVoteMsgAndCommitGrandGrandParentBlock(t *testing.T) {
 		t.Fatal("Fail propose proposedBlock handler", err)
 	}
 	// Trigger send vote again but for a new round
-	voteMsg = <-engineV2.BroadcastCh
-	assert.NotNil(t, voteMsg)
+	voteMsg = expectVote(t, engineV2.BroadcastCh, 5*time.Second)
 	round, _, highestQC, _, _, highestCommitBlock = engineV2.GetPropertiesFaker()
 
 	assert.Equal(t, types.Round(4), round)
@@ -110,7 +107,7 @@ func TestShouldSendVoteMsgAndCommitGrandGrandParentBlock(t *testing.T) {
 }
 
 func TestShouldNotCommitIfRoundsNotContinousFor3Rounds(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
 	// Block 901 is the first v2 block with round of 1
 	blockchain, _, currentBlock, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 905, params.TestXDPoSMockChainConfig, nil)
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
@@ -186,7 +183,8 @@ func TestShouldNotCommitIfRoundsNotContinousFor3Rounds(t *testing.T) {
 }
 
 func TestProposedBlockMessageHandlerSuccessfullyGenerateVote(t *testing.T) {
-	blockchain, _, currentBlock, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, nil)
+	t.Parallel()
+	blockchain, _, currentBlock, signer, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, nil)
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
 
 	// Set current round to 5
@@ -203,9 +201,14 @@ func TestProposedBlockMessageHandlerSuccessfullyGenerateVote(t *testing.T) {
 		t.Fatal("Fail propose proposedBlock handler", err)
 	}
 
-	voteMsg := <-engineV2.BroadcastCh
-	assert.NotNil(t, voteMsg)
-	assert.Equal(t, currentBlock.Hash(), voteMsg.(*types.Vote).ProposedBlockInfo.Hash)
+	voteMsg := expectVote(t, engineV2.BroadcastCh, 5*time.Second)
+	assert.Equal(t, currentBlock.Hash(), voteMsg.ProposedBlockInfo.Hash)
+	// The own vote is pooled under the signing key, so it takes its per-round slot.
+	pooled := engineV2.ReceivedVotes()[voteMsg.PoolKey()]
+	assert.Equal(t, 1, len(pooled))
+	for _, obj := range pooled {
+		assert.Equal(t, signer, obj.GetSigner())
+	}
 
 	round, _, highestQC, _, _, _ := engineV2.GetPropertiesFaker()
 	// Shoud trigger setNewRound
@@ -216,6 +219,7 @@ func TestProposedBlockMessageHandlerSuccessfullyGenerateVote(t *testing.T) {
 // Should not set new round if proposedBlockInfo round is less than currentRound.
 // NOTE: This shall not even happen because we have `verifyQC` before being passed into ProposedBlockHandler
 func TestShouldNotSetNewRound(t *testing.T) {
+	t.Parallel()
 	blockchain, _, currentBlock, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, nil)
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
 
@@ -234,13 +238,13 @@ func TestShouldNotSetNewRound(t *testing.T) {
 	}
 
 	round, _, highestQC, _, _, _ := engineV2.GetPropertiesFaker()
-	// Shoud not trigger setNewRound
+	// Should not trigger setNewRound
 	assert.Equal(t, types.Round(6), round)
 	assert.Equal(t, extraField.QuorumCert.Signatures, highestQC.Signatures)
 }
 
 func TestShouldNotSendVoteMessageIfAlreadyVoteForThisRound(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
 	blockchain, _, currentBlock, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, nil)
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
 
@@ -252,9 +256,8 @@ func TestShouldNotSendVoteMessageIfAlreadyVoteForThisRound(t *testing.T) {
 		t.Fatal("Fail propose proposedBlock handler", err)
 	}
 
-	voteMsg := <-engineV2.BroadcastCh
-	assert.NotNil(t, voteMsg)
-	assert.Equal(t, currentBlock.Hash(), voteMsg.(*types.Vote).ProposedBlockInfo.Hash)
+	voteMsg := expectVote(t, engineV2.BroadcastCh, 5*time.Second)
+	assert.Equal(t, currentBlock.Hash(), voteMsg.ProposedBlockInfo.Hash)
 
 	round, _, _, _, highestVotedRound, _ := engineV2.GetPropertiesFaker()
 	// Shoud trigger setNewRound
@@ -266,20 +269,15 @@ func TestShouldNotSendVoteMessageIfAlreadyVoteForThisRound(t *testing.T) {
 	if err != nil {
 		t.Fatal("Fail propose proposedBlock handler again", err)
 	}
-	// Should not receive anything from the channel
-	select {
-	case <-engineV2.BroadcastCh:
-		t.Fatal("Should not trigger vote")
-	case <-time.After(3 * time.Second):
-		// Shoud not trigger setNewRound
-		round, _, _, _, highestVotedRound, _ = engineV2.GetPropertiesFaker()
-		assert.Equal(t, types.Round(6), round)
-		assert.Equal(t, types.Round(6), highestVotedRound)
-	}
+	expectNoVote(t, engineV2.BroadcastCh, time.Second)
+	// Should not trigger setNewRound
+	round, _, _, _, highestVotedRound, _ = engineV2.GetPropertiesFaker()
+	assert.Equal(t, types.Round(6), round)
+	assert.Equal(t, types.Round(6), highestVotedRound)
 }
 
 func TestShouldNotSendVoteMsgIfBlockInfoRoundNotEqualCurrentRound(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
 	blockchain, _, currentBlock, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, nil)
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
 
@@ -296,15 +294,10 @@ func TestShouldNotSendVoteMsgIfBlockInfoRoundNotEqualCurrentRound(t *testing.T) 
 	if err != nil {
 		t.Fatal("Fail propose proposedBlock handler", err)
 	}
-	// Should not receive anything from the channel
-	select {
-	case <-engineV2.BroadcastCh:
-		t.Fatal("Should not trigger vote")
-	case <-time.After(3 * time.Second):
-		// Shoud not trigger setNewRound
-		round, _, _, _, _, _ := engineV2.GetPropertiesFaker()
-		assert.Equal(t, types.Round(8), round)
-	}
+	expectNoVote(t, engineV2.BroadcastCh, time.Second)
+	// Should not trigger setNewRound
+	round, _, _, _, _, _ := engineV2.GetPropertiesFaker()
+	assert.Equal(t, types.Round(8), round)
 }
 
 /*
@@ -313,7 +306,7 @@ func TestShouldNotSendVoteMsgIfBlockInfoRoundNotEqualCurrentRound(t *testing.T) 
 	            \ 14'(7)
 */
 func TestShouldNotSendVoteMsgIfBlockNotExtendedFromAncestor(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
 	// Block number 905, 906 have forks and forkedBlock is the 906th
 	var numOfForks = new(int)
 	*numOfForks = 3
@@ -348,23 +341,18 @@ func TestShouldNotSendVoteMsgIfBlockNotExtendedFromAncestor(t *testing.T) {
 	if err != nil {
 		t.Fatal("Fail propose proposedBlock handler", err)
 	}
-	// Should not receive anything from the channel
-	select {
-	case <-engineV2.BroadcastCh:
-		t.Fatal("Should not trigger vote")
-	case <-time.After(3 * time.Second):
-		// Shoud not trigger setNewRound
-		round, _, _, _, _, _ := engineV2.GetPropertiesFaker()
-		assert.Equal(t, types.Round(3), round)
-	}
+	expectNoVote(t, engineV2.BroadcastCh, time.Second)
+	// Should not trigger setNewRound
+	round, _, _, _, _, _ := engineV2.GetPropertiesFaker()
+	assert.Equal(t, types.Round(3), round)
 
 	// Positive control: block 906 extends the locked ancestor.
 	err = engineV2.ProposedBlockHandler(blockchain, currentBlock.Header())
 	if err != nil {
 		t.Fatal("Error while handling block 16", err)
 	}
-	vote := <-engineV2.BroadcastCh
-	assert.Equal(t, types.Round(6), vote.(*types.Vote).ProposedBlockInfo.Round)
+	vote := expectVote(t, engineV2.BroadcastCh, 5*time.Second)
+	assert.Equal(t, types.Round(6), vote.ProposedBlockInfo.Round)
 }
 
 /*
@@ -425,21 +413,17 @@ func TestShouldNotSendVoteMsgIfCanonicalBlockNotExtendedFromForkedAncestor(t *te
 	if err != nil {
 		t.Fatal("Fail propose proposedBlock handler", err)
 	}
-	// Should not receive anything from the channel
-	select {
-	case <-engineV2.BroadcastCh:
-		t.Fatal("Should not trigger vote")
-	case <-time.After(3 * time.Second):
-		// Should not trigger setNewRound
-		round, lockQC, _, _, _, _ := engineV2.GetPropertiesFaker()
-		assert.Equal(t, types.Round(6), round)
-		if assert.NotNil(t, lockQC) {
-			assert.Equal(t, forkedAncestor.Hash(), lockQC.ProposedBlockInfo.Hash)
-		}
+	expectNoVote(t, engineV2.BroadcastCh, time.Second)
+	// Should not trigger setNewRound
+	round, lockQC, _, _, _, _ := engineV2.GetPropertiesFaker()
+	assert.Equal(t, types.Round(6), round)
+	if assert.NotNil(t, lockQC) {
+		assert.Equal(t, forkedAncestor.Hash(), lockQC.ProposedBlockInfo.Hash)
 	}
 }
 
 func TestShouldSendVoteMsg(t *testing.T) {
+	t.Parallel()
 	// Block number 15, 16 have forks and forkedBlock is the 16th
 	blockchain, _, _, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 903, params.TestXDPoSMockChainConfig, nil)
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
@@ -453,13 +437,13 @@ func TestShouldSendVoteMsg(t *testing.T) {
 		}
 		round, _, _, _, _, _ := engineV2.GetPropertiesFaker()
 		assert.Equal(t, types.Round(i-900), round)
-		vote := <-engineV2.BroadcastCh
-		assert.Equal(t, round, vote.(*types.Vote).ProposedBlockInfo.Round)
+		vote := expectVote(t, engineV2.BroadcastCh, 5*time.Second)
+		assert.Equal(t, round, vote.ProposedBlockInfo.Round)
 	}
 }
 
 func TestProposedBlockMessageHandlerNotGenerateVoteIfSignerNotInMNlist(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
 	blockchain, _, currentBlock, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, nil)
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
 	differentSigner, differentSignFn, err := backends.SimulateWalletAddressAndSignFn()
@@ -481,23 +465,20 @@ func TestProposedBlockMessageHandlerNotGenerateVoteIfSignerNotInMNlist(t *testin
 		t.Fatal("Fail propose proposedBlock handler", err)
 	}
 
-	// Should not receive anything from the channel
-	select {
-	case <-engineV2.BroadcastCh:
-		t.Fatal("Should not trigger vote")
-	case <-time.After(2 * time.Second):
-		// Shoud not trigger setNewRound
-		round, _, _, _, _, _ := engineV2.GetPropertiesFaker()
-		assert.Equal(t, types.Round(6), round)
-	}
+	expectNoVote(t, engineV2.BroadcastCh, time.Second)
+	// Should not trigger setNewRound
+	round, _, _, _, _, _ := engineV2.GetPropertiesFaker()
+	assert.Equal(t, types.Round(6), round)
 }
 
 // TestProposedBlockHandlerSkipsNonCanonicalBlock covers the re-check in front of
 // processQC: a stored side-chain block passes processQC's own existence check,
-// but is not canonical at its height.
+// but is not canonical at its height. Two forked blocks, so the fork's own parent
+// is a fork too - the branch a reorg left behind. A same-parent sibling is a
+// legal re-proposal instead, see TestProposedBlockHandlerVotesForNewerSibling.
 func TestProposedBlockHandlerSkipsNonCanonicalBlock(t *testing.T) {
 	var numOfForks = new(int)
-	*numOfForks = 1
+	*numOfForks = 2
 	blockchain, _, currentBlock, _, _, forkedBlock := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, &ForkedBlockOptions{numOfForkedBlocks: numOfForks})
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
 
@@ -530,12 +511,48 @@ func TestProposedBlockHandlerSkipsNonCanonicalBlock(t *testing.T) {
 	default:
 	}
 
-	// A non-canonical block must not reach the vote broadcast either.
-	select {
-	case vote := <-engineV2.BroadcastCh:
-		t.Fatalf("non-canonical block must not trigger a vote, got round %v", vote.(*types.Vote).ProposedBlockInfo.Round)
-	case <-time.After(2 * time.Second):
-	}
+	// Countdown timeouts and sync-infos are not votes.
+	expectNoVote(t, engineV2.BroadcastCh, time.Second)
+}
+
+// TestProposedBlockHandlerVotesForNewerSibling covers the re-proposal a timeout
+// round produces: the height keeps the first round's proposal as its canonical
+// block, and the next round proposes another block for the same parent. The
+// sibling can never become canonical through fork choice — a same-height block
+// never wins on equal total difficulty — so dropping its vote would leave the
+// height without a QC for good.
+func TestProposedBlockHandlerVotesForNewerSibling(t *testing.T) {
+	var numOfForks = new(int)
+	*numOfForks = 1
+	blockchain, _, currentBlock, _, _, forkedBlock := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, &ForkedBlockOptions{numOfForkedBlocks: numOfForks})
+	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+
+	// Precondition: one parent, two proposals, the sibling one round newer.
+	assert.Equal(t, currentBlock.ParentHash(), forkedBlock.ParentHash())
+	assert.NotEqual(t, currentBlock.Hash(), forkedBlock.Hash())
+	var canonicalExtra, forkExtra types.ExtraFields_v2
+	assert.Nil(t, utils.DecodeBytesExtraFields(currentBlock.Extra(), &canonicalExtra))
+	assert.Nil(t, utils.DecodeBytesExtraFields(forkedBlock.Extra(), &forkExtra))
+	assert.Greater(t, forkExtra.Round, canonicalExtra.Round)
+
+	// The engine sits in the re-proposal's round, the way a node that timed out
+	// into it does.
+	engineV2.SetNewRoundFaker(blockchain, forkExtra.Round, false)
+
+	skippedBefore := skippedProposedBlockCount(t)
+	err := engineV2.ProposedBlockHandler(blockchain, forkedBlock.Header())
+	assert.Nil(t, err)
+	assert.Equal(t, skippedBefore, skippedProposedBlockCount(t), "a newer sibling must not be counted as a skip")
+
+	voteMsg := expectVote(t, engineV2.BroadcastCh, 5*time.Second)
+	assert.Equal(t, forkedBlock.Hash(), voteMsg.ProposedBlockInfo.Hash)
+	assert.Equal(t, forkExtra.Round, voteMsg.ProposedBlockInfo.Round)
+
+	// processQC still ran, and the QC it carried is older than the round, so the
+	// round must not be pulled back.
+	round, _, highestQC, _, _, _ := engineV2.GetPropertiesFaker()
+	assert.Equal(t, forkExtra.Round, round)
+	assert.Equal(t, forkedBlock.ParentHash(), highestQC.ProposedBlockInfo.Hash)
 }
 
 // reorgingChainReader simulates a reorg landing inside the handler: x.lock does
@@ -610,12 +627,7 @@ func TestProposedBlockHandlerSkipsReorgedBlockBeforeProcessQC(t *testing.T) {
 	assert.Equal(t, beforeVotedRound, afterVotedRound)
 	assert.Equal(t, beforeCommitBlock, afterCommitBlock)
 
-	// Nothing may be broadcast either.
-	select {
-	case vote := <-engineV2.BroadcastCh:
-		t.Fatalf("a block reorged away before processQC must not be voted for, got vote for round %v hash %v", vote.(*types.Vote).ProposedBlockInfo.Round, vote.(*types.Vote).ProposedBlockInfo.Hash)
-	case <-time.After(2 * time.Second):
-	}
+	expectNoVote(t, engineV2.BroadcastCh, time.Second)
 
 	// truthfulGates is 0, so every read of the watched height sees the fork.
 }
@@ -663,12 +675,8 @@ func TestProposedBlockHandlerDropsVoteForReorgedBlock(t *testing.T) {
 	assert.NotNil(t, afterLockQC, "processQC must have locked a parent QC")
 	assert.NotNil(t, afterCommitBlock, "processQC must have committed a block")
 
-	// The block was reorged away before the vote: nothing may be broadcast.
-	select {
-	case vote := <-engineV2.BroadcastCh:
-		t.Fatalf("a block reorged away before the vote must not be voted for, got vote for round %v hash %v", vote.(*types.Vote).ProposedBlockInfo.Round, vote.(*types.Vote).ProposedBlockInfo.Hash)
-	case <-time.After(2 * time.Second):
-	}
+	// The block was reorged away before the vote: no vote may be broadcast.
+	expectNoVote(t, engineV2.BroadcastCh, time.Second)
 }
 
 // TestProposedBlockHandlerSkipsBlockWithoutBody covers the storage half: the
@@ -694,12 +702,7 @@ func TestProposedBlockHandlerSkipsBlockWithoutBody(t *testing.T) {
 	if err != nil {
 		t.Fatal("Fail propose proposedBlock handler", err)
 	}
-	// Should not receive anything from the channel
-	select {
-	case <-engineV2.BroadcastCh:
-		t.Fatal("Should not trigger vote")
-	case <-time.After(3 * time.Second):
-	}
+	expectNoVote(t, engineV2.BroadcastCh, time.Second)
 
 	// No QC processed, nothing voted, no round advanced.
 	after, afterLockQC, afterHighQC, afterHighTC, afterVotedRound, afterCommitBlock := engineV2.GetPropertiesFaker()
@@ -742,7 +745,7 @@ func (b *lockedBuffer) Reset() {
 // drown the level reserved for anomalies.
 func TestProposedBlockHandlerGradesSkipLogLevelByReason(t *testing.T) {
 	var numOfForks = new(int)
-	*numOfForks = 1
+	*numOfForks = 2
 	blockchain, _, currentBlock, signer, signFn, forkedBlock := PrepareXDCTestBlockChainForV2Engine(t, 906, params.TestXDPoSMockChainConfig, &ForkedBlockOptions{numOfForkedBlocks: numOfForks})
 	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
 
@@ -763,7 +766,8 @@ func TestProposedBlockHandlerGradesSkipLogLevelByReason(t *testing.T) {
 		return ""
 	}
 
-	// A fork block is a genuine reorg-race skip: it must stay at Warn.
+	// A block on a fork whose parent is a fork too is a genuine reorg-race skip:
+	// it must stay at Warn.
 	err := engineV2.ProposedBlockHandler(blockchain, forkedBlock.Header())
 	assert.Nil(t, err)
 	assert.Equal(t, "WARN", levelOf("skip block before processQC"),
@@ -831,11 +835,7 @@ func TestProposedBlockHandlerSkipsUnjudgeableChain(t *testing.T) {
 	}
 	assert.True(t, found, "unjudgeable skip line not found in logs: %q", logBuf.String())
 
-	select {
-	case vote := <-engineV2.BroadcastCh:
-		t.Fatalf("unjudgeable chain must not drive the vote path, got %v", vote)
-	case <-time.After(2 * time.Second):
-	}
+	expectNoVote(t, engineV2.BroadcastCh, time.Second)
 }
 
 // skippedProposedBlockCount reads the engine gates' counter from the registry.
@@ -848,4 +848,31 @@ func skippedProposedBlockCount(t *testing.T) int64 {
 		t.Fatal("consensus/skipped-proposed-block is not registered in the metrics registry")
 	}
 	return counter.Snapshot().Count()
+}
+
+// TestProposedBlockHandlerSkipsVoteWhenSignerSlotTaken covers a node whose
+// signer already holds its round's vote slot, as when another node runs the
+// same key. The handler must not broadcast a second vote for the round, which
+// would be equivocation, and must return nil: an error reaches the fetcher,
+// which then does not relay the block.
+func TestProposedBlockHandlerSkipsVoteWhenSignerSlotTaken(t *testing.T) {
+	t.Parallel()
+	// Block 901 is the first v2 block, with round 1.
+	blockchain, _, currentBlock, signer, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 901, params.TestXDPoSMockChainConfig, nil)
+	engineV2 := blockchain.Engine().(*XDPoS.XDPoS).EngineV2
+
+	// This signer's vote for another round-1 block is already pooled.
+	other := &types.Vote{
+		ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0xaa}, Round: types.Round(1), Number: big.NewInt(901)},
+		Signature:         []byte{1},
+		GapNumber:         450,
+	}
+	other.SetSigner(signer)
+	_ = engineV2.VoteHandler(blockchain, other) // pooled before the block lookup fails
+	assert.Equal(t, 1, engineV2.GetVotePoolSizeFaker(other))
+	drainBroadcast(engineV2.BroadcastCh)
+
+	assert.Nil(t, engineV2.ProposedBlockHandler(blockchain, currentBlock.Header()))
+	expectNoVote(t, engineV2.BroadcastCh, 300*time.Millisecond)
+	assert.Equal(t, 1, engineV2.GetVotePoolSizeFaker(other), "the pooled vote stays")
 }

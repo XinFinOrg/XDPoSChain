@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/core/forkid"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	ethproto "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
@@ -18,14 +19,18 @@ import (
 )
 
 const (
-	// ethProtoVersionXDpos2 is the xdc/100 wire version this client speaks. It is
-	// a second copy of a wire fact the node states in eth/protocols/eth; the
-	// client keeps it local on purpose, see the note on the protocol lengths in
-	// protocol.go.
-	ethProtoVersionXDpos2 uint = 100
+	// Local copy of the wire version the node states in eth/protocols/eth, kept
+	// here on purpose (see protocol.go)
+	ethProtoVersionXDpos2   uint = 100
+	ethProtoVersionXDpos164 uint = 164
+	ethProtoVersionXDpos166 uint = 166
 )
 
 const connTimeout = 2 * time.Second
+
+// A peer that keeps sending relay or ping frames must not keep the status
+// exchange alive forever
+const statusExchangeTimeout = 30 * time.Second
 
 const statusMsgCode = ethproto.StatusMsg
 
@@ -39,6 +44,17 @@ type statusPacket struct {
 	GenesisBlock    common.Hash
 }
 
+// Sixth fork-id field the node validates from xdc/164 on; xdc/100 keeps the
+// five-field shape
+type statusPacketFork struct {
+	ProtocolVersion uint32
+	NetworkId       uint64
+	TD              *big.Int
+	CurrentBlock    common.Hash
+	GenesisBlock    common.Hash
+	ForkID          forkid.ID
+}
+
 // Conn represents an individual RLPx connection used by ethtest.
 type Conn struct {
 	*rlpx.Conn
@@ -46,6 +62,10 @@ type Conn struct {
 	negotiatedProtoVersion uint
 	ourHighestProtoVersion uint
 	caps                   []p2p.Cap
+	// Reported by the node in status; live cases anchor on these instead of the
+	// fixture chain
+	remoteHead common.Hash
+	remoteTD   *big.Int
 }
 
 func (s *Suite) dial() (*Conn, error) {
@@ -79,8 +99,23 @@ func (s *Suite) dialAs(key *ecdsa.PrivateKey) (*Conn, error) {
 }
 
 // Read reads a raw RLPx packet from the connection.
+//
+// The returned data buffer is only valid until the next call to Read: it
+// points into the RLPx read buffer, which is reused.
 func (c *Conn) Read() (uint64, []byte, error) {
-	c.SetReadDeadline(time.Now().Add(connTimeout))
+	return c.readUntil(time.Time{})
+}
+
+// readUntil reads a raw RLPx packet, never letting a read extend past
+// deadline; a zero deadline means connTimeout. A deadline-carrying read waits
+// out the whole remaining budget: an RLPx frame read is not resumable, so
+// cutting it short would leave the connection mid-frame
+func (c *Conn) readUntil(deadline time.Time) (uint64, []byte, error) {
+	wait := connTimeout
+	if !deadline.IsZero() {
+		wait = time.Until(deadline)
+	}
+	c.SetReadDeadline(time.Now().Add(wait))
 	code, data, _, err := c.Conn.Read()
 	if err != nil {
 		return 0, nil, err
@@ -90,7 +125,17 @@ func (c *Conn) Read() (uint64, []byte, error) {
 
 // Write writes an RLPx packet to the connection with protocol-relative code.
 func (c *Conn) Write(proto Proto, code uint64, msg interface{}) error {
-	c.SetWriteDeadline(time.Now().Add(connTimeout))
+	return c.writeUntil(proto, code, msg, time.Time{})
+}
+
+// writeUntil writes an RLPx packet, never letting a write extend past
+// deadline; a zero deadline means connTimeout
+func (c *Conn) writeUntil(proto Proto, code uint64, msg interface{}, deadline time.Time) error {
+	wait := connTimeout
+	if !deadline.IsZero() {
+		wait = time.Until(deadline)
+	}
+	c.SetWriteDeadline(time.Now().Add(wait))
 	payload, err := rlp.EncodeToBytes(msg)
 	if err != nil {
 		return err
@@ -112,7 +157,22 @@ func (c *Conn) negotiateEthProtocol(caps []p2p.Cap) {
 	c.negotiatedProtoVersion = highest
 }
 
-func (s *Suite) dialAndPeer(status *statusPacket) (*Conn, error) {
+// dialXdc166 appends xdc/166 after the RLPx handshake; caps feed the devp2p hello
+func (s *Suite) dialXdc166() (*Conn, error) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := s.dialAs(key)
+	if err != nil {
+		return nil, err
+	}
+	conn.caps = append(conn.caps, p2p.Cap{Name: "eth", Version: ethProtoVersionXDpos166})
+	conn.ourHighestProtoVersion = ethProtoVersionXDpos166
+	return conn, nil
+}
+
+func (s *Suite) dialAndPeer(status interface{}) (*Conn, error) {
 	c, err := s.dial()
 	if err != nil {
 		return nil, err
@@ -124,7 +184,7 @@ func (s *Suite) dialAndPeer(status *statusPacket) (*Conn, error) {
 	return c, nil
 }
 
-func (c *Conn) peer(chain *Chain, status *statusPacket) error {
+func (c *Conn) peer(chain *Chain, status interface{}) error {
 	if err := c.handshake(); err != nil {
 		return fmt.Errorf("handshake failed: %v", err)
 	}
@@ -165,32 +225,64 @@ func (c *Conn) handshake() error {
 	return nil
 }
 
-func makeStatusPacket(chain *Chain, version uint) *statusPacket {
-	return &statusPacket{
+// From xdc/164 on the node validates the fork id, so the packet gains the
+// sixth field, derived from the same chain config the node runs
+func makeStatusPacket(chain *Chain, version uint) interface{} {
+	base := statusPacketFork{
 		ProtocolVersion: uint32(version),
 		NetworkId:       chain.config.ChainID.Uint64(),
 		TD:              chain.TD(),
 		CurrentBlock:    chain.Head().Hash(),
 		GenesisBlock:    chain.blocks[0].Hash(),
 	}
+	if version >= ethProtoVersionXDpos164 {
+		base.ForkID = forkid.NewID(chain.config, chain.blocks[0], chain.Head().NumberU64())
+		return &base
+	}
+	return &statusPacket{
+		ProtocolVersion: base.ProtocolVersion,
+		NetworkId:       base.NetworkId,
+		TD:              base.TD,
+		CurrentBlock:    base.CurrentBlock,
+		GenesisBlock:    base.GenesisBlock,
+	}
 }
 
-func (c *Conn) statusExchange(chain *Chain, status *statusPacket) error {
+func (c *Conn) statusExchange(chain *Chain, status interface{}) error {
 	statusCode := protoOffset(ethProto) + statusMsgCode
+	deadline := time.Now().Add(statusExchangeTimeout)
 forRead:
 	for {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("status exchange did not complete within %s", statusExchangeTimeout)
+		}
 		code, data, err := c.Read()
 		if err != nil {
 			return fmt.Errorf("failed to read from connection: %w", err)
 		}
 		switch code {
 		case statusCode:
-			msg := new(statusPacket)
-			if err := rlp.DecodeBytes(data, msg); err != nil {
-				return fmt.Errorf("error decoding status packet: %w", err)
+			// The six-field payload fails the five-field shape
+			var genesisBlock common.Hash
+			if c.negotiatedProtoVersion >= ethProtoVersionXDpos164 {
+				msg := new(statusPacketFork)
+				if err := rlp.DecodeBytes(data, msg); err != nil {
+					return fmt.Errorf("error decoding status packet: %w", err)
+				}
+				genesisBlock = msg.GenesisBlock
+				c.remoteHead = msg.CurrentBlock
+				c.remoteTD = msg.TD
+			} else {
+				msg := new(statusPacket)
+				if err := rlp.DecodeBytes(data, msg); err != nil {
+					return fmt.Errorf("error decoding status packet: %w", err)
+				}
+				genesisBlock = msg.GenesisBlock
+				c.remoteHead = msg.CurrentBlock
+				c.remoteTD = msg.TD
 			}
-			if msg.GenesisBlock != chain.blocks[0].Hash() {
-				return fmt.Errorf("wrong genesis block in status: have %#x want %#x", msg.GenesisBlock, chain.blocks[0].Hash())
+			if genesisBlock != chain.blocks[0].Hash() {
+				return fmt.Errorf("wrong genesis block in status: have %#x want %#x", genesisBlock, chain.blocks[0].Hash())
 			}
 			break forRead
 		case discMsg:
@@ -200,7 +292,7 @@ forRead:
 				return fmt.Errorf("failed to reply pong: %w", err)
 			}
 		default:
-			if getProto(code) == baseProto {
+			if proto := getProto(code); proto == baseProto || proto == unknownProto {
 				continue
 			}
 			return fmt.Errorf("bad status message: code %d", code)
@@ -242,6 +334,45 @@ func (c *Conn) ReadEth() (interface{}, error) {
 	}
 }
 
+// isXdc166MsgCode admits only codes decodeXdc166Payload decodes
+func isXdc166MsgCode(code uint64) bool {
+	if code < protoOffset(ethProto) {
+		return false
+	}
+	ethCode := code - protoOffset(ethProto)
+	if ethCode > ethproto.LendingTxMsg && ethCode < ethproto.GetNodeDataMsg {
+		return false
+	}
+	return ethCode <= ethproto.ReceiptsMsg || (ethCode >= ethproto.VoteMsg && ethCode <= ethproto.PooledTransactionsMsg)
+}
+
+// ReadXdc166 must only be used on connections that negotiated xdc/166
+func (c *Conn) ReadXdc166() (uint64, interface{}, error) {
+	return c.readXdc166Until(time.Time{})
+}
+
+func (c *Conn) readXdc166Until(deadline time.Time) (uint64, interface{}, error) {
+	for {
+		code, data, err := c.readUntil(deadline)
+		if err != nil {
+			return 0, nil, err
+		}
+		if code == discMsg {
+			return 0, nil, errDisc
+		}
+		if code == pingMsg {
+			if err := c.writeUntil(baseProto, pongMsg, []byte{}, deadline); err != nil {
+				return 0, nil, fmt.Errorf("failed to reply pong: %w", err)
+			}
+			continue
+		}
+		if !isXdc166MsgCode(code) {
+			continue
+		}
+		return decodeXdc166Payload(code-protoOffset(ethProto), data)
+	}
+}
+
 func decodeEthPayload(code uint64, data []byte) (interface{}, error) {
 	var msg interface{}
 	switch code {
@@ -269,6 +400,10 @@ func decodeEthPayload(code uint64, data []byte) (interface{}, error) {
 		msg = new(receiptsData)
 	case ethproto.TransactionMsg:
 		msg = new(types.Transactions)
+	case ethproto.NewPooledTransactionHashesMsg:
+		// Broadcasts reach every peer; response waiters must be able to skip
+		// them
+		msg = new(ethproto.NewPooledTransactionHashesPacket)
 	case ethproto.OrderTxMsg:
 		msg = new([]rlp.RawValue)
 	case ethproto.LendingTxMsg:
@@ -286,4 +421,85 @@ func decodeEthPayload(code uint64, data []byte) (interface{}, error) {
 		return nil, fmt.Errorf("unable to decode eth msg: %v", err)
 	}
 	return msg, nil
+}
+
+// pooledTransactionsResponse is the PooledTransactions payload. The distinct
+// type keeps it apart from a full TransactionMsg broadcast, which also decodes
+// to types.Transactions but carries no request id and may arrive first.
+type pooledTransactionsResponse types.Transactions
+
+// decodeXdc166Payload returns a zero request id for codes outside the five 66 pairs
+func decodeXdc166Payload(code uint64, data []byte) (uint64, interface{}, error) {
+	switch code {
+	case ethproto.GetBlockHeadersMsg:
+		wrapped := new(getBlockHeadersPacket166)
+		if err := rlp.DecodeBytes(data, wrapped); err != nil {
+			return 0, nil, fmt.Errorf("unable to decode eth msg: %v", err)
+		}
+		return wrapped.RequestId, wrapped.Request, nil
+	case ethproto.BlockHeadersMsg:
+		wrapped := new(blockHeadersPacket166)
+		if err := rlp.DecodeBytes(data, wrapped); err != nil {
+			return 0, nil, fmt.Errorf("unable to decode eth msg: %v", err)
+		}
+		return wrapped.RequestId, &wrapped.Headers, nil
+	case ethproto.GetBlockBodiesMsg:
+		wrapped := new(getBlockBodiesPacket166)
+		if err := rlp.DecodeBytes(data, wrapped); err != nil {
+			return 0, nil, fmt.Errorf("unable to decode eth msg: %v", err)
+		}
+		return wrapped.RequestId, &wrapped.Hashes, nil
+	case ethproto.BlockBodiesMsg:
+		wrapped := new(blockBodiesPacket166)
+		if err := rlp.DecodeBytes(data, wrapped); err != nil {
+			return 0, nil, fmt.Errorf("unable to decode eth msg: %v", err)
+		}
+		return wrapped.RequestId, &wrapped.Bodies, nil
+	case ethproto.GetNodeDataMsg:
+		wrapped := new(getNodeDataPacket166)
+		if err := rlp.DecodeBytes(data, wrapped); err != nil {
+			return 0, nil, fmt.Errorf("unable to decode eth msg: %v", err)
+		}
+		return wrapped.RequestId, &wrapped.Hashes, nil
+	case ethproto.NodeDataMsg:
+		wrapped := new(nodeDataPacket166)
+		if err := rlp.DecodeBytes(data, wrapped); err != nil {
+			return 0, nil, fmt.Errorf("unable to decode eth msg: %v", err)
+		}
+		return wrapped.RequestId, &wrapped.Data, nil
+	case ethproto.GetReceiptsMsg:
+		wrapped := new(getReceiptsPacket166)
+		if err := rlp.DecodeBytes(data, wrapped); err != nil {
+			return 0, nil, fmt.Errorf("unable to decode eth msg: %v", err)
+		}
+		return wrapped.RequestId, &wrapped.Hashes, nil
+	case ethproto.ReceiptsMsg:
+		wrapped := new(receiptsPacket166)
+		if err := rlp.DecodeBytes(data, wrapped); err != nil {
+			return 0, nil, fmt.Errorf("unable to decode eth msg: %v", err)
+		}
+		return wrapped.RequestId, &wrapped.Receipts, nil
+	case ethproto.GetPooledTransactionsMsg:
+		wrapped := new(getPooledTransactionsPacket166)
+		if err := rlp.DecodeBytes(data, wrapped); err != nil {
+			return 0, nil, fmt.Errorf("unable to decode eth msg: %v", err)
+		}
+		return wrapped.RequestId, &wrapped.Hashes, nil
+	case ethproto.PooledTransactionsMsg:
+		wrapped := new(pooledTransactionsPacket166)
+		if err := rlp.DecodeBytes(data, wrapped); err != nil {
+			return 0, nil, fmt.Errorf("unable to decode eth msg: %v", err)
+		}
+		return wrapped.RequestId, (*pooledTransactionsResponse)(&wrapped.Txs), nil
+	case ethproto.NewPooledTransactionHashesMsg:
+		// Peers announce pooled tx hashes at any time; keep the frame opaque
+		msg := new(rlp.RawValue)
+		if err := rlp.DecodeBytes(data, msg); err != nil {
+			return 0, nil, fmt.Errorf("unable to decode eth msg: %v", err)
+		}
+		return 0, msg, nil
+	default:
+		msg, err := decodeEthPayload(code, data)
+		return 0, msg, err
+	}
 }

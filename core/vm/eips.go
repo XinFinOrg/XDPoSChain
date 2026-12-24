@@ -39,6 +39,8 @@ var activators = map[int]func(*JumpTable){
 	7702: enable7702,
 	7939: enable7939,
 	8024: enable8024,
+	7843: enable7843,
+	8037: enable8037,
 }
 
 // EnableEIP enables the given EIP on the config.
@@ -318,6 +320,28 @@ func enable7939(jt *JumpTable) {
 	}
 }
 
+// opSlotNum implements the SLOTNUM opcode (EIP-7843)
+func opSlotNum(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+	scope.Stack.push(new(uint256.Int).SetUint64(evm.Context.SlotNum))
+	return nil, nil
+}
+
+// enable7843 enables EIP-7843 (SLOTNUM opcode). The slot number is not carried
+// in a header field here: a slot is a block on this chain, so the block context
+// derives the value from the block number (docs/adr/0006-define-slot-number-as-block-number.md).
+//
+// The activator is also reachable through Config.ExtraEips, which installs the
+// opcode before the fork; a block context that does not set SlotNum reports
+// zero there.
+func enable7843(jt *JumpTable) {
+	jt[SLOTNUM] = &operation{
+		execute:     opSlotNum,
+		constantGas: GasQuickStep,
+		minStack:    minStack(0, 1),
+		maxStack:    maxStack(0, 1),
+	}
+}
+
 // enable7516 applies the opcode half of EIP-7516 (BLOBBASEFEE). XDC has no blob
 // fee market, so the opcode reports a constant 0 rather than a computed price.
 func enable7516(jt *JumpTable) {
@@ -368,4 +392,15 @@ func enable7702(jt *JumpTable) {
 	jt[CALLCODE].dynamicGas = gasCallCodeEIP7702
 	jt[STATICCALL].dynamicGas = gasStaticCallEIP7702
 	jt[DELEGATECALL].dynamicGas = gasDelegateCallEIP7702
+}
+
+// enable8037 enables the multidimensional-metering as specified in EIP-8037.
+func enable8037(jt *JumpTable) {
+	jt[CREATE].constantGas = params.CreateGasAmsterdam
+	jt[CREATE].dynamicGas = gasCreateEip8037
+	jt[CREATE2].constantGas = params.CreateGasAmsterdam
+	jt[CREATE2].dynamicGas = gasCreate2Eip8037
+	jt[CALL].dynamicGas = gasCallEIP8037
+	jt[SELFDESTRUCT].dynamicGas = gasSelfdestruct8037
+	jt[SSTORE].dynamicGas = gasSStore8037
 }

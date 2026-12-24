@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -128,11 +129,12 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 		pc   = uint64(0) // program counter
 		cost uint64
 		// copies used by tracer
-		pcCopy  uint64 // needed for the deferred EVMLogger
-		gasCopy uint64 // for EVMLogger to log gas remaining before execution
-		logged  bool   // deferred EVMLogger should ignore already logged steps
-		res     []byte // result of the opcode execution function
-		debug   = evm.Config.Tracer != nil
+		pcCopy    uint64      // needed for the deferred EVMLogger
+		gasCopy   uint64      // for EVMLogger to log gas remaining before execution
+		gasBefore tracing.Gas // budget before the opcode, for the gas hook
+		logged    bool        // deferred EVMLogger should ignore already logged steps
+		res       []byte      // result of the opcode execution function
+		debug     = evm.Config.Tracer != nil
 	)
 	// Don't move this deferred function, it's placed before the OnOpcode-deferred method,
 	// so that it gets executed _after_: the OnOpcode needs the stacks before
@@ -164,7 +166,8 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 	for {
 		if debug {
 			// Capture pre-execution values for tracing.
-			logged, pcCopy, gasCopy = false, pc, contract.Gas
+			logged, pcCopy, gasCopy = false, pc, contract.Gas.RegularGas
+			gasBefore = contract.Gas.AsTracing()
 		}
 
 		// Get the operation from the jump table and validate the stack to ensure there are
@@ -179,10 +182,8 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 			return nil, &ErrStackOverflow{stackLen: sLen, limit: operation.maxStack}
 		}
 		// for tracing: this gas consumption event is emitted below in the debug section.
-		if contract.Gas < cost {
+		if !contract.Gas.chargeRegularOnly(cost) {
 			return nil, ErrOutOfGas
-		} else {
-			contract.Gas -= cost
 		}
 
 		// All ops with a dynamic memory usage also has a dynamic gas cost.
@@ -205,24 +206,41 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 			}
 			// Consume the gas and return an error if not enough gas is available.
 			// cost is explicitly set so that the capture state defer method can get the proper cost
-			var dynamicCost uint64
+			var dynamicCost GasCosts
 			dynamicCost, err = operation.dynamicGas(evm, contract, stack, mem, memorySize)
-			cost += dynamicCost // for tracing
+			cost += dynamicCost.RegularGas // for tracing
 			if err != nil {
+				// Write protection from the CREATE guards is part of the static
+				// call result. Other dynamic gas functions already returned
+				// ErrWriteProtection before this refactor, and their legacy
+				// out-of-gas mapping has to stay unchanged.
+				if (op == CREATE || op == CREATE2) && errors.Is(err, ErrWriteProtection) {
+					return nil, err
+				}
 				return nil, fmt.Errorf("%w: %v", ErrOutOfGas, err)
 			}
 			// for tracing: this gas consumption event is emitted below in the debug section.
-			if contract.Gas < dynamicCost {
+			if dynamicCost.StateGas == 0 {
+				if !contract.Gas.chargeRegularOnly(dynamicCost.RegularGas) {
+					return nil, ErrOutOfGas
+				}
+			} else if !contract.Gas.charge(dynamicCost) {
 				return nil, ErrOutOfGas
-			} else {
-				contract.Gas -= dynamicCost
 			}
 		}
 
 		// Do tracing before memory expansion
 		if debug {
-			if evm.Config.Tracer.OnGasChange != nil {
-				evm.Config.Tracer.OnGasChange(gasCopy, gasCopy-cost, tracing.GasChangeCallOpCode)
+			if evm.Config.Tracer.HasGasHook() {
+				// Report the budget before the opcode against the one after it,
+				// rather than reconstructing the result from the regular cost:
+				// a state-gas charge also moves the reservoir, and its overflow
+				// comes out of the regular dimension.
+				evm.Config.Tracer.EmitGasChange(
+					gasBefore,
+					contract.Gas.AsTracing(),
+					tracing.GasChangeCallOpCode,
+				)
 			}
 			if evm.Config.Tracer.OnOpcode != nil {
 				evm.Config.Tracer.OnOpcode(pc, byte(op), gasCopy, cost, callContext, evm.returnData, evm.depth, VMErrorFromErr(err))

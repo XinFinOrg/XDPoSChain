@@ -32,6 +32,7 @@ const (
 	XDC100 = 100
 	XDC164 = 164 // eth64
 	XDC165 = 165 // eth65
+	XDC166 = 166 // eth66
 )
 
 // ProtocolName is the official short name of the protocol used during capability
@@ -50,14 +51,14 @@ const ProtocolName = "eth"
 //
 // The order is part of the wire contract: the first entry is the version the
 // node prefers during capability negotiation.
-var ProtocolVersions = []uint{XDC165, XDC164, XDC100}
+var ProtocolVersions = []uint{XDC166, XDC165, XDC164, XDC100}
 
 // ProtocolLengths are the number of implemented messages corresponding to the
 // different protocol versions.
 //
 // These are message-code space bounds, not message counts: the bound covers the
 // XDC BFT codes (0xe0-0xe2) and the pooled transaction codes (0xe3-0xe5).
-var ProtocolLengths = map[uint]uint64{XDC165: 230, XDC164: 227, XDC100: 227}
+var ProtocolLengths = map[uint]uint64{XDC166: 230, XDC165: 230, XDC164: 227, XDC100: 227}
 
 const protocolMaxMsgSize = 10 * 1024 * 1024 // Maximum cap on the size of a protocol message
 
@@ -210,6 +211,14 @@ func (p *GetBlockHeadersPacket) Name() string { return "GetBlockHeaders" }
 // Kind implements Packet.
 func (p *GetBlockHeadersPacket) Kind() byte { return GetBlockHeadersMsg }
 
+// GetBlockHeadersPacket166 is the network packet for the block header query over
+// xdc/166. The xdc/166 handlers dispatch on the message code and unwrap the
+// embedded legacy packet.
+type GetBlockHeadersPacket166 struct {
+	RequestId uint64
+	*GetBlockHeadersPacket
+}
+
 // HashOrNumber is a combined field for specifying an origin block.
 type HashOrNumber struct {
 	Hash   common.Hash // Block hash from which to retrieve headers (excludes Number)
@@ -231,19 +240,19 @@ func (hn *HashOrNumber) EncodeRLP(w io.Writer) error {
 // DecodeRLP is a specialized decoder for HashOrNumber to decode the contents
 // into either a block hash or a block number.
 func (hn *HashOrNumber) DecodeRLP(s *rlp.Stream) error {
-	_, size, _ := s.Kind()
-	origin, err := s.Raw()
-	if err == nil {
-		switch {
-		case size == 32:
-			err = rlp.DecodeBytes(origin, &hn.Hash)
-		case size <= 8:
-			err = rlp.DecodeBytes(origin, &hn.Number)
-		default:
-			err = fmt.Errorf("invalid input size %d for origin", size)
-		}
+	_, size, err := s.Kind()
+	switch {
+	case err != nil:
+		return err
+	case size == 32:
+		hn.Number = 0
+		return s.Decode(&hn.Hash)
+	case size <= 8:
+		hn.Hash = common.Hash{}
+		return s.Decode(&hn.Number)
+	default:
+		return fmt.Errorf("invalid input size %d for origin", size)
 	}
-	return err
 }
 
 // BlockHeadersPacket is the network packet for the block headers response, and
@@ -255,6 +264,13 @@ func (p *BlockHeadersPacket) Name() string { return "BlockHeaders" }
 
 // Kind implements Packet.
 func (p *BlockHeadersPacket) Kind() byte { return BlockHeadersMsg }
+
+// BlockHeadersPacket166 is the network packet for the block headers response over
+// xdc/166.
+type BlockHeadersPacket166 struct {
+	RequestId uint64
+	BlockHeadersPacket
+}
 
 // NewBlockPacket is the network packet for the block propagation message.
 type NewBlockPacket struct {
@@ -291,6 +307,13 @@ func (p *GetBlockBodiesPacket) Name() string { return "GetBlockBodies" }
 // Kind implements Packet.
 func (p *GetBlockBodiesPacket) Kind() byte { return GetBlockBodiesMsg }
 
+// GetBlockBodiesPacket166 is the network packet for the block body query over
+// xdc/166.
+type GetBlockBodiesPacket166 struct {
+	RequestId uint64
+	GetBlockBodiesPacket
+}
+
 // BlockBody represents the data content of a single block.
 type BlockBody struct {
 	Transactions []*types.Transaction // Transactions contained within a block
@@ -319,6 +342,36 @@ func (p BlockBodiesPacket) sanityCheck() error {
 	return nil
 }
 
+// Unpack splits the bodies into transaction and uncle sets.
+func (p *BlockBodiesPacket) Unpack() ([][]*types.Transaction, [][]*types.Header) {
+	var (
+		txset    = make([][]*types.Transaction, len(*p))
+		uncleset = make([][]*types.Header, len(*p))
+	)
+	for i, body := range *p {
+		txset[i], uncleset[i] = body.Transactions, body.Uncles
+	}
+	return txset, uncleset
+}
+
+// BlockBodiesPacket166 is the network packet for block content distribution over
+// xdc/166.
+type BlockBodiesPacket166 struct {
+	RequestId uint64
+	BlockBodiesPacket
+}
+
+// BlockBodiesRLPPacket is used for replying to block body requests, in cases
+// where we already have them RLP-encoded, and thus can avoid the decode-encode
+// roundtrip.
+type BlockBodiesRLPPacket []rlp.RawValue
+
+// BlockBodiesRLPPacket166 is the BlockBodiesRLPPacket over xdc/166.
+type BlockBodiesRLPPacket166 struct {
+	RequestId uint64
+	BlockBodiesRLPPacket
+}
+
 // GetNodeDataPacket represents a trie node data query.
 type GetNodeDataPacket []common.Hash
 
@@ -327,6 +380,13 @@ func (p *GetNodeDataPacket) Name() string { return "GetNodeData" }
 
 // Kind implements Packet.
 func (p *GetNodeDataPacket) Kind() byte { return GetNodeDataMsg }
+
+// GetNodeDataPacket166 is the network packet for the trie node data query over
+// xdc/166.
+type GetNodeDataPacket166 struct {
+	RequestId uint64
+	GetNodeDataPacket
+}
 
 // NodeDataPacket is the network packet for the state data response.
 type NodeDataPacket [][]byte
@@ -337,6 +397,12 @@ func (p *NodeDataPacket) Name() string { return "NodeData" }
 // Kind implements Packet.
 func (p *NodeDataPacket) Kind() byte { return NodeDataMsg }
 
+// NodeDataPacket166 is the network packet for the state data response over xdc/166.
+type NodeDataPacket166 struct {
+	RequestId uint64
+	NodeDataPacket
+}
+
 // GetReceiptsPacket represents a block receipts query.
 type GetReceiptsPacket []common.Hash
 
@@ -345,6 +411,13 @@ func (p *GetReceiptsPacket) Name() string { return "GetReceipts" }
 
 // Kind implements Packet.
 func (p *GetReceiptsPacket) Kind() byte { return GetReceiptsMsg }
+
+// GetReceiptsPacket166 is the network packet for the block receipts query over
+// xdc/166.
+type GetReceiptsPacket166 struct {
+	RequestId uint64
+	GetReceiptsPacket
+}
 
 // ReceiptsPacket is the network packet for the receipts response, decoded as one
 // receipt list per requested block.
@@ -355,6 +428,21 @@ func (p *ReceiptsPacket) Name() string { return "Receipts" }
 
 // Kind implements Packet.
 func (p *ReceiptsPacket) Kind() byte { return ReceiptsMsg }
+
+// ReceiptsPacket166 is the network packet for the receipts response over xdc/166.
+type ReceiptsPacket166 struct {
+	RequestId uint64
+	ReceiptsPacket
+}
+
+// ReceiptsRLPPacket is used for receipts, when we already have it RLP-encoded.
+type ReceiptsRLPPacket []rlp.RawValue
+
+// ReceiptsRLPPacket166 is the ReceiptsRLPPacket over xdc/166.
+type ReceiptsRLPPacket166 struct {
+	RequestId uint64
+	ReceiptsRLPPacket
+}
 
 // NewPooledTransactionHashesPacket is the network packet for the transaction
 // announcement.
@@ -374,6 +462,13 @@ func (p *GetPooledTransactionsPacket) Name() string { return "GetPooledTransacti
 
 // Kind implements Packet.
 func (p *GetPooledTransactionsPacket) Kind() byte { return GetPooledTransactionsMsg }
+
+// GetPooledTransactionsPacket166 is the network packet for the transaction query
+// over xdc/166.
+type GetPooledTransactionsPacket166 struct {
+	RequestId uint64
+	GetPooledTransactionsPacket
+}
 
 // PooledTransactionsPacket is the network packet for the transaction response.
 //
@@ -397,6 +492,24 @@ func (p PooledTransactionsPacket) sanityCheck() error {
 		}
 	}
 	return nil
+}
+
+// PooledTransactionsPacket166 is the network packet for the transaction response
+// over xdc/166.
+type PooledTransactionsPacket166 struct {
+	RequestId uint64
+	PooledTransactionsPacket
+}
+
+// PooledTransactionsRLPPacket is used for replying to transaction requests, in
+// cases where we already have them RLP-encoded, and thus can avoid the
+// decode-encode roundtrip.
+type PooledTransactionsRLPPacket []rlp.RawValue
+
+// PooledTransactionsRLPPacket166 is the PooledTransactionsRLPPacket over xdc/166.
+type PooledTransactionsRLPPacket166 struct {
+	RequestId uint64
+	PooledTransactionsRLPPacket
 }
 
 // OrderTransactionsPacket is the network packet for the order transaction

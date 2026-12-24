@@ -17,9 +17,12 @@
 package eth
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
@@ -76,18 +79,32 @@ const (
 	MaxKnownSyncInfo = 131072
 )
 
+// ErrLegacyRequest is returned by the request senders on protocol versions
+// below xdc/166. The request has already been written to the wire; its reply
+// still travels through the node layer's legacy Handle path instead of a
+// request sink. It is not a failure and must not penalise the peer.
+var ErrLegacyRequest = errors.New("legacy request")
+
 // propEvent is a block propagation, waiting for its turn in the broadcast queue.
 type propEvent struct {
 	block *types.Block
 	td    *big.Int
 }
 
+// peerConnSeq hands out a process-unique connection id. Request tracking is
+// scoped to the connection, not the peer id: a reconnect may reuse the peer id
+// while the previous connection's teardown is still in flight.
+var peerConnSeq atomic.Uint64
+
 // Peer is a remote peer on the eth wire protocol: it owns the message pipe and
 // the bookkeeping of what the remote side is known to have seen. It has no
 // reference back into the node: everything the peer needs arrives through its
 // constructor.
 type Peer struct {
-	id string
+	id   string
+	conn uint64 // Process-unique connection id for request tracking
+
+	reqIDSeq atomic.Uint64 // Per-connection request id allocator, reset by reconnect
 
 	*p2p.Peer
 	rw p2p.MsgReadWriter
@@ -99,6 +116,10 @@ type Peer struct {
 	lock sync.RWMutex
 
 	tipNumber uint64 // Highest block number announced by the peer (live network high-water mark)
+
+	// Inbound NewBlockHashes announcement budget, touched only by the peer's message loop
+	announceTokens float64
+	announceRefill time.Time
 
 	knownBlocks     mapset.Set[common.Hash] // Set of block hashes known to be known by this peer
 	queuedBlocks    chan *propEvent         // Queue of blocks to broadcast to the peer
@@ -112,6 +133,10 @@ type Peer struct {
 
 	getPooledTx func(common.Hash) *types.Transaction // Callback used to retrieve transaction from txpool
 
+	reqDispatch chan *request  // Dispatch channel to send requests and track them until fulfilment
+	reqCancel   chan *cancel   // Dispatch channel to cancel pending requests and untrack them
+	resDispatch chan *response // Dispatch channel to fulfil pending requests and untrack them
+
 	term        chan struct{}  // Termination channel to stop the broadcaster
 	broadcastWg sync.WaitGroup // Tracks the broadcaster goroutines so they can be awaited
 	closeOnce   sync.Once      // Ensures term is closed exactly once
@@ -122,8 +147,9 @@ type Peer struct {
 }
 
 // NewPeer creates a new wire peer on top of the given message pipe, starting the
-// broadcast loops that push data towards the remote side. The returned peer must
-// be closed to stop those loops.
+// broadcast loops that push data towards the remote side and the dispatcher that
+// serves request/reply traffic. The returned peer must be closed to stop those
+// loops.
 func NewPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter, getPooledTx func(hash common.Hash) *types.Transaction) *Peer {
 	mrw := newMeteredMsgWriter(rw)
 	if m, ok := mrw.(*meteredMsgReadWriter); ok {
@@ -135,6 +161,7 @@ func NewPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter, getPooledTx func(h
 		version:         version,
 		td:              new(big.Int),
 		id:              fmt.Sprintf("%x", p.ID().Bytes()[:8]),
+		conn:            peerConnSeq.Add(1),
 		knownTxs:        mapset.NewSet[common.Hash](),
 		knownBlocks:     mapset.NewSet[common.Hash](),
 		knownOrderTxs:   mapset.NewSet[common.Hash](),
@@ -143,6 +170,9 @@ func NewPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter, getPooledTx func(h
 		queuedBlockAnns: make(chan *types.Block, maxQueuedBlockAnns),
 		txBroadcast:     make(chan []common.Hash),
 		txAnnounce:      make(chan []common.Hash),
+		reqDispatch:     make(chan *request),
+		reqCancel:       make(chan *cancel),
+		resDispatch:     make(chan *response),
 		getPooledTx:     getPooledTx,
 		term:            make(chan struct{}),
 
@@ -150,17 +180,20 @@ func NewPeer(version uint, p *p2p.Peer, rw p2p.MsgReadWriter, getPooledTx func(h
 		knownTimeout:  mapset.NewSet[common.Hash](),
 		knownSyncInfo: mapset.NewSet[common.Hash](),
 	}
-	// Start up all the broadcasters. They terminate when the peer is closed.
+	// Start up the broadcasters and the request dispatcher. They terminate when
+	// the peer is closed.
 	peer.broadcastWg.Go(peer.broadcastBlocks)
 	peer.broadcastWg.Go(peer.broadcastTransactions)
 	if version >= XDC165 {
 		peer.broadcastWg.Go(peer.announceTransactions)
 	}
+	peer.broadcastWg.Go(peer.dispatcher)
 	return peer
 }
 
-// Close signals the broadcast goroutines to terminate. It is safe for concurrent
-// and repeated calls: only the first call closes term.
+// Close signals the broadcast goroutines and the request dispatcher to
+// terminate. It is safe for concurrent and repeated calls: only the first call
+// closes term.
 func (p *Peer) Close() {
 	p.closeOnce.Do(func() { close(p.term) })
 }
@@ -444,6 +477,27 @@ func (p *Peer) SendPooledTransactionsRLP(hashes []common.Hash, txs []rlp.RawValu
 	return p2p.Send(p.rw, PooledTransactionsMsg, txs)
 }
 
+// ReplyPooledTransactionsRLP sends requested transactions to the peer with the
+// given request id and adds the hashes in its transaction hash set for future
+// reference, the same way as SendPooledTransactionsRLP.
+//
+// Note, the method assumes the hashes are correct and correspond to the list of
+// transactions being sent.
+func (p *Peer) ReplyPooledTransactionsRLP(id uint64, hashes []common.Hash, txs []rlp.RawValue) error {
+	// Mark all the transactions as known, but ensure we don't overflow our limits
+	for p.knownTxs.Cardinality() > max(0, MaxKnownTxs-len(hashes)) {
+		p.knownTxs.Pop()
+	}
+	for _, hash := range hashes {
+		p.knownTxs.Add(hash)
+	}
+	// Not packed into PooledTransactionsPacket to avoid RLP decoding
+	return p2p.Send(p.rw, PooledTransactionsMsg, PooledTransactionsRLPPacket166{
+		RequestId:                   id,
+		PooledTransactionsRLPPacket: txs,
+	})
+}
+
 // SendNewBlockHashes announces the availability of a number of blocks through
 // a hash notification.
 func (p *Peer) SendNewBlockHashes(hashes []common.Hash, numbers []uint64) error {
@@ -508,6 +562,14 @@ func (p *Peer) SendBlockHeaders(headers []*types.Header) error {
 	return p2p.Send(p.rw, BlockHeadersMsg, headers)
 }
 
+// ReplyBlockHeaders is the xdc/166 version of SendBlockHeaders.
+func (p *Peer) ReplyBlockHeaders(id uint64, headers []*types.Header) error {
+	return p2p.Send(p.rw, BlockHeadersMsg, BlockHeadersPacket166{
+		RequestId:          id,
+		BlockHeadersPacket: headers,
+	})
+}
+
 // SendBlockBodies sends a batch of block contents to the remote peer.
 func (p *Peer) SendBlockBodies(bodies []*BlockBody) error {
 	return p2p.Send(p.rw, BlockBodiesMsg, BlockBodiesPacket(bodies))
@@ -519,16 +581,41 @@ func (p *Peer) SendBlockBodiesRLP(bodies []rlp.RawValue) error {
 	return p2p.Send(p.rw, BlockBodiesMsg, bodies)
 }
 
-// SendNodeDataRLP sends a batch of arbitrary internal data, corresponding to the
+// ReplyBlockBodiesRLP is the xdc/166 version of SendBlockBodiesRLP.
+func (p *Peer) ReplyBlockBodiesRLP(id uint64, bodies []rlp.RawValue) error {
+	// Not packed into BlockBodiesPacket to avoid RLP decoding
+	return p2p.Send(p.rw, BlockBodiesMsg, BlockBodiesRLPPacket166{
+		RequestId:            id,
+		BlockBodiesRLPPacket: bodies,
+	})
+}
+
+// SendNodeData sends a batch of arbitrary internal data, corresponding to the
 // hashes requested.
 func (p *Peer) SendNodeData(data [][]byte) error {
 	return p2p.Send(p.rw, NodeDataMsg, data)
+}
+
+// ReplyNodeData is the xdc/166 response to GetNodeData.
+func (p *Peer) ReplyNodeData(id uint64, data [][]byte) error {
+	return p2p.Send(p.rw, NodeDataMsg, NodeDataPacket166{
+		RequestId:      id,
+		NodeDataPacket: data,
+	})
 }
 
 // SendReceiptsRLP sends a batch of transaction receipts, corresponding to the
 // ones requested from an already RLP encoded format.
 func (p *Peer) SendReceiptsRLP(receipts []rlp.RawValue) error {
 	return p2p.Send(p.rw, ReceiptsMsg, receipts)
+}
+
+// ReplyReceiptsRLP is the xdc/166 response to GetReceipts.
+func (p *Peer) ReplyReceiptsRLP(id uint64, receipts []rlp.RawValue) error {
+	return p2p.Send(p.rw, ReceiptsMsg, ReceiptsRLPPacket166{
+		RequestId:         id,
+		ReceiptsRLPPacket: receipts,
+	})
 }
 
 // SendVote sends a BFT vote to the peer and marks it as known.
@@ -561,51 +648,210 @@ func (p *Peer) SendSyncInfo(syncInfo *types.SyncInfo) error {
 	return p2p.Send(p.rw, SyncInfoMsg, (*SyncInfoPacket)(syncInfo))
 }
 
+// nextRequestID hands out the wire-level id of the next request on this
+// connection. Both the dispatcher and the tracker require ids that never repeat
+// within a connection (see Request), so this is a plain counter rather than a
+// random draw; a reconnect gets a fresh Peer and therefore a fresh id scope.
+func (p *Peer) nextRequestID() uint64 {
+	return p.reqIDSeq.Add(1)
+}
+
 // RequestOneHeader is a wrapper around the header query functions to fetch a
 // single header. It is used solely by the fetcher.
-func (p *Peer) RequestOneHeader(hash common.Hash) error {
+func (p *Peer) RequestOneHeader(hash common.Hash, sink chan *Response) (*Request, error) {
 	p.Log().Debug("Fetching single header", "hash", hash)
-	return p2p.Send(p.rw, GetBlockHeadersMsg, &GetBlockHeadersPacket{Origin: HashOrNumber{Hash: hash}, Amount: uint64(1), Skip: uint64(0), Reverse: false})
+	query := GetBlockHeadersPacket{
+		Origin:  HashOrNumber{Hash: hash},
+		Amount:  uint64(1),
+		Skip:    uint64(0),
+		Reverse: false,
+	}
+	if p.Version() < XDC166 {
+		return nil, p.sendLegacyRequest(GetBlockHeadersMsg, &query)
+	}
+	id := p.nextRequestID()
+	req := &Request{
+		id:   id,
+		sink: sink,
+		code: GetBlockHeadersMsg,
+		want: BlockHeadersMsg,
+		data: &GetBlockHeadersPacket166{
+			RequestId:             id,
+			GetBlockHeadersPacket: &query,
+		},
+	}
+	if err := p.dispatchRequest(req); err != nil {
+		return nil, err
+	}
+	return req, nil
 }
 
 // RequestHeadersByHash fetches a batch of blocks' headers corresponding to the
 // specified header query, based on the hash of an origin block.
-func (p *Peer) RequestHeadersByHash(origin common.Hash, amount int, skip int, reverse bool) error {
+func (p *Peer) RequestHeadersByHash(origin common.Hash, amount int, skip int, reverse bool, sink chan *Response) (*Request, error) {
 	p.Log().Debug("Fetching batch of headers", "count", amount, "fromhash", origin, "skip", skip, "reverse", reverse)
-	return p2p.Send(p.rw, GetBlockHeadersMsg, &GetBlockHeadersPacket{Origin: HashOrNumber{Hash: origin}, Amount: uint64(amount), Skip: uint64(skip), Reverse: reverse})
+	query := GetBlockHeadersPacket{
+		Origin:  HashOrNumber{Hash: origin},
+		Amount:  uint64(amount),
+		Skip:    uint64(skip),
+		Reverse: reverse,
+	}
+	if p.Version() < XDC166 {
+		return nil, p.sendLegacyRequest(GetBlockHeadersMsg, &query)
+	}
+	id := p.nextRequestID()
+	req := &Request{
+		id:   id,
+		sink: sink,
+		code: GetBlockHeadersMsg,
+		want: BlockHeadersMsg,
+		data: &GetBlockHeadersPacket166{
+			RequestId:             id,
+			GetBlockHeadersPacket: &query,
+		},
+	}
+	if err := p.dispatchRequest(req); err != nil {
+		return nil, err
+	}
+	return req, nil
 }
 
 // RequestHeadersByNumber fetches a batch of blocks' headers corresponding to the
 // specified header query, based on the number of an origin block.
-func (p *Peer) RequestHeadersByNumber(origin uint64, amount int, skip int, reverse bool) error {
+func (p *Peer) RequestHeadersByNumber(origin uint64, amount int, skip int, reverse bool, sink chan *Response) (*Request, error) {
 	p.Log().Debug("Fetching batch of headers", "count", amount, "fromnum", origin, "skip", skip, "reverse", reverse)
-	return p2p.Send(p.rw, GetBlockHeadersMsg, &GetBlockHeadersPacket{Origin: HashOrNumber{Number: origin}, Amount: uint64(amount), Skip: uint64(skip), Reverse: reverse})
+	query := GetBlockHeadersPacket{
+		Origin:  HashOrNumber{Number: origin},
+		Amount:  uint64(amount),
+		Skip:    uint64(skip),
+		Reverse: reverse,
+	}
+	if p.Version() < XDC166 {
+		return nil, p.sendLegacyRequest(GetBlockHeadersMsg, &query)
+	}
+	id := p.nextRequestID()
+	req := &Request{
+		id:   id,
+		sink: sink,
+		code: GetBlockHeadersMsg,
+		want: BlockHeadersMsg,
+		data: &GetBlockHeadersPacket166{
+			RequestId:             id,
+			GetBlockHeadersPacket: &query,
+		},
+	}
+	if err := p.dispatchRequest(req); err != nil {
+		return nil, err
+	}
+	return req, nil
 }
 
 // RequestBodies fetches a batch of blocks' bodies corresponding to the hashes
 // specified.
-func (p *Peer) RequestBodies(hashes []common.Hash) error {
+func (p *Peer) RequestBodies(hashes []common.Hash, sink chan *Response) (*Request, error) {
 	p.Log().Debug("Fetching batch of block bodies", "count", len(hashes))
-	return p2p.Send(p.rw, GetBlockBodiesMsg, hashes)
+	if p.Version() < XDC166 {
+		return nil, p.sendLegacyRequest(GetBlockBodiesMsg, hashes)
+	}
+	id := p.nextRequestID()
+	req := &Request{
+		id:   id,
+		sink: sink,
+		code: GetBlockBodiesMsg,
+		want: BlockBodiesMsg,
+		data: &GetBlockBodiesPacket166{
+			RequestId:            id,
+			GetBlockBodiesPacket: hashes,
+		},
+	}
+	if err := p.dispatchRequest(req); err != nil {
+		return nil, err
+	}
+	return req, nil
 }
 
 // RequestNodeData fetches a batch of arbitrary data from a node's known state
 // data, corresponding to the specified hashes.
-func (p *Peer) RequestNodeData(hashes []common.Hash) error {
+func (p *Peer) RequestNodeData(hashes []common.Hash, sink chan *Response) (*Request, error) {
 	p.Log().Debug("Fetching batch of state data", "count", len(hashes))
-	return p2p.Send(p.rw, GetNodeDataMsg, hashes)
+	if p.Version() < XDC166 {
+		return nil, p.sendLegacyRequest(GetNodeDataMsg, hashes)
+	}
+	id := p.nextRequestID()
+	req := &Request{
+		id:   id,
+		sink: sink,
+		code: GetNodeDataMsg,
+		want: NodeDataMsg,
+		data: &GetNodeDataPacket166{
+			RequestId:         id,
+			GetNodeDataPacket: hashes,
+		},
+	}
+	if err := p.dispatchRequest(req); err != nil {
+		return nil, err
+	}
+	return req, nil
 }
 
 // RequestReceipts fetches a batch of transaction receipts from a remote node.
-func (p *Peer) RequestReceipts(hashes []common.Hash) error {
+func (p *Peer) RequestReceipts(hashes []common.Hash, sink chan *Response) (*Request, error) {
 	p.Log().Debug("Fetching batch of receipts", "count", len(hashes))
-	return p2p.Send(p.rw, GetReceiptsMsg, hashes)
+	if p.Version() < XDC166 {
+		return nil, p.sendLegacyRequest(GetReceiptsMsg, hashes)
+	}
+	id := p.nextRequestID()
+	req := &Request{
+		id:   id,
+		sink: sink,
+		code: GetReceiptsMsg,
+		want: ReceiptsMsg,
+		data: &GetReceiptsPacket166{
+			RequestId:         id,
+			GetReceiptsPacket: hashes,
+		},
+	}
+	if err := p.dispatchRequest(req); err != nil {
+		return nil, err
+	}
+	return req, nil
 }
 
 // RequestTxs fetches a batch of transactions from a remote node.
 func (p *Peer) RequestTxs(hashes []common.Hash) error {
 	p.Log().Debug("Fetching batch of transactions", "count", len(hashes))
-	return p2p.Send(p.rw, GetPooledTransactionsMsg, hashes)
+	if p.Version() < XDC166 {
+		return p2p.Send(p.rw, GetPooledTransactionsMsg, hashes)
+	}
+	id := p.nextRequestID()
+	// The tracker only meters the round trip: a local id collision or the
+	// pending limit must not fail an otherwise fine request, nor make the tx
+	// fetcher treat the peer as faulty. The reply then simply counts as stale.
+	tracked := true
+	if err := requestTracker.Track(p.id, p.conn, p.version, GetPooledTransactionsMsg, PooledTransactionsMsg, id); err != nil {
+		tracked = false
+		p.Log().Debug("Failed to track pooled transactions request", "err", err, "id", id)
+	}
+	if err := p2p.Send(p.rw, GetPooledTransactionsMsg, &GetPooledTransactionsPacket166{
+		RequestId:                   id,
+		GetPooledTransactionsPacket: hashes,
+	}); err != nil {
+		if tracked {
+			requestTracker.Drop(p.id, p.conn, id)
+		}
+		return err
+	}
+	return nil
+}
+
+// sendLegacyRequest writes a bare request payload on a pre-xdc/166 peer and
+// reports the legacy sentinel on success. The reply arrives through the node
+// layer instead of a request sink.
+func (p *Peer) sendLegacyRequest(code uint64, data interface{}) error {
+	if err := p2p.Send(p.rw, code, data); err != nil {
+		return err
+	}
+	return ErrLegacyRequest
 }
 
 // String implements fmt.Stringer.
@@ -613,4 +859,22 @@ func (p *Peer) String() string {
 	return fmt.Sprintf("Peer %s [%s]", p.id,
 		fmt.Sprintf("eth/%2d", p.version),
 	)
+}
+
+func (p *Peer) spendAnnounceBudget(n int) bool {
+	now := time.Now()
+	if p.announceRefill.IsZero() {
+		p.announceTokens = maxAnnounceBurst
+	} else if refilled := p.announceTokens + now.Sub(p.announceRefill).Seconds()*maxAnnounceRate; refilled < maxAnnounceBurst {
+		p.announceTokens = refilled
+	} else {
+		p.announceTokens = maxAnnounceBurst
+	}
+	p.announceRefill = now
+
+	if p.announceTokens < float64(n) {
+		return false
+	}
+	p.announceTokens -= float64(n)
+	return true
 }

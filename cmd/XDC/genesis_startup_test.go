@@ -274,6 +274,31 @@ func overwriteStoredBerlinBlock(t *testing.T, datadir string, block *big.Int) co
 	return genesisHash
 }
 
+// overwriteStoredPragueBlock updates the stored Prague activation block in the
+// test chain config.
+func overwriteStoredPragueBlock(t *testing.T, datadir string, block *big.Int) common.Hash {
+	t.Helper()
+
+	path := filepath.Join(datadir, "XDC", "chaindata")
+	db := openTestChainDB(t, path)
+	defer db.Close()
+
+	genesisHash := rawdb.ReadCanonicalHash(db, 0)
+	if genesisHash == (common.Hash{}) {
+		t.Fatal("expected canonical genesis hash")
+	}
+	config, err := rawdb.ReadChainConfig(db, genesisHash)
+	if err != nil {
+		t.Fatalf("failed to read chain config: %v", err)
+	}
+	if config == nil {
+		t.Fatal("expected stored chain config")
+	}
+	config.PragueBlock = common.CloneBigInt(block)
+	rawdb.WriteChainConfig(db, genesisHash, config)
+	return genesisHash
+}
+
 // overwriteStoredEIP150Block updates the stored EIP150 activation block in the
 // test chain config.
 func overwriteStoredEIP150Block(t *testing.T, datadir string, block *big.Int) common.Hash {
@@ -347,6 +372,39 @@ func injectCanonicalHeadBlockWithRoot(t *testing.T, datadir string, genesisHash 
 	rawdb.WriteHeadBlockHash(db, head.Hash())
 	rawdb.WriteHeadFastBlockHash(db, head.Hash())
 	return head.Hash()
+}
+
+// injectUnusableHeadMarker stores a block at height 1 and then points the head
+// block marker at a hash that names no stored block. The header markers stay on
+// the stored block: startup resolves them before the chain is opened.
+func injectUnusableHeadMarker(t *testing.T, datadir string, genesisHash common.Hash) (marker, blockHash common.Hash) {
+	t.Helper()
+
+	path := filepath.Join(datadir, "XDC", "chaindata")
+	db := openTestChainDB(t, path)
+	defer db.Close()
+
+	genesis := rawdb.ReadBlock(db, genesisHash, 0)
+	if genesis == nil {
+		t.Fatal("expected stored genesis block")
+	}
+	head := types.NewBlockWithHeader(&types.Header{
+		Number:     big.NewInt(1),
+		ParentHash: genesisHash,
+		Root:       genesis.Root(),
+		Time:       genesis.Time() + 1,
+		GasLimit:   genesis.GasLimit(),
+		Difficulty: genesis.Difficulty(),
+	})
+	rawdb.WriteTd(db, head.Hash(), 1, new(big.Int).Add(genesis.Difficulty(), big.NewInt(1)))
+	rawdb.WriteBlock(db, head)
+	rawdb.WriteCanonicalHash(db, head.Hash(), 1)
+	rawdb.WriteHeadHeaderHash(db, head.Hash())
+	rawdb.WriteHeadFastBlockHash(db, head.Hash())
+
+	marker = common.HexToHash("0xdeadbeef")
+	rawdb.WriteHeadBlockHash(db, marker)
+	return marker, head.Hash()
 }
 
 // deleteStoredGenesisState removes the persisted genesis trie node and returns
@@ -907,7 +965,7 @@ func TestOfflineExportFailsReadonlyHeadStateRepairWithoutMutation(t *testing.T) 
 	injectedHeadHash := injectCanonicalHeadBlockWithRoot(t, datadir, genesisHash, 1, missingRoot)
 
 	exportCmd := runXDC(t, "--datadir", datadir, "--testnet", "export", exportFile)
-	assertCommandFailsWithChainConfigError(t, exportCmd, "Can't open blockchain in readonly mode: head state is missing and requires repair. Reopen the database in writable mode to repair the missing head state, then retry.")
+	assertCommandFailsWithChainConfigError(t, exportCmd, "Can't open blockchain in readonly mode: the head state is missing or the head marker names no stored block, and the chain requires repair. Reopen the database in writable mode to repair it, then retry; a head marker that names no stored block resets the chain to genesis.")
 	if _, err := os.Stat(exportFile); err == nil {
 		t.Fatalf("expected export to fail without creating %s", exportFile)
 	} else if !os.IsNotExist(err) {
@@ -923,6 +981,40 @@ func TestOfflineExportFailsReadonlyHeadStateRepairWithoutMutation(t *testing.T) 
 	}
 	if _, err := state.New(missingRoot, state.NewDatabase(db)); err == nil {
 		t.Fatal("expected failed readonly export to leave head state missing")
+	}
+}
+
+// TestOfflineExportFailsReadonlyUnusableHeadMarkerWithoutMutation tests offline
+// export fails readonly startup when the head marker names no stored block.
+func TestOfflineExportFailsReadonlyUnusableHeadMarkerWithoutMutation(t *testing.T) {
+	datadir := t.TempDir()
+	exportFile := filepath.Join(datadir, "chain.rlp")
+
+	startTestnetConsole(t, datadir)
+
+	genesisHash, _ := readStoredChainConfig(t, datadir)
+	marker, blockHash := injectUnusableHeadMarker(t, datadir, genesisHash)
+
+	exportCmd := runXDC(t, "--datadir", datadir, "--testnet", "export", exportFile)
+	assertCommandFailsWithChainConfigError(t, exportCmd, "Can't open blockchain in readonly mode: the head state is missing or the head marker names no stored block, and the chain requires repair. Reopen the database in writable mode to repair it, then retry; a head marker that names no stored block resets the chain to genesis.")
+	if _, err := os.Stat(exportFile); err == nil {
+		t.Fatalf("expected export to fail without creating %s", exportFile)
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("failed to stat export file: %v", err)
+	}
+
+	path := filepath.Join(datadir, "XDC", "chaindata")
+	db := openTestChainDB(t, path)
+	defer db.Close()
+
+	if got := rawdb.ReadHeadBlockHash(db); got != marker {
+		t.Fatalf("expected failed readonly export to leave head hash unchanged: have %s want %s", got.Hex(), marker.Hex())
+	}
+	if got := rawdb.ReadCanonicalHash(db, 1); got != blockHash {
+		t.Fatalf("expected failed readonly export to leave canonical #1 unchanged: have %s want %s", got.Hex(), blockHash.Hex())
+	}
+	if block := rawdb.ReadBlock(db, blockHash, 1); block == nil {
+		t.Fatal("expected failed readonly export to leave block #1 stored")
 	}
 }
 
@@ -1034,5 +1126,145 @@ func TestStartupRewindsStoredBuiltInConfigDriftToZero(t *testing.T) {
 	}
 	if got := rawdb.ReadHeadBlockHash(db); got != genesisHash {
 		t.Fatalf("expected rewind-to-zero startup to reset head to genesis: have %s want %s", got.Hex(), genesisHash.Hex())
+	}
+}
+
+// TestStartupAdoptsStoredBuiltInFutureForkDrift tests that a testnet datadir
+// whose stored config carries a stale bundled fork schedule starts again under
+// update-config-only, and that the bundled config is persisted without moving
+// the head.
+func TestStartupAdoptsStoredBuiltInFutureForkDrift(t *testing.T) {
+	datadir := t.TempDir()
+
+	startTestnetConsole(t, datadir)
+
+	genesisHash := overwriteStoredPragueBlock(t, datadir, big.NewInt(99999999))
+	injectedHeadHash := injectCanonicalHeadBlock(t, datadir, genesisHash, 1)
+
+	startTestnetConsole(t, datadir, "--chain-config-mismatch-policy", "update-config-only")
+
+	_, config := readStoredChainConfig(t, datadir)
+	if config.PragueBlock == nil || config.PragueBlock.Cmp(params.TestnetChainConfig.PragueBlock) != 0 {
+		t.Fatalf("expected PragueBlock to be adopted as the bundled value %v, have %v", params.TestnetChainConfig.PragueBlock, config.PragueBlock)
+	}
+
+	path := filepath.Join(datadir, "XDC", "chaindata")
+	db := openTestChainDB(t, path)
+	defer db.Close()
+
+	if got := rawdb.ReadHeadBlockHash(db); got != injectedHeadHash {
+		t.Fatalf("expected the head to stay at %s, have %s", injectedHeadHash.Hex(), got.Hex())
+	}
+}
+
+// TestInitAdoptsStoredBuiltInFutureForkDrift tests that XDC init threads the
+// startup policy too, so the repair remains available from that entry point.
+func TestInitAdoptsStoredBuiltInFutureForkDrift(t *testing.T) {
+	datadir := t.TempDir()
+
+	startTestnetConsole(t, datadir)
+
+	genesisHash := overwriteStoredPragueBlock(t, datadir, big.NewInt(99999999))
+	injectedHeadHash := injectCanonicalHeadBlock(t, datadir, genesisHash, 1)
+
+	initCmd := runXDC(t,
+		"--chain-config-mismatch-policy", "update-config-only",
+		"init", "--datadir", datadir, "testnet",
+	)
+	assertCommandSucceeds(t, initCmd)
+
+	_, config := readStoredChainConfig(t, datadir)
+	if config.PragueBlock == nil || config.PragueBlock.Cmp(params.TestnetChainConfig.PragueBlock) != 0 {
+		t.Fatalf("expected init to adopt the bundled PragueBlock %v, have %v", params.TestnetChainConfig.PragueBlock, config.PragueBlock)
+	}
+
+	path := filepath.Join(datadir, "XDC", "chaindata")
+	db := openTestChainDB(t, path)
+	defer db.Close()
+
+	if got := rawdb.ReadHeadBlockHash(db); got != injectedHeadHash {
+		t.Fatalf("expected init to leave the head at %s, have %s", injectedHeadHash.Hex(), got.Hex())
+	}
+}
+
+// TestInitKeepsStoredBuiltInDriftUnderIgnoreMismatch tests that the genesis-only
+// repair path honors the no-write contract of ignore-mismatch: init still runs,
+// but the stored drift is left in place.
+func TestInitKeepsStoredBuiltInDriftUnderIgnoreMismatch(t *testing.T) {
+	datadir := t.TempDir()
+
+	startTestnetConsole(t, datadir)
+
+	overwriteStoredPragueBlock(t, datadir, big.NewInt(99999999))
+
+	initCmd := runXDC(t,
+		"--chain-config-mismatch-policy", "ignore-mismatch",
+		"init", "--datadir", datadir, "testnet",
+	)
+	assertCommandSucceeds(t, initCmd)
+
+	_, config := readStoredChainConfig(t, datadir)
+	if config.PragueBlock == nil || config.PragueBlock.Cmp(big.NewInt(99999999)) != 0 {
+		t.Fatalf("expected init to keep the stored PragueBlock 99999999, have %v", config.PragueBlock)
+	}
+}
+
+// TestStartupKeepsStoredBuiltInFutureForkDriftConflictByDefault pins the
+// default policy on the same fixture and checks the conflict names the policy.
+func TestStartupKeepsStoredBuiltInFutureForkDriftConflictByDefault(t *testing.T) {
+	datadir := t.TempDir()
+
+	startTestnetConsole(t, datadir)
+
+	genesisHash := overwriteStoredPragueBlock(t, datadir, big.NewInt(99999999))
+	injectCanonicalHeadBlock(t, datadir, genesisHash, 1)
+
+	startupCmd := runXDC(t,
+		"--testnet", "console", "--port", "0", "--maxpeers", "0", "--nodiscover", "--nat", "none", "--ipcdisable",
+		"--datadir", datadir, "--exec", "2+2",
+	)
+	assertCommandFailsWithChainConfigErrors(
+		t,
+		startupCmd,
+		"provided genesis config conflicts with built-in chain config",
+		"--chain-config-mismatch-policy=update-config-only",
+	)
+}
+
+// TestOfflineExportAdoptsStoredBuiltInFutureForkDrift tests that the readonly
+// export path adopts the bundled config under update-config-only without
+// writing it back.
+func TestOfflineExportAdoptsStoredBuiltInFutureForkDrift(t *testing.T) {
+	datadir := t.TempDir()
+	exportFile := filepath.Join(datadir, "chain.rlp")
+
+	startTestnetConsole(t, datadir)
+
+	genesisHash := overwriteStoredPragueBlock(t, datadir, big.NewInt(99999999))
+	injectedHeadHash := injectCanonicalHeadBlock(t, datadir, genesisHash, 1)
+
+	exportCmd := runXDC(t,
+		"--datadir", datadir, "--testnet",
+		"--chain-config-mismatch-policy", "update-config-only",
+		"export", exportFile,
+	)
+	assertCommandSucceeds(t, exportCmd)
+
+	path := filepath.Join(datadir, "XDC", "chaindata")
+	db := openTestChainDB(t, path)
+	defer db.Close()
+
+	config, err := rawdb.ReadChainConfig(db, genesisHash)
+	if err != nil {
+		t.Fatalf("failed to read stored chain config: %v", err)
+	}
+	if config == nil {
+		t.Fatal("expected stored chain config")
+	}
+	if config.PragueBlock == nil || config.PragueBlock.Cmp(big.NewInt(99999999)) != 0 {
+		t.Fatalf("expected readonly export to leave the drifted PragueBlock unchanged, have %v", config.PragueBlock)
+	}
+	if got := rawdb.ReadHeadBlockHash(db); got != injectedHeadHash {
+		t.Fatalf("expected readonly export to leave the head at %s, have %s", injectedHeadHash.Hex(), got.Hex())
 	}
 }

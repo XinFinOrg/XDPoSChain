@@ -20,17 +20,19 @@ import (
 	"crypto/ecdsa"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/crypto"
+	"github.com/XinFinOrg/XDPoSChain/internal/testshort"
 	"github.com/XinFinOrg/XDPoSChain/p2p/discover/v4wire"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 )
 
 func TestUDPv4_Lookup(t *testing.T) {
-	skipLongInShortMode(t)
+	testshort.Skip(t)
 	t.Parallel()
 
 	test := newUDPTest(t)
@@ -42,7 +44,7 @@ func TestUDPv4_Lookup(t *testing.T) {
 	}
 
 	// Seed table with initial node.
-	fillTable(test.table, []*node{wrapNode(lookupTestnet.node(256, 0))})
+	fillTable(test.table, []*node{wrapNode(lookupTestnet.node(256, 0))}, true)
 
 	// Start the lookup.
 	resultC := make(chan []*enode.Node, 1)
@@ -67,7 +69,7 @@ func TestUDPv4_Lookup(t *testing.T) {
 }
 
 func TestUDPv4_LookupIterator(t *testing.T) {
-	skipLongInShortMode(t)
+	testshort.Skip(t)
 	t.Parallel()
 
 	test := newUDPTest(t)
@@ -78,7 +80,7 @@ func TestUDPv4_LookupIterator(t *testing.T) {
 	for i := range lookupTestnet.dists[256] {
 		bootnodes[i] = wrapNode(lookupTestnet.node(256, i))
 	}
-	fillTable(test.table, bootnodes)
+	fillTable(test.table, bootnodes, true)
 	go serveTestnet(test, lookupTestnet)
 
 	// Create the iterator and collect the nodes it yields.
@@ -104,6 +106,7 @@ func TestUDPv4_LookupIterator(t *testing.T) {
 // TestUDPv4_LookupIteratorClose checks that lookupIterator ends when its Close
 // method is called.
 func TestUDPv4_LookupIteratorClose(t *testing.T) {
+	testshort.Skip(t)
 	t.Parallel()
 	test := newUDPTest(t)
 	defer test.close()
@@ -113,7 +116,7 @@ func TestUDPv4_LookupIteratorClose(t *testing.T) {
 	for i := range lookupTestnet.dists[256] {
 		bootnodes[i] = wrapNode(lookupTestnet.node(256, i))
 	}
-	fillTable(test.table, bootnodes)
+	fillTable(test.table, bootnodes, true)
 	go serveTestnet(test, lookupTestnet)
 
 	it := test.udp.RandomNodes()
@@ -147,10 +150,27 @@ func serveTestnet(test *udpTest, testnet *preminedTestnet) {
 				test.packetInFrom(nil, key, to, &v4wire.Pong{Expiration: futureExp, ReplyTok: hash})
 			case *v4wire.Findnode:
 				dist := enode.LogDist(n.ID(), testnet.target.id())
-				nodes := testnet.nodesAtDistance(dist - 1)
-				test.packetInFrom(nil, key, to, &v4wire.Neighbors{Expiration: futureExp, Nodes: nodes})
+				replyNeighbors(test, key, to, testnet.nodesAtDistance(dist-1))
 			}
 		})
+	}
+}
+
+// replyNeighbors repeats the set to bucketSize because the findnode matcher
+// otherwise waits out respTimeout and the lookup drops the duplicates
+func replyNeighbors(test *udpTest, key *ecdsa.PrivateKey, to *net.UDPAddr, nodes []v4wire.Node) {
+	if len(nodes) == 0 {
+		test.packetInFrom(nil, key, to, &v4wire.Neighbors{Expiration: futureExp})
+		return
+	}
+	filled := make([]v4wire.Node, 0, bucketSize)
+	for len(filled) < bucketSize {
+		filled = append(filled, nodes[len(filled)%len(nodes)])
+	}
+	for len(filled) > 0 {
+		n := min(len(filled), v4wire.MaxNeighbors)
+		test.packetInFrom(nil, key, to, &v4wire.Neighbors{Expiration: futureExp, Nodes: filled[:n]})
+		filled = filled[n:]
 	}
 }
 
@@ -289,7 +309,7 @@ func (tn *preminedTestnet) neighborsAtDistances(base *enode.Node, distances []ui
 		for i := range lookupTestnet.dists[d] {
 			n := lookupTestnet.node(d, i)
 			d := enode.LogDist(base.ID(), n.ID())
-			if containsUint(uint(d), distances) {
+			if slices.Contains(distances, uint(d)) {
 				result = append(result, n)
 				if len(result) >= elems {
 					return result
