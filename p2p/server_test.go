@@ -20,6 +20,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand"
 	"net"
@@ -86,6 +87,85 @@ func startTestServer(t *testing.T, remoteKey *ecdsa.PublicKey, pf func(*Peer)) *
 		t.Fatalf("Could not start server: %v", err)
 	}
 	return server
+}
+
+func TestServerDiscoveryUDPPort(t *testing.T) {
+	// Probe one TCP and one UDP port and start the server on both explicitly.
+	// Fixed ports are required to verify that DiscAddr selects the UDP port:
+	// when it is ignored, the UDP listener follows the TCP port instead. Each
+	// probe releases its socket before the server binds the port, so another
+	// process can still take it in between; retry with fresh ports rather than
+	// fail the test on that race.
+	var (
+		srv      *Server
+		tcpPort  int
+		discPort int
+	)
+	for attempt := 0; ; attempt++ {
+		tcpPort = probePort(t, "tcp")
+		// The assertions below can only distinguish DiscAddr from ListenAddr
+		// when the ports differ: if they match, a server that ignores DiscAddr
+		// still passes. Re-probe UDP until the numbers differ.
+		discPort = probePort(t, "udp")
+		for discPort == tcpPort {
+			discPort = probePort(t, "udp")
+		}
+		srv = &Server{Config: Config{
+			Name:       "test",
+			MaxPeers:   10,
+			ListenAddr: fmt.Sprintf("127.0.0.1:%d", tcpPort),
+			DiscAddr:   fmt.Sprintf("127.0.0.1:%d", discPort),
+			NoDial:     true,
+			PrivateKey: newkey(),
+			Logger:     testlog.Logger(t, log.LvlTrace),
+		}}
+		err := srv.Start()
+		if err == nil {
+			break
+		}
+		// Start leaves behind whatever it opened before the failing step, and
+		// run (which normally closes it) never starts. Stop releases the
+		// listener and listenLoop, then close the node database by hand, since
+		// Stop alone leaves it open in this case.
+		srv.Stop()
+		if srv.nodedb != nil {
+			srv.nodedb.Close()
+		}
+		if attempt >= 4 {
+			t.Fatalf("could not start server: %v", err)
+		}
+		t.Logf("start attempt %d failed, retrying with fresh ports: %v", attempt+1, err)
+	}
+	defer srv.Stop()
+
+	if got := srv.localnode.Node().UDP(); got != discPort {
+		t.Fatalf("discovery UDP port = %d, want %d (DiscAddr was ignored)", got, discPort)
+	}
+	if got := srv.localnode.Node().TCP(); got != tcpPort {
+		t.Fatalf("TCP port = %d, want %d (ListenAddr was overridden)", got, tcpPort)
+	}
+	if want := fmt.Sprintf("127.0.0.1:%d", tcpPort); srv.ListenAddr != want {
+		t.Fatalf("srv.ListenAddr = %q, want %q", srv.ListenAddr, want)
+	}
+}
+
+// probePort finds a free port for the given network and releases it.
+func probePort(t *testing.T, network string) int {
+	t.Helper()
+	if network == "tcp" {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("failed to find a free tcp port: %v", err)
+		}
+		defer ln.Close()
+		return ln.Addr().(*net.TCPAddr).Port
+	}
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("failed to find a free udp port: %v", err)
+	}
+	defer conn.Close()
+	return conn.LocalAddr().(*net.UDPAddr).Port
 }
 
 func TestServerListen(t *testing.T) {
@@ -417,12 +497,16 @@ func TestServerSetupConn(t *testing.T) {
 		clientkey, srvkey = newkey(), newkey()
 		clientpub         = &clientkey.PublicKey
 		srvpub            = &srvkey.PublicKey
+		fooErr            = errors.New("foo")
+		readErr           = errors.New("read error")
 	)
 	tests := []struct {
-		dontstart bool
-		tt        *setupTransport
-		flags     connFlag
-		dialDest  *enode.Node
+		dontstart  bool
+		tt         *setupTransport
+		flags      connFlag
+		dialDest   *enode.Node
+		allowPeers map[enode.ID]struct{}
+		denyPeers  map[enode.ID]struct{}
 
 		wantCloseErr error
 		wantCalls    string
@@ -434,10 +518,10 @@ func TestServerSetupConn(t *testing.T) {
 			wantCloseErr: errServerStopped,
 		},
 		{
-			tt:           &setupTransport{pubkey: clientpub, encHandshakeErr: errors.New("read error")},
+			tt:           &setupTransport{pubkey: clientpub, encHandshakeErr: readErr},
 			flags:        inboundConn,
 			wantCalls:    "doEncHandshake,close,",
-			wantCloseErr: errors.New("read error"),
+			wantCloseErr: readErr,
 		},
 		{
 			tt:           &setupTransport{pubkey: clientpub, phs: protoHandshake{ID: randomID().Bytes()}},
@@ -447,11 +531,11 @@ func TestServerSetupConn(t *testing.T) {
 			wantCloseErr: DiscUnexpectedIdentity,
 		},
 		{
-			tt:           &setupTransport{pubkey: clientpub, protoHandshakeErr: errors.New("foo")},
+			tt:           &setupTransport{pubkey: clientpub, protoHandshakeErr: fooErr},
 			dialDest:     enode.NewV4(clientpub, nil, 0, 0),
 			flags:        dynDialedConn,
 			wantCalls:    "doEncHandshake,doProtoHandshake,close,",
-			wantCloseErr: errors.New("foo"),
+			wantCloseErr: fooErr,
 		},
 		{
 			tt:           &setupTransport{pubkey: srvpub, phs: protoHandshake{ID: crypto.FromECDSAPub(srvpub)[1:]}},
@@ -465,6 +549,20 @@ func TestServerSetupConn(t *testing.T) {
 			wantCalls:    "doEncHandshake,doProtoHandshake,close,",
 			wantCloseErr: DiscUselessPeer,
 		},
+		{
+			tt:           &setupTransport{pubkey: clientpub, phs: protoHandshake{ID: crypto.FromECDSAPub(clientpub)[1:]}},
+			flags:        inboundConn,
+			denyPeers:    map[enode.ID]struct{}{enode.PubkeyToIDV4(clientpub): {}},
+			wantCalls:    "doEncHandshake,close,",
+			wantCloseErr: DiscDenylistedPeer,
+		},
+		{
+			tt:           &setupTransport{pubkey: clientpub, phs: protoHandshake{ID: crypto.FromECDSAPub(clientpub)[1:]}},
+			flags:        inboundConn,
+			allowPeers:   map[enode.ID]struct{}{randomID(): {}},
+			wantCalls:    "doEncHandshake,close,",
+			wantCloseErr: DiscNonAllowlistedPeer,
+		},
 	}
 
 	for i, test := range tests {
@@ -476,6 +574,8 @@ func TestServerSetupConn(t *testing.T) {
 				NoDiscovery: true,
 				Protocols:   []Protocol{discard},
 				Logger:      testlog.Logger(t, log.LvlTrace),
+				AllowPeers:  test.allowPeers,
+				DenyPeers:   test.denyPeers,
 			}
 			srv := &Server{
 				Config:       cfg,
@@ -490,7 +590,7 @@ func TestServerSetupConn(t *testing.T) {
 			}
 			p1, _ := net.Pipe()
 			srv.SetupConn(p1, test.flags, test.dialDest)
-			if !reflect.DeepEqual(test.tt.closeErr, test.wantCloseErr) {
+			if !errors.Is(test.tt.closeErr, test.wantCloseErr) {
 				t.Errorf("test %d: close error mismatch: got %q, want %q", i, test.tt.closeErr, test.wantCloseErr)
 			}
 			if test.tt.calls != test.wantCalls {
@@ -678,5 +778,64 @@ func syncAddPeer(srv *Server, node *enode.Node) bool {
 		case <-timeout:
 			return false
 		}
+	}
+}
+
+// This test checks that CheckPeerID applies the configured lists and treats
+// empty lists as "accept everything".
+func TestCheckPeerID(t *testing.T) {
+	t.Parallel()
+
+	var (
+		id    = uintID(0x01)
+		other = uintID(0x02)
+		allow = map[enode.ID]struct{}{id: {}}
+		deny  = map[enode.ID]struct{}{id: {}}
+	)
+	tests := []struct {
+		name string
+		cfg  Config
+		id   enode.ID
+		want error
+	}{
+		{"no lists", Config{}, id, nil},
+		{"allowlisted", Config{AllowPeers: allow}, id, nil},
+		{"not allowlisted", Config{AllowPeers: allow}, other, errNotAllowlisted},
+		{"denylisted", Config{DenyPeers: deny}, id, errDenylisted},
+		{"not denylisted", Config{DenyPeers: deny}, other, nil},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if err := test.cfg.CheckPeerID(test.id); err != test.want {
+				t.Fatalf("CheckPeerID = %v, want %v", err, test.want)
+			}
+		})
+	}
+}
+
+// This test checks that the configured peer ID lists reach the dial scheduler.
+func TestServerDialSchedulerPeerLists(t *testing.T) {
+	t.Parallel()
+
+	allow := map[enode.ID]struct{}{uintID(0x01): {}}
+	deny := map[enode.ID]struct{}{uintID(0x02): {}}
+	srv := &Server{Config: Config{
+		Name:        "test",
+		MaxPeers:    10,
+		ListenAddr:  "127.0.0.1:0",
+		NoDiscovery: true,
+		PrivateKey:  newkey(),
+		Logger:      testlog.Logger(t, log.LvlTrace),
+		AllowPeers:  allow,
+		DenyPeers:   deny,
+	}}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("couldn't start server: %v", err)
+	}
+	defer srv.Stop()
+
+	if !reflect.DeepEqual(srv.dialsched.allowPeers, allow) || !reflect.DeepEqual(srv.dialsched.denyPeers, deny) {
+		t.Fatalf("dial scheduler lists = %v/%v, want %v/%v",
+			srv.dialsched.allowPeers, srv.dialsched.denyPeers, allow, deny)
 	}
 }

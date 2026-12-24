@@ -44,7 +44,7 @@ func TestCheckXDPoSSchedule(t *testing.T) {
 			name:    "zero gap",
 			cfg:     xdpScheduleConfig(900, 0),
 			wantErr: true,
-			wantMsg: "invalid XDPoS schedule: XDPoS.Epoch 900, XDPoS.Gap 0 (want 0 < gap < epoch)",
+			wantMsg: "invalid XDPoS schedule: XDPoS.Gap 0 designates no gap block inside XDPoS.Epoch 900 (want 1 <= Gap < Epoch)",
 		},
 		{name: "gap equal to epoch", cfg: xdpScheduleConfig(900, 900), wantErr: true},
 		{name: "gap above epoch", cfg: xdpScheduleConfig(900, 901), wantErr: true},
@@ -109,7 +109,7 @@ func TestResolveSetupStoredConfigResultRejectsInvalidScheduleBeforeWrite(t *test
 	newCfg := storedCfg.Clone()
 	newCfg.XDPoS.Epoch = 0
 
-	if _, _, err := resolveSetupStoredConfigResult(db, params.TestnetGenesisHash, storedCfg, newCfg, nil, &types.Header{Number: new(big.Int)}, setupStoredOverrideState{trustedOverride: true}); !errors.Is(err, ErrInvalidEpochGap) {
+	if _, _, err := resolveSetupStoredConfigResult(db, params.TestnetGenesisHash, storedCfg, newCfg, nil, &types.Header{Number: new(big.Int)}, setupStoredOverrideState{trustedOverride: true}, DefaultChainConfigMismatchPolicy); !errors.Is(err, ErrInvalidEpochGap) {
 		t.Fatalf("resolveSetupStoredConfigResult error = %v, want ErrInvalidEpochGap", err)
 	}
 	if _, err := rawdb.ReadChainConfig(db, params.TestnetGenesisHash); !errors.Is(err, rawdb.ErrChainConfigNotFound) {

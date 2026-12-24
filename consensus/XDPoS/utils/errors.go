@@ -98,7 +98,8 @@ var (
 
 	ErrRoundInvalid = errors.New("invalid Round, it shall be bigger than QC round")
 
-	ErrAlreadyMined = errors.New("already mined")
+	ErrAlreadyMined        = errors.New("already mined")
+	ErrDuplicatePoolSigner = errors.New("duplicate signer in message pool")
 )
 
 type ErrIncomingMessageRoundNotEqualCurrentRound struct {

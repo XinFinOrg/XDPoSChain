@@ -85,6 +85,7 @@ func TestSimulateV1AppliesTIPSigningActivation(t *testing.T) {
 		config.MergeBlock = one()
 		config.ShanghaiBlock = one()
 		config.EIP1559Block = one()
+		config.TIPBaseFeeBurnBlock = one()
 		config.CancunBlock = one()
 		// Prague stays off: EIP-2935 stores the parent block hash in the state, and the two
 		// runs have different base blocks (their state roots differ), which would land in the

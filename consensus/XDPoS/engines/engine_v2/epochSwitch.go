@@ -82,12 +82,7 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 				log.Warn("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes", "err", err)
 			}
 		} else {
-			candidates := snap.NextEpochCandidates
-			if len(masternodes) != len(candidates) {
-				standbynodes = candidates
-				standbynodes = common.RemoveItemFromArray(standbynodes, masternodes)
-				standbynodes = common.RemoveItemFromArray(standbynodes, penalties)
-			}
+			standbynodes = standbynodesFromSnapshot(snap, masternodes, penalties)
 		}
 
 		epochSwitchInfo := &types.EpochSwitchInfo{
@@ -124,6 +119,15 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 	return epochSwitchInfo, nil
 }
 
+func standbynodesFromSnapshot(snap *SnapshotV2, masternodes, penalties []common.Address) []common.Address {
+	candidates := snap.NextEpochCandidates
+	if len(masternodes) == len(candidates) {
+		return []common.Address{}
+	}
+	standbynodes := common.RemoveItemFromArray(candidates, masternodes)
+	return common.RemoveItemFromArray(standbynodes, penalties)
+}
+
 // IsEpochSwitchAtRound() is used by miner to check whether it mines a block in the same epoch with parent
 func (x *XDPoS_v2) isEpochSwitchAtRound(round types.Round, parentHeader *types.Header) (bool, uint64, error) {
 	epochNum := x.config.V2.SwitchEpoch + uint64(round)/x.config.Epoch
@@ -148,6 +152,9 @@ func (x *XDPoS_v2) isEpochSwitchAtRound(round types.Round, parentHeader *types.H
 
 func (x *XDPoS_v2) GetCurrentEpochSwitchBlock(chain consensus.ChainReader, blockNum *big.Int) (uint64, uint64, error) {
 	header := chain.GetHeaderByNumber(blockNum.Uint64())
+	if header == nil {
+		return 0, 0, fmt.Errorf("header %d not found", blockNum.Uint64())
+	}
 	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{header}, header.Hash())
 	if err != nil {
 		log.Error("[GetCurrentEpochSwitchBlock] Fail to get epoch switch info", "Num", header.Number, "Hash", header.Hash())
@@ -195,6 +202,23 @@ func (x *XDPoS_v2) IsEpochSwitch(header *types.Header) (bool, uint64, error) {
 // Search backwardly from end number to begin number
 func (x *XDPoS_v2) GetEpochSwitchInfoBetween(chain consensus.ChainReader, begin, end *types.Header) ([]*types.EpochSwitchInfo, error) {
 	infos := make([]*types.EpochSwitchInfo, 0)
+	// A single-block range never enters the strict loop below, so decide it from
+	// the end header alone: report it only if it is itself an epoch switch.
+	if begin.Number.Cmp(end.Number) == 0 {
+		isEpochSwitch, _, err := x.IsEpochSwitch(end)
+		if err != nil {
+			return nil, err
+		}
+		if !isEpochSwitch {
+			return infos, nil
+		}
+		epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{end}, end.Hash())
+		if err != nil {
+			log.Error("[GetEpochSwitchInfoBetween] Adaptor v2 getEpochSwitchInfo has error, potentially bug", "err", err)
+			return nil, err
+		}
+		return append(infos, epochSwitchInfo), nil
+	}
 	// after the first iteration, it becomes nil since epoch switch info does not have header info
 	iteratorHeader := end
 	// after the first iteration, it becomes the parent hash of the epoch switch block

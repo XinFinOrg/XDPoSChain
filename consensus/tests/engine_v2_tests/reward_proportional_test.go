@@ -10,6 +10,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/eth/hooks"
 	"github.com/XinFinOrg/XDPoSChain/eth/util"
+	"github.com/XinFinOrg/XDPoSChain/internal/testshort"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -23,7 +24,8 @@ import (
 // The same signing set is then rewarded with only TIPFixedReward active, which
 // must pay the full per-node reward and leave signSlots out of the result.
 func TestHookRewardProportional(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
+	testshort.Skip(t)
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)
 	var config params.ChainConfig
@@ -64,7 +66,8 @@ func TestHookRewardProportional(t *testing.T) {
 	round4500, err := adaptor.EngineV2.GetRoundNumber(header4500)
 	require.Nil(t, err)
 	currentConfig := adaptor.EngineV2.Config(uint64(round4500))
-	standbyPool := adaptor.EngineV2.GetStandbynodes(blockchain, header2700)
+	standbyPool, err := adaptor.EngineV2.GetStandbynodes(blockchain, header2700)
+	require.NoError(t, err)
 	protectorEnd := min(currentConfig.MaxProtectorNodes, len(standbyPool))
 	observerEnd := min(protectorEnd+currentConfig.MaxObserverNodes, len(standbyPool))
 	require.Contains(t, masternodes, signer)

@@ -1,6 +1,7 @@
 package types
 
 import (
+	"container/heap"
 	"crypto/ecdsa"
 	"math/big"
 	"testing"
@@ -28,4 +29,20 @@ func TestNewOrderTransactionByNonce(t *testing.T) {
 	}
 	tx := NewOrderTransactionByNonce(OrderTxSigner{}, groups)
 	t.Log(tx)
+}
+
+func TestOrderTxByNoncePopClearsSlot(t *testing.T) {
+	heads := make(OrderTxByNonce, 0, 3)
+	for _, nonce := range []uint64{2, 0, 1} {
+		heads = append(heads, NewOrderTransaction(nonce, big.NewInt(1), big.NewInt(2),
+			common.Address{}, common.Address{}, common.Address{}, common.Address{},
+			"NEW", "BID", "LO", common.Hash{}, nonce))
+	}
+	heap.Init(&heads)
+	for i := 0; i < 3; i++ {
+		heap.Pop(&heads)
+		if slot := heads[:cap(heads)][len(heads)]; slot != nil {
+			t.Fatalf("pop %d left %v in the backing array", i, slot)
+		}
+	}
 }

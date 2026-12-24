@@ -19,9 +19,11 @@ package types
 import (
 	"fmt"
 	"io"
+	"math/big"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
+	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
 )
 
@@ -62,6 +64,24 @@ type logMarshaling struct {
 	TxIndex     hexutil.Uint
 	Index       hexutil.Uint
 }
+
+// EthTransferLog creates an ETH transfer log according to EIP-7708.
+// Specification: https://eips.ethereum.org/EIPS/eip-7708
+func EthTransferLog(from, to common.Address, amount *big.Int) *Log {
+	return &Log{
+		Address: params.SystemAddress,
+		Topics: []common.Hash{
+			params.EthTransferLogEvent,
+			common.BytesToHash(from.Bytes()),
+			common.BytesToHash(to.Bytes()),
+		},
+		Data: common.BigToHash(amount).Bytes(),
+	}
+}
+
+// Generate for rlpLog, not Log: this tree's Log has no rlp:"-" tags, so an encoder
+// generated for Log would encode the derived fields and change the receipt root
+//go:generate go run ../../rlp/rlpgen -type rlpLog -out gen_log_rlp.go
 
 type rlpLog struct {
 	Address common.Address

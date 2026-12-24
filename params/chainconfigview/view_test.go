@@ -18,6 +18,7 @@ package chainconfigview
 import (
 	"context"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -116,6 +117,68 @@ func TestBuildHeadBeyondAllForksOmitsNextAndLast(t *testing.T) {
 	}
 	if resp.Last != nil {
 		t.Fatalf("last = %v, want nil", resp.Last)
+	}
+}
+
+func TestConfigBlocksIncludesBaseFeeBurnFork(t *testing.T) {
+	cfg := &params.ChainConfig{
+		BerlinBlock:         big.NewInt(1000),
+		EIP1559Block:        big.NewInt(1000),
+		TIPBaseFeeBurnBlock: big.NewInt(3000),
+	}
+
+	current, next, last := configBlocks(cfg, 1500)
+	if current == nil || current.Uint64() != 1000 {
+		t.Fatalf("current before the burn fork = %v, want 1000", current)
+	}
+	if next == nil || next.Uint64() != 3000 {
+		t.Fatalf("next before the burn fork = %v, want 3000", next)
+	}
+	if last == nil || last.Uint64() != 3000 {
+		t.Fatalf("last before the burn fork = %v, want 3000", last)
+	}
+
+	current, next, last = configBlocks(cfg, 3000)
+	if current == nil || current.Uint64() != 3000 {
+		t.Fatalf("current at the burn fork = %v, want 3000", current)
+	}
+	if next != nil || last != nil {
+		t.Fatalf("next = %v, last = %v, want nil and nil at the burn fork", next, last)
+	}
+}
+
+func TestBuildReportsBaseFeeBurnForkInActiveForks(t *testing.T) {
+	cfg := &params.ChainConfig{
+		ChainID:             big.NewInt(51),
+		BerlinBlock:         big.NewInt(1000),
+		EIP1559Block:        big.NewInt(1000),
+		TIPBaseFeeBurnBlock: big.NewInt(3000),
+		Ethash:              new(params.EthashConfig),
+	}
+	build := func(head int64) *ConfigResponse {
+		t.Helper()
+		resp, err := Build(context.Background(), stubBackend{
+			genesis: &types.Header{Number: big.NewInt(0)},
+			current: &types.Header{Number: big.NewInt(head)},
+			cfg:     cfg,
+		})
+		if err != nil {
+			t.Fatalf("Build at head %d returned error: %v", head, err)
+		}
+		return resp
+	}
+
+	before := build(1500)
+	if before.Current == nil || slices.Contains(before.Current.ActiveForks, "TIPBaseFeeBurn") {
+		t.Fatalf("current before the burn fork = %+v, want no TIPBaseFeeBurn", before.Current)
+	}
+	if before.Next == nil || before.Next.ActivationBlock != 3000 || !slices.Contains(before.Next.ActiveForks, "TIPBaseFeeBurn") {
+		t.Fatalf("next before the burn fork = %+v, want activation block 3000 with TIPBaseFeeBurn", before.Next)
+	}
+
+	after := build(3000)
+	if after.Current == nil || after.Current.ActivationBlock != 3000 || !slices.Contains(after.Current.ActiveForks, "TIPBaseFeeBurn") {
+		t.Fatalf("current at the burn fork = %+v, want activation block 3000 with TIPBaseFeeBurn", after.Current)
 	}
 }
 

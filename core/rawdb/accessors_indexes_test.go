@@ -18,6 +18,7 @@ package rawdb
 
 import (
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -107,5 +108,173 @@ func TestLookupStorage(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestFilterMapRowsRoundtrip(t *testing.T) {
+	db := NewMemoryDatabase()
+
+	ext := []uint32{7, 9}
+	WriteFilterMapExtRow(db, 3, ext, 32)
+	gotExt, err := ReadFilterMapExtRow(db, 3, 32)
+	if err != nil {
+		t.Fatalf("failed to read extended row: %v", err)
+	}
+	if !slices.Equal(gotExt, ext) {
+		t.Fatalf("extended row mismatch: have %v, want %v", gotExt, ext)
+	}
+
+	rows := [][]uint32{{1, 2}, {}, {3}}
+	WriteFilterMapBaseRows(db, 3, rows, 32)
+	gotRows, err := ReadFilterMapBaseRows(db, 3, 3, 32)
+	if err != nil {
+		t.Fatalf("failed to read base rows: %v", err)
+	}
+	if len(gotRows) != len(rows) {
+		t.Fatalf("base row count mismatch: have %d, want %d", len(gotRows), len(rows))
+	}
+	for i := range rows {
+		if !slices.Equal(gotRows[i], rows[i]) {
+			t.Fatalf("base row %d mismatch: have %v, want %v", i, gotRows[i], rows[i])
+		}
+	}
+}
+
+func panics(f func()) (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	f()
+	return
+}
+
+// TestFilterMapInvalidBitLength pins the bit length contract of the row
+// accessors: the width must be a whole number of bytes that fits the four byte
+// temporary buffer, so zero or oversized widths panic up front instead of
+// dividing by zero or slicing past the buffer.
+func TestFilterMapInvalidBitLength(t *testing.T) {
+	db := NewMemoryDatabase()
+	for _, bitLength := range []uint{0, 7, 40} {
+		if !panics(func() { ReadFilterMapExtRow(db, 0, bitLength) }) {
+			t.Fatalf("ReadFilterMapExtRow(bitLength=%d) did not panic", bitLength)
+		}
+		if !panics(func() { ReadFilterMapBaseRows(db, 0, 1, bitLength) }) {
+			t.Fatalf("ReadFilterMapBaseRows(bitLength=%d) did not panic", bitLength)
+		}
+		if !panics(func() { WriteFilterMapExtRow(db, 0, []uint32{1}, bitLength) }) {
+			t.Fatalf("WriteFilterMapExtRow(bitLength=%d) did not panic", bitLength)
+		}
+		if !panics(func() { WriteFilterMapBaseRows(db, 0, [][]uint32{{1}}, bitLength) }) {
+			t.Fatalf("WriteFilterMapBaseRows(bitLength=%d) did not panic", bitLength)
+		}
+		for _, base := range []bool{false, true} {
+			if has, err := db.Has(filterMapRowKey(0, base)); err != nil || has {
+				t.Fatalf("bitLength=%d wrote a row (base=%v, has=%v, err=%v)", bitLength, base, has, err)
+			}
+		}
+	}
+}
+
+// TestFilterMapEntryOutOfRange pins the entry bound of the row writers: an
+// entry that does not fit the row width is a caller bug, so the writers panic
+// before anything is stored instead of truncating it silently.
+func TestFilterMapEntryOutOfRange(t *testing.T) {
+	db := NewMemoryDatabase()
+	if !panics(func() { WriteFilterMapExtRow(db, 1, []uint32{256}, 8) }) {
+		t.Fatal("WriteFilterMapExtRow did not panic on an out-of-range entry")
+	}
+	if !panics(func() { WriteFilterMapBaseRows(db, 1, [][]uint32{{256}}, 8) }) {
+		t.Fatal("WriteFilterMapBaseRows did not panic on an out-of-range entry")
+	}
+	for _, base := range []bool{false, true} {
+		if has, err := db.Has(filterMapRowKey(1, base)); err != nil || has {
+			t.Fatalf("out-of-range write stored a row (base=%v, has=%v, err=%v)", base, has, err)
+		}
+	}
+	// The largest value of a narrow width and the full uint32 range must still
+	// round-trip, so the bound never rejects a valid entry.
+	for _, tt := range []struct {
+		bitLength uint
+		entry     uint32
+	}{
+		{8, 255},
+		{32, 0xffffffff},
+	} {
+		WriteFilterMapExtRow(db, 2, []uint32{tt.entry}, tt.bitLength)
+		row, err := ReadFilterMapExtRow(db, 2, tt.bitLength)
+		if err != nil || len(row) != 1 || row[0] != tt.entry {
+			t.Fatalf("bitLength=%d entry=%#x roundtrip: have %v, err %v", tt.bitLength, tt.entry, row, err)
+		}
+	}
+}
+
+// TestWriteFilterMapExtRowEmptyDeletes pins the write side of the "zero length
+// rows are not stored" contract: writing an empty row must remove the entry, so
+// that a missing key reads back as an empty row instead of a stale one.
+func TestWriteFilterMapExtRowEmptyDeletes(t *testing.T) {
+	db := NewMemoryDatabase()
+	WriteFilterMapExtRow(db, 3, []uint32{7, 9}, 32)
+	if has, err := db.Has(filterMapRowKey(3, false)); err != nil || !has {
+		t.Fatalf("row not stored (has=%v, err=%v)", has, err)
+	}
+	WriteFilterMapExtRow(db, 3, nil, 32)
+	if has, err := db.Has(filterMapRowKey(3, false)); err != nil || has {
+		t.Fatalf("empty row did not delete the entry (has=%v, err=%v)", has, err)
+	}
+}
+
+func TestReadFilterMapBaseRowsRejectsOutOfRangeRow(t *testing.T) {
+	tests := []struct {
+		name string
+		rows [][]uint32
+		read uint32
+	}{
+		{"trailing row", [][]uint32{{1}, {2}}, 1},
+		{"separator row", [][]uint32{{1}, {2}, {3}}, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := NewMemoryDatabase()
+			WriteFilterMapBaseRows(db, 0, tt.rows, 32)
+			if _, err := ReadFilterMapBaseRows(db, 0, tt.read, 32); err == nil {
+				t.Fatal("expected error for a row index beyond rowCount")
+			}
+		})
+	}
+
+	// A malformed encoding with more row separators than rowCount must also
+	// return an error instead of panicking.
+	db := NewMemoryDatabase()
+	if err := db.Put(filterMapRowKey(0, true), []byte{0x05, 1, 0, 0, 0, 2, 0, 0, 0}); err != nil {
+		t.Fatalf("failed to write malformed rows: %v", err)
+	}
+	if _, err := ReadFilterMapBaseRows(db, 0, 1, 32); err == nil {
+		t.Fatal("expected error for malformed base rows")
+	}
+}
+
+func TestDeleteFilterMapRowsBoundary(t *testing.T) {
+	db := NewMemoryDatabase()
+	first, afterLast := uint64(5), uint64(8)
+	for _, i := range []uint64{first, afterLast - 1, afterLast} {
+		WriteFilterMapExtRow(db, i, []uint32{uint32(i)}, 32)
+		WriteFilterMapBaseRows(db, i, [][]uint32{{uint32(i)}}, 32)
+	}
+	if err := DeleteFilterMapRows(db, common.NewRange[uint64](first, afterLast-first), true, func(bool) bool { return false }); err != nil {
+		t.Fatalf("failed to delete filter map rows: %v", err)
+	}
+	for _, i := range []uint64{first, afterLast - 1} {
+		for _, base := range []bool{false, true} {
+			if has, err := db.Has(filterMapRowKey(i, base)); err != nil {
+				t.Fatalf("failed to check row %d: %v", i, err)
+			} else if has {
+				t.Fatalf("row %d (base=%v) was not deleted", i, base)
+			}
+		}
+	}
+	for _, base := range []bool{false, true} {
+		if has, err := db.Has(filterMapRowKey(afterLast, base)); err != nil {
+			t.Fatalf("failed to check boundary row: %v", err)
+		} else if !has {
+			t.Fatalf("boundary row %d (base=%v) was deleted", afterLast, base)
+		}
 	}
 }

@@ -29,7 +29,15 @@ const (
 	GenesisGasLimit      uint64 = 4712388            // Gas limit of the Genesis block.
 	XDCGenesisGasLimit   uint64 = 42000000
 
-	MaxTxGas uint64 = 1 << 24 // Maximum transaction gas limit after EIP-7825 (16,777,216).
+	MaxTxGas      uint64 = 1 << 24   // Maximum transaction gas limit after EIP-7825 (16,777,216).
+	MaxTxTotalGas uint64 = 1<<32 - 1 // Maximum total transaction gas limit after EIP-8037 (4,294,967,295).
+
+	// EIP-8037 multidimensional state-gas metering constants.
+	AccountCreationSize       = 120
+	StorageCreationSize       = 64
+	AuthorizationCreationSize = 23
+	CostPerStateByte          = 1530
+	SystemMaxSStoresPerCall   = 16
 
 	MaximumExtraDataSize  uint64 = 32    // Maximum size extra data may be after Genesis.
 	ExpByteGas            uint64 = 10    // Times ceil(log256(exponent)) for the EXP instruction.
@@ -48,29 +56,40 @@ const (
 	Keccak256WordGas uint64 = 6  // Once per word of the KECCAK256 operation's data.
 	InitCodeWordGas  uint64 = 2  // Once per word of the init code when creating a contract.
 
-	SstoreResetGas   uint64 = 5000  // Once per SSTORE operation if the zeroness changes from zero.
-	SstoreClearGas   uint64 = 5000  // Once per SSTORE operation if the zeroness doesn't change.
-	SstoreRefundGas  uint64 = 15000 // Once per SSTORE operation if the zeroness changes to zero.
-	JumpdestGas      uint64 = 1     // Once per JUMPDEST operation.
-	EpochDuration    uint64 = 30000 // Duration between proof-of-work epochs.
-	CallGas          uint64 = 40    // Once per CALL operation & message call transaction.
-	CreateDataGas    uint64 = 200   //
-	CallCreateDepth  uint64 = 1024  // Maximum depth of call/create stack.
-	ExpGas           uint64 = 10    // Once per EXP instruction
-	LogGas           uint64 = 375   // Per LOG* operation.
-	CopyGas          uint64 = 3     // Multiplied by the number of 32-byte words that are copied (round up) for any *COPY operation and added.
-	StackLimit       uint64 = 1024  // Maximum size of VM stack allowed.
-	TierStepGas      uint64 = 0     // Once per operation, for a selection of them.
-	LogTopicGas      uint64 = 375   // Multiplied by the * of the LOG*, per LOG transaction. e.g. LOG0 incurs 0 * c_txLogTopicGas, LOG4 incurs 4 * c_txLogTopicGas.
-	CreateGas        uint64 = 32000 // Once per CREATE operation & contract-creation transaction.
-	SuicideRefundGas uint64 = 24000 // Refunded following a suicide operation.
-	MemoryGas        uint64 = 3     // Times the address of the (highest referenced byte in memory + 1). NOTE: referencing happens on read, write and in instructions such as RETURN and CALL.
+	SstoreResetGas     uint64 = 5000  // Once per SSTORE operation if the zeroness changes from zero.
+	SstoreClearGas     uint64 = 5000  // Once per SSTORE operation if the zeroness doesn't change.
+	SstoreRefundGas    uint64 = 15000 // Once per SSTORE operation if the zeroness changes to zero.
+	JumpdestGas        uint64 = 1     // Once per JUMPDEST operation.
+	EpochDuration      uint64 = 30000 // Duration between proof-of-work epochs.
+	CallGas            uint64 = 40    // Once per CALL operation & message call transaction.
+	CreateDataGas      uint64 = 200   //
+	CallCreateDepth    uint64 = 1024  // Maximum depth of call/create stack.
+	ExpGas             uint64 = 10    // Once per EXP instruction
+	LogGas             uint64 = 375   // Per LOG* operation.
+	CopyGas            uint64 = 3     // Multiplied by the number of 32-byte words that are copied (round up) for any *COPY operation and added.
+	StackLimit         uint64 = 1024  // Maximum size of VM stack allowed.
+	TierStepGas        uint64 = 0     // Once per operation, for a selection of them.
+	LogTopicGas        uint64 = 375   // Multiplied by the * of the LOG*, per LOG transaction. e.g. LOG0 incurs 0 * c_txLogTopicGas, LOG4 incurs 4 * c_txLogTopicGas.
+	CreateGas          uint64 = 32000 // Once per CREATE operation & contract-creation transaction.
+	CreateGasAmsterdam uint64 = 9000  // Regular gas portion of CREATE in Amsterdam (EIP-8037); state gas is charged separately.
+	SuicideRefundGas   uint64 = 24000 // Refunded following a suicide operation.
+	MemoryGas          uint64 = 3     // Times the address of the (highest referenced byte in memory + 1). NOTE: referencing happens on read, write and in instructions such as RETURN and CALL.
 
 	TxTokenPerNonZeroByte     uint64 = 4     // Token cost per non-zero byte as specified by EIP-7623.
 	TxCostFloorPerToken       uint64 = 10    // Cost floor per byte of data as specified by EIP-7623.
+	TxCostFloorPerToken7976   uint64 = 16    // Cost floor per byte of data as specified by EIP-7976.
 	TxAccessListAddressGas    uint64 = 2400  // Per address specified in EIP 2930 access list
 	TxAccessListStorageKeyGas uint64 = 1900  // Per storage key specified in EIP 2930 access list
 	TxAuthTupleGas            uint64 = 12500 // Per auth tuple code specified in EIP-7702
+	TxAuthTupleRegularGas     uint64 = 7500  // Per auth tuple regular gas specified in EIP-8037
+
+	// EIP-2780: resource-based intrinsic transaction gas.
+	TxBaseCost2780  uint64 = 12000 // Sender cost: signature recovery, account access and write, transaction inclusion.
+	TxValueCost2780 uint64 = 6000  // Recipient balance write and transfer log of a value transfer.
+
+	// EIP-8038 state-access prices, referenced by the EIP-2780 intrinsic base.
+	ColdAccountAccessAmsterdam uint64 = 3000  // COLD_ACCOUNT_ACCESS
+	CreateAccessAmsterdam      uint64 = 12000 // CREATE_ACCESS = ACCOUNT_WRITE + COLD_ACCOUNT_ACCESS
 
 	TxDataNonZeroGas uint64 = 68 // Per byte of data attached to a transaction that is not equal to zero. NOTE: Not payable on data of calls between transactions.
 
@@ -212,4 +231,14 @@ var (
 	// EIP-2935 - Serve historical block hashes from state
 	HistoryStorageAddress = common.HexToAddress("0x0000F90827F1C53a10cb7A02335B175320002935")
 	HistoryStorageCode    = common.FromHex("3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f5260205ff35b5f5ffd5b5f35611fff60014303065500")
+
+	// EIP-7997 - Deterministic deployment factory
+	DeterministicFactoryAddress = common.HexToAddress("0x4e59b44847b379578588920cA78FbF26c0B4956C")
+	DeterministicFactoryCode    = common.FromHex("0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3")
+)
+
+// System log events.
+var (
+	// EIP-7708 - System log emitted for ETH transfers
+	EthTransferLogEvent = common.HexToHash("0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef") // keccak256('Transfer(address,address,uint256)')
 )

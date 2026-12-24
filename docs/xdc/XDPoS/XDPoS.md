@@ -239,7 +239,7 @@ result: object MasternodesStatus:
 - Penalty:         array of address
 - StandbynodesLen: int
 - Standbynodes:    array of address
-- Error:           string
+- Error:           string (omitted when empty)
 
 Example:
 
@@ -269,8 +269,7 @@ Response:
     "PenaltyLen": 0,
     "Penalty": [],
     "StandbynodesLen": 0,
-    "Standbynodes": [],
-    "Error": null
+    "Standbynodes": []
   }
 }
 ```

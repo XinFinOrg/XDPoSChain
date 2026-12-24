@@ -13,16 +13,17 @@ import (
 
 // TestInitialFirstV2Block tests initial first v 2 block.
 func TestInitialFirstV2Block(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
 	blockchain, _, currentBlock, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 900, params.TestXDPoSMockChainConfig, nil)
 	adaptor := blockchain.Engine().(*XDPoS.XDPoS)
 	header := currentBlock.Header()
 
-	// snapshot should not be created before initial
-	snap, _ := adaptor.EngineV2.GetSnapshot(blockchain, currentBlock.Header())
-	assert.Nil(t, snap)
+	// the bootstrap snapshot is rebuilt on demand even before initial
+	snap, err := adaptor.EngineV2.GetSnapshot(blockchain, currentBlock.Header())
+	assert.Nil(t, err)
+	assert.Equal(t, uint64(450), snap.Number)
 
-	err := adaptor.EngineV2.Initial(blockchain, header)
+	err = adaptor.EngineV2.Initial(blockchain, header)
 	assert.Nil(t, err)
 
 	round, _, highQC, _, _, _ := adaptor.EngineV2.GetPropertiesFaker()
@@ -46,9 +47,9 @@ func TestInitialFirstV2Block(t *testing.T) {
 
 	// Test Running channels
 	minePeriod := <-adaptor.MinePeriodCh
-	assert.Equal(t, params.TestXDPoSMockChainConfig.XDPoS.V2.CurrentConfig.MinePeriod, minePeriod)
+	assert.Equal(t, blockchain.Config().XDPoS.V2.GetCurrentConfig().MinePeriod, minePeriod)
 
-	t.Logf("Waiting %d secs for timeout to happen", params.TestXDPoSMockChainConfig.XDPoS.V2.CurrentConfig.TimeoutPeriod)
+	t.Logf("Waiting %d secs for timeout to happen", blockchain.Config().XDPoS.V2.GetCurrentConfig().TimeoutPeriod)
 	timeoutMsg := <-adaptor.EngineV2.BroadcastCh
 	assert.NotNil(t, timeoutMsg)
 	assert.Equal(t, types.Round(1), timeoutMsg.(*types.Timeout).Round)
@@ -56,6 +57,7 @@ func TestInitialFirstV2Block(t *testing.T) {
 
 // TestInitialOtherV2Block tests initial other v 2 block.
 func TestInitialOtherV2Block(t *testing.T) {
+	t.Parallel()
 	// insert new block with new extra fields
 	blockchain, _, currentBlock, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 900, params.TestXDPoSMockChainConfig, nil)
 	adaptor := blockchain.Engine().(*XDPoS.XDPoS)
@@ -118,10 +120,50 @@ func TestInitialOtherV2Block(t *testing.T) {
 	assert.Equal(t, uint64(450), snap.Number)
 }
 
+// A bootstrap QC for a missing block must leave the engine uninitialised.
+func TestInitialLeavesStateUntouchedWhenProposedBlockIsMissing(t *testing.T) {
+	t.Parallel()
+	blockchain, _, currentBlock, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 900, params.TestXDPoSMockChainConfig, nil)
+	adaptor := blockchain.Engine().(*XDPoS.XDPoS)
+
+	quorumCert := &types.QuorumCert{
+		ProposedBlockInfo: &types.BlockInfo{
+			Hash:   common.HexToHash("0xdeadbeef"),
+			Number: big.NewInt(910),
+			Round:  types.Round(10),
+		},
+		GapNumber: 450,
+	}
+	extra := types.ExtraFields_v2{Round: 11, QuorumCert: quorumCert}
+	extraBytes, err := extra.EncodeToBytes()
+	assert.Nil(t, err)
+
+	header := &types.Header{
+		Root:       common.HexToHash("35999dded35e8db12de7e6c1471eb9670c162eec616ecebbaf4fddd4676fb930"),
+		Number:     big.NewInt(911),
+		ParentHash: currentBlock.Hash(),
+		Coinbase:   common.HexToAddress("0x111000000000000000000000000000000123"),
+	}
+	header.Extra = extraBytes
+
+	assert.Error(t, adaptor.EngineV2.Initial(blockchain, header))
+	// The retry catches a stale highestQC that would short-circuit Initial.
+	assert.Error(t, adaptor.EngineV2.Initial(blockchain, header))
+
+	round, lockQC, highestQC, _, votedRound, commit := adaptor.EngineV2.GetPropertiesFaker()
+	assert.Equal(t, types.Round(0), round)
+	assert.Nil(t, lockQC)
+	assert.Equal(t, common.Hash{}, highestQC.ProposedBlockInfo.Hash)
+	assert.Equal(t, types.Round(0), highestQC.ProposedBlockInfo.Round)
+	assert.Equal(t, big.NewInt(0), highestQC.ProposedBlockInfo.Number)
+	assert.Equal(t, types.Round(0), votedRound)
+	assert.Nil(t, commit)
+}
+
 // TestSnapshotShouldAlreadyBeCreatedByGapRefresh tests snapshot should already be created
 // by the gap block refresh, which writes it together with the head markers.
 func TestSnapshotShouldAlreadyBeCreatedByGapRefresh(t *testing.T) {
-	skipLongInShortMode(t)
+	t.Parallel()
 	// insert new block with new extra fields
 	blockchain, _, currentBlock, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 1800, params.TestXDPoSMockChainConfig, nil)
 	adaptor := blockchain.Engine().(*XDPoS.XDPoS)
@@ -133,6 +175,7 @@ func TestSnapshotShouldAlreadyBeCreatedByGapRefresh(t *testing.T) {
 
 // TestInitialWithWrongSwitchNumber tests initial with wrong switch number.
 func TestInitialWithWrongSwitchNumber(t *testing.T) {
+	t.Parallel()
 	config := params.TestXDPoSMockChainConfig.Clone()
 	if config == nil {
 		t.Fatal("expected cloned config")

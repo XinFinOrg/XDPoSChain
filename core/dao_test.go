@@ -50,6 +50,7 @@ func TestDAOForkRangeExtradata(t *testing.T) {
 		cfg.TIPXDCXMinerDisableBlock = set()
 		cfg.TIPXDCXReceiverDisableBlock = set()
 		cfg.EIP1559Block = set()
+		cfg.TIPBaseFeeBurnBlock = set()
 		cfg.CancunBlock = set()
 		cfg.PragueBlock = set()
 		cfg.OsakaBlock = set()

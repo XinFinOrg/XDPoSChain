@@ -18,6 +18,7 @@ package downloader
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -38,6 +39,14 @@ import (
 //	local:  blocks 1-534 stored as fast blocks, head block still genesis
 //	resume: sync starts at block 535, gap pivot 450 comes from the local chain
 func TestFastSyncGapPivotResumesAfterInterruption(t *testing.T) {
+	testFastSyncGapPivotResumesAfterInterruption(t, xdc100)
+}
+
+func TestFastSyncGapPivotResumesAfterInterruption166(t *testing.T) {
+	testFastSyncGapPivotResumesAfterInterruption(t, xdc166)
+}
+
+func testFastSyncGapPivotResumesAfterInterruption(t *testing.T, protocol uint) {
 	t.Parallel()
 
 	tester := newTester()
@@ -48,7 +57,7 @@ func TestFastSyncGapPivotResumesAfterInterruption(t *testing.T) {
 	// 600 blocks: natural pivot = 600-1-64 = 535, gap pivot = 450.
 	chainLen := 600
 	chain := testChainBase.shorten(chainLen)
-	tester.newPeer("peer", xdc100, chain)
+	tester.newPeer("peer", protocol, chain)
 
 	pivotNum := uint64(chainLen - 1 - fsMinFullBlocks) // = 535
 	pivotHash := chain.headerm[chain.chain[pivotNum]].Hash()
@@ -92,6 +101,14 @@ func TestFastSyncGapPivotResumesAfterInterruption(t *testing.T) {
 //	resume: blocks 1-534 are already stored as fast blocks, so the cycle starts at the
 //	        pivot and gap block 450 has to be read back from the local chain
 func TestFastSyncAutoPivotGapSnapshot(t *testing.T) {
+	testFastSyncAutoPivotGapSnapshot(t, xdc100)
+}
+
+func TestFastSyncAutoPivotGapSnapshot166(t *testing.T) {
+	testFastSyncAutoPivotGapSnapshot(t, xdc166)
+}
+
+func testFastSyncAutoPivotGapSnapshot(t *testing.T, protocol uint) {
 	t.Parallel()
 
 	for _, resume := range []bool{false, true} {
@@ -109,7 +126,7 @@ func TestFastSyncAutoPivotGapSnapshot(t *testing.T) {
 
 			chainLen := 600
 			chain := testChainBase.shorten(chainLen)
-			tester.newPeer("peer", xdc100, chain)
+			tester.newPeer("peer", protocol, chain)
 
 			pivotNum := uint64(chainLen - 1 - fsMinFullBlocks) // = 535, chosen by the downloader
 			if resume {
@@ -140,6 +157,46 @@ func TestGapPivotNumbersWithoutXDPoS(t *testing.T) {
 	defer tester.terminate()
 	if gaps := tester.downloader.gapPivotNumbers(2251); gaps != nil {
 		t.Fatalf("gap pivots without XDPoS = %v, want none", gaps)
+	}
+}
+
+// TestGapPivotNumbersWithoutEpoch pins the other schedule a running chain cannot hold: a
+// config with no epoch length makes the lookup's modulo undefined, so it must report no
+// pivots instead of dividing by zero. Only a test can install the shape; the startup gate
+// refuses it.
+func TestGapPivotNumbersWithoutEpoch(t *testing.T) {
+	t.Parallel()
+
+	tester := newTester()
+	defer tester.terminate()
+	cfg := params.TestXDPoSMockChainConfig.Clone()
+	cfg.XDPoS.Epoch = 0
+	tester.configOverride = cfg
+	if gaps := tester.downloader.gapPivotNumbers(2251); gaps != nil {
+		t.Fatalf("gap pivots without an epoch = %v, want none", gaps)
+	}
+}
+
+// TestGapPivotNumbersWithoutGapBlock pins every shape GapTrigger refuses: none of
+// them designates a gap pivot.
+func TestGapPivotNumbersWithoutGapBlock(t *testing.T) {
+	t.Parallel()
+
+	for _, schedule := range []*params.XDPoSConfig{
+		{Epoch: 900, Gap: 0},
+		{Epoch: 900, Gap: 900},
+		{Epoch: 900, Gap: 1200},
+	} {
+		t.Run(fmt.Sprintf("epoch_%d_gap_%d", schedule.Epoch, schedule.Gap), func(t *testing.T) {
+			t.Parallel()
+
+			tester := newTester()
+			tester.configOverride = &params.ChainConfig{XDPoS: schedule}
+			defer tester.terminate()
+			if gaps := tester.downloader.gapPivotNumbers(2251); gaps != nil {
+				t.Fatalf("gap pivots = %v, want none", gaps)
+			}
+		})
 	}
 }
 
