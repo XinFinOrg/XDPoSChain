@@ -10,6 +10,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/eth/hooks"
+	"github.com/XinFinOrg/XDPoSChain/internal/testshort"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/stretchr/testify/assert"
 )
@@ -32,6 +33,7 @@ func (c *numberGapChain) GetHeaderByNumber(number uint64) *types.Header {
 // previous-penalty search cannot read a header, HookPenalty returns the error as missing
 // history instead of answering with an empty comeback list.
 func TestHookPenaltyFailsOnMissingPreviousPenaltyHeader(t *testing.T) {
+	testshort.Skip(t)
 	t.Parallel()
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)

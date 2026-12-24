@@ -149,11 +149,12 @@ func (c *missingBodyChain) GetBlock(hash common.Hash, number uint64) *types.Bloc
 // TestGetSigningTxCountFailsOnMissingBlock pins that a block the reward walk cannot
 // read fails the count. Skipping it would drop its signing txs and pay its signers less.
 func TestGetSigningTxCountFailsOnMissingBlock(t *testing.T) {
-	config := params.TestXDPoSMockChainConfig
+	config := params.TestXDPoSMockChainConfig.Clone()
 	engine, err := XDPoS.New(config, rawdb.NewMemoryDatabase())
 	if err != nil {
 		t.Fatalf("failed to create XDPoS engine: %v", err)
 	}
+	t.Cleanup(func() { _ = engine.Close() })
 	// Every header down to genesis is served, so the walk itself completes and
 	// only the missing bodies can fail it.
 	genesis := &types.Header{Number: big.NewInt(0)}
@@ -176,11 +177,12 @@ func TestGetSigningTxCountFailsOnMissingBlock(t *testing.T) {
 // TestGetSigningTxCountFailsOnMissingHeader pins that a header the reward walk cannot read
 // fails the count as missing history, like a missing block body.
 func TestGetSigningTxCountFailsOnMissingHeader(t *testing.T) {
-	config := params.TestXDPoSMockChainConfig
+	config := params.TestXDPoSMockChainConfig.Clone()
 	engine, err := XDPoS.New(config, rawdb.NewMemoryDatabase())
 	if err != nil {
 		t.Fatalf("failed to create XDPoS engine: %v", err)
 	}
+	t.Cleanup(func() { _ = engine.Close() })
 	parent := &types.Header{Number: big.NewInt(1)}
 	header := &types.Header{Number: big.NewInt(2), ParentHash: parent.Hash()}
 	chain := &missingBodyChain{config: config, headers: map[common.Hash]*types.Header{}}
