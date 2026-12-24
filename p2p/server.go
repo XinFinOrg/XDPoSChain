@@ -1293,6 +1293,15 @@ func penalizeBrowser(remoteRequested bool, reason DiscReason, err error) bool {
 	}
 }
 
+// browserPenalty reports whether a browser peer's disconnect requires the
+// reconnection cooldown, including violations recorded before teardown.
+func browserPenalty(p *Peer, remoteRequested bool, reason DiscReason, err error) bool {
+	if !p.rw.isBrowser() {
+		return false
+	}
+	return p.browserViolation.Load() || penalizeBrowser(remoteRequested, reason, err)
+}
+
 // penalizeBrowserIP records a longer reconnection cooldown for a browser peer's
 // source IP. Only the QUIC listener consults it. LAN and loopback addresses are
 // exempt.
@@ -1450,9 +1459,10 @@ func (srv *Server) runPeer(p *Peer) {
 	// Run the per-peer main loop.
 	remoteRequested, err, reason := p.run()
 
-	// A browser that disconnects due to an invalid message gets a longer
-	// reconnection cooldown on its source IP, applied to QUIC admissions only.
-	if p.rw.isBrowser() && penalizeBrowser(remoteRequested, reason, err) {
+	// A browser that disconnects due to an invalid message or a locally
+	// recorded violation gets a longer reconnection cooldown on its source IP,
+	// applied to QUIC admissions only.
+	if browserPenalty(p, remoteRequested, reason, err) {
 		srv.penalizeBrowserIP(p.rw)
 	}
 

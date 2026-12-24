@@ -1208,6 +1208,68 @@ func TestPenalizeBrowser(t *testing.T) {
 	}
 }
 
+func TestBrowserPenaltyIncludesMarkedViolation(t *testing.T) {
+	node, err := signBrowser(&enr.Record{}, enode.ID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newBrowserPeer := func() *Peer {
+		return newPeer(log.Root(), &conn{node: node}, nil)
+	}
+	writeErr := errors.New("write failed")
+	if browserPenalty(newBrowserPeer(), false, DiscSubprotocolError, writeErr) {
+		t.Fatal("unmarked browser peer with a write error was penalized")
+	}
+	marked := newBrowserPeer()
+	marked.MarkBrowserViolation()
+	tests := []struct {
+		name            string
+		remoteRequested bool
+		reason          DiscReason
+		err             error
+	}{
+		{"competing read failure", false, DiscNetworkError, writeErr},
+		{"competing subprotocol failure", false, DiscSubprotocolError, writeErr},
+		{"remote disconnect", true, DiscQuitting, nil},
+	}
+	for _, tt := range tests {
+		if !browserPenalty(marked, tt.remoteRequested, tt.reason, tt.err) {
+			t.Errorf("%s: marked browser peer was not penalized", tt.name)
+		}
+	}
+	plain := newPeer(log.Root(), &conn{node: newNode(enode.ID{2}, "")}, nil)
+	plain.MarkBrowserViolation()
+	if browserPenalty(plain, false, DiscProtocolError, nil) {
+		t.Fatal("non-browser peer was penalized")
+	}
+}
+
+func TestBrowserViolationSurvivesTeardown(t *testing.T) {
+	node, err := signBrowser(&enr.Record{}, enode.ID{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd1, fd2 := net.Pipe()
+	key := newkey()
+	proto := Protocol{
+		Name:    "violate",
+		Version: 1,
+		Length:  2,
+		Run: func(p *Peer, rw MsgReadWriter) error {
+			p.MarkBrowserViolation()
+			return Send(rw, 1, uint(1))
+		},
+	}
+	c := &conn{fd: fd1, node: node, transport: newTestTransport(&key.PublicKey, fd1, nil)}
+	c.caps = []Cap{proto.cap()}
+	peer := newPeer(log.Root(), c, []Protocol{proto})
+	fd2.Close()
+	remoteRequested, err, reason := peer.run()
+	if !browserPenalty(peer, remoteRequested, reason, err) {
+		t.Fatalf("marked browser violation lost after teardown: remote=%v reason=%v err=%v", remoteRequested, reason, err)
+	}
+}
+
 func TestClassifyReadError(t *testing.T) {
 	tests := []struct {
 		name       string

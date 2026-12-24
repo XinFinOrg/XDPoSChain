@@ -24,6 +24,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common/mclock"
@@ -108,6 +109,10 @@ type Peer struct {
 	// events receives message send / receive events if set
 	events   *event.Feed
 	testPipe *MsgPipeRW // for testing
+
+	// browserViolation records a locally detected violation so the server
+	// penalizes the peer regardless of which error path ends the connection.
+	browserViolation atomic.Bool
 }
 
 // NewPeer returns a peer for testing purposes.
@@ -207,6 +212,14 @@ func (p *Peer) Inbound() bool {
 // over QUIC, budgeted separately from other peers.
 func (p *Peer) IsBrowser() bool {
 	return p.rw.isBrowser()
+}
+
+// MarkBrowserViolation records a protocol violation detected locally on the
+// browser connection. The server applies the browser reconnection cooldown
+// when the peer is torn down even if the teardown is reported as a transport
+// failure.
+func (p *Peer) MarkBrowserViolation() {
+	p.browserViolation.Store(true)
 }
 
 func newPeer(log log.Logger, conn *conn, protocols []Protocol) *Peer {
