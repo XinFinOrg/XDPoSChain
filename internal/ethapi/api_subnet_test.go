@@ -19,6 +19,7 @@ package ethapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"slices"
 	"testing"
@@ -271,6 +272,7 @@ func TestCheckpointPenalties(t *testing.T) {
 		if err != nil {
 			t.Fatalf("XDPoS.New: %v", err)
 		}
+		defer engine.Close()
 		// Build a 21-block linear header chain with NO stored gap snapshot at block 10.
 		hdrs := make(map[uint64]*types.Header)
 		byHash := make(map[common.Hash]*types.Header)
@@ -282,6 +284,23 @@ func TestCheckpointPenalties(t *testing.T) {
 				Difficulty: big.NewInt(1),
 				Subnet:     true,
 			}
+			if n == epoch {
+				extra, err := (&types.ExtraFields_v2{
+					Round: types.Round(epoch),
+					QuorumCert: &types.QuorumCert{
+						ProposedBlockInfo: &types.BlockInfo{
+							Hash:   prev,
+							Round:  types.Round(epoch - 1),
+							Number: big.NewInt(int64(epoch - 1)),
+						},
+					},
+				}).EncodeToBytes()
+				if err != nil {
+					t.Fatalf("encode v2 extra: %v", err)
+				}
+				h.Extra = extra
+				h.Validators = types.PackAddresses([]common.Address{a1})
+			}
 			hdrs[n] = h
 			byHash[h.Hash()] = h
 			prev = h.Hash()
@@ -290,8 +309,8 @@ func TestCheckpointPenalties(t *testing.T) {
 			&stubCheckpointBackend{cfg: cfg, engine: engine, headers: hdrs},
 			&stubChainReader{headers: hdrs, byHash: byHash},
 		)
-		if _, err := api.checkpointPenalties(context.Background(), hdrs[epoch]); err == nil {
-			t.Fatal("expected subnet checkpointPenalties to propagate missing gap snapshot error")
+		if _, err := api.checkpointPenalties(t.Context(), hdrs[epoch]); !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+			t.Fatalf("subnet checkpointPenalties error = %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
 		}
 	})
 }

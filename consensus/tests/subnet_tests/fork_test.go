@@ -133,7 +133,6 @@ func TestSubnetMissingGapSnapshotNotCachedAndPropagatesError(t *testing.T) {
 	}
 	rawdb.DeleteXdposSnapshot(h.db, gapHeader.Hash())
 
-	type headerOnlyReader struct{ consensus.ChainReader }
 	noStateReader := headerOnlyReader{h.bc}
 
 	// Masternode lookup still works during sync even without the gap snapshot.
@@ -190,6 +189,10 @@ func TestSubnetMissingLocalAncestorReturnsGapSnapshotUnavailable(t *testing.T) {
 	if !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
 		t.Fatalf("missing ancestor block body error = %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
 	}
+}
+
+type headerOnlyReader struct {
+	consensus.ChainReader
 }
 
 type omitHeaderChain struct {
@@ -349,6 +352,205 @@ func TestSubnetHeavierForkUnblocksSplitSegments(t *testing.T) {
 		t.Fatalf("canon head = %d (%s), want heavier fork head %d (%s)",
 			canon.head().NumberU64(), canon.head().Hash().Hex(),
 			fork.head().NumberU64(), fork.head().Hash().Hex())
+	}
+}
+
+// TestSubnetUnauthenticatedGapPlusOneDoesNotRebuildAncestors verifies that an
+// unauthenticated or off-turn gap+1 header built on top of a stateless
+// sidechain gap block fails authentication before gap-snapshot verification and
+// does not trigger pruned-ancestor rebuilds.
+func TestSubnetUnauthenticatedGapPlusOneDoesNotRebuildAncestors(t *testing.T) {
+	gapNum := uint64(2*testEpoch - testGap) // 30
+	canon := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
+	canon.extend(testEpoch+5, nil)
+
+	fork := canon.replica()
+	fork.offline = make(map[common.Address]bool)
+	for n := uint64(1); n <= testEpoch+5; n++ {
+		fork.insert(canon.bc.GetBlockByNumber(n))
+	}
+	canon.offline[canon.nodes[1].addr] = true
+	canon.extend(testEpoch+16, nil)
+
+	fork.offline[fork.nodes[2].addr] = true
+	fork.extend(gapNum+1, func(n uint64) blockOpts {
+		if n != gapNum {
+			return blockOpts{}
+		}
+		target := fork.head()
+		return blockOpts{txs: func(*types.Header) []*types.Transaction {
+			sender := fork.nodes[0]
+			return []*types.Transaction{fork.signingTx(sender, fork.stateAtHead().GetNonce(sender.addr), target.NumberU64(), target.Hash())}
+		}}
+	})
+
+	forkGap := fork.bc.GetHeaderByNumber(gapNum)
+	if canon.bc.HasState(forkGap.Root) {
+		t.Fatalf("expected fork gap block %d to have a state root unknown to canon", gapNum)
+	}
+	batch := canon.db.NewBatch()
+	for n := uint64(testEpoch + 6); n <= gapNum; n++ {
+		blk := fork.bc.GetBlockByNumber(n)
+		rawdb.WriteBlock(batch, blk)
+		rawdb.WriteTd(batch, blk.Hash(), n, new(big.Int).SetUint64(n+1))
+	}
+	if err := batch.Write(); err != nil {
+		t.Fatalf("write stateless sidechain segment: %v", err)
+	}
+	if canon.bc.GetTd(forkGap.Hash(), gapNum) == nil {
+		t.Fatalf("expected stored TD for stateless fork gap block %d", gapNum)
+	}
+
+	validGapPlusOne := fork.bc.GetBlockByNumber(gapNum + 1)
+
+	zeroSealHdr := types.CopyHeader(validGapPlusOne.Header())
+	zeroSealHdr.Coinbase = common.Address{}
+	zeroSealHdr.Validator = make([]byte, utils.ExtraSeal)
+	zeroSealBlk := validGapPlusOne.WithSeal(zeroSealHdr)
+
+	if err := canon.engine.VerifyHeader(canon.bc, zeroSealBlk.Header(), true); err == nil || errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+		t.Fatalf("VerifyHeader(zero seal) = %v, want non-nil seal error (not ErrGapSnapshotUnavailable)", err)
+	}
+	if _, err := canon.bc.InsertChain(types.Blocks{zeroSealBlk}); err == nil || errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+		t.Fatalf("InsertChain(zero seal) = %v, want non-nil seal error (not ErrGapSnapshotUnavailable)", err)
+	}
+	if canon.bc.HasState(forkGap.Root) {
+		t.Fatalf("zero-seal gap+1 block rebuilt stateless fork gap block %d", gapNum)
+	}
+
+	outsider := fork.nodes[4]
+	outsiderHdr := types.CopyHeader(validGapPlusOne.Header())
+	outsiderHdr.Coinbase = outsider.addr
+	fork.seal(outsiderHdr, outsider.key)
+	outsiderBlk := validGapPlusOne.WithSeal(outsiderHdr)
+
+	if err := canon.engine.VerifyHeader(canon.bc, outsiderBlk.Header(), true); !errors.Is(err, utils.ErrValidatorNotWithinMasternodes) {
+		t.Fatalf("VerifyHeader(outsider seal) = %v, want %v", err, utils.ErrValidatorNotWithinMasternodes)
+	}
+	if _, err := canon.bc.InsertChain(types.Blocks{outsiderBlk}); !errors.Is(err, utils.ErrValidatorNotWithinMasternodes) {
+		t.Fatalf("InsertChain(outsider seal) = %v, want %v", err, utils.ErrValidatorNotWithinMasternodes)
+	}
+	if canon.bc.HasState(forkGap.Root) {
+		t.Fatalf("outsider-signed gap+1 block rebuilt stateless fork gap block %d", gapNum)
+	}
+
+	var offTurn *testNode
+	for _, mn := range fork.nodes[:4] {
+		if mn.addr != validGapPlusOne.Coinbase() {
+			offTurn = mn
+			break
+		}
+	}
+	offTurnHdr := types.CopyHeader(validGapPlusOne.Header())
+	offTurnHdr.Coinbase = offTurn.addr
+	fork.seal(offTurnHdr, offTurn.key)
+	offTurnBlk := validGapPlusOne.WithSeal(offTurnHdr)
+
+	if err := canon.engine.VerifyHeader(canon.bc, offTurnBlk.Header(), true); !errors.Is(err, utils.ErrNotItsTurn) {
+		t.Fatalf("VerifyHeader(off-turn seal) = %v, want %v", err, utils.ErrNotItsTurn)
+	}
+	if _, err := canon.bc.InsertChain(types.Blocks{offTurnBlk}); !errors.Is(err, utils.ErrNotItsTurn) {
+		t.Fatalf("InsertChain(off-turn seal) = %v, want %v", err, utils.ErrNotItsTurn)
+	}
+	if canon.bc.HasState(forkGap.Root) {
+		t.Fatalf("off-turn gap+1 block rebuilt stateless fork gap block %d", gapNum)
+	}
+
+	// Positive contrast: the genuinely signed gap+1 block triggers the rebuild.
+	if _, err := canon.bc.InsertChain(types.Blocks{validGapPlusOne}); err != nil {
+		t.Fatalf("InsertChain(valid gap+1) failed: %v", err)
+	}
+	if !canon.bc.HasState(forkGap.Root) {
+		t.Fatalf("expected valid gap+1 block to rebuild stateless fork gap block %d", gapNum)
+	}
+}
+
+// TestSubnetFinalizedForkGapPlusOneDoesNotRebuildAncestors verifies that a
+// validly signed gap+1 block on a stateless non-canonical gap block at or below
+// the canonical committed block height does not trigger pruned-ancestor rebuilds
+// or move the canonical head.
+func TestSubnetFinalizedForkGapPlusOneDoesNotRebuildAncestors(t *testing.T) {
+	gapNum := uint64(2*testEpoch - testGap) // 30
+	canon := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
+	canon.extend(testEpoch+5, nil)
+
+	fork := canon.replica()
+	fork.offline = make(map[common.Address]bool)
+	for n := uint64(1); n <= testEpoch+5; n++ {
+		fork.insert(canon.bc.GetBlockByNumber(n))
+	}
+	// Keep all canonical masternodes online so consecutive canonical blocks have
+	// continuous rounds and a single QC commits the grandparent under the 3-chain rule.
+	canon.extend(testEpoch+16, nil)
+
+	fork.offline[fork.nodes[2].addr] = true
+	fork.extend(testEpoch+18, func(n uint64) blockOpts {
+		if n != gapNum {
+			return blockOpts{}
+		}
+		target := fork.head()
+		return blockOpts{txs: func(*types.Header) []*types.Transaction {
+			sender := fork.nodes[0]
+			return []*types.Transaction{fork.signingTx(sender, fork.stateAtHead().GetNonce(sender.addr), target.NumberU64(), target.Hash())}
+		}}
+	})
+
+	forkGap := fork.bc.GetHeaderByNumber(gapNum)
+	if canon.bc.GetCanonicalHash(gapNum) == forkGap.Hash() {
+		t.Fatalf("expected fork gap block %d to be non-canonical", gapNum)
+	}
+	if canon.bc.HasState(forkGap.Root) {
+		t.Fatalf("expected fork gap block %d to have a state root unknown to canon", gapNum)
+	}
+	batch := canon.db.NewBatch()
+	for n := uint64(testEpoch + 6); n <= gapNum; n++ {
+		blk := fork.bc.GetBlockByNumber(n)
+		rawdb.WriteBlock(batch, blk)
+		rawdb.WriteTd(batch, blk.Hash(), n, new(big.Int).SetUint64(n+1))
+	}
+	if err := batch.Write(); err != nil {
+		t.Fatalf("write stateless sidechain segment: %v", err)
+	}
+	if canon.bc.GetTd(forkGap.Hash(), gapNum) == nil {
+		t.Fatalf("expected stored TD for stateless fork gap block %d", gapNum)
+	}
+
+	var cont types.Blocks
+	for n := gapNum + 1; n <= testEpoch+18; n++ {
+		cont = append(cont, fork.bc.GetBlockByNumber(n))
+	}
+	// Confirm the gap+1 block passes seal/leader verification and reaches
+	// ErrGapSnapshotUnavailable so insertChain enters the finality gate.
+	if err := canon.engine.VerifyHeader(canon.bc, cont[0].Header(), true); !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+		t.Fatalf("VerifyHeader(valid gap+1 on stateless fork) = %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
+	}
+
+	canonHeadBefore := canon.head()
+	for _, qcBlockNum := range []uint64{gapNum + 2, gapNum + 4} {
+		wantCommitted := qcBlockNum - 2
+		qc := canon.quorumCert(canon.bc.GetBlockByNumber(qcBlockNum))
+		if err := canon.engine.EngineV2.SyncInfoHandler(canon.bc, &types.SyncInfo{
+			HighestQuorumCert:  qc,
+			HighestTimeoutCert: &types.TimeoutCert{},
+		}); err != nil {
+			t.Fatalf("SyncInfoHandler(block %d): %v", qcBlockNum, err)
+		}
+		committed := canon.engine.EngineV2.GetLatestCommittedBlockInfo()
+		if committed == nil || committed.Number.Uint64() != wantCommitted || canon.bc.GetCanonicalHash(wantCommitted) != committed.Hash {
+			t.Fatalf("committed block = %+v, want canonical block %d", committed, wantCommitted)
+		}
+
+		if _, err := canon.bc.InsertChain(cont); !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+			t.Fatalf("InsertChain(finalized-away fork, committed=%d) = %v, want %v", wantCommitted, err, consensus.ErrGapSnapshotUnavailable)
+		}
+		if canon.bc.HasState(forkGap.Root) {
+			t.Fatalf("finalized-away fork gap block %d was rebuilt when canonical committed=%d", gapNum, wantCommitted)
+		}
+		if canon.head().Hash() != canonHeadBefore.Hash() {
+			t.Fatalf("canon head = %d (%s), want unchanged %d (%s)",
+				canon.head().NumberU64(), canon.head().Hash().Hex(),
+				canonHeadBefore.NumberU64(), canonHeadBefore.Hash().Hex())
+		}
 	}
 }
 

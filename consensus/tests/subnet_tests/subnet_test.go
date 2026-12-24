@@ -28,11 +28,9 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
-	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
-	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
 )
 
@@ -572,28 +570,7 @@ func TestSubnetGetStandbynodes(t *testing.T) {
 		t.Fatalf("XDPoS.New failed: %v", err)
 	}
 	defer coldEngine.Close()
-	if _, err := coldEngine.EngineV2.GetStandbynodes(&headerOnlyChainReader{h.bc}, head); !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+	if _, err := coldEngine.EngineV2.GetStandbynodes(headerOnlyReader{h.bc}, head); !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
 		t.Fatalf("GetStandbynodes with missing snapshot = %v, want %v (gap %d)", err, consensus.ErrGapSnapshotUnavailable, gapHeader.Number)
 	}
-}
-
-// headerOnlyChainReader exposes headers without StateAt so getSnapshotByHash
-// cannot rebuild a missing subnet gap snapshot from state.
-type headerOnlyChainReader struct {
-	bc *core.BlockChain
-}
-
-func (r *headerOnlyChainReader) Config() *params.ChainConfig  { return r.bc.Config() }
-func (r *headerOnlyChainReader) CurrentHeader() *types.Header { return r.bc.CurrentHeader() }
-func (r *headerOnlyChainReader) GetHeader(h common.Hash, n uint64) *types.Header {
-	return r.bc.GetHeader(h, n)
-}
-func (r *headerOnlyChainReader) GetHeaderByNumber(n uint64) *types.Header {
-	return r.bc.GetHeaderByNumber(n)
-}
-func (r *headerOnlyChainReader) GetHeaderByHash(h common.Hash) *types.Header {
-	return r.bc.GetHeaderByHash(h)
-}
-func (r *headerOnlyChainReader) GetBlock(h common.Hash, n uint64) *types.Block {
-	return r.bc.GetBlock(h, n)
 }
