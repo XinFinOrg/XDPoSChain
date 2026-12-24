@@ -438,7 +438,7 @@ var (
 		TIPXDCXLendingBlock:         big.NewInt(23779191),
 		TIPXDCXCancellationFeeBlock: big.NewInt(23779191),
 		TIPTRC21FeeBlock:            big.NewInt(23779191),
-		TIPBaseFeeBurnBlock:         nil,
+		TIPBaseFeeBurnBlock:         big.NewInt(87065000),
 		Gas50xBlock:                 big.NewInt(56828700),
 		Gas2500xBlock:               big.NewInt(83600000),
 		BerlinBlock:                 big.NewInt(61290000),

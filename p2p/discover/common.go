@@ -115,10 +115,3 @@ func (s *SharedUDPConn) ReadFromUDP(b []byte) (n int, addr *net.UDPAddr, err err
 func (s *SharedUDPConn) Close() error {
 	return nil
 }
-
-func min(x, y int) int {
-	if x > y {
-		return y
-	}
-	return x
-}

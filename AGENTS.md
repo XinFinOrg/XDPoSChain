@@ -2,8 +2,18 @@
 
 ## Guidelines
 
-- **Keep changes minimal and focused.** Only modify code directly related to the task at hand. Do not refactor unrelated code, rename existing variables or functions for style, or bundle unrelated fixes into the same commit or PR.
+- **Keep bug fixes in their own PR.** Only fix the bug the task is about. If you find other bugs along the way, fix them in a separate PR (or report them) instead of bundling them into the same commit or PR. Refactoring, renames, and similar cleanups may be included in the same PR.
 - **Do not add, remove, or update dependencies** unless the task explicitly requires it.
+- **Check upstream before fixing a bug.** Before writing your own fix, search [go-ethereum](https://github.com/ethereum/go-ethereum) (code, issues, PRs and commits) for the same bug or the same code path. If upstream has already fixed it, port that fix first, keeping its structure and naming, and cite the upstream PR or commit in the PR description. Write an XDC-specific fix only when upstream has no fix or its fix does not apply (for example, XDPoS-only code); say in the PR description what you searched and why the upstream fix was not used. List every deviation from an upstream fix with a one-line reason.
+- **Reuse existing functions.** When a function almost does what you need, change it instead of adding a near-duplicate next to it. If callers need to know that it failed, add an error (or another) return value and update every caller to handle it. Do not add a parallel variant such as `GetFooStrict` just to avoid touching the existing callers; add a new function only when its behaviour really differs.
+- **Default to no comment.** Keep or add a comment only if a maintainer reading the code months later would lose non-obvious information without it.
+  - Worth a comment: why the code is done this way, an invariant or subtle edge case, an external or compatibility constraint, an ordering, concurrency or security constraint, a workaround, or why a simpler version would be wrong.
+  - Delete, do not polish, comments that restate the code, narrate control flow, label a declaration, or repeat its name, type or signature. Words like "Never" or "Important" do not make a comment necessary.
+  - Write doc comments only when they add contract information the signature cannot show, such as error behaviour, side effects, preconditions, units or special values.
+  - Never invent a rationale. Base it on the code, tests, specs or an issue; if there is none, leave the comment out.
+  - Describe the code as it is. Do not narrate history ("now", "previously", "no longer") or refer to the PR, review or conversation. Update or remove comments your change makes stale.
+  - When a comment covers for confusing code, prefer a small clarifying change such as a better local name.
+  - Keep machine-significant comments intact: build tags, `//go:` directives, `//nolint`, generated-code markers and license headers.
 
 ## Pre-Commit Checklist
 

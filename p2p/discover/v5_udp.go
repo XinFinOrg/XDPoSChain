@@ -25,6 +25,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -44,6 +46,11 @@ const (
 	respTimeoutV5 = 700 * time.Millisecond
 )
 
+// ErrNoSession is returned by TalkRequestToID when the request cannot be sent
+// or completed without an ENR handshake, either because no session exists for
+// the endpoint or because the remote requested a new handshake.
+var ErrNoSession = errors.New("no session for endpoint")
+
 // codecV5 is implemented by v5wire.Codec (and testCodec).
 //
 // The UDPv5 transport is split into two objects: the codec object deals with
@@ -51,6 +58,24 @@ const (
 type codecV5 interface {
 	// Encode encodes a packet.
 	Encode(enode.ID, string, v5wire.Packet, *v5wire.Whoareyou) ([]byte, v5wire.Nonce, error)
+
+	// EncodeWithSession encodes a packet using the given session.
+	EncodeWithSession(enode.ID, string, v5wire.Packet, *v5wire.Session) ([]byte, v5wire.Nonce, error)
+
+	// EncodeHandshake encodes a handshake packet without caching the new
+	// session. The session is returned so the caller can install it after the
+	// packet has been written.
+	EncodeHandshake(enode.ID, string, v5wire.Packet, *v5wire.Whoareyou) ([]byte, v5wire.Nonce, *v5wire.Session, error)
+
+	// Session returns the cached confirmed session for a node, if any.
+	Session(enode.ID, string) *v5wire.Session
+
+	// CachedSession returns the current cached session for a node, if any,
+	// including a session not yet confirmed by an inbound packet.
+	CachedSession(enode.ID, string) *v5wire.Session
+
+	// StoreSession adds a session to the codec's session cache.
+	StoreSession(enode.ID, string, *v5wire.Session)
 
 	// decode decodes a packet. It returns a *v5wire.Unknown packet if decryption fails.
 	// The *enode.Node return value is non-nil when the input contains a handshake response.
@@ -74,8 +99,7 @@ type UDPv5 struct {
 	logcontext []interface{}
 
 	// talkreq handler registry
-	trlock     sync.Mutex
-	trhandlers map[string]TalkRequestHandler
+	talk *talkSystem
 
 	// channels into dispatch
 	packetInCh    chan ReadPacket
@@ -83,6 +107,7 @@ type UDPv5 struct {
 	callCh        chan *callV5
 	callDoneCh    chan *callV5
 	respTimeoutCh chan *callTimeout
+	sendCh        chan sendRequest
 	unhandled     chan<- ReadPacket
 
 	// state of dispatch
@@ -98,12 +123,20 @@ type UDPv5 struct {
 	wg             sync.WaitGroup
 }
 
-// TalkRequestHandler callback processes a talk request and optionally returns a reply
-type TalkRequestHandler func(enode.ID, *net.UDPAddr, []byte) []byte
+type sendRequest struct {
+	destID     enode.ID
+	destAddr   *net.UDPAddr
+	session    *v5wire.Session
+	msg        v5wire.Packet
+	pendingKey talkEndpoint
+}
 
 // callV5 represents a remote procedure call against another node.
 type callV5 struct {
-	node         *enode.Node
+	id   enode.ID
+	addr *net.UDPAddr
+	node *enode.Node // This is required to perform handshakes.
+
 	packet       v5wire.Packet
 	responseType byte // expected packet type of response
 	reqid        []byte
@@ -150,12 +183,12 @@ func newUDPv5(conn UDPConn, ln *enode.LocalNode, cfg Config) (*UDPv5, error) {
 		log:          cfg.Log,
 		validSchemes: cfg.ValidSchemes,
 		clock:        cfg.Clock,
-		trhandlers:   make(map[string]TalkRequestHandler),
 		// channels into dispatch
 		packetInCh:    make(chan ReadPacket, 1),
 		readNextCh:    make(chan struct{}, 1),
 		callCh:        make(chan *callV5),
 		callDoneCh:    make(chan *callV5),
+		sendCh:        make(chan sendRequest),
 		respTimeoutCh: make(chan *callTimeout),
 		unhandled:     cfg.Unhandled,
 		// state of dispatch
@@ -167,6 +200,7 @@ func newUDPv5(conn UDPConn, ln *enode.LocalNode, cfg Config) (*UDPv5, error) {
 		closeCtx:       closeCtx,
 		cancelCloseCtx: cancelCloseCtx,
 	}
+	t.talk = newTalkSystem(t)
 	tab, err := newTable(t, t.db, cfg)
 	if err != nil {
 		return nil, err
@@ -185,6 +219,7 @@ func (t *UDPv5) Close() {
 	t.closeOnce.Do(func() {
 		t.cancelCloseCtx()
 		t.conn.Close()
+		t.talk.wait()
 		t.wg.Wait()
 		t.tab.close()
 	})
@@ -238,17 +273,39 @@ func (t *UDPv5) LocalNode() *enode.LocalNode {
 
 // RegisterTalkHandler adds a handler for 'talk requests'. The handler function is called
 // whenever a request for the given protocol is received and should return the response
-// data or nil.
+// data or nil. The handler may be called concurrently for different requests.
 func (t *UDPv5) RegisterTalkHandler(protocol string, handler TalkRequestHandler) {
-	t.trlock.Lock()
-	defer t.trlock.Unlock()
-	t.trhandlers[protocol] = handler
+	t.talk.register(protocol, handler)
 }
 
-// TalkRequest sends a talk request to n and waits for a response.
+// TalkRequest sends a talk request to a node and waits for a response.
 func (t *UDPv5) TalkRequest(n *enode.Node, protocol string, request []byte) ([]byte, error) {
 	req := &v5wire.TalkRequest{Protocol: protocol, Message: request}
-	resp := t.call(n, v5wire.TalkResponseMsg, req)
+	resp := t.callToNode(n, v5wire.TalkResponseMsg, req)
+	defer t.callDone(resp)
+	select {
+	case respMsg := <-resp.ch:
+		return respMsg.(*v5wire.TalkResponse).Message, nil
+	case err := <-resp.err:
+		return nil, err
+	}
+}
+
+// TalkRequestToID sends a talk request to a node and waits for a response.
+//
+// Unlike TalkRequest, TalkRequestToID cannot start a handshake because it does not
+// have the node record. It requires an existing session with the given ID and
+// address, established by a prior request such as TalkRequest.
+//
+// When no session exists or the remote requests a handshake, the returned
+// error matches ErrNoSession; callers with a node record can retry with
+// TalkRequest.
+func (t *UDPv5) TalkRequestToID(id enode.ID, addr *net.UDPAddr, protocol string, request []byte) ([]byte, error) {
+	if addr == nil || addr.IP.To16() == nil || addr.IP.IsUnspecified() || addr.IP.IsMulticast() || addr.IP.Equal(net.IPv4bcast) || addr.Port < 1 || addr.Port > 0xFFFF {
+		return nil, errors.New("invalid address")
+	}
+	req := &v5wire.TalkRequest{Protocol: protocol, Message: request}
+	resp := t.callToID(id, addr, v5wire.TalkResponseMsg, req)
 	defer t.callDone(resp)
 	select {
 	case respMsg := <-resp.ch:
@@ -339,7 +396,7 @@ func lookupDistances(target, dest enode.ID) (dists []uint) {
 // ping calls PING on a node and waits for a PONG response.
 func (t *UDPv5) ping(n *enode.Node) (uint64, error) {
 	req := &v5wire.Ping{ENRSeq: t.localNode.Node().Seq()}
-	resp := t.call(n, v5wire.PongMsg, req)
+	resp := t.callToNode(n, v5wire.PongMsg, req)
 	defer t.callDone(resp)
 
 	select {
@@ -364,7 +421,7 @@ func (t *UDPv5) RequestENR(n *enode.Node) (*enode.Node, error) {
 
 // findnode calls FINDNODE on a node and waits for responses.
 func (t *UDPv5) findnode(n *enode.Node, distances []uint) ([]*enode.Node, error) {
-	resp := t.call(n, v5wire.NodesMsg, &v5wire.Findnode{Distances: distances})
+	resp := t.callToNode(n, v5wire.NodesMsg, &v5wire.Findnode{Distances: distances})
 	return t.waitForNodes(resp, distances)
 }
 
@@ -407,48 +464,120 @@ func (t *UDPv5) verifyResponseNode(c *callV5, r *enr.Record, distances []uint, s
 	if err != nil {
 		return nil, err
 	}
-	if err := netutil.CheckRelayIP(c.node.IP(), node.IP()); err != nil {
+	if err := netutil.CheckRelayIP(c.addr.IP, node.IP()); err != nil {
 		return nil, err
 	}
 	if t.netrestrict != nil && !t.netrestrict.Contains(node.IP()) {
 		return nil, errors.New("not contained in netrestrict list")
 	}
-	if c.node.UDP() <= 1024 {
+	if node.UDP() <= 1024 {
 		return nil, errLowPort
 	}
 	if distances != nil {
-		nd := enode.LogDist(c.node.ID(), node.ID())
-		if !containsUint(uint(nd), distances) {
+		nd := enode.LogDist(c.id, node.ID())
+		if !slices.Contains(distances, uint(nd)) {
 			return nil, errors.New("does not match any requested distance")
 		}
 	}
 	if _, ok := seen[node.ID()]; ok {
-		return nil, fmt.Errorf("duplicate record")
+		return nil, errors.New("duplicate record")
 	}
 	seen[node.ID()] = struct{}{}
 	return node, nil
 }
 
-func containsUint(x uint, xs []uint) bool {
-	for _, v := range xs {
-		if x == v {
-			return true
+// callToNode sends the given call and sets up a handler for response packets (of message
+// type responseType). Responses are dispatched to the call's response channel.
+func (t *UDPv5) callToNode(n *enode.Node, responseType byte, req v5wire.Packet) *callV5 {
+	addr := &net.UDPAddr{IP: n.IP(), Port: n.UDP()}
+	if addr.IP.IsLinkLocalUnicast() {
+		if local, ok := t.conn.LocalAddr().(*net.UDPAddr); ok {
+			addr.Zone = local.Zone
 		}
 	}
-	return false
+	c := &callV5{id: n.ID(), addr: addr, node: n}
+	t.initCall(c, responseType, req)
+	return c
 }
 
-// call sends the given call and sets up a handler for response packets (of message type
-// responseType). Responses are dispatched to the call's response channel.
-func (t *UDPv5) call(node *enode.Node, responseType byte, packet v5wire.Packet) *callV5 {
-	c := &callV5{
-		node:         node,
-		packet:       packet,
-		responseType: responseType,
-		reqid:        make([]byte, 8),
-		ch:           make(chan v5wire.Packet, 1),
-		err:          make(chan error, 1),
+// callToID is like callToNode, but for cases where the node record is not available.
+func (t *UDPv5) callToID(id enode.ID, addr *net.UDPAddr, responseType byte, req v5wire.Packet) *callV5 {
+	c := &callV5{id: id, addr: copyUDPAddr(addr)}
+	t.initCall(c, responseType, req)
+	return c
+}
+
+// copyUDPAddr returns a deep copy of addr, including its IP bytes.
+func copyUDPAddr(addr *net.UDPAddr) *net.UDPAddr {
+	if addr == nil {
+		return nil
 	}
+	c := *addr
+	c.IP = append(net.IP(nil), addr.IP...)
+	return &c
+}
+
+// normalizeZone resolves an IPv6 zone numeric interface index to its
+// interface name. Non-numeric zones and numeric names matching an existing
+// interface are returned unchanged.
+func normalizeZone(zone string) string {
+	if zone == "" {
+		return ""
+	}
+	idx, err := strconv.Atoi(zone)
+	if err != nil {
+		return zone
+	}
+	if _, err := net.InterfaceByName(zone); err == nil {
+		return zone
+	}
+	if ifi, err := net.InterfaceByIndex(idx); err == nil {
+		return ifi.Name
+	}
+	return zone
+}
+
+// effectiveZone returns the normalized zone of addr when its IP is a scoped
+// IPv6 address. Zones are ignored for IPv4 and unscoped IPv6 addresses.
+func effectiveZone(addr *net.UDPAddr) string {
+	if addr.Zone == "" || addr.IP.To4() != nil {
+		return ""
+	}
+	if addr.IP.IsLinkLocalUnicast() || addr.IP.IsLinkLocalMulticast() || addr.IP.IsInterfaceLocalMulticast() {
+		return normalizeZone(addr.Zone)
+	}
+	return ""
+}
+
+// endpointString returns the canonical string form of addr, with IPv6 zone
+// normalized so equivalent zone values map to the same session key.
+func endpointString(addr *net.UDPAddr) string {
+	if addr == nil {
+		return ""
+	}
+	zone := effectiveZone(addr)
+	if addr.Zone == zone {
+		return addr.String()
+	}
+	c := *addr
+	c.Zone = zone
+	return c.String()
+}
+
+// sameUDPAddr reports whether a and b identify the same UDP endpoint.
+func sameUDPAddr(a, b *net.UDPAddr) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.IP.Equal(b.IP) && a.Port == b.Port && effectiveZone(a) == effectiveZone(b)
+}
+
+func (t *UDPv5) initCall(c *callV5, responseType byte, packet v5wire.Packet) {
+	c.packet = packet
+	c.responseType = responseType
+	c.reqid = make([]byte, 8)
+	c.ch = make(chan v5wire.Packet, 1)
+	c.err = make(chan error, 1)
 	// Assign request ID.
 	crand.Read(c.reqid)
 	packet.SetRequestID(c.reqid)
@@ -456,9 +585,11 @@ func (t *UDPv5) call(node *enode.Node, responseType byte, packet v5wire.Packet) 
 	select {
 	case t.callCh <- c:
 	case <-t.closeCtx.Done():
-		c.err <- errClosed
+		select {
+		case c.err <- errClosed:
+		default:
+		}
 	}
-	return c
 }
 
 // callDone tells dispatch that the active call is done.
@@ -500,26 +631,48 @@ func (t *UDPv5) dispatch() {
 	for {
 		select {
 		case c := <-t.callCh:
-			id := c.node.ID()
-			t.callQueue[id] = append(t.callQueue[id], c)
-			t.sendNextCall(id)
+			t.callQueue[c.id] = append(t.callQueue[c.id], c)
+			t.sendNextCall(c.id)
 
 		case ct := <-t.respTimeoutCh:
-			active := t.activeCallByNode[ct.c.node.ID()]
+			active := t.activeCallByNode[ct.c.id]
 			if ct.c == active && ct.timer == active.timeout {
-				ct.c.err <- errTimeout
+				select {
+				case ct.c.err <- errTimeout:
+				default:
+				}
 			}
 
 		case c := <-t.callDoneCh:
-			id := c.node.ID()
-			active := t.activeCallByNode[id]
+			active := t.activeCallByNode[c.id]
 			if active != c {
+				if t.closeCtx.Err() != nil {
+					continue
+				}
 				panic("BUG: callDone for inactive call")
 			}
-			c.timeout.Stop()
+			if c.timeout != nil {
+				c.timeout.Stop()
+			}
 			delete(t.activeCallByAuth, c.nonce)
-			delete(t.activeCallByNode, id)
-			t.sendNextCall(id)
+			delete(t.activeCallByNode, c.id)
+			t.sendNextCall(c.id)
+
+		case r := <-t.sendCh:
+			// Use the current cached session for replies, even if it has not
+			// been confirmed by an inbound packet yet. Fall back to the latest
+			// retained session only if the cache entry has been evicted, then
+			// to the snapshot captured when the request arrived.
+			retained := t.talk.replySession(r.pendingKey)
+			session := t.codec.CachedSession(r.destID, endpointString(r.destAddr))
+			if session == nil {
+				if retained != nil {
+					session = retained
+				} else {
+					session = r.session
+				}
+			}
+			t.send(r.destID, r.destAddr, r.msg, nil, session)
 
 		case p := <-t.packetInCh:
 			t.handlePacket(p.Data, p.Addr)
@@ -530,15 +683,22 @@ func (t *UDPv5) dispatch() {
 			close(t.readNextCh)
 			for id, queue := range t.callQueue {
 				for _, c := range queue {
-					c.err <- errClosed
+					select {
+					case c.err <- errClosed:
+					default:
+					}
 				}
 				delete(t.callQueue, id)
 			}
 			for id, c := range t.activeCallByNode {
-				c.err <- errClosed
+				select {
+				case c.err <- errClosed:
+				default:
+				}
 				delete(t.activeCallByNode, id)
 				delete(t.activeCallByAuth, c.nonce)
 			}
+			clear(t.talk.pending)
 			return
 		}
 	}
@@ -571,13 +731,21 @@ func (t *UDPv5) sendNextCall(id enode.ID) {
 		return
 	}
 	t.activeCallByNode[id] = queue[0]
-	t.sendCall(t.activeCallByNode[id])
 	if len(queue) == 1 {
 		delete(t.callQueue, id)
 	} else {
 		copy(queue, queue[1:])
 		t.callQueue[id] = queue[:len(queue)-1]
 	}
+	c := t.activeCallByNode[id]
+	if c.node == nil && t.codec.Session(c.id, endpointString(c.addr)) == nil {
+		select {
+		case c.err <- ErrNoSession:
+		default:
+		}
+		return
+	}
+	t.sendCall(c)
 }
 
 // sendCall encodes and sends a request packet to the call's recipient node.
@@ -589,8 +757,24 @@ func (t *UDPv5) sendCall(c *callV5) {
 		delete(t.activeCallByAuth, c.nonce)
 	}
 
-	addr := &net.UDPAddr{IP: c.node.IP(), Port: c.node.UDP()}
-	newNonce, _ := t.send(c.node.ID(), addr, c.packet, c.challenge)
+	newNonce, err := t.send(c.id, c.addr, c.packet, c.challenge, nil)
+	if err != nil {
+		if t.closeCtx.Err() != nil {
+			err = errClosed
+		}
+		select {
+		case c.err <- err:
+		default:
+		}
+		return
+	}
+	if c.challenge != nil {
+		// Encoding the handshake stored an unconfirmed session in the codec
+		// cache. Retain it for pending TALK replies in case it is evicted
+		// before the peer's reply confirms it.
+		addr := endpointString(c.addr)
+		t.talk.noteSession(c.id, addr, t.codec.CachedSession(c.id, addr))
+	}
 	c.nonce = newNonce
 	t.activeCallByAuth[newNonce] = c
 	t.startResponseTimeout(c)
@@ -599,17 +783,36 @@ func (t *UDPv5) sendCall(c *callV5) {
 // sendResponse sends a response packet to the given node.
 // This doesn't trigger a handshake even if no keys are available.
 func (t *UDPv5) sendResponse(toID enode.ID, toAddr *net.UDPAddr, packet v5wire.Packet) error {
-	_, err := t.send(toID, toAddr, packet, nil)
+	_, err := t.send(toID, toAddr, packet, nil, nil)
 	return err
 }
 
+func (t *UDPv5) sendFromAnotherThread(toID enode.ID, toAddr *net.UDPAddr, session *v5wire.Session, pendingKey talkEndpoint, packet v5wire.Packet) {
+	select {
+	case t.sendCh <- sendRequest{destID: toID, destAddr: toAddr, session: session, msg: packet, pendingKey: pendingKey}:
+	case <-t.closeCtx.Done():
+	}
+}
+
 // send sends a packet to the given node.
-func (t *UDPv5) send(toID enode.ID, toAddr *net.UDPAddr, packet v5wire.Packet, c *v5wire.Whoareyou) (v5wire.Nonce, error) {
-	addr := toAddr.String()
+func (t *UDPv5) send(toID enode.ID, toAddr *net.UDPAddr, packet v5wire.Packet, c *v5wire.Whoareyou, session *v5wire.Session) (v5wire.Nonce, error) {
+	addr := endpointString(toAddr)
 	t.logcontext = append(t.logcontext[:0], "id", toID, "addr", addr)
 	t.logcontext = packet.AppendLogInfo(t.logcontext)
 
-	enc, nonce, err := t.codec.Encode(toID, addr, packet, c)
+	var (
+		enc        []byte
+		nonce      v5wire.Nonce
+		newSession *v5wire.Session
+		err        error
+	)
+	if session != nil {
+		enc, nonce, err = t.codec.EncodeWithSession(toID, addr, packet, session)
+	} else if c != nil {
+		enc, nonce, newSession, err = t.codec.EncodeHandshake(toID, addr, packet, c)
+	} else {
+		enc, nonce, err = t.codec.Encode(toID, addr, packet, nil)
+	}
 	if err != nil {
 		t.logcontext = append(t.logcontext, "err", err)
 		t.log.Warn(">> "+packet.Name(), t.logcontext...)
@@ -617,6 +820,11 @@ func (t *UDPv5) send(toID enode.ID, toAddr *net.UDPAddr, packet v5wire.Packet, c
 	}
 
 	_, err = t.conn.WriteToUDP(enc, toAddr)
+	if err == nil && newSession != nil {
+		// Install the handshake session only after the packet was written, so
+		// a failed write cannot evict another peer's cached session.
+		t.codec.StoreSession(toID, addr, newSession)
+	}
 	t.log.Trace(">> "+packet.Name(), t.logcontext...)
 	return nonce, err
 }
@@ -655,7 +863,7 @@ func (t *UDPv5) dispatchReadPacket(from *net.UDPAddr, content []byte) bool {
 
 // handlePacket decodes and processes an incoming packet from the network.
 func (t *UDPv5) handlePacket(rawpacket []byte, fromAddr *net.UDPAddr) error {
-	addr := fromAddr.String()
+	addr := endpointString(fromAddr)
 	fromID, fromNode, packet, err := t.codec.Decode(rawpacket, addr)
 	if err != nil {
 		if t.unhandled != nil && v5wire.IsInvalidHeader(err) {
@@ -671,6 +879,11 @@ func (t *UDPv5) handlePacket(rawpacket []byte, fromAddr *net.UDPAddr) error {
 		}
 		t.log.Debug("Bad discv5 packet", "id", fromID, "addr", addr, "err", err)
 		return err
+	}
+	if t.talk.hasPendingReply(fromID, addr) {
+		if session := t.codec.Session(fromID, addr); session != nil {
+			t.talk.noteSession(fromID, addr, session)
+		}
 	}
 	if fromNode != nil {
 		// Handshake succeeded, add to table.
@@ -693,7 +906,7 @@ func (t *UDPv5) handleCallResponse(fromID enode.ID, fromAddr *net.UDPAddr, p v5w
 		t.log.Debug(fmt.Sprintf("Unsolicited/late %s response", p.Name()), "id", fromID, "addr", fromAddr)
 		return false
 	}
-	if !fromAddr.IP.Equal(ac.node.IP()) || fromAddr.Port != ac.node.UDP() {
+	if !sameUDPAddr(fromAddr, ac.addr) {
 		t.log.Debug(fmt.Sprintf("%s from wrong endpoint", p.Name()), "id", fromID, "addr", fromAddr)
 		return false
 	}
@@ -735,7 +948,7 @@ func (t *UDPv5) handle(p v5wire.Packet, fromID enode.ID, fromAddr *net.UDPAddr) 
 	case *v5wire.Nodes:
 		t.handleCallResponse(fromID, fromAddr, p)
 	case *v5wire.TalkRequest:
-		t.handleTalkRequest(fromID, fromAddr, p)
+		t.talk.handleRequest(fromID, fromAddr, p)
 	case *v5wire.TalkResponse:
 		t.handleCallResponse(fromID, fromAddr, p)
 	}
@@ -764,7 +977,20 @@ func (t *UDPv5) handleWhoareyou(p *v5wire.Whoareyou, fromID enode.ID, fromAddr *
 		t.log.Debug("Invalid "+p.Name(), "addr", fromAddr, "err", err)
 		return
 	}
+	if !sameUDPAddr(fromAddr, c.addr) {
+		t.log.Debug("Ignoring "+p.Name()+" from wrong endpoint", "addr", fromAddr)
+		return
+	}
 
+	if c.node == nil {
+		// Can't perform handshake because we don't have the ENR.
+		t.log.Debug("Can't handle "+p.Name(), "addr", fromAddr, "err", "call has no ENR")
+		select {
+		case c.err <- fmt.Errorf("%w: remote wants handshake, but call has no ENR", ErrNoSession):
+		default:
+		}
+		return
+	}
 	// Resend the call that was answered by WHOAREYOU.
 	t.log.Trace("<< "+p.Name(), "id", c.node.ID(), "addr", fromAddr)
 	c.handshakeCount++
@@ -812,6 +1038,7 @@ func (t *UDPv5) handleFindnode(p *v5wire.Findnode, fromID enode.ID, fromAddr *ne
 
 // collectTableNodes creates a FINDNODE result set for the given distances.
 func (t *UDPv5) collectTableNodes(rip net.IP, distances []uint, limit int) []*enode.Node {
+	var bn []*enode.Node
 	var nodes []*enode.Node
 	var processed = make(map[uint]struct{})
 	for _, dist := range distances {
@@ -820,21 +1047,11 @@ func (t *UDPv5) collectTableNodes(rip net.IP, distances []uint, limit int) []*en
 		if seen || dist > 256 {
 			continue
 		}
-
-		// Get the nodes.
-		var bn []*enode.Node
-		if dist == 0 {
-			bn = []*enode.Node{t.Self()}
-		} else if dist <= 256 {
-			t.tab.mutex.Lock()
-			bn = unwrapNodes(t.tab.bucketAtDistance(int(dist)).entries)
-			t.tab.mutex.Unlock()
-		}
 		processed[dist] = struct{}{}
 
-		// Apply some pre-checks to avoid sending invalid nodes.
-		for _, n := range bn {
-			// TODO livenessChecks > 1
+		for _, n := range t.tab.appendLiveNodes(dist, bn[:0]) {
+			// Apply some pre-checks to avoid sending invalid nodes.
+			// Note liveness is checked by appendLiveNodes.
 			if netutil.CheckRelayIP(rip, n.IP()) != nil {
 				continue
 			}
@@ -877,18 +1094,4 @@ func packNodes(reqid []byte, nodes []*enode.Node) []*v5wire.Nodes {
 		msg.RespCount = uint8(len(resp))
 	}
 	return resp
-}
-
-// handleTalkRequest runs the talk request handler of the requested protocol.
-func (t *UDPv5) handleTalkRequest(fromID enode.ID, fromAddr *net.UDPAddr, p *v5wire.TalkRequest) {
-	t.trlock.Lock()
-	handler := t.trhandlers[p.Protocol]
-	t.trlock.Unlock()
-
-	var response []byte
-	if handler != nil {
-		response = handler(fromID, fromAddr, p.Message)
-	}
-	resp := &v5wire.TalkResponse{ReqID: p.ReqID, Message: response}
-	t.sendResponse(fromID, fromAddr, resp)
 }
