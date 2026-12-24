@@ -414,7 +414,7 @@ func (bn *bystander) loop() {
 			bn.sent[nonce] = resp
 			bn.notifyLive()
 		case *v5wire.Findnode:
-			resp := &v5wire.Nodes{ReqID: append([]byte(nil), p.ReqID...), Total: 1}
+			resp := &v5wire.Nodes{ReqID: append([]byte(nil), p.ReqID...), RespCount: 1}
 			for _, n := range bn.known {
 				if slices.Contains(p.Distances, uint(enode.LogDist(n.ID(), bn.id()))) {
 					resp.Nodes = append(resp.Nodes, n.Record())

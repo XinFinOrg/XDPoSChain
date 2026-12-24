@@ -20,10 +20,13 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/XinFinOrg/XDPoSChain/metrics"
 )
 
 // TestMain shortens the wait that would otherwise dominate the tests
 func TestMain(m *testing.M) {
 	ensureBondWait = time.Millisecond
+	metrics.Enable()
 	os.Exit(m.Run())
 }

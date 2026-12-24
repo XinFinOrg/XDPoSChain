@@ -500,15 +500,10 @@ func TestApplyMessageEIP2780Intrinsic(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			// At the intrinsic limit the message is valid. A value transfer to
-			// an account that does not exist also pays the EIP-8037 account
-			// creation charge at runtime, so its success boundary sits above
-			// the intrinsic cost.
+			// At the intrinsic limit the message is valid. Account creation for
+			// contract deployment is part of the intrinsic state gas; a plain
+			// value transfer no longer charges it inside EVM.Call after T16-c.
 			successGas := intrinsic.Sum()
-			createsAccount := tt.to != nil && *tt.to != testSender && tt.value.Sign() > 0
-			if createsAccount {
-				successGas += params.AccountCreationSize * params.CostPerStateByte
-			}
 			if res, _, err := apply(t, msg, intrinsic.Sum()-1); res != nil || !errors.Is(err, ErrIntrinsicGas) {
 				t.Fatalf("below intrinsic: result=%v err=%v, want ErrIntrinsicGas", res, err)
 			}
@@ -522,12 +517,7 @@ func TestApplyMessageEIP2780Intrinsic(t *testing.T) {
 			if res.UsedGas != successGas {
 				t.Fatalf("used gas = %d, want %d", res.UsedGas, successGas)
 			}
-			if createsAccount {
-				// One gas below the success boundary the message is still valid,
-				// but the account creation charge cannot be paid.
-				if res, _, err := apply(t, msg, successGas-1); err != nil || res == nil || !errors.Is(res.Err, vm.ErrOutOfGas) {
-					t.Fatalf("below success boundary: result=%v err=%v, want ErrOutOfGas", res, err)
-				}
+			if tt.to != nil && *tt.to != testSender && tt.value.Sign() > 0 {
 				if have := statedb.GetBalance(*tt.to); have.Cmp(tt.value) != 0 {
 					t.Fatalf("receiver balance = %v, want %v", have, tt.value)
 				}

@@ -3,6 +3,7 @@ package countdown
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/core/types"
@@ -15,12 +16,18 @@ type TimeoutDurationHelper interface {
 }
 
 type CountdownTimer struct {
-	lock           sync.RWMutex // Protects the Initilised and lastReset fields
+	lock           sync.RWMutex // Protects the Initilised, stopped and lastReset fields
 	lastReset      ResetInfo
 	resetc         chan ResetInfo
-	quitc          chan chan struct{}
+	quitc          chan struct{} // Closed by StopTimer to stop the running loop
+	donec          chan struct{} // Closed once the stopping timer is fully stopped
 	initilised     bool
+	stopped        bool // Set by StopTimer: the timer never starts again
 	durationHelper TimeoutDurationHelper
+	// timeoutInFlight is set while OnTimeoutFn is running. A new expiry does not
+	// start another callback until this one returns, so a stalled signer cannot
+	// pile callbacks up.
+	timeoutInFlight atomic.Bool
 	// Triggered when the countdown timer timeout for the `timeoutDuration` period, it will pass current timestamp to the callback function
 	OnTimeoutFn func(time time.Time, i interface{}) error
 }
@@ -36,33 +43,66 @@ func NewExpCountDown(duration time.Duration, base float64, max_exponent uint8) (
 	}
 	return &CountdownTimer{
 		resetc:         make(chan ResetInfo),
-		quitc:          make(chan chan struct{}),
+		quitc:          make(chan struct{}),
+		donec:          make(chan struct{}),
 		initilised:     false,
 		durationHelper: durationHelper,
 	}, nil
 }
 
-// Completely stop the countdown timer from running.
+// Completely stop the countdown timer from running. It is safe to call more
+// than once, and a stopped timer stays stopped: Reset after this is a no-op.
 func (t *CountdownTimer) StopTimer() {
-	q := make(chan struct{})
-	t.quitc <- q
-	<-q
+	t.lock.Lock()
+	if t.stopped {
+		t.lock.Unlock()
+		// A stop already marked the timer: donec is closed once that stop
+		// finishes, whether the loop ran or not, so every caller returns only
+		// after the timer is fully stopped.
+		<-t.donec
+		return
+	}
+	t.stopped = true
+	started := t.initilised
+	t.lock.Unlock()
+	if !started {
+		// No loop is running to close donec, so the completing stop closes it
+		// here to give concurrent callers the same completion signal.
+		close(t.donec)
+		return
+	}
+	// Waiting on donec must happen outside the lock: the loop takes it on the
+	// way out.
+	close(t.quitc)
+	<-t.donec
 }
 
 func (t *CountdownTimer) SetParams(duration time.Duration, base float64, maxExponent uint8) error {
 	return t.durationHelper.SetParams(duration, base, maxExponent)
 }
 
-// Reset will start the countdown timer if it's already stopped, or simply reset the countdown time back to the defual `duration`
+// Reset will start the countdown timer if it has not started yet, or simply
+// reset the countdown time back to the defual `duration`. Once StopTimer ran it
+// is a no-op.
 func (t *CountdownTimer) Reset(i interface{}, currentRound, highestRound types.Round) {
 	t.lock.Lock()
+	if t.stopped {
+		t.lock.Unlock()
+		return
+	}
 	t.lastReset = ResetInfo{currentRound, highestRound}
-	t.lock.Unlock()
-	if !t.isInitilised() {
-		t.setInitilised(true)
+	if !t.initilised {
+		t.initilised = true
+		t.lock.Unlock()
 		go t.startTimer(i, currentRound, highestRound)
-	} else {
-		t.resetc <- ResetInfo{currentRound, highestRound}
+		return
+	}
+	t.lock.Unlock()
+	// Never park for good: a stop that lands after the unlock closes quitc and
+	// this select leaves with it. Sending holds no lock, so the loop can take it.
+	select {
+	case t.resetc <- ResetInfo{currentRound, highestRound}:
+	case <-t.quitc:
 	}
 }
 
@@ -77,26 +117,33 @@ func (t *CountdownTimer) LastReset() (currentRound, highestRound types.Round) {
 // A long running process that
 func (t *CountdownTimer) startTimer(i interface{}, currentRound, highestRound types.Round) {
 	timer := time.NewTimer(t.durationHelper.GetTimeoutDuration(currentRound, highestRound))
+	defer timer.Stop()
 	// We start with a inf loop
 	for {
 		select {
-		case q := <-t.quitc:
+		case <-t.quitc:
 			log.Debug("Quit countdown timer")
 			// Set initilised to false before signaling completion
 			// This ensures the state is updated before StopTimer() returns
 			t.setInitilised(false)
-			close(q)
+			close(t.donec)
 			return
 		case <-timer.C:
-			log.Debug("Countdown time reached!")
-			go func() {
-				err := t.OnTimeoutFn(time.Now(), i)
-				if err != nil {
-					log.Error("OnTimeoutFn error", "error", err)
-				}
-				log.Debug("OnTimeoutFn processed")
-			}()
-			timer.Reset(t.durationHelper.GetTimeoutDuration(currentRound, highestRound))
+			duration := t.durationHelper.GetTimeoutDuration(currentRound, highestRound)
+			if t.timeoutInFlight.CompareAndSwap(false, true) {
+				log.Debug("Countdown time reached!")
+				go func() {
+					defer t.timeoutInFlight.Store(false)
+					err := t.OnTimeoutFn(time.Now(), i)
+					if err != nil {
+						log.Error("OnTimeoutFn error", "error", err)
+					}
+					log.Debug("OnTimeoutFn processed")
+				}()
+			} else {
+				log.Debug("Countdown timeout skipped, callback already in flight")
+			}
+			timer.Reset(duration)
 		case info := <-t.resetc:
 			currentRound = info.currentRound
 			highestRound = info.highestRound

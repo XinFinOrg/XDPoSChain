@@ -170,7 +170,7 @@ func Create(input []byte, cfg *Config) ([]byte, common.Address, uint64, error) {
 
 	// Call the code with the given configuration.
 	initialGas := vm.NewGasBudget(cfg.GasLimit, 0)
-	code, address, leftOverGas, err := vmenv.Create(
+	code, address, leftOverGas, _, err := vmenv.Create(
 		cfg.Origin,
 		input,
 		initialGas,

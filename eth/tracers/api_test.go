@@ -961,7 +961,7 @@ func TestTracingWithOverrides(t *testing.T) {
 					randomAccounts[0].addr: override.OverrideAccount{Balance: newRPCBalance(new(big.Int).Mul(big.NewInt(1), big.NewInt(params.Ether)))},
 				},
 			},
-			want: `{"gas":204600,"failed":false,"returnValue":""}`,
+			want: `{"gas":21000,"failed":false,"returnValue":""}`,
 		},
 		// Invalid call without state overriding
 		{

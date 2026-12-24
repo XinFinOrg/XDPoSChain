@@ -1077,9 +1077,8 @@ func (bc *BlockChain) loadLastState() error {
 // delete minimal data from disk whilst retaining chain consistency. An unusable
 // head marker is reported as ErrResetRequired rather than reset from here.
 //
-// On XDPoS the engine's committed block is not rewound: after a rewind below
-// it, the reorg guard and processQC keep enforcing it until the node restarts
-// and recovers the commit from the new head.
+// On XDPoS a rewind below the committed block drops it, and the engine
+// recovers the commit from the new head (see XDPoS_v2.RewindCommittedBlock).
 func (bc *BlockChain) SetHead(head uint64) error {
 	if err := bc.setHeadBeyondRoot(head); err != nil {
 		return err
@@ -1233,6 +1232,11 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64) error {
 
 	if err := bc.loadLastState(); err != nil {
 		return err
+	}
+	// Under chainmu, so no block is imported against a committed block this rewind removed.
+	// The engine initialises from the header head at startup as well.
+	if xdpos, ok := bc.Engine().(*XDPoS.XDPoS); ok && xdpos.EngineV2 != nil {
+		xdpos.EngineV2.RewindCommittedBlock(bc, bc.CurrentHeader())
 	}
 	elapsed := time.Since(start)
 	// Average rate over the whole rewind, i.e. the starting height down to the
@@ -2741,9 +2745,10 @@ var testHookAfterSingleBlockTrace atomic.Pointer[func(*BlockChain)]
 // not sit directly on top of current. reorg deliberately leaves the new head to its caller, so
 // this is the single place that writes the head after a reorg.
 //
-// The reorg error is returned unwrapped so each caller can classify it: writeBlockWithState
-// hands it back and the batch fails, and writeKnownBlock wraps a refused reorg in
-// ErrLocalInsertRefused and passes the two chain-inconsistency sentinels up untouched.
+// The error is returned unwrapped so each caller can classify it: writeBlockWithState wraps
+// errCommittedReorg in ErrLocalInsertRefused and keeps both matchable with errors.Is;
+// writeKnownBlock passes the two chain-inconsistency sentinels up untouched and turns any
+// other error into ErrLocalInsertRefused carrying only its text.
 //
 // critMsg is the caller's own text for the log.Crit below, kept verbatim so the message a
 // halted node prints still says which adoption path reached the gap block.
@@ -2799,7 +2804,19 @@ func (bc *BlockChain) adoptHead(block *types.Block, current *types.Header, snap 
 		// side-block lookup must not interleave between this block's lookup write
 		// and the canonical markers it belongs to.
 		bc.txLookupLock.Lock()
+		// The head can trail the committed block, after a repair to the last block with state,
+		// and then reaches the committed height by extension rather than by reorg, so the
+		// committed block is held and checked here as well.
+		committed, release := bc.holdCommittedBlock()
+		if committed != nil && committed.Number != nil && current.Number.Cmp(committed.Number) < 0 {
+			if err := refuseCommittedReorg(current, nil, []*types.Header{block.Header()}, committed); err != nil {
+				release()
+				bc.txLookupLock.Unlock()
+				return err
+			}
+		}
 		bc.writeHeadBlock(block, snap)
+		release()
 		bc.txLookupLock.Unlock()
 	}
 	// The events announce the rewrite, so they go out only once the head they describe is

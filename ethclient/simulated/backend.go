@@ -268,6 +268,12 @@ func newEthashSimulatedBackendWithConfig(alloc types.GenesisAlloc, gasLimit uint
 func (b *Backend) Close() error {
 	b.closeOnce.Do(func() {
 		b.blockchain.Stop()
+		// The chain's engine owns background threads of its own. Close it before
+		// the stack can short-circuit, so the ethash-style backends (stack == nil)
+		// get the same treatment as node-hosted ones.
+		if err := b.blockchain.Engine().Close(); err != nil {
+			b.closeErr = errors.Join(b.closeErr, err)
+		}
 		if b.stack == nil {
 			return
 		}
@@ -275,7 +281,7 @@ func (b *Backend) Close() error {
 			b.testHookBeforeStackClose()
 		}
 		if err := b.stack.Close(); err != nil && !errors.Is(err, node.ErrNodeStopped) {
-			b.closeErr = err
+			b.closeErr = errors.Join(b.closeErr, err)
 		}
 	})
 	return b.closeErr

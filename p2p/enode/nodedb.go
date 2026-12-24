@@ -67,9 +67,10 @@ var zeroIP = make(net.IP, 16)
 // DB is the node database, storing previously seen nodes and any collected metadata about
 // them for QoS purposes.
 type DB struct {
-	lvl    *leveldb.DB   // Interface to the database itself
-	runner sync.Once     // Ensures we can start at most one expirer
-	quit   chan struct{} // Channel to signal the expiring thread to stop
+	lvl       *leveldb.DB   // Interface to the database itself
+	runner    sync.Once     // Ensures we can start at most one expirer
+	closeOnce sync.Once     // Ensures the quit channel is closed at most once
+	quit      chan struct{} // Channel to signal the expiring thread to stop
 }
 
 // OpenDB opens a node database for storing and retrieving infos about known peers in the
@@ -81,7 +82,7 @@ func OpenDB(path string) (*DB, error) {
 	return newPersistentDB(path)
 }
 
-// newMemoryNodeDB creates a new in-memory node database without a persistent backend.
+// newMemoryDB creates a new in-memory node database without a persistent backend.
 func newMemoryDB() (*DB, error) {
 	db, err := leveldb.Open(storage.NewMemStorage(), nil)
 	if err != nil {
@@ -90,7 +91,7 @@ func newMemoryDB() (*DB, error) {
 	return &DB{lvl: db, quit: make(chan struct{})}, nil
 }
 
-// newPersistentNodeDB creates/opens a leveldb backed persistent node database,
+// newPersistentDB creates/opens a leveldb backed persistent node database,
 // also flushing its contents in case of a version mismatch.
 func newPersistentDB(path string) (*DB, error) {
 	opts := &opt.Options{OpenFilesCacheCapacity: 5}
@@ -470,6 +471,8 @@ func nextNode(it iterator.Iterator) *Node {
 
 // close flushes and closes the database files.
 func (db *DB) Close() {
-	close(db.quit)
-	db.lvl.Close()
+	db.closeOnce.Do(func() {
+		close(db.quit)
+		db.lvl.Close()
+	})
 }
