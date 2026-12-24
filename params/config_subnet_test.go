@@ -132,6 +132,54 @@ func TestSubnetConfigJSON(t *testing.T) {
 	if (*ChainConfig)(nil).IsSubnet() || LocalnetChainConfig.IsSubnet() {
 		t.Fatal("IsSubnet true outside a subnet")
 	}
+
+	// Explicit zero newFoundationWalletAddr takes MarshalJSON's custom
+	// xdposConfigWithZeroAddr path; subnet fields must survive it intact.
+	subBlob, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var subMap map[string]json.RawMessage
+	if err := json.Unmarshal(subBlob, &subMap); err != nil {
+		t.Fatal(err)
+	}
+	var xdposMap map[string]json.RawMessage
+	if err := json.Unmarshal(subMap["XDPoS"], &xdposMap); err != nil {
+		t.Fatal(err)
+	}
+	xdposMap["newFoundationWalletAddr"] = json.RawMessage(`"0x0000000000000000000000000000000000000000"`)
+	subMap["XDPoS"], err = json.Marshal(xdposMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	injected, err := json.Marshal(subMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decZero ChainConfig
+	if err := json.Unmarshal(injected, &decZero); err != nil {
+		t.Fatal(err)
+	}
+	remarshaled, err := json.Marshal(&decZero)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decZeroAgain ChainConfig
+	if err := json.Unmarshal(remarshaled, &decZeroAgain); err != nil {
+		t.Fatal(err)
+	}
+	if !decZeroAgain.IsSubnet() || decZeroAgain.XDPoS.NetworkName != "mysubnet" || decZeroAgain.XDPoS.Denom != "sdc" {
+		t.Fatalf("MarshalJSON with explicit zero newFoundationWalletAddr lost subnet keys: %+v", decZeroAgain.XDPoS)
+	}
+	var rawZero struct {
+		XDPoS map[string]json.RawMessage `json:"XDPoS"`
+	}
+	if err := json.Unmarshal(remarshaled, &rawZero); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rawZero.XDPoS["newFoundationWalletAddr"]; !ok {
+		t.Fatal("MarshalJSON dropped explicit zero newFoundationWalletAddr on subnet config")
+	}
 }
 
 // Changing the subnet flag of a stored chain is incompatible.

@@ -28,6 +28,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/engines/engine_v2"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
+	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
@@ -394,4 +395,118 @@ func TestFastSyncPivotOnV2GapBlockEmptyCandidatesAborts(t *testing.T) {
 	if has, err := rawdb.HasXdposV2Snapshot(tester.downloader.stateDB, pivotHash); err != nil || has {
 		t.Fatalf("snapshot for pivot 450: has=%v err=%v, want not stored", has, err)
 	}
+}
+
+// TestGeneratePivotGapSnapshotSubnet verifies that when fast sync lands on a
+// subnet V2 gap block pivot P, generatePivotGapSnapshot reads NextEpochPenalties
+// from P+1 whether P+1 arrives in afterP or only in the downloaded header chain,
+// and fails cleanly if P+1 is unavailable.
+func TestGeneratePivotGapSnapshotSubnet(t *testing.T) {
+	t.Parallel()
+
+	const subnetCandidatesSlot, validatorsStateSlot = 7, 1
+	slotHash := common.BigToHash(new(big.Int).SetUint64(subnetCandidatesSlot))
+	subnetStorage := map[common.Hash]common.Hash{
+		slotHash: common.BigToHash(new(big.Int).SetUint64(uint64(len(testMasternodes)))),
+	}
+	for i, candidate := range testMasternodes {
+		subnetStorage[state.GetLocDynamicArrAtElement(slotHash, uint64(i), 1)] = candidate.Hash()
+		capLoc := new(big.Int).Add(state.GetLocMappingAtKey(candidate.Hash(), validatorsStateSlot), common.Big1)
+		subnetStorage[common.BigToHash(capLoc)] = common.BigToHash(big.NewInt(int64(len(testMasternodes)-i) * 1000))
+	}
+
+	penalties := []common.Address{testMasternodes[2]}
+
+	setup := func(t *testing.T) (*downloadTester, *types.Header, *types.Header) {
+		t.Helper()
+		gspec := &core.Genesis{
+			Alloc: types.GenesisAlloc{
+				testAddress:                      {Balance: big.NewInt(1000000000000000000)},
+				common.MasternodeVotingSMCBinary: {Balance: new(big.Int), Storage: subnetStorage},
+			},
+			Config: testChainConfig,
+		}
+		db := rawdb.NewMemoryDatabase()
+		genesis := gspec.MustCommit(db)
+
+		tester := newTesterWithGenesis(genesis, db)
+		cfg := params.TestXDPoSMockChainConfig.Clone()
+		cfg.XDPoS.Epoch = 900
+		cfg.XDPoS.Gap = 450
+		cfg.XDPoS.IsSubnet = true
+		cfg.XDPoS.V2.SwitchBlock = big.NewInt(0)
+		tester.configOverride = cfg
+
+		// Seed the synced pivot state trie into the tester's stateDB.
+		gspec.MustCommit(tester.downloader.stateDB)
+
+		pivotHeader := &types.Header{
+			ParentHash: genesis.Hash(),
+			Number:     big.NewInt(450),
+			Root:       genesis.Root(),
+			Subnet:     true,
+		}
+		nextHeader := &types.Header{
+			ParentHash: pivotHeader.Hash(),
+			Number:     big.NewInt(451),
+			Penalties:  types.PackAddresses(penalties),
+			Subnet:     true,
+		}
+		tester.ownHashes = append(tester.ownHashes, pivotHeader.Hash())
+		tester.ownHeaders[pivotHeader.Hash()] = pivotHeader
+		return tester, pivotHeader, nextHeader
+	}
+
+	assertSubnetSnap := func(t *testing.T, tester *downloadTester, pivotHeader *types.Header) {
+		t.Helper()
+		blob, err := rawdb.ReadXdposV2Snapshot(tester.downloader.stateDB, pivotHeader.Hash())
+		if err != nil || len(blob) == 0 {
+			t.Fatalf("subnet gap pivot snapshot not stored: %v", err)
+		}
+		var snap engine_v2.SnapshotV2
+		if err := json.Unmarshal(blob, &snap); err != nil {
+			t.Fatalf("decode subnet snapshot: %v", err)
+		}
+		if !slices.Equal(snap.NextEpochCandidates, testMasternodes) {
+			t.Errorf("candidates = %v, want %v", snap.NextEpochCandidates, testMasternodes)
+		}
+		if !slices.Equal(snap.NextEpochPenalties, penalties) {
+			t.Errorf("penalties = %v, want %v", snap.NextEpochPenalties, penalties)
+		}
+	}
+
+	t.Run("from_afterP", func(t *testing.T) {
+		t.Parallel()
+		tester, pivotHeader, nextHeader := setup(t)
+		defer tester.terminate()
+
+		afterP := []*fetchResult{{Header: nextHeader}}
+		if err := tester.downloader.generatePivotGapSnapshot(pivotHeader, afterP); err != nil {
+			t.Fatalf("generatePivotGapSnapshot(afterP) failed: %v", err)
+		}
+		assertSubnetSnap(t, tester, pivotHeader)
+	})
+
+	t.Run("from_header_chain", func(t *testing.T) {
+		t.Parallel()
+		tester, pivotHeader, nextHeader := setup(t)
+		defer tester.terminate()
+
+		tester.ownHashes = append(tester.ownHashes, nextHeader.Hash())
+		tester.ownHeaders[nextHeader.Hash()] = nextHeader
+		if err := tester.downloader.generatePivotGapSnapshot(pivotHeader, nil); err != nil {
+			t.Fatalf("generatePivotGapSnapshot(header chain) failed: %v", err)
+		}
+		assertSubnetSnap(t, tester, pivotHeader)
+	})
+
+	t.Run("missing_next_header_errors", func(t *testing.T) {
+		t.Parallel()
+		tester, pivotHeader, _ := setup(t)
+		defer tester.terminate()
+
+		if err := tester.downloader.generatePivotGapSnapshot(pivotHeader, nil); err == nil {
+			t.Fatal("expected error when subnet P+1 header is unavailable")
+		}
+	})
 }

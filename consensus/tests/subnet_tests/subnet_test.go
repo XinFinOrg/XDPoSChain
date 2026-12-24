@@ -26,10 +26,13 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/accounts"
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
+	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
+	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
 )
 
@@ -536,4 +539,61 @@ func TestSubnetBatchSync(t *testing.T) {
 			t.Fatalf("replica snapshot of gap block %d differs", gap)
 		}
 	}
+}
+
+// TestSubnetGetStandbynodes verifies that GetStandbynodes on a subnet reads the
+// epoch's gap snapshot (excluding subnet NextEpochPenalties) and surfaces an
+// error rather than an empty pool when that snapshot cannot be read.
+func TestSubnetGetStandbynodes(t *testing.T) {
+	// 6 candidates, MaxMasternodes=4: node[1] goes offline and is penalized, so
+	// epoch 2 masternodes are [0, 2, 3, 4], penalties are [1], and standby is [5].
+	h := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000, 5_000}, 4)
+	offline := h.nodes[1]
+	h.offline[offline.addr] = true
+	h.extend(2*testEpoch+1, nil)
+
+	v2 := h.engine.EngineV2
+	head := h.head().Header()
+	standby, err := v2.GetStandbynodes(h.bc, head)
+	if err != nil {
+		t.Fatalf("GetStandbynodes failed: %v", err)
+	}
+	wantStandby := []common.Address{h.nodes[5].addr}
+	if !slices.Equal(standby, wantStandby) {
+		t.Fatalf("GetStandbynodes = %v, want %v", standby, wantStandby)
+	}
+
+	// Missing gap snapshot must fail with ErrGapSnapshotUnavailable (not return
+	// an empty pool) when the engine is cold and cannot read the gap block state.
+	gapHeader := h.bc.GetHeaderByNumber(2*testEpoch - testGap)
+	coldDB := rawdb.NewMemoryDatabase()
+	coldEngine, err := XDPoS.New(h.config, coldDB)
+	if err != nil {
+		t.Fatalf("XDPoS.New failed: %v", err)
+	}
+	defer coldEngine.Close()
+	if _, err := coldEngine.EngineV2.GetStandbynodes(&headerOnlyChainReader{h.bc}, head); !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+		t.Fatalf("GetStandbynodes with missing snapshot = %v, want %v (gap %d)", err, consensus.ErrGapSnapshotUnavailable, gapHeader.Number)
+	}
+}
+
+// headerOnlyChainReader exposes headers without StateAt so getSnapshotByHash
+// cannot rebuild a missing subnet gap snapshot from state.
+type headerOnlyChainReader struct {
+	bc *core.BlockChain
+}
+
+func (r *headerOnlyChainReader) Config() *params.ChainConfig  { return r.bc.Config() }
+func (r *headerOnlyChainReader) CurrentHeader() *types.Header { return r.bc.CurrentHeader() }
+func (r *headerOnlyChainReader) GetHeader(h common.Hash, n uint64) *types.Header {
+	return r.bc.GetHeader(h, n)
+}
+func (r *headerOnlyChainReader) GetHeaderByNumber(n uint64) *types.Header {
+	return r.bc.GetHeaderByNumber(n)
+}
+func (r *headerOnlyChainReader) GetHeaderByHash(h common.Hash) *types.Header {
+	return r.bc.GetHeaderByHash(h)
+}
+func (r *headerOnlyChainReader) GetBlock(h common.Hash, n uint64) *types.Block {
+	return r.bc.GetBlock(h, n)
 }

@@ -22,8 +22,8 @@ Only new subnets are in scope: there is no existing subnet chain to replay.
 engine apply the subnet rules from genesis; `BlockConsensusVersion` reports v2
 for every block of a subnet, the genesis included, so the v1 engine never sees
 one. The flag is part of the stored config: the semantic equality, the config
-digest (version 5) and the compatibility check cover it, so a stored chain
-cannot change it. Subnet configs are not backfilled from the built-in networks.
+digest and the compatibility check cover it, so a stored chain cannot change
+it. Subnet configs are not backfilled from the built-in networks.
 `params.checkSubnetConfig` rejects the configs the rules cannot run on: v2 not
 from genesis, `gap < 2` or `epoch - gap < 2`, EIP-1559 or post-Shanghai forks
 on, halving or tiered rewards, no masternode cap.
@@ -94,5 +94,11 @@ header verification reader now opens through the chain it wraps.
   local snapshot on a full verification, like the epoch switch masternodes.
 - The penalty constants (one block, MergeSignRange 15, RangeReturnSigner 150)
   are fixed on a subnet, as in the other subnet clients.
+- The block after a gap block publishes all next-epoch candidates and penalties
+  within `Header.SanityCheck`'s 20 KiB per-field cap (`types.MaxHeaderAddresses`
+  = 1,024 addresses). Both snapshot paths enforce that same bound and fail
+  loudly (`ErrTooManySubnetCandidates` / `ErrTooManySubnetPenalties`) instead of
+  producing an unrelayable header, so subnets operate with at most 1,024
+  registered candidates.
 - The image starts a subnet node from the environment of the XDC-Subnet image,
   so the subnet generator can deploy this client as is.
