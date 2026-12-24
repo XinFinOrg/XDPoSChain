@@ -74,15 +74,25 @@ func TestBuiltInNetworksNewFoundationWalletAddr(t *testing.T) {
 
 func TestBuiltInNetworksKeepFoundationWallet(t *testing.T) {
 	for name, cfg := range map[string]*ChainConfig{
-		"mainnet": XDCMainnetChainConfig,
-		"testnet": TestnetChainConfig,
-		"devnet":  DevnetChainConfig,
+		"mainnet":  XDCMainnetChainConfig,
+		"testnet":  TestnetChainConfig,
+		"localnet": LocalnetChainConfig,
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Nil(t, cfg.TIPFoundationWalletBlock, "schedule the rotation deliberately, not by default")
 			assert.Equal(t, cfg.XDPoS.FoundationWalletAddr, cfg.FoundationWalletAddrAt(big.NewInt(1<<62)))
 		})
 	}
+}
+
+func TestDevnetFoundationWalletSchedule(t *testing.T) {
+	cfg := DevnetChainConfig
+	assert.Equal(t, big.NewInt(2178900), cfg.TIPFoundationWalletBlock, "devnet rotates the foundation wallet at 2178900")
+	assert.NoError(t, cfg.CheckConfigForkOrder())
+	assert.Equal(t, common.HexToAddress("0x49c313eA1213F443467C6206255f6F3f1C86F126"), cfg.XDPoS.NewFoundationWalletAddr)
+	assert.NotEqual(t, cfg.XDPoS.FoundationWalletAddr, cfg.XDPoS.NewFoundationWalletAddr)
+	assert.Equal(t, cfg.XDPoS.FoundationWalletAddr, cfg.FoundationWalletAddrAt(big.NewInt(2178899)))
+	assert.Equal(t, cfg.XDPoS.NewFoundationWalletAddr, cfg.FoundationWalletAddrAt(big.NewInt(2178900)))
 }
 
 func TestFoundationWalletForkValidation(t *testing.T) {
