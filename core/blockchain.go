@@ -1253,6 +1253,27 @@ func (bc *BlockChain) FastSyncCommitHead(hash common.Hash) error {
 	return nil
 }
 
+// VerifyFastSyncEpochSwitch runs the full consensus check on header when it is an XDPoS
+// epoch switch, and reports whether it was one. Fast sync imports the headers below its
+// pivot without that check, which is the one that compares an epoch-switch header's
+// validator list with the list this node derives, so the downloader asks for it on the
+// epoch switches whose gap snapshot it has synced before it commits the pivot. Headers of
+// other engines, and headers that are not epoch switches, are left alone.
+func (bc *BlockChain) VerifyFastSyncEpochSwitch(header *types.Header) (bool, error) {
+	engine, ok := bc.engine.(*XDPoS.XDPoS)
+	if !ok {
+		return false, nil
+	}
+	isEpochSwitch, _, err := engine.IsEpochSwitch(header)
+	if err != nil {
+		return false, err
+	}
+	if !isEpochSwitch {
+		return false, nil
+	}
+	return true, engine.VerifyHeader(bc, header, true)
+}
+
 // OrderStateAt returns a new mutable state based on a particular point in time.
 func (bc *BlockChain) OrderStateAt(block *types.Block) (*tradingstate.TradingStateDB, error) {
 	engine, ok := bc.Engine().(*XDPoS.XDPoS)

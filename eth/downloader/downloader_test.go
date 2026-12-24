@@ -105,6 +105,10 @@ type downloadTester struct {
 	// default TestChainConfig.  Used by tests that require XDPoS to be active.
 	configOverride *params.ChainConfig
 
+	// verifyEpochSwitch, when non-nil, answers VerifyFastSyncEpochSwitch. The simulated
+	// chain has no consensus engine, so it reports no epoch switch otherwise.
+	verifyEpochSwitch func(*types.Header) (bool, error)
+
 	// proposedBlocks records the headers handed to the proposed-block callback.
 	proposedBlocks []*types.Header
 
@@ -397,6 +401,14 @@ func (dl *downloadTester) InsertReceiptChain(blocks types.Blocks, receipts []typ
 // the simulated chain does for the methods it does not need to stub.
 func (dl *downloadTester) IsLocalInsertError(err error) bool {
 	return core.IsLocalInsertError(err)
+}
+
+// VerifyFastSyncEpochSwitch forwards to verifyEpochSwitch when a test sets it.
+func (dl *downloadTester) VerifyFastSyncEpochSwitch(header *types.Header) (bool, error) {
+	if dl.verifyEpochSwitch == nil {
+		return false, nil
+	}
+	return dl.verifyEpochSwitch(header)
 }
 
 // Rollback removes some recently added elements from the chain.

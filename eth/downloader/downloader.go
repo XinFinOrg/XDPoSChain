@@ -238,6 +238,10 @@ type BlockChain interface {
 	// decide whether the peer may be blamed.
 	IsLocalInsertError(err error) bool
 
+	// VerifyFastSyncEpochSwitch runs the full consensus check on header when it is an epoch
+	// switch, and reports whether it was one. See verifyPivotEpochSwitches.
+	VerifyFastSyncEpochSwitch(header *types.Header) (bool, error)
+
 	// TrieDB retrieves the low level trie database used for interacting
 	// with trie nodes.
 	TrieDB() *trie.Database
@@ -2440,6 +2444,9 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 				if err := d.generatePivotGapSnapshot(P.Header); err != nil {
 					return err
 				}
+				if err := d.verifyPivotEpochSwitches(P.Header); err != nil {
+					return err
+				}
 				if err := d.commitPivotBlock(P); err != nil {
 					return err
 				}
@@ -2514,6 +2521,76 @@ func (d *Downloader) generatePivotGapSnapshot(header *types.Header) error {
 		return nil
 	}
 	return d.storeGapSnapshot(header.Number.Uint64(), header.Hash(), header.Root)
+}
+
+// verifyPivotEpochSwitches runs the full consensus check on the epoch-switch headers at or
+// below the pivot that TIPValidatorOrder covers, before the pivot is committed. Headers
+// below the pivot are imported with fsHeaderCheckFrequency = 0, which skips the comparison
+// of an epoch-switch header's validator list with the derived list, while the blocks after
+// the pivot take their leaders from the last epoch switch at or below it without deriving
+// the list again. A peer could therefore hand a fast-syncing node a permuted order that
+// full verification rejects.
+//
+// Deriving the list reads the snapshot of the epoch switch's gap block, and fast sync
+// only syncs the state behind the gap blocks gapPivotNumbers lists, so the check covers
+// the epoch switches whose gap block is one of those. That window always holds the epoch
+// switch that leads the pivot's epoch.
+//
+// Older epoch switches keep the trust fast sync places in history below its pivot: the
+// reduced check still verifies their proposer signatures and quorum certificates against
+// the list each header carries, so a reordered list there needs a chain that a supermajority
+// of that list signed. The window check does not prove the validator set either: a forged
+// chain that starts below the window also supplies the gap block state inside it.
+func (d *Downloader) verifyPivotEpochSwitches(pivot *types.Header) error {
+	chainCfg := d.blockchain.Config()
+	if chainCfg == nil || chainCfg.XDPoS == nil || chainCfg.TIPValidatorOrderBlock == nil {
+		return nil
+	}
+	gaps := d.gapPivotNumbers(pivot.Number.Uint64())
+	if len(gaps) == 0 {
+		return nil
+	}
+	synced := make(map[uint64]bool, len(gaps))
+	for _, gap := range gaps {
+		synced[gap] = true
+	}
+	// An epoch switch's gap block lies below it, so none below the first synced gap block
+	// has a snapshot to be derived from.
+	from := max(gaps[0], chainCfg.TIPValidatorOrderBlock.Uint64())
+	cfg := chainCfg.XDPoS
+	for header := pivot; header.Number.Uint64() >= from; {
+		number := header.Number
+		if cfg.BlockConsensusVersion(number) != params.ConsensusEngineVersion2 {
+			break
+		}
+		if gap, ok := cfg.GapBlockNumber(number.Uint64()); ok && synced[gap] {
+			isEpochSwitch, err := d.blockchain.VerifyFastSyncEpochSwitch(header)
+			if err != nil {
+				hash := header.Hash()
+				if d.blockchain.IsLocalInsertError(err) {
+					return d.localInsertFailure(localInsertStop{where: wherePivot, from: number, pivot: &hash}, err)
+				}
+				log.Warn("Fast sync epoch switch below the pivot failed verification", "number", number, "hash", hash, "pivot", pivot.Number, "err", err)
+				return fmt.Errorf("%w: epoch switch %d below pivot %d: %w", errInvalidChain, number, pivot.Number, err)
+			}
+			if isEpochSwitch {
+				log.Debug("Verified fast sync epoch switch below the pivot", "number", number, "hash", header.Hash(), "pivot", pivot.Number)
+			}
+		}
+		if number.Uint64() == 0 {
+			break
+		}
+		parent := d.blockchain.GetHeaderByHash(header.ParentHash)
+		if parent == nil {
+			// A plain error, as syncGapPivots returns for a missing gap block, rather than
+			// localInsertFailure, whose log and sentinel claim a condition the chain classifies
+			// as local. The outcome is the same either way: Synchronise keeps the peer,
+			// BackoffOnError records the cycle against it, and the pivot is not committed.
+			return fmt.Errorf("header %d below fast sync pivot %d not found locally", number.Uint64()-1, pivot.Number)
+		}
+		header = parent
+	}
+	return nil
 }
 
 // storeGapSnapshot opens the already-synced state trie at root and persists
