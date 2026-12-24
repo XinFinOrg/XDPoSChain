@@ -466,6 +466,10 @@ func (api *discv4API) LookupRandom(n int) (ns []*enode.Node) {
 	return ns
 }
 
+func (api *discv4API) Buckets() [][]discover.BucketNode {
+	return api.host.TableBuckets()
+}
+
 func (api *discv4API) Self() *enode.Node {
 	return api.host.Self()
 }
