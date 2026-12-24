@@ -40,7 +40,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 	"github.com/XinFinOrg/XDPoSChain/p2p/nat"
 	"github.com/XinFinOrg/XDPoSChain/p2p/netutil"
-	"github.com/XinFinOrg/XDPoSChain/p2p/quic"
+	p2pquic "github.com/XinFinOrg/XDPoSChain/p2p/quic"
 )
 
 const (
@@ -228,7 +228,7 @@ type Server struct {
 
 	listener     net.Listener
 	quicListener *quicListener
-	quicRotator  *quic.CertRotator
+	quicRotator  *p2pquic.CertRotator
 	ourHandshake *devp2pProtocolHandshake
 	loopWG       sync.WaitGroup // loop, listenLoop
 	peerFeed     event.Feed
@@ -800,21 +800,29 @@ func (srv *Server) setupTCP() error {
 }
 
 func (srv *Server) setupQUIC() error {
-	rot, err := quic.NewCertRotator(srv.log)
+	rot, err := p2pquic.NewCertRotator(srv.log)
 	if err != nil {
 		return err
 	}
 
-	// Bound concurrently served connections to the peers we could accept plus
-	// pending handshake headroom, so a flood cannot exhaust resources before the
-	// peer checks run.
-	pending := srv.MaxPendingPeers
-	if pending <= 0 {
-		pending = defaultMaxPendingPeers
+	// Configuring the handshake limits.
+	// The remote address is not verified before the TLS handshake.
+	//   - check does not record the result, so fake address cannot be used
+	//     to block its owner. If it was not fake, it is recorded after
+	//     the handshake.
+	//   - Fake address requests are stopped by requiring address verification
+	//     once all peer slots are in use.
+	pending := defaultMaxPendingPeers
+	if srv.MaxPendingPeers > 0 {
+		pending = srv.MaxPendingPeers
 	}
-	maxConns := max(srv.MaxBrowserPeers, 0) + srv.maxInboundConns() + pending
-	maxConns = max(maxConns, 1)
-	listener, err := newQUICListener(srv.ListenQUICAddr, quic.NewTLSConfig(rot), maxConns, srv.MaxBrowserPeersPerIP)
+	limits := quicListenerLimits{
+		check:      func(ip netip.Addr) error { return srv.checkInboundConnNoRecord(ip, true) },
+		maxPeers:   srv.MaxBrowserPeers,
+		maxPending: pending,
+		maxPerIP:   srv.MaxBrowserPeersPerIP,
+	}
+	listener, err := newQUICListener(srv.ListenQUICAddr, p2pquic.NewTLSConfig(rot), limits)
 	if err != nil {
 		return err
 	}
@@ -1204,7 +1212,7 @@ func (srv *Server) listenLoop(protocol string, ln net.Listener) {
 		remoteIP := netutil.AddrAddr(fd.RemoteAddr())
 		if err := srv.checkInboundConn(remoteIP, protocol == "quic"); err != nil {
 			srv.log.Debug("Rejected inbound connection", "addr", fd.RemoteAddr(), "err", err)
-			if qc, ok := fd.(*quic.Conn); ok {
+			if qc, ok := fd.(*p2pquic.Conn); ok {
 				qc.CloseWithError(0, "rejected")
 			} else {
 				fd.Close()
@@ -1214,7 +1222,7 @@ func (srv *Server) listenLoop(protocol string, ln net.Listener) {
 		}
 		if remoteIP.IsValid() {
 			// QUIC connections are not metered yet
-			if _, isQUIC := fd.(*quic.Conn); !isQUIC {
+			if _, isQUIC := fd.(*p2pquic.Conn); !isQUIC {
 				fd = newMeteredConn(fd)
 			}
 			serveMeter.Mark(1)
@@ -1235,10 +1243,20 @@ func (srv *Server) checkNetRestrict(ip netip.Addr) error {
 	return nil
 }
 
-// checkInboundConn authorizes the address of a new inbound connection. For QUIC
-// this is the only authorization: quicTransport pins the address and terminates
-// the connection if the peer later moves to another IP.
+// checkInboundConn authorizes and records the address of a new inbound
+// connection.
 func (srv *Server) checkInboundConn(remoteIP netip.Addr, browser bool) error {
+	return srv.checkInboundConnWithRecord(remoteIP, browser, true)
+}
+
+// checkInboundConnNoRecord authorizes the address of a new inbound connection
+// without recording the attempt. For QUIC this check runs before the TLS
+// handshake, where the address may be spoofed.
+func (srv *Server) checkInboundConnNoRecord(remoteIP netip.Addr, browser bool) error {
+	return srv.checkInboundConnWithRecord(remoteIP, browser, false)
+}
+
+func (srv *Server) checkInboundConnWithRecord(remoteIP netip.Addr, browser bool, record bool) error {
 	if !remoteIP.IsValid() {
 		// This case happens for internal test connections without remote address.
 		return nil
@@ -1263,7 +1281,9 @@ func (srv *Server) checkInboundConn(remoteIP netip.Addr, browser bool) error {
 			return errors.New("browser peer penalized")
 		}
 	}
-	srv.inboundHistory.add(remoteIP.String(), now.Add(inboundThrottleTime))
+	if record {
+		srv.inboundHistory.add(remoteIP.String(), now.Add(inboundThrottleTime))
+	}
 	return nil
 }
 
@@ -1333,7 +1353,7 @@ func (srv *Server) setupConnWithIP(fd net.Conn, flags connFlag, dialDest *enode.
 	if dialDest != nil {
 		dialPub = dialDest.Pubkey()
 	}
-	if qc, ok := fd.(*quic.Conn); ok {
+	if qc, ok := fd.(*p2pquic.Conn); ok {
 		// Keep the address authorized at accept time for the lifetime of the
 		// connection and verify it against NetRestrict.
 		if err := srv.checkNetRestrict(c.admittedIP); err != nil {
