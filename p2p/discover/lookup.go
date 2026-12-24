@@ -131,34 +131,33 @@ func (it *lookup) startQueries() bool {
 }
 
 func (it *lookup) query(n *node, reply chan<- []*node) {
-	fails := it.tab.db.FindFails(n.ID(), n.IP())
-	r, err := it.queryfunc(n)
-	if errors.Is(err, errClosed) {
-		// Avoid recording failures on shutdown.
-		reply <- nil
-		return
-	} else if len(r) == 0 {
-		fails++
-		it.tab.db.UpdateFindFails(n.ID(), n.IP(), fails)
-		// Remove the node from the local table if it fails to return anything useful too
-		// many times, but only if there are enough other nodes in the bucket.
-		dropped := false
-		if fails >= maxFindnodeFailures && it.tab.bucketLen(n.ID()) >= bucketSize/2 {
-			dropped = true
-			it.tab.delete(n)
+	// Snapshot the queried entry: the table may replace the record of a shared entry
+	// while the query is in flight, and both the request and its failure accounting
+	// must use the endpoint selected when the query started.
+	queried := *n
+	r, err := it.queryfunc(&queried)
+	if !errors.Is(err, errClosed) { // avoid recording failures on shutdown.
+		success := len(r) > 0
+		it.tab.trackRequest(&queried, success, copyNodes(r))
+		if err != nil {
+			it.tab.log.Trace("FINDNODE failed", "id", queried.ID(), "err", err)
 		}
-		it.tab.log.Trace("FINDNODE failed", "id", n.ID(), "failcount", fails, "dropped", dropped, "err", err)
-	} else if fails > 0 {
-		// Reset failure counter because it counts _consecutive_ failures.
-		it.tab.db.UpdateFindFails(n.ID(), n.IP(), 0)
-	}
-
-	// Grab as many nodes as possible. Some of them might not be alive anymore, but we'll
-	// just remove those again during revalidation.
-	for _, n := range r {
-		it.tab.addSeenNode(n)
 	}
 	reply <- r
+}
+
+// copyNodes returns copies of ns so that the table and the lookup do not share mutable
+// entries.
+func copyNodes(ns []*node) []*node {
+	cps := make([]*node, 0, len(ns))
+	for _, n := range ns {
+		if n == nil {
+			continue
+		}
+		cp := *n
+		cps = append(cps, &cp)
+	}
+	return cps
 }
 
 // lookupIterator performs lookup operations and iterates over all seen nodes.

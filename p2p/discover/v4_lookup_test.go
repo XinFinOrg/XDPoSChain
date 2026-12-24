@@ -17,19 +17,76 @@
 package discover
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"fmt"
 	"net"
 	"slices"
 	"sort"
 	"testing"
+	"time"
 
+	"github.com/XinFinOrg/XDPoSChain/common/mclock"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/internal/testshort"
 	"github.com/XinFinOrg/XDPoSChain/p2p/discover/v4wire"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 )
+
+// This test checks that a lookup snapshots the queried entry and does not share
+// mutable referral entries with the table.
+func TestLookup_querySnapshotsEntries(t *testing.T) {
+	tab, db := newTestTable(newPingRecorder(), Config{Clock: new(mclock.Simulated)})
+	<-tab.initDone
+	defer db.Close()
+	defer tab.close()
+
+	seed := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 1})
+	ref := nodeAtDistance(tab.self().ID(), 256, net.IP{88, 77, 66, 2})
+	tab.addFoundNode(seed)
+
+	queriedCh := make(chan *node, 1)
+	it := newLookup(context.Background(), tab, seed.ID(), func(n *node) ([]*node, error) {
+		queriedCh <- n
+		return []*node{ref}, nil
+	})
+	reply := make(chan []*node, 1)
+	go it.query(seed, reply)
+
+	if n := <-queriedCh; n == seed {
+		t.Fatal("lookup query received shared table entry")
+	}
+	results := <-reply
+	it.addNodes(results)
+
+	// Wait for the referral to be inserted into the table.
+	var stored *enode.Node
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		if stored = tab.getNode(ref.ID()); stored != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if stored == nil {
+		t.Fatal("referral was not added to table")
+	}
+
+	// Update the referral endpoint in the table and ensure the lookup entry is unaffected.
+	oldIP := ref.IPAddr()
+	record := ref.Record()
+	record.Set(enr.IP{100, 100, 100, 100})
+	record.Set(enr.UDP(9999))
+	refv2 := enode.SignNull(record, ref.ID())
+	tab.addInboundNode(wrapNode(refv2))
+
+	if ref.IPAddr() != oldIP {
+		t.Fatalf("lookup entry endpoint changed to %v, want %v", ref.IPAddr(), oldIP)
+	}
+	if got := tab.getNode(ref.ID()); got == nil || got.IPAddr() != refv2.IPAddr() {
+		t.Fatalf("table endpoint was not updated: have %v, want %v", got, refv2)
+	}
+}
 
 func TestUDPv4_Lookup(t *testing.T) {
 	testshort.Skip(t)
