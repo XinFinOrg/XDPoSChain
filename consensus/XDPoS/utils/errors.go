@@ -47,6 +47,8 @@ var (
 	// ones).
 	ErrInvalidCheckpointSigners = errors.New("invalid signer list on checkpoint block")
 
+	ErrV2SwitchBlockMismatch = errors.New("v2 switch block does not match the pinned hash")
+
 	ErrInvalidCheckpointPenalties = errors.New("invalid penalty list on checkpoint block")
 
 	ErrValidatorsNotLegit = errors.New("validators does not match what's stored in snapshot minus its penalty")

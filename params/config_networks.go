@@ -56,7 +56,42 @@ var (
 	MainnetGenesisHash = common.HexToHash("0x4a9d748bd78a8d0385b67788c2435dcdb914f98a96250b68863a1f8b7642d6b1") // XDC Mainnet genesis hash to enforce below configs on
 	TestnetGenesisHash = common.HexToHash("0xbdea512b4f12ff1135ec92c00dc047ffb93890c2ea1aa0eefe9b013d80640075") // XDC Testnet genesis hash to enforce below configs on
 	DevnetGenesisHash  = common.HexToHash("0x50e63112ebf55bba9115ea875eedc3f6c62b42440d23786323e2678a9848b7ac") // XDC Devnet genesis hash to enforce below configs on
+
+	MainnetV2SwitchBlockHash = common.HexToHash("0x83b8e385682ca0faa29e0cc4dbf7de08512ec36bc7d4f0cf173ca5a6dbf034dc") // XDC Mainnet block mainnetV2SwitchBlock
+	TestnetV2SwitchBlockHash = common.HexToHash("0x5ac967a20d0826edb4e50d0d6ceb6c2f3ae3356b43b28b307756e42e0bd35905") // XDC Testnet block testnetV2SwitchBlock
 )
+
+// V2SwitchBlockPin is the canonical hash of a network's v2 switch block.
+type V2SwitchBlockPin struct {
+	Number uint64
+	Hash   common.Hash
+}
+
+var v2SwitchBlockPins = map[uint64]V2SwitchBlockPin{
+	XDCMainnetChainConfig.ChainID.Uint64(): {Number: mainnetV2SwitchBlock, Hash: MainnetV2SwitchBlockHash},
+	TestnetChainConfig.ChainID.Uint64():    {Number: testnetV2SwitchBlock, Hash: TestnetV2SwitchBlockHash},
+}
+
+// PinnedV2SwitchBlock returns the pin for this chain's v2 switch block, or nil.
+//
+// The first v2 epoch starts from the masternode list in the switch header, and
+// v1 headers are not always fully verified: Apothem never compares checkpoint
+// signer lists, and a fast sync may skip them on XDC mainnet. The pin
+// authenticates that list (see docs/upgrade.md, "V2 Switch Block Pins").
+//
+// A pin applies only to its chain ID with the same switch block. Devnet is not
+// pinned: several chains share its chain ID and switch block with different
+// genesis blocks.
+func (c *ChainConfig) PinnedV2SwitchBlock() *V2SwitchBlockPin {
+	if c == nil || c.ChainID == nil || !c.ChainID.IsUint64() || c.XDPoS == nil || c.XDPoS.V2 == nil || c.XDPoS.V2.SwitchBlock == nil {
+		return nil
+	}
+	pin, ok := v2SwitchBlockPins[c.ChainID.Uint64()]
+	if !ok || !c.XDPoS.V2.SwitchBlock.IsUint64() || c.XDPoS.V2.SwitchBlock.Uint64() != pin.Number {
+		return nil
+	}
+	return &pin
+}
 
 var (
 	MainnetV2Configs = map[uint64]*V2Config{

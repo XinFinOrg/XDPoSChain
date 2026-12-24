@@ -46,6 +46,8 @@ type XDPoS_v2 struct {
 	isInitilised bool                // status of v2 variables
 	whosTurn     common.Address      // Record waiting for who to mine
 
+	switchPin *params.V2SwitchBlockPin
+
 	snapshots       *lru.Cache[common.Hash, *SnapshotV2]            // Snapshots for gap block
 	signatures      *utils.SigLRU                                   // Signatures of recent blocks to speed up mining
 	epochSwitches   *lru.Cache[common.Hash, *types.EpochSwitchInfo] // infos of epoch: master nodes, epoch switch block info, parent of that info
@@ -153,6 +155,7 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		config:       config,
 		db:           db,
 		isInitilised: false,
+		switchPin:    chainConfig.PinnedV2SwitchBlock(),
 
 		signatures: lru.NewCache[common.Hash, common.Address](utils.InMemorySnapshots),
 
@@ -349,6 +352,13 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 		return nil
 	}
 
+	// The first v2 snapshot is prepared before highestQuorumCert is set, which
+	// marks initialization done: a failure leaves initial to run again in full.
+	if _, err := x.getSnapshot(chain, x.bootstrapGapNumber(), true); err != nil {
+		log.Error("[initial] Error while preparing the first v2 snapshot", "v2switch", x.config.V2.SwitchBlock.Uint64(), "error", err)
+		return err
+	}
+
 	var quorumCert *types.QuorumCert
 	var err error
 
@@ -382,38 +392,6 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 		x.restoreCommittedBlock(chain, header)
 	}
 
-	// Initial first v2 snapshot
-	lastGapNum, _ := x.config.GapBlockNumber(x.config.V2.SwitchBlock.Uint64())
-	lastGapHeader := chain.GetHeaderByNumber(lastGapNum)
-	lastGapHash := lastGapHeader.Hash()
-
-	snap, err := loadSnapshot(x.db, lastGapHash)
-	reportBootstrapSnapshotLoad(x.db, lastGapNum, lastGapHash, err)
-
-	if snap == nil {
-		checkpointHeader := chain.GetHeaderByNumber(x.config.V2.SwitchBlock.Uint64())
-
-		log.Info("[initial] init first snapshot")
-		_, _, masternodes, err := x.getExtraFields(checkpointHeader)
-		if err != nil {
-			log.Error("[initial] Error while get masternodes", "error", err)
-			return err
-		}
-
-		if len(masternodes) == 0 {
-			log.Error("[initial] masternodes are empty", "v2switch", x.config.V2.SwitchBlock.Uint64())
-			return fmt.Errorf("masternodes are empty v2 switch number: %d", x.config.V2.SwitchBlock.Uint64())
-		}
-
-		snap := NewSnapshot(lastGapNum, lastGapHeader.Hash(), masternodes)
-		x.snapshots.Add(snap.Hash, snap)
-		err = StoreSnapshot(snap, x.db)
-		if err != nil {
-			log.Error("[initial] Error while store snapshot", "error", err)
-			return err
-		}
-	}
-
 	// Initial timeout
 	currentConfig := x.config.V2.GetCurrentConfig()
 	log.Warn("[initial] miner wait period", "period", currentConfig.MinePeriod)
@@ -436,18 +414,6 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 	log.Warn("[initial] finish initialisation")
 
 	return nil
-}
-
-// reportBootstrapSnapshotLoad logs why initial() is about to rewrite the bootstrap snapshot.
-func reportBootstrapSnapshotLoad(db ethdb.KeyValueReader, number uint64, hash common.Hash, err error) {
-	switch {
-	case err == nil || snapshotNotStored(db, hash):
-		// A missing record is the normal first start: initial() writes it.
-	case errors.Is(err, errUnusableSnapshot):
-		log.Warn("[initial] stored bootstrap snapshot is unusable, rebuilding", "number", number, "hash", hash, "err", err)
-	default:
-		log.Warn("[initial] cannot read the stored bootstrap snapshot, rewriting it", "number", number, "hash", hash, "err", err)
-	}
 }
 
 // Check if it's my turn to mine a block. Note: The second return value `preIndex` is useless in V2 engine

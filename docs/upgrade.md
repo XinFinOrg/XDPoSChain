@@ -795,3 +795,23 @@ Clearing the record also removes the protection for the rounds this node voted i
 ### Recovery from an unreadable record
 
 Make sure the network has moved past the rounds this node may have voted in, for example that the chain head has advanced while the node was stopped, then start the node once with `--set-head -1`. That rolls back one block, which the node imports again, and clears the record; the node votes again from the next round it is offered. If the node stops before the record is cleared, retry with the absolute block number as described above, not with `-1` again; at genesis, delete the key with `XDC db delete` instead.
+
+## V2 Switch Block Pins
+
+The first v2 epoch starts from the masternode list in the v2 switch header. The hashes of the XDC mainnet and Apothem switch headers are now built in:
+
+| Network | Chain ID | Switch block | Pinned hash |
+|---|---|---|---|
+| XDC mainnet | 50 | 80370000 | `0x83b8e385682ca0faa29e0cc4dbf7de08512ec36bc7d4f0cf173ca5a6dbf034dc` |
+| Apothem | 51 | 56828700 | `0x5ac967a20d0826edb4e50d0d6ceb6c2f3ae3356b43b28b307756e42e0bd35905` |
+
+Header verification refuses any other block at that height with `v2 switch block does not match the pinned hash`, at every verification level, and the first v2 snapshot is built only from the pinned header. A pin applies only to its chain ID with the same switch block, so a custom chain that reuses chain ID 50 or 51 with another switch block is not affected.
+
+- Apothem imports its v1 headers without full verification, so even a full sync does not compare checkpoint signer lists. Without the pin, the switch header's masternode list would come from whichever peer served it.
+- XDC mainnet fully verifies v1 headers on a full sync. Its pin covers a database whose v1 headers were imported without full verification, such as one built by a fast sync without a pinned pivot: a switch header there that is not the canonical one is now refused instead of followed, and the node has to be resynchronised.
+
+Devnet (chain ID 551) is not pinned: several devnets share its chain ID and switch block with different genesis blocks.
+
+The first v2 snapshot is also checked against the switch header on every read. It is stored under the hash of its gap block, which a different switch header above the same gap block does not change, so a snapshot whose masternodes differ from the canonical switch header is rebuilt from that header. A switch header that is not yet canonical, such as one in a batch still under verification, gets a snapshot for that check only.
+
+Nodes on the canonical mainnet and Apothem chains are not affected. Other chains pin no switch block.
