@@ -25,8 +25,12 @@ type Range[T uint32 | uint64] struct {
 	first, afterLast T
 }
 
-// NewRange creates a new range based of first element and number of elements.
+// NewRange creates a new range from first and count, and panics if first+count
+// overflows.
 func NewRange[T uint32 | uint64](first, count T) Range[T] {
+	if count > ^T(0)-first {
+		panic("range endpoint overflow")
+	}
 	return Range[T]{first, first + count}
 }
 
@@ -81,8 +85,12 @@ func (r *Range[T]) SetAfterLast(v T) {
 	}
 }
 
-// SetLast updates last element of the range.
+// SetLast updates last element of the range. It panics if v is the maximum
+// value.
 func (r *Range[T]) SetLast(v T) {
+	if v == ^T(0) {
+		panic("last element is not representable")
+	}
 	r.SetAfterLast(v + 1)
 }
 

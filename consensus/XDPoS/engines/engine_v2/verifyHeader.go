@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -14,14 +15,26 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/misc/eip1559"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
-// Verify individual header
+// validatorsMatch reports whether an epoch-switch header's validator list
+// matches the list this node derives. From TIPValidatorOrderBlock on, the order
+// has to match too: it is the next epoch's leader schedule, so a permutation of
+// the right set would let the proposer choose who leads which round. Below the
+// fork the lists are compared as sets, the rule those headers were accepted
+// under, so a full sync replays them unchanged.
+func validatorsMatch(config *params.ChainConfig, number *big.Int, expected, actual []common.Address) bool {
+	if config.IsTIPValidatorOrder(number) {
+		return slices.Equal(expected, actual)
+	}
+	return utils.CompareSignersLists(expected, actual)
+}
+
+// Verify individual header. Must not be called with x.lock held: ensureInitialised takes it.
 func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Header, parents []*types.Header, fullVerify bool) error {
-	if !x.isInitilised {
-		if err := x.initial(chain, header); err != nil {
-			return err
-		}
+	if err := x.ensureInitialised(chain, header); err != nil {
+		return err
 	}
 
 	_, ok := x.verifiedHeaders.Get(header.Hash())
@@ -148,7 +161,7 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 			}
 
 			validatorsAddress := common.ExtractAddressFromBytes(header.Validators)
-			if !utils.CompareSignersLists(localMasterNodes, validatorsAddress) {
+			if !validatorsMatch(chain.Config(), header.Number, localMasterNodes, validatorsAddress) {
 				for i, addr := range localMasterNodes {
 					log.Warn("[verifyHeader] localMasterNodes", "i", i, "addr", addr.Hex())
 				}
@@ -199,7 +212,7 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 		}
 	}
 
-	verified, validatorAddress, err := x.verifyMsgSignature(sigHash(header), header.Validator, masterNodes)
+	verified, validatorAddress, err := verifySignature(sigHash(header), header.Validator, masterNodes, nil)
 	if err != nil {
 		for index, mn := range masterNodes {
 			log.Error("[verifyHeader] masternode list during validator verification", "Masternode Address", mn.Hex(), "index", index)

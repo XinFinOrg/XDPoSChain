@@ -2,6 +2,8 @@ package countdown
 
 import (
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -191,9 +193,11 @@ func TestCountdownShouldBeAbleToStop(t *testing.T) {
 	start := time.Now()
 	countdown.Reset(fakeI, 0, 0)
 	require.True(t, countdown.isInitilised())
-	// Stop well before the callback fires. No defer: StopTimer runs once, and a
-	// second call would block on quitc after startTimer returned. The call is
-	// bounded, and StopTimer returns only after startTimer took the quit branch,
+	// Stop well before the callback fires. No defer: the stop is issued at a
+	// chosen point to time it against the first deadline, and StopTimer is
+	// idempotent, so only the placement, not a second call, keeps this explicit.
+	// The call is bounded, and StopTimer returns only after startTimer took the
+	// quit branch,
 	// so the baseline below is the stop's completion, not its request: a callback
 	// goroutine launched before the stop may stamp after the request and is
 	// skipped, while one stamped after the completion fails. That holds only
@@ -239,4 +243,52 @@ func TestCountdownShouldAvoidDeadlock(t *testing.T) {
 	countdown.Reset(fakeI, 0, 0)
 	defer stopCountdown(t, countdown)
 	awaitCallback(t, called)
+}
+
+// TestCountdownAllowsOneInFlightCallback checks that a callback still running
+// when the timer expires again does not start a second one, and that a later
+// expiry can run once the first callback has returned.
+func TestCountdownAllowsOneInFlightCallback(t *testing.T) {
+	t.Parallel()
+
+	const timeout = 20 * time.Millisecond
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	started := make(chan struct{}, 1)
+	var calls atomic.Int32
+
+	countdown, err := NewExpCountDown(timeout, 0, 0)
+	require.NoError(t, err)
+	countdown.OnTimeoutFn = func(time.Time, any) error {
+		if calls.Add(1) == 1 {
+			started <- struct{}{}
+			<-release
+		}
+		return nil
+	}
+	countdown.Reset(nil, 0, 0)
+	defer stopCountdown(t, countdown)
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first callback did not start")
+	}
+	time.Sleep(20 * timeout)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("in-flight callbacks = %d, want 1", got)
+	}
+	unblock()
+
+	deadline := time.After(time.Second)
+	for calls.Load() < 2 {
+		select {
+		case <-deadline:
+			t.Fatal("callback did not run again after the in-flight one returned")
+		case <-time.After(timeout):
+		}
+	}
 }

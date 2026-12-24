@@ -18,13 +18,17 @@ package downloader
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math/big"
 	"slices"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/engines/engine_v2"
+	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
+	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
@@ -39,6 +43,14 @@ import (
 //	local:  blocks 1-534 stored as fast blocks, head block still genesis
 //	resume: sync starts at block 535, gap pivot 450 comes from the local chain
 func TestFastSyncGapPivotResumesAfterInterruption(t *testing.T) {
+	testFastSyncGapPivotResumesAfterInterruption(t, xdc100)
+}
+
+func TestFastSyncGapPivotResumesAfterInterruption166(t *testing.T) {
+	testFastSyncGapPivotResumesAfterInterruption(t, xdc166)
+}
+
+func testFastSyncGapPivotResumesAfterInterruption(t *testing.T, protocol uint) {
 	t.Parallel()
 
 	tester := newTester()
@@ -49,7 +61,7 @@ func TestFastSyncGapPivotResumesAfterInterruption(t *testing.T) {
 	// 600 blocks: natural pivot = 600-1-64 = 535, gap pivot = 450.
 	chainLen := 600
 	chain := testChainBase.shorten(chainLen)
-	tester.newPeer("peer", xdc100, chain)
+	tester.newPeer("peer", protocol, chain)
 
 	pivotNum := uint64(chainLen - 1 - fsMinFullBlocks) // = 535
 	pivotHash := chain.headerm[chain.chain[pivotNum]].Hash()
@@ -93,6 +105,14 @@ func TestFastSyncGapPivotResumesAfterInterruption(t *testing.T) {
 //	resume: blocks 1-534 are already stored as fast blocks, so the cycle starts at the
 //	        pivot and gap block 450 has to be read back from the local chain
 func TestFastSyncAutoPivotGapSnapshot(t *testing.T) {
+	testFastSyncAutoPivotGapSnapshot(t, xdc100)
+}
+
+func TestFastSyncAutoPivotGapSnapshot166(t *testing.T) {
+	testFastSyncAutoPivotGapSnapshot(t, xdc166)
+}
+
+func testFastSyncAutoPivotGapSnapshot(t *testing.T, protocol uint) {
 	t.Parallel()
 
 	for _, resume := range []bool{false, true} {
@@ -110,7 +130,7 @@ func TestFastSyncAutoPivotGapSnapshot(t *testing.T) {
 
 			chainLen := 600
 			chain := testChainBase.shorten(chainLen)
-			tester.newPeer("peer", xdc100, chain)
+			tester.newPeer("peer", protocol, chain)
 
 			pivotNum := uint64(chainLen - 1 - fsMinFullBlocks) // = 535, chosen by the downloader
 			if resume {
@@ -201,5 +221,177 @@ func assertGapSnapshot(t *testing.T, tester *downloadTester, number uint64, hash
 	}
 	if !slices.Equal(snap.NextEpochCandidates, testMasternodes) {
 		t.Errorf("snapshot candidates = %v, want %v", snap.NextEpochCandidates, testMasternodes)
+	}
+}
+
+// TestFastSyncPivotOnV2GapBlock guards fast sync when the pivot block itself
+// lands directly on a V2 gap block (P % Epoch == Epoch - Gap and P > SwitchBlock).
+// commitPivotBlock does not execute P, and gapPivotNumbers only lists gap blocks
+// strictly below P, so the downloader must derive P's snapshot from P's
+// already-synced state trie before committing P.
+func TestFastSyncPivotOnV2GapBlock(t *testing.T) {
+	testFastSyncPivotOnV2GapBlock(t, xdc100)
+}
+
+func TestFastSyncPivotOnV2GapBlock166(t *testing.T) {
+	testFastSyncPivotOnV2GapBlock(t, xdc166)
+}
+
+func testFastSyncPivotOnV2GapBlock(t *testing.T, protocol uint) {
+	t.Parallel()
+
+	// Chain of 515 blocks: natural pivot = 515 - 1 - 64 = 450.
+	const chainLen = 515
+	pivotNum := uint64(chainLen - 1 - fsMinFullBlocks) // 450
+
+	v2MultiGapCfg := func() *params.ChainConfig {
+		cfg := params.TestXDPoSMockChainConfig.Clone()
+		cfg.XDPoS.Epoch = 300
+		cfg.XDPoS.Gap = 150
+		cfg.XDPoS.V2.SwitchBlock = big.NewInt(0)
+		return cfg
+	}
+	v2GenesisCfg := func() *params.ChainConfig {
+		cfg := params.TestXDPoSMockChainConfig.Clone()
+		cfg.XDPoS.Epoch = 900
+		cfg.XDPoS.Gap = 450
+		cfg.XDPoS.V2.SwitchBlock = big.NewInt(0)
+		return cfg
+	}
+
+	cases := []struct {
+		name     string
+		cfg      func() *params.ChainConfig
+		fixed    bool
+		resume   bool
+		wantGaps []uint64
+	}{
+		{
+			name:     "auto_fresh_with_prior_gap",
+			cfg:      v2MultiGapCfg,
+			wantGaps: []uint64{150, 450},
+		},
+		{
+			name:     "auto_resume_with_prior_gap",
+			cfg:      v2MultiGapCfg,
+			resume:   true,
+			wantGaps: []uint64{150, 450},
+		},
+		{
+			name:     "fixed_with_prior_gap",
+			cfg:      v2MultiGapCfg,
+			fixed:    true,
+			wantGaps: []uint64{150, 450},
+		},
+		{
+			name:     "auto_first_gap_no_prior_gaps",
+			cfg:      v2GenesisCfg,
+			wantGaps: []uint64{450},
+		},
+		{
+			name:     "fixed_first_gap_no_prior_gaps",
+			cfg:      v2GenesisCfg,
+			fixed:    true,
+			wantGaps: []uint64{450},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tester := newTester()
+			tester.configOverride = tc.cfg()
+			defer tester.terminate()
+
+			chain := testChainBase.shorten(chainLen)
+			tester.newPeer("peer", protocol, chain)
+
+			if tc.resume {
+				for _, hash := range chain.chain[1:pivotNum] {
+					tester.ownHashes = append(tester.ownHashes, hash)
+					tester.ownHeaders[hash] = chain.headerm[hash]
+					tester.ownBlocks[hash] = chain.blockm[hash]
+					tester.ownReceipts[hash] = chain.receiptm[hash]
+					tester.ownChainTd[hash] = chain.tdm[hash]
+				}
+			}
+			if tc.fixed {
+				pivotHeader := chain.headerm[chain.chain[pivotNum]]
+				tester.downloader.SetPivotBlock(pivotNum, pivotHeader.Hash(), pivotHeader.Root)
+			}
+
+			if err := tester.sync("peer", nil, FastSync); err != nil {
+				t.Fatalf("fast sync failed: %v", err)
+			}
+			assertOwnChain(t, tester, chainLen)
+			for _, gapNum := range tc.wantGaps {
+				assertGapSnapshot(t, tester, gapNum, chain.headerm[chain.chain[gapNum]].Hash())
+			}
+		})
+	}
+}
+
+// TestFastSyncPivotOnV1GapBlockSkipsSnapshot verifies that when the fast-sync
+// pivot lands on a gap block at or below V2.SwitchBlock (such as the V2
+// bootstrap gap block owned by engine_v2.initial()), fast sync does not write a
+// V2 snapshot for the pivot.
+func TestFastSyncPivotOnV1GapBlockSkipsSnapshot(t *testing.T) {
+	t.Parallel()
+
+	tester := newTester()
+	// Epoch=900, Gap=450, V2.SwitchBlock=900 -> block 450 is below SwitchBlock.
+	tester.configOverride = params.TestXDPoSMockChainConfig
+	defer tester.terminate()
+
+	const chainLen = 515 // natural pivot = 450
+	chain := testChainBase.shorten(chainLen)
+	tester.newPeer("peer", xdc166, chain)
+
+	if err := tester.sync("peer", nil, FastSync); err != nil {
+		t.Fatalf("fast sync failed: %v", err)
+	}
+	assertOwnChain(t, tester, chainLen)
+
+	pivotHash := chain.headerm[chain.chain[450]].Hash()
+	if has, err := rawdb.HasXdposV2Snapshot(tester.downloader.stateDB, pivotHash); err != nil || has {
+		t.Fatalf("V1/bootstrap gap pivot 450 snapshot: has=%v err=%v, want not stored", has, err)
+	}
+}
+
+// TestFastSyncPivotOnV2GapBlockEmptyCandidatesAborts verifies that if the
+// fast-sync pivot lands directly on a V2 gap block whose voting-contract state
+// holds no candidates, fast sync aborts with ErrNoCandidates before committing
+// the pivot block or persisting any snapshot.
+func TestFastSyncPivotOnV2GapBlockEmptyCandidatesAborts(t *testing.T) {
+	t.Parallel()
+
+	gspec := &core.Genesis{
+		Alloc:   types.GenesisAlloc{testAddress: {Balance: big.NewInt(1000000000000000000)}},
+		BaseFee: big.NewInt(params.InitialBaseFee),
+		Config:  testChainConfig,
+	}
+	peerDb := rawdb.NewMemoryDatabase()
+	genesis := gspec.MustCommit(peerDb)
+
+	tester := newTesterWithGenesis(genesis, peerDb)
+	cfg := params.TestXDPoSMockChainConfig.Clone()
+	cfg.XDPoS.V2.SwitchBlock = big.NewInt(0) // block 450 is a V2 gap block with no prior gaps
+	tester.configOverride = cfg
+	defer tester.terminate()
+
+	const chainLen = 515 // natural pivot = 450
+	chain := newTestChainWithDB(chainLen, genesis, peerDb)
+	tester.newPeer("peer", xdc166, chain)
+
+	pivotHash := chain.headerm[chain.chain[450]].Hash()
+	if err := tester.sync("peer", nil, FastSync); !errors.Is(err, engine_v2.ErrNoCandidates) {
+		t.Fatalf("fast sync error = %v, want %v", err, engine_v2.ErrNoCandidates)
+	}
+	if _, ok := tester.ownBlocks[pivotHash]; ok {
+		t.Errorf("pivot block 450 committed despite ErrNoCandidates")
+	}
+	if has, err := rawdb.HasXdposV2Snapshot(tester.downloader.stateDB, pivotHash); err != nil || has {
+		t.Fatalf("snapshot for pivot 450: has=%v err=%v, want not stored", has, err)
 	}
 }

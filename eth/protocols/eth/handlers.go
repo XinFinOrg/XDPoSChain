@@ -22,6 +22,7 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/p2p"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
@@ -78,6 +79,34 @@ const (
 	// block, so it sits far above honest traffic.
 	maxAnnounceRate  = 256
 	maxAnnounceBurst = maxBlockHashesAnnounce
+
+	// maxBFTMsgFrameSize bounds a vote or timeout frame; a larger one is
+	// dropped before the RLP decode. Either is a block info or round, a gap
+	// number and a 65-byte signature, about 150 bytes; the signature is an
+	// unbounded byte string on the wire, so the bound keeps one message from
+	// being megabytes to decode and hash.
+	maxBFTMsgFrameSize = 1024
+
+	// maxSyncInfoFrameSize bounds a syncInfo frame. It carries a QC and a TC,
+	// each with about one 65-byte signature per masternode (about 7 KiB each at
+	// 108), so this allows several thousand signatures, and stops a frame
+	// carrying 10^5 of them, each one a public key recovery.
+	maxSyncInfoFrameSize = 256 * 1024
+
+	// maxBFTMsgRate is the per-peer budget in votes and timeouts per second,
+	// refilled into a bucket of maxBFTMsgBurst. Each masternode votes once a
+	// round and only times out in a stuck round, so honest traffic on a
+	// 108-masternode, 2-second-block network is about 54 a second; the burst
+	// covers a round's votes arriving together. Messages over budget are
+	// dropped without decoding, so other peers' copies of them still count.
+	maxBFTMsgRate  = 128
+	maxBFTMsgBurst = 512
+
+	// maxSyncInfoRate is the per-peer budget in syncInfos per second. A peer
+	// relays a syncInfo only when it is newer than its own certificates, a
+	// few a round; each costs a QC and a TC verification.
+	maxSyncInfoRate  = 8
+	maxSyncInfoBurst = 32
 )
 
 // msgHandler serves one inbound message. The message is passed by value because
@@ -253,15 +282,22 @@ func serviceBlockHeaders(backend Backend, query *GetBlockHeadersPacket, peer *Pe
 			}
 		case query.Reverse:
 			// Number based traversal towards the genesis block
-			if query.Origin.Number >= query.Skip+1 {
-				query.Origin.Number -= query.Skip + 1
-			} else {
+			current := query.Origin.Number
+			ancestor := current - (query.Skip + 1)
+			if ancestor >= current { // check for underflow
 				unknown = true
+			} else {
+				query.Origin.Number = ancestor
 			}
 
 		case !query.Reverse:
-			// Number based traversal towards the leaf block
-			query.Origin.Number += query.Skip + 1
+			current := query.Origin.Number
+			next := current + query.Skip + 1
+			if next <= current { // check for overflow
+				unknown = true
+			} else {
+				query.Origin.Number = next
+			}
 		}
 	}
 	return headers
@@ -287,11 +323,18 @@ func handleBlockHeaders66(backend Backend, msg p2p.Msg, peer *Peer) error {
 	if err := types.SanityCheckHeaders([]*types.Header(res.BlockHeadersPacket)); err != nil {
 		return err
 	}
+	metadata := func(*Request) interface{} {
+		hashes := make([]common.Hash, len(res.BlockHeadersPacket))
+		for i, header := range res.BlockHeadersPacket {
+			hashes[i] = header.Hash()
+		}
+		return hashes
+	}
 	return peer.dispatchResponse(&Response{
 		id:   res.RequestId,
 		code: BlockHeadersMsg,
 		Res:  &res.BlockHeadersPacket,
-	})
+	}, metadata)
 }
 
 func handleGetBlockBodies(backend Backend, msg p2p.Msg, peer *Peer) error {
@@ -353,11 +396,29 @@ func handleBlockBodies66(backend Backend, msg p2p.Msg, peer *Peer) error {
 	if err := res.BlockBodiesPacket.sanityCheck(); err != nil {
 		return err
 	}
+	metadata := func(req *Request) interface{} {
+		// Hash only the prefix the request can cover: the queue ignores anything
+		// past the reservation, so an overlong reply must not force hashing.
+		limit := len(res.BlockBodiesPacket)
+		if n := req.responseLimit(); n >= 0 && n < limit {
+			limit = n
+		}
+		var (
+			txsHashes   = make([]common.Hash, limit)
+			uncleHashes = make([]common.Hash, limit)
+		)
+		hasher := trie.NewStackTrie(nil)
+		for i, body := range res.BlockBodiesPacket[:limit] {
+			txsHashes[i] = types.DeriveSha(types.Transactions(body.Transactions), hasher)
+			uncleHashes[i] = types.CalcUncleHash(body.Uncles)
+		}
+		return [][]common.Hash{txsHashes, uncleHashes}
+	}
 	return peer.dispatchResponse(&Response{
 		id:   res.RequestId,
 		code: BlockBodiesMsg,
 		Res:  &res.BlockBodiesPacket,
-	})
+	}, metadata)
 }
 
 func handleGetNodeData(backend Backend, msg p2p.Msg, peer *Peer) error {
@@ -421,7 +482,7 @@ func handleNodeData66(backend Backend, msg p2p.Msg, peer *Peer) error {
 		id:   res.RequestId,
 		code: NodeDataMsg,
 		Res:  &res.NodeDataPacket,
-	})
+	}, nil)
 }
 
 func handleGetReceipts(backend Backend, msg p2p.Msg, peer *Peer) error {
@@ -483,11 +544,24 @@ func handleReceipts66(backend Backend, msg p2p.Msg, peer *Peer) error {
 	if err := msg.Decode(&res); err != nil {
 		return errResp(ErrDecode, "msg %v: %v", msg, err)
 	}
+	metadata := func(req *Request) interface{} {
+		// See handleBlockBodies66: only hash what the request can cover
+		limit := len(res.ReceiptsPacket)
+		if n := req.responseLimit(); n >= 0 && n < limit {
+			limit = n
+		}
+		hasher := trie.NewStackTrie(nil)
+		hashes := make([]common.Hash, limit)
+		for i, receipt := range res.ReceiptsPacket[:limit] {
+			hashes[i] = types.DeriveSha(types.Receipts(receipt), hasher)
+		}
+		return hashes
+	}
 	return peer.dispatchResponse(&Response{
 		id:   res.RequestId,
 		code: ReceiptsMsg,
 		Res:  &res.ReceiptsPacket,
-	})
+	}, metadata)
 }
 
 func handleNewBlockHashes(backend Backend, msg p2p.Msg, peer *Peer) error {
@@ -682,6 +756,9 @@ func handleLendingTransactions(backend Backend, msg p2p.Msg, peer *Peer) error {
 }
 
 func handleVote(backend Backend, msg p2p.Msg, peer *Peer) error {
+	if !admitBFTMsg(msg, peer, maxBFTMsgFrameSize, &peer.bftBudget, maxBFTMsgRate, maxBFTMsgBurst) {
+		return nil
+	}
 	var vote VotePacket
 	if err := msg.Decode(&vote); err != nil {
 		return errResp(ErrDecode, "msg %v: %v", msg, err)
@@ -690,6 +767,9 @@ func handleVote(backend Backend, msg p2p.Msg, peer *Peer) error {
 }
 
 func handleTimeout(backend Backend, msg p2p.Msg, peer *Peer) error {
+	if !admitBFTMsg(msg, peer, maxBFTMsgFrameSize, &peer.bftBudget, maxBFTMsgRate, maxBFTMsgBurst) {
+		return nil
+	}
 	var timeout TimeoutPacket
 	if err := msg.Decode(&timeout); err != nil {
 		return errResp(ErrDecode, "msg %v: %v", msg, err)
@@ -698,9 +778,63 @@ func handleTimeout(backend Backend, msg p2p.Msg, peer *Peer) error {
 }
 
 func handleSyncInfo(backend Backend, msg p2p.Msg, peer *Peer) error {
+	if !admitBFTMsg(msg, peer, maxSyncInfoFrameSize, &peer.syncInfoBudget, maxSyncInfoRate, maxSyncInfoBurst) {
+		return nil
+	}
 	var syncInfo SyncInfoPacket
 	if err := msg.Decode(&syncInfo); err != nil {
 		return errResp(ErrDecode, "msg %v: %v", msg, err)
 	}
+	if !wellFormedCertSignatures((*types.SyncInfo)(&syncInfo)) {
+		bftInMalformedMeter.Mark(1)
+		peer.Log().Debug("Dropped syncInfo with a malformed certificate signature")
+		return nil
+	}
 	return backend.Handle(peer, &syncInfo, msg.Size)
+}
+
+// wellFormedCertSignatures reports whether every signature in the syncInfo's
+// QC and TC is crypto.SignatureLength bytes. Any other length cannot be
+// recovered, so no node relays it, and it costs memory out of proportion to
+// the frame: an empty signature is one byte on the wire but a 24-byte slice
+// header once decoded, so a 256 KiB frame could decode to some 6 MiB. With
+// every signature 65 bytes, the frame limit bounds the count to about 4,000.
+// The message is dropped without a disconnect, like an oversized frame, and
+// is not marked known, so another peer's copy is still handled.
+func wellFormedCertSignatures(syncInfo *types.SyncInfo) bool {
+	var certs [2][]types.Signature
+	if qc := syncInfo.HighestQuorumCert; qc != nil {
+		certs[0] = qc.Signatures
+	}
+	if tc := syncInfo.HighestTimeoutCert; tc != nil {
+		certs[1] = tc.Signatures
+	}
+	for _, sigs := range certs {
+		for _, sig := range sigs {
+			if len(sig) != crypto.SignatureLength {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// admitBFTMsg reports whether a vote, timeout or syncInfo frame is decoded.
+// An oversized frame is dropped, and so is a frame over the peer's budget.
+// Neither disconnects: the frame size limits sit far above any honest message,
+// but dropping costs nothing, and a peer over budget may just be relaying a
+// burst. A dropped message is not marked known, so another peer's copy is
+// still handled.
+func admitBFTMsg(msg p2p.Msg, peer *Peer, maxSize uint32, budget *inboundBudget, rate, burst float64) bool {
+	if msg.Size > maxSize {
+		bftInOversizedMeter.Mark(1)
+		peer.Log().Debug("Dropped oversized BFT message", "code", msg.Code, "size", msg.Size, "limit", maxSize)
+		return false
+	}
+	if !budget.spend(rate, burst) {
+		bftInRateLimitedMeter.Mark(1)
+		peer.Log().Trace("Dropped BFT message over the peer's rate budget", "code", msg.Code)
+		return false
+	}
+	return true
 }

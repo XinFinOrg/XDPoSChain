@@ -42,15 +42,16 @@ import (
 
 // XDPoSConfig is the consensus engine configs for delegated-proof-of-stake based sealing.
 type XDPoSConfig struct {
-	Period               uint64         `json:"period"`               // Number of seconds between blocks to enforce
-	Epoch                uint64         `json:"epoch"`                // Epoch length to reset votes and checkpoint
-	Reward               uint64         `json:"reward"`               // Block reward - unit Ether
-	RewardCheckpoint     uint64         `json:"rewardCheckpoint"`     // Checkpoint block for calculate rewards.
-	Gap                  uint64         `json:"gap"`                  // Gap time preparing for the next epoch
-	FoundationWalletAddr common.Address `json:"foundationWalletAddr"` // Foundation Address Wallet
-	MaxMasternodesV2     int            `json:"maxMasternodesV2"`     // Last v1 masternodes after TIPIncrease
-	SkipV1Validation     bool           //Skip Block Validation for testing purpose, V1 consensus only
-	V2                   *V2            `json:"v2"`
+	Period                  uint64         `json:"period"`                           // Number of seconds between blocks to enforce
+	Epoch                   uint64         `json:"epoch"`                            // Epoch length to reset votes and checkpoint
+	Reward                  uint64         `json:"reward"`                           // Block reward - unit Ether
+	RewardCheckpoint        uint64         `json:"rewardCheckpoint"`                 // Checkpoint block for calculate rewards.
+	Gap                     uint64         `json:"gap"`                              // Gap time preparing for the next epoch
+	FoundationWalletAddr    common.Address `json:"foundationWalletAddr"`             // Foundation Address Wallet
+	NewFoundationWalletAddr common.Address `json:"newFoundationWalletAddr,omitzero"` // Foundation share from TIPFoundationWalletBlock on
+	MaxMasternodesV2        int            `json:"maxMasternodesV2"`                 // Last v1 masternodes after TIPIncrease
+	SkipV1Validation        bool           //Skip Block Validation for testing purpose, V1 consensus only
+	V2                      *V2            `json:"v2"`
 
 	// IsSubnet switches the v2 engine to the XDC subnet consensus rules: epoch
 	// switches by block number, the next-epoch candidates and penalties are
@@ -81,6 +82,7 @@ func (c *XDPoSConfig) UnmarshalJSON(data []byte) error {
 		MaxMasternodesV2          int            `json:"maxMasternodesV2"`
 		FoundationWalletAddr      common.Address `json:"foundationWalletAddr"`
 		LegacyFoudationWalletAddr common.Address `json:"foudationWalletAddr"`
+		NewFoundationWalletAddr   common.Address `json:"newFoundationWalletAddr"`
 		SkipV1Validation          bool           `json:"SkipV1Validation"`
 		V2                        *V2            `json:"v2"`
 		IsSubnet                  bool           `json:"isSubnet"`
@@ -102,6 +104,7 @@ func (c *XDPoSConfig) UnmarshalJSON(data []byte) error {
 	if c.FoundationWalletAddr.IsZero() && !decoded.LegacyFoudationWalletAddr.IsZero() {
 		c.FoundationWalletAddr = decoded.LegacyFoudationWalletAddr
 	}
+	c.NewFoundationWalletAddr = decoded.NewFoundationWalletAddr
 	c.SkipV1Validation = decoded.SkipV1Validation
 	c.V2 = decoded.V2
 	c.IsSubnet = decoded.IsSubnet
@@ -110,6 +113,42 @@ func (c *XDPoSConfig) UnmarshalJSON(data []byte) error {
 	c.json.capture(raw)
 
 	return nil
+}
+
+// MarshalJSON keeps a zero newFoundationWalletAddr that the source JSON declared,
+// which omitzero would drop. It is the only XDPoS field that can be omitted, so
+// the others need no handling here.
+func (c *XDPoSConfig) MarshalJSON() ([]byte, error) {
+	if c == nil {
+		return []byte("null"), nil
+	}
+	// xdposConfigWithZeroAddr is XDPoSConfig without omitzero on
+	// newFoundationWalletAddr, so the explicit-zero output keeps the field
+	// order. The conversion below stops compiling if the two layouts diverge.
+	type xdposConfigWithZeroAddr struct {
+		Period                  uint64         `json:"period"`
+		Epoch                   uint64         `json:"epoch"`
+		Reward                  uint64         `json:"reward"`
+		RewardCheckpoint        uint64         `json:"rewardCheckpoint"`
+		Gap                     uint64         `json:"gap"`
+		FoundationWalletAddr    common.Address `json:"foundationWalletAddr"`
+		NewFoundationWalletAddr common.Address `json:"newFoundationWalletAddr"`
+		MaxMasternodesV2        int            `json:"maxMasternodesV2"`
+		SkipV1Validation        bool
+		V2                      *V2    `json:"v2"`
+		IsSubnet                bool   `json:"isSubnet,omitempty"`
+		NetworkName             string `json:"networkName,omitempty"`
+		Denom                   string `json:"denom,omitempty"`
+
+		json jsonFieldPresence `json:"-"`
+	}
+	if c.NewFoundationWalletAddr.IsZero() && c.json.tracked && c.json.preserve {
+		if _, ok := c.json.keys["newFoundationWalletAddr"]; ok {
+			return json.Marshal((*xdposConfigWithZeroAddr)(c))
+		}
+	}
+	type xdposConfigAlias XDPoSConfig
+	return json.Marshal((*xdposConfigAlias)(c))
 }
 
 // V2 stores the round-indexed XDPoS v2 runtime configs.
@@ -156,7 +195,7 @@ type V2Config struct {
 
 	MinimumMinerBlockPerEpoch int `json:"minimumMinerBlockPerEpoch"` // Minimum block per epoch for a miner to not be penalized
 	LimitPenaltyEpoch         int `json:"limitPenaltyEpoch"`         // Epochs in a row that a penalty node needs to be penalized
-	MinimumSigningTx          int `json:"minimumSigningTx"`          // Signing txs that a node needs to produce to get out of penalty, after `LimitPenaltyEpoch`
+	MinimumSigningTx          int `json:"minimumSigningTx"`          // Distinct merge-sign blocks a node needs to sign in the epoch before a switch to get out of penalty, after `LimitPenaltyEpoch`
 
 	ExpTimeoutConfig ExpTimeoutConfig `json:"expTimeoutConfig"`
 
@@ -415,6 +454,10 @@ func XDPoSConfigEqual(a, b *XDPoSConfig) bool {
 		log.Warn("[XDPoSConfigEqual] FoundationWalletAddr mismatch", "a.FoundationWalletAddr", a.FoundationWalletAddr.Hex(), "b.FoundationWalletAddr", b.FoundationWalletAddr.Hex())
 		return false
 	}
+	if a.NewFoundationWalletAddr != b.NewFoundationWalletAddr {
+		log.Warn("[XDPoSConfigEqual] NewFoundationWalletAddr mismatch", "a.NewFoundationWalletAddr", a.NewFoundationWalletAddr.Hex(), "b.NewFoundationWalletAddr", b.NewFoundationWalletAddr.Hex())
+		return false
+	}
 	if a.MaxMasternodesV2 != b.MaxMasternodesV2 {
 		log.Warn("[XDPoSConfigEqual] MaxMasternodesV2 mismatch", "a.MaxMasternodesV2", a.MaxMasternodesV2, "b.MaxMasternodesV2", b.MaxMasternodesV2)
 		return false
@@ -509,7 +552,11 @@ func (c *XDPoSConfig) String() string {
 		return "XDPoSConfig: <nil>"
 	}
 
-	return fmt.Sprintf("XDPoSConfig{Period: %v, Epoch: %v, Reward: %v, RewardCheckpoint: %v, Gap: %v, MaxMasternodesV2: %v, FoundationWalletAddr: %v, SkipV1Validation: %v, IsSubnet: %v, V2: %s}", c.Period, c.Epoch, c.Reward, c.RewardCheckpoint, c.Gap, c.MaxMasternodesV2, c.FoundationWalletAddr.String0x(), c.SkipV1Validation, c.IsSubnet, c.V2.String())
+	newFoundation := ""
+	if !c.NewFoundationWalletAddr.IsZero() {
+		newFoundation = fmt.Sprintf(", NewFoundationWalletAddr: %v", c.NewFoundationWalletAddr.String0x())
+	}
+	return fmt.Sprintf("XDPoSConfig{Period: %v, Epoch: %v, Reward: %v, RewardCheckpoint: %v, Gap: %v, MaxMasternodesV2: %v, FoundationWalletAddr: %v%s, SkipV1Validation: %v, IsSubnet: %v, V2: %s}", c.Period, c.Epoch, c.Reward, c.RewardCheckpoint, c.Gap, c.MaxMasternodesV2, c.FoundationWalletAddr.String0x(), newFoundation, c.SkipV1Validation, c.IsSubnet, c.V2.String())
 }
 
 // Description returns a human-readable description of XDPoSConfig
@@ -528,6 +575,9 @@ func (c *XDPoSConfig) Description(indent int) string {
 	banner += fmt.Sprintf("%s- Gap: %v\n", prefix, c.Gap)
 	banner += fmt.Sprintf("%s- MaxMasternodesV2: %v\n", prefix, c.MaxMasternodesV2)
 	banner += fmt.Sprintf("%s- FoundationWalletAddr: %v\n", prefix, c.FoundationWalletAddr.Hex())
+	if !c.NewFoundationWalletAddr.IsZero() {
+		banner += fmt.Sprintf("%s- NewFoundationWalletAddr: %v\n", prefix, c.NewFoundationWalletAddr.Hex())
+	}
 	banner += fmt.Sprintf("%s- SkipV1Validation: %v\n", prefix, c.SkipV1Validation)
 	if c.IsSubnet {
 		banner += fmt.Sprintf("%s- IsSubnet: %v\n", prefix, c.IsSubnet)

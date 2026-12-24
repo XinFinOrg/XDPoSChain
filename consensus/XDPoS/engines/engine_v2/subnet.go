@@ -273,7 +273,7 @@ func (x *XDPoS_v2) getSnapshotByHash(chain consensus.ChainReader, hash common.Ha
 	// The genesis snapshot is owned by initial(), which may not have stored it
 	// yet when a vote or a block arrives first.
 	if number == 0 {
-		return x.rebuildBootstrapSnapshot(chain, 0, hash)
+		return x.bootstrapSnapshot(chain, 0, hash)
 	}
 	if number%x.config.Epoch != x.config.Epoch-x.config.Gap {
 		return nil, fmt.Errorf("%w: block %d (%s)", errNotSubnetGapBlock, number, hash.Hex())

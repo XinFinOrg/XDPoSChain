@@ -105,8 +105,8 @@ func TestSubnetHappyPath(t *testing.T) {
 	if mns := v2.GetMasternodes(h.bc, h.head().Header()); !slices.Equal(mns, candidates[:4]) {
 		t.Fatalf("GetMasternodes = %v", mns)
 	}
-	if standby := v2.GetStandbynodes(h.bc, h.head().Header()); !slices.Equal(standby, candidates[4:]) {
-		t.Fatalf("GetStandbynodes = %v", standby)
+	if standby, err := v2.GetStandbynodes(h.bc, h.head().Header()); err != nil || !slices.Equal(standby, candidates[4:]) {
+		t.Fatalf("GetStandbynodes = %v, err = %v", standby, err)
 	}
 
 	// Stored headers keep the subnet layout and hash.

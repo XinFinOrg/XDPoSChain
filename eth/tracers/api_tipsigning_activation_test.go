@@ -62,7 +62,6 @@ func blockProcessingRoots(t *testing.T, backend *testBackend, config *params.Cha
 	core.ApplyBlockLevelHooks(block.ParentHash(), evm)
 	feeCapacity := statedb.GetTRC21FeeCapacityFromState()
 	var (
-		usedGas  uint64
 		roots    []common.Hash
 		receipts = make([]*types.Receipt, 0, len(block.Transactions()))
 	)
@@ -78,7 +77,7 @@ func blockProcessingRoots(t *testing.T, backend *testBackend, config *params.Cha
 			t.Fatalf("failed to build the message of transaction %d: %v", i, err)
 		}
 		statedb.SetTxContext(tx.Hash(), i)
-		receipt, _, _, err := core.ApplyTransactionWithEVM(msg, new(core.GasPool).AddGas(msg.GasLimit), statedb, block.Number(), block.Hash(), tx, &usedGas, evm, balance)
+		receipt, _, _, err := core.ApplyTransactionWithEVM(msg, core.NewGasPool(msg.GasLimit), statedb, block.Number(), block.Hash(), tx, evm, balance)
 		if err != nil {
 			t.Fatalf("replay of transaction %d failed: %v", i, err)
 		}

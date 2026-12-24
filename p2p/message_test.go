@@ -139,3 +139,30 @@ func TestEOFSignal(t *testing.T) {
 	default:
 	}
 }
+
+type recordTimeoutMsgWriter struct {
+	timeout time.Duration
+}
+
+func (w *recordTimeoutMsgWriter) WriteMsg(msg Msg) error {
+	w.timeout = msg.WriteTimeout
+	return nil
+}
+
+func TestSendWithWriteTimeout(t *testing.T) {
+	w := &recordTimeoutMsgWriter{}
+	if err := SendWithWriteTimeout(w, 1, []uint{1}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if w.timeout != 5*time.Second {
+		t.Fatalf("write timeout = %v, want %v", w.timeout, 5*time.Second)
+	}
+
+	w.timeout = time.Second
+	if err := Send(w, 1, []uint{1}); err != nil {
+		t.Fatal(err)
+	}
+	if w.timeout != 0 {
+		t.Fatalf("default write timeout = %v, want 0", w.timeout)
+	}
+}

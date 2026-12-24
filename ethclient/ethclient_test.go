@@ -65,7 +65,7 @@ var (
 var (
 	testKey, _         = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	testAddr           = crypto.PubkeyToAddress(testKey.PublicKey)
-	testBalance        = big.NewInt(2e15)
+	testBalance        = big.NewInt(1e18)
 	revertContractAddr = common.HexToAddress("290f1b36649a61e369c6276f6d29463335b4400c")
 	revertCode         = common.FromHex("7f08c379a0000000000000000000000000000000000000000000000000000000006000526020600452600a6024527f75736572206572726f7200000000000000000000000000000000000000000000604452604e6000fd")
 )
@@ -503,14 +503,14 @@ func testCallContractAtHash(t *testing.T, client *rpc.Client) {
 	msg := ethereum.CallMsg{
 		From:  testAddr,
 		To:    &common.Address{},
-		Gas:   21000,
+		Gas:   1_000_000,
 		Value: big.NewInt(1),
 	}
 	gas, err := ec.EstimateGas(context.Background(), msg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 21000 {
+	if gas != 21_000 {
 		t.Fatalf("unexpected gas price: %v", gas)
 	}
 	block, err := ec.HeaderByNumber(context.Background(), big.NewInt(1))
@@ -530,14 +530,14 @@ func testCallContract(t *testing.T, client *rpc.Client) {
 	msg := ethereum.CallMsg{
 		From:  testAddr,
 		To:    &common.Address{},
-		Gas:   21000,
+		Gas:   1_000_000,
 		Value: big.NewInt(1),
 	}
 	gas, err := ec.EstimateGas(context.Background(), msg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 21000 {
+	if gas != 21_000 {
 		t.Fatalf("unexpected gas price: %v", gas)
 	}
 	// CallContract
@@ -673,14 +673,14 @@ func testAtFunctions(t *testing.T, client *rpc.Client) {
 	msg := ethereum.CallMsg{
 		From:  testAddr,
 		To:    &common.Address{},
-		Gas:   21000,
+		Gas:   1_000_000,
 		Value: big.NewInt(1),
 	}
 	gas, err := ec.EstimateGasAtBlock(context.Background(), msg, latestHeader.Number)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 21000 {
+	if gas != 21_000 {
 		t.Fatalf("unexpected gas limit: %v", gas)
 	}
 	// EstimateGasAtBlockHash
@@ -688,7 +688,7 @@ func testAtFunctions(t *testing.T, client *rpc.Client) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 21000 {
+	if gas != 21_000 {
 		t.Fatalf("unexpected gas limit: %v", gas)
 	}
 
@@ -880,7 +880,7 @@ func TestSimulateV1(t *testing.T) {
 	from := testAddr
 	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
 	value := big.NewInt(100)
-	gas := uint64(100000)
+	gas := uint64(1_000_000)
 	maxFeePerGas := new(big.Int).Set(baseFee)
 
 	opts := ethclient.SimulateOptions{
@@ -947,7 +947,7 @@ func TestSimulateV1WithBlockOverrides(t *testing.T) {
 	from := testAddr
 	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
 	value := big.NewInt(100)
-	gas := uint64(100000)
+	gas := uint64(1_000_000)
 	maxFeePerGas := new(big.Int).Set(baseFee)
 
 	// Override timestamp only
@@ -1006,7 +1006,7 @@ func TestSimulateV1WithStateOverrides(t *testing.T) {
 	from := testAddr
 	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
 	value := big.NewInt(1000000000000000000) // 1 ETH
-	gas := uint64(100000)
+	gas := uint64(1_000_000)
 	maxFeePerGas := new(big.Int).Set(baseFee)
 
 	// Override the balance of the 'from' address
@@ -1070,7 +1070,7 @@ func TestSimulateV1WithBlockNumberOrHash(t *testing.T) {
 	from := testAddr
 	to := common.HexToAddress("0x0000000000000000000000000000000000000001")
 	value := big.NewInt(100)
-	gas := uint64(100000)
+	gas := uint64(1_000_000)
 	maxFeePerGas := new(big.Int).Set(baseFee)
 
 	opts := ethclient.SimulateOptions{

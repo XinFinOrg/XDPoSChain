@@ -110,7 +110,7 @@ func flatCallTracerTestRunner(tracerName string, filename string, dirPath string
 	evm := vm.NewEVM(context, state, nil, test.Genesis.Config, vm.Config{Tracer: tracer.Hooks})
 	evm.SetTxContext(core.NewEVMTxContext(msg))
 	tracer.OnTxStart(evm.GetVMContext(), tx, msg.From)
-	vmRet, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas()), common.Address{})
+	vmRet, err := core.ApplyMessage(evm, msg, core.NewGasPool(tx.Gas()), common.Address{})
 	if err != nil {
 		return fmt.Errorf("failed to execute transaction: %v", err)
 	}

@@ -140,9 +140,10 @@ func Estimate(ctx context.Context, call *core.Message, opts *Options, gasCap uin
 		}
 		failed, _, err = execute(ctx, call, opts, mid)
 		if err != nil {
-			// This should not happen under normal conditions since if we make it this far the
-			// transaction had run without error at least once before.
-			log.Error("Execution error in estimate gas", "err", err)
+			// A deadline or a caller that went away is not an internal error.
+			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+				log.Error("Execution error in estimate gas", "err", err)
+			}
 			return 0, nil, err
 		}
 		if failed {
@@ -201,9 +202,19 @@ func run(ctx context.Context, call *core.Message, opts *Options) (*core.Executio
 		evm.Cancel()
 	}()
 	// Execute the call, returning a wrapped error or the result
-	result, err := core.ApplyMessage(evm, call, new(core.GasPool).AddGas(math.MaxUint64), common.Address{})
+	result, err := core.ApplyMessage(evm, call, core.NewGasPool(math.MaxUint64), common.Address{})
+	// If an internal state error occurred, let that have precedence. Otherwise,
+	// a "trie root missing" type of error will masquerade as a timeout.
 	if vmerr := dirtyState.Error(); vmerr != nil {
 		return nil, vmerr
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// A cancelled execution stops on errStopToken, which the interpreter
+		// clears, so without this check it would look successful and the binary
+		// search would return a bogus low estimate. A deadline that expires
+		// right after ApplyMessage returns is reported too: failing closed is
+		// preferred over returning a result that raced the timeout.
+		return nil, ctxErr
 	}
 	if err != nil {
 		return result, fmt.Errorf("failed with %d gas: %w", call.GasLimit, err)

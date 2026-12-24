@@ -101,6 +101,7 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 		petersburgBlock             *big.Int
 		istanbulBlock               *big.Int
 		tipTRC21Fee                 *big.Int
+		tipBaseFeeBurnBlock         *big.Int
 		berlinBlock                 *big.Int
 		londonBlock                 *big.Int
 		mergeBlock                  *big.Int
@@ -134,6 +135,7 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 			petersburgBlock:             big.NewInt(38383838),
 			istanbulBlock:               big.NewInt(38383838),
 			tipTRC21Fee:                 big.NewInt(38383838),
+			tipBaseFeeBurnBlock:         nil,
 			berlinBlock:                 big.NewInt(76321000),
 			londonBlock:                 big.NewInt(76321000),
 			mergeBlock:                  big.NewInt(76321000),
@@ -167,6 +169,7 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 			petersburgBlock:             big.NewInt(23779191),
 			istanbulBlock:               big.NewInt(23779191),
 			tipTRC21Fee:                 big.NewInt(23779191),
+			tipBaseFeeBurnBlock:         big.NewInt(87065000),
 			berlinBlock:                 big.NewInt(61290000),
 			londonBlock:                 big.NewInt(61290000),
 			mergeBlock:                  big.NewInt(61290000),
@@ -200,6 +203,7 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 			petersburgBlock:             big.NewInt(0),
 			istanbulBlock:               big.NewInt(0),
 			tipTRC21Fee:                 big.NewInt(0),
+			tipBaseFeeBurnBlock:         big.NewInt(1782900),
 			berlinBlock:                 big.NewInt(0),
 			londonBlock:                 big.NewInt(0),
 			mergeBlock:                  big.NewInt(0),
@@ -233,6 +237,7 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 			petersburgBlock:             nil,
 			istanbulBlock:               nil,
 			tipTRC21Fee:                 big.NewInt(0),
+			tipBaseFeeBurnBlock:         nil,
 			berlinBlock:                 big.NewInt(0),
 			londonBlock:                 big.NewInt(0),
 			mergeBlock:                  big.NewInt(0),
@@ -281,6 +286,7 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 			assertBlock(t, "Petersburg", test.config.PetersburgBlock, test.petersburgBlock)
 			assertBlock(t, "Istanbul", test.config.IstanbulBlock, test.istanbulBlock)
 			assertBlock(t, "TIPTRC21Fee", test.config.TIPTRC21FeeBlock, test.tipTRC21Fee)
+			assertBlock(t, "TIPBaseFeeBurn", test.config.TIPBaseFeeBurnBlock, test.tipBaseFeeBurnBlock)
 			assertBlock(t, "Berlin", test.config.BerlinBlock, test.berlinBlock)
 			assertBlock(t, "London", test.config.LondonBlock, test.londonBlock)
 			assertBlock(t, "Merge", test.config.MergeBlock, test.mergeBlock)
@@ -297,7 +303,6 @@ func TestXDCChainConfigsDeclareForkBlocks(t *testing.T) {
 			assertBlock(t, "TIPUpgradePenalty", test.config.TIPUpgradePenaltyBlock, test.tipUpgradePenaltyBlock)
 			assertBlock(t, "TIPEpochHalving", test.config.TIPEpochHalvingBlock, test.tipEpochHalvingBlock)
 			assertBlock(t, "TIPProportionalReward", test.config.TIPProportionalRewardBlock, test.tipProportionalRewardBlock)
-			assert.Nil(t, test.config.TIPBaseFeeBurnBlock, "%s TIPBaseFeeBurnBlock must stay nil", test.name)
 
 			// For the built-in networks, declaring the trio changes what is
 			// reported, not what executes: ActiveForks gains
@@ -467,5 +472,41 @@ func TestBuiltInBootnodesWellFormed(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestPinnedV2SwitchBlock checks that only XDC mainnet and Apothem pin their v2
+// switch blocks, and only at their own switch heights.
+func TestPinnedV2SwitchBlock(t *testing.T) {
+	for name, tt := range map[string]struct {
+		cfg  *ChainConfig
+		want V2SwitchBlockPin
+	}{
+		"xdc mainnet": {XDCMainnetChainConfig, V2SwitchBlockPin{Number: mainnetV2SwitchBlock, Hash: MainnetV2SwitchBlockHash}},
+		"apothem":     {TestnetChainConfig, V2SwitchBlockPin{Number: testnetV2SwitchBlock, Hash: TestnetV2SwitchBlockHash}},
+	} {
+		if pin := tt.cfg.PinnedV2SwitchBlock(); pin == nil || *pin != tt.want {
+			t.Errorf("%s pin = %+v, want %+v", name, pin, tt.want)
+		}
+		// The same chain ID with another switch height is not this network's switch.
+		moved := tt.cfg.Clone()
+		moved.XDPoS.V2.SwitchBlock = new(big.Int).SetUint64(tt.want.Number + 900)
+		if pin := moved.PinnedV2SwitchBlock(); pin != nil {
+			t.Errorf("a %s chain ID config with another switch block is pinned: %+v", name, pin)
+		}
+		if tt.cfg.PinnedV2SwitchBlock() == nil {
+			t.Errorf("changing the clone changed the %s config", name)
+		}
+	}
+	for name, cfg := range map[string]*ChainConfig{
+		"mainnet":  MainnetChainConfig,
+		"devnet":   DevnetChainConfig,
+		"mock":     TestXDPoSMockChainConfig,
+		"no XDPoS": TestChainConfig,
+		"nil":      nil,
+	} {
+		if pin := cfg.PinnedV2SwitchBlock(); pin != nil {
+			t.Errorf("%s pins a v2 switch block: %+v", name, pin)
+		}
 	}
 }

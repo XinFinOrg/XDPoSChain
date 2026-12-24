@@ -47,6 +47,8 @@ var (
 	// ones).
 	ErrInvalidCheckpointSigners = errors.New("invalid signer list on checkpoint block")
 
+	ErrV2SwitchBlockMismatch = errors.New("v2 switch block does not match the pinned hash")
+
 	ErrInvalidCheckpointPenalties = errors.New("invalid penalty list on checkpoint block")
 
 	ErrValidatorsNotLegit = errors.New("validators does not match what's stored in snapshot minus its penalty")
@@ -101,9 +103,26 @@ var (
 	ErrCoinbaseAndValidatorMismatch  = errors.New("validator and coinbase address in header does not match")
 	ErrNotItsTurn                    = errors.New("not validator's turn to mine this block")
 
+	// ErrUnrecoverableSignature marks a signature CheckSignatureFormat
+	// rejects, which every build of every version refuses. Every node
+	// verifies a vote, a timeout or a syncInfo's certificates before relaying
+	// them, so a peer that sends one is at fault, not relaying another's. A
+	// signature that passes the check but still fails recovery is reported as
+	// ErrInvalidSignature instead, since backends differ on some of those:
+	// recovery ids 4 to 7 recover in the pure-Go backend only.
+	ErrUnrecoverableSignature = errors.New("unrecoverable signature")
+
+	// ErrSignerNotMasternode marks a certificate signature that recovers to
+	// a key outside the committee it is checked against. It is logged at
+	// Debug, as any peer can produce it, but does not cost the peer its
+	// connection: a node with a different view of the committee may relay
+	// such a certificate honestly.
+	ErrSignerNotMasternode = errors.New("signer is not a masternode")
+
 	ErrRoundInvalid = errors.New("invalid Round, it shall be bigger than QC round")
 
-	ErrAlreadyMined = errors.New("already mined")
+	ErrAlreadyMined        = errors.New("already mined")
+	ErrDuplicatePoolSigner = errors.New("duplicate signer in message pool")
 )
 
 type ErrIncomingMessageRoundNotEqualCurrentRound struct {

@@ -1,11 +1,14 @@
 package engine_v2
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/big"
 	"runtime"
-	"sync"
+	"sort"
+	"sync/atomic"
+	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/accounts"
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -16,6 +19,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/crypto/keccak"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
+	"golang.org/x/sync/errgroup"
 )
 
 var secp256k1halfN = new(big.Int).Rsh(crypto.S256().Params().N, 1)
@@ -119,157 +123,240 @@ func RecoverUniqueSigners(signedHash common.Hash, signatureList []types.Signatur
 		return []types.Signature{}, []types.Signature{}, nil
 	}
 
-	type Message struct {
-		pubkey common.Address
-		sig    types.Signature
-	}
-
-	result := make(chan Message, len(signatureList))
-	errCh := make(chan error, len(signatureList))
-	var wg sync.WaitGroup
-	wg.Add(len(signatureList))
-	for _, signature := range signatureList {
-		go func(sig types.Signature) {
-			defer wg.Done()
-
-			pubkey, err := crypto.Ecrecover(signedHash.Bytes(), signature)
-			if err != nil {
-				log.Error("[UniqueSignatures] error while recovering public key", "error", err, "signature", common.Bytes2Hex(signature), "signedHash", signedHash.Hex())
-				errCh <- err
-				return
+	// The signatures come from a peer's certificate, so recover them on at
+	// most NumCPU goroutines and stop at the first bad one: a certificate is
+	// rejected whole, and its other signatures are not worth recovering.
+	signers := make([]common.Address, len(signatureList))
+	eg, ctx := errgroup.WithContext(context.Background())
+	eg.SetLimit(runtime.NumCPU())
+	for i, signature := range signatureList {
+		eg.Go(func() error {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			var signerAddress common.Address
-			copy(signerAddress[:], crypto.Keccak256(pubkey[1:])[12:])
+			signer, err := recoverSigner(signedHash, signature)
+			if err != nil {
+				log.Debug("[RecoverUniqueSigners] error while recovering public key", "error", err, "signature", common.Bytes2Hex(signature), "signedHash", signedHash.Hex())
+				return err
+			}
+			signers[i] = signer
 
 			// check flipped signature
 			if !hasLowS(signature) {
-				log.Warn("[RecoverUniqueSigners] found evidence of attack", "signer", signerAddress, "message", signedHash.Hex())
-				errCh <- utils.ErrInvalidSignature
-				return
+				peerSigWarns.highS.log("[RecoverUniqueSigners] found evidence of attack", "signer", signer, "message", signedHash.Hex())
+				return utils.ErrInvalidSignature
 			}
-
-			result <- Message{pubkey: signerAddress, sig: sig}
-		}(signature)
+			return nil
+		})
 	}
-	wg.Wait()
-	close(result)
-	close(errCh)
-
-	if len(errCh) > 0 {
-		return nil, nil, <-errCh
+	if err := eg.Wait(); err != nil {
+		return nil, nil, err
 	}
 
-	keys := make(map[string]struct{})
-	uniqueSigners := make([]types.Signature, 0, len(result))
-	duplicates := make([]types.Signature, 0, len(result))
-	for r := range result {
-		pubkeyHex := r.pubkey.Hex()
-		if _, ok := keys[pubkeyHex]; !ok {
-			keys[pubkeyHex] = struct{}{}
-			uniqueSigners = append(uniqueSigners, r.sig)
-		} else {
-			log.Warn("[UniqueSignatures] duplicate signing found", "pubkey", pubkeyHex, "signedMessage", signedHash.Hex(), "signature", r.sig)
-			duplicates = append(duplicates, r.sig)
+	// Callers log the duplicates once, with their count.
+	seen := make(map[common.Address]struct{}, len(signers))
+	uniqueSigners := make([]types.Signature, 0, len(signers))
+	duplicates := make([]types.Signature, 0)
+	for i, signer := range signers {
+		if _, ok := seen[signer]; ok {
+			log.Debug("[RecoverUniqueSigners] duplicate signing found", "signer", signer, "signedMessage", signedHash.Hex(), "signature", signatureList[i])
+			duplicates = append(duplicates, signatureList[i])
+			continue
 		}
+		seen[signer] = struct{}{}
+		uniqueSigners = append(uniqueSigners, signatureList[i])
 	}
-
 	return uniqueSigners, duplicates, nil
 }
 
-func (x *XDPoS_v2) signSignature(signingHash common.Hash) (types.Signature, error) {
+// signSignature signs signingHash and returns the signature with the address
+// of the key that made it. Callers set that address as the message signer: the
+// pools trust it, and Authorize may change x.signer once the lock is released.
+func (x *XDPoS_v2) signSignature(signingHash common.Hash) (common.Address, types.Signature, error) {
 	// Don't hold the signFn for the whole signing operation
 	x.signLock.RLock()
 	signer, signFn := x.signer, x.signFn
 	x.signLock.RUnlock()
 
 	if signFn == nil {
-		return nil, errors.New("signFn is nil")
+		return common.Address{}, nil, errors.New("signFn is nil")
 	}
 	signedHash, err := signFn(accounts.Account{Address: signer}, signingHash.Bytes())
 	if err != nil {
-		return nil, fmt.Errorf("error %v while signing hash", err)
+		return common.Address{}, nil, fmt.Errorf("error %v while signing hash", err)
 	}
-	return signedHash, nil
+	return signer, signedHash, nil
 }
 
-func (x *XDPoS_v2) verifyAllSignatures(messageHash common.Hash, signatures []types.Signature, candidates []common.Address) (validSignatures []types.Signature, signers []common.Address, duplicates []common.Address, err error) {
-	errs := make([]error, len(signatures))
-	addresses := make([]common.Address, len(signatures))
-	ok := make([]bool, len(signatures))
-
-	sem := make(chan struct{}, runtime.NumCPU())
-	var wg sync.WaitGroup
-	for i, signature := range signatures {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			verified, signerAddress, verr := x.verifyMsgSignature(messageHash, signature, candidates)
-			switch {
-			case verr != nil:
-				log.Warn("[verifyAllSignatures] error verifying signature", "index", i, "message", messageHash.Hex(), "error", verr)
-				errs[i] = fmt.Errorf("verify sig %d: %w", i, verr)
-			case !verified:
-				log.Warn("[verifyAllSignatures] signer not in masternode list", "index", i, "signer", signerAddress, "message", messageHash.Hex())
-				errs[i] = fmt.Errorf("verify sig %d: signer %v not in masternodes", i, signerAddress)
-			default:
-				addresses[i] = signerAddress
-				ok[i] = true
-			}
-		}()
+// pooledSignatures returns, for a QC or TC, one signature per signer of pooled
+// that is in masternodes, ordered by signer address.
+//
+// It does not recover any signature. Each signer was recovered from its
+// signature, with the low-S check, when the message was admitted:
+// VerifyVoteMessage or VerifyTimeoutMessage for a network message, and
+// verifyVotes for a vote pooled without a signer. Every entry under one pool
+// key signs the same message, so the signatures are valid for the
+// certificate. An entry with no signer is skipped, and a signer seen more than
+// once is kept once and reported once in duplicates.
+func pooledSignatures(pooled map[common.Hash]utils.PoolObj, masternodes []common.Address) (signatures []types.Signature, signers []common.Address, duplicates []common.Address) {
+	allowed := make(map[common.Address]struct{}, len(masternodes))
+	for _, mn := range masternodes {
+		allowed[mn] = struct{}{}
 	}
-	wg.Wait()
-
-	seen := make(map[common.Address]struct{}, len(addresses))
-	dupSeen := make(map[common.Address]struct{})
-	validSignatures = make([]types.Signature, 0, len(addresses))
-	signers = make([]common.Address, 0, len(addresses))
-	for i, address := range addresses {
-		if !ok[i] {
+	type entry struct {
+		signer common.Address
+		hash   common.Hash
+		sig    types.Signature
+	}
+	entries := make([]entry, 0, len(pooled))
+	for hash, obj := range pooled {
+		signer := obj.GetSigner()
+		if signer == (common.Address{}) {
 			continue
 		}
-		if _, already := seen[address]; already {
-			if _, reported := dupSeen[address]; !reported {
-				log.Warn("[verifyAllSignatures] duplicate signer", "signer", address, "message", messageHash.Hex())
-				duplicates = append(duplicates, address)
-				dupSeen[address] = struct{}{}
+		if _, ok := allowed[signer]; !ok {
+			log.Debug("[pooledSignatures] signer not in masternode list", "signer", signer)
+			continue
+		}
+		var sig types.Signature
+		switch v := obj.(type) {
+		case *types.Vote:
+			sig = v.Signature
+		case *types.Timeout:
+			sig = v.Signature
+		default:
+			continue
+		}
+		entries = append(entries, entry{signer: signer, hash: hash, sig: sig})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if c := entries[i].signer.Cmp(entries[j].signer); c != 0 {
+			return c < 0
+		}
+		return entries[i].hash.Cmp(entries[j].hash) < 0
+	})
+	for i, e := range entries {
+		if i > 0 && e.signer == entries[i-1].signer {
+			if len(duplicates) == 0 || duplicates[len(duplicates)-1] != e.signer {
+				duplicates = append(duplicates, e.signer)
 			}
 			continue
 		}
-		seen[address] = struct{}{}
-		signers = append(signers, address)
-		validSignatures = append(validSignatures, signatures[i])
+		signers = append(signers, e.signer)
+		signatures = append(signatures, e.sig)
 	}
-	return validSignatures, signers, duplicates, errors.Join(errs...)
+	return signatures, signers, duplicates
 }
 
-func (x *XDPoS_v2) verifyMsgSignature(signedHashToBeVerified common.Hash, signature types.Signature, masternodes []common.Address) (bool, common.Address, error) {
-	var signerAddress common.Address
-	if len(masternodes) == 0 {
-		return false, signerAddress, errors.New("empty masternode list detected when verifying message signatures")
+// recoverSigner returns the address that signed hash. A signature that
+// utils.CheckSignatureFormat rejects fails with ErrUnrecoverableSignature, and
+// one that passes it but still does not recover with ErrInvalidSignature.
+func recoverSigner(hash common.Hash, signature types.Signature) (common.Address, error) {
+	var signer common.Address
+	if err := utils.CheckSignatureFormat(signature); err != nil {
+		return signer, err
 	}
-
-	// Recover the public key and the Ethereum address
-	pubkey, err := crypto.Ecrecover(signedHashToBeVerified.Bytes(), signature)
+	pubkey, err := crypto.Ecrecover(hash.Bytes(), signature)
 	if err != nil {
-		return false, signerAddress, fmt.Errorf("error while verifying message: %v", err)
+		return signer, fmt.Errorf("%w: %v", utils.ErrInvalidSignature, err)
 	}
+	copy(signer[:], crypto.Keccak256(pubkey[1:])[12:])
+	return signer, nil
+}
 
-	copy(signerAddress[:], crypto.Keccak256(pubkey[1:])[12:])
+// verifyMsgSignature verifies a vote or timeout signature, or one in a peer's
+// certificate, against masternodes. Its warnings are throttled, since a peer
+// can make them for free.
+func (x *XDPoS_v2) verifyMsgSignature(signedHashToBeVerified common.Hash, signature types.Signature, masternodes []common.Address) (bool, common.Address, error) {
+	return verifySignature(signedHashToBeVerified, signature, masternodes, &peerSigWarns)
+}
+
+// verifySignature reports whether signature over hash is by one of
+// masternodes, with a low S, and the address it recovers to. warns throttles
+// its warnings; with nil, each is logged.
+func verifySignature(hash common.Hash, signature types.Signature, masternodes []common.Address, warns *sigWarns) (bool, common.Address, error) {
+	if len(masternodes) == 0 {
+		return false, common.Address{}, errors.New("empty masternode list detected when verifying message signatures")
+	}
+	signerAddress, err := recoverSigner(hash, signature)
+	if err != nil {
+		return false, signerAddress, fmt.Errorf("error while verifying message: %w", err)
+	}
 	for _, mn := range masternodes {
 		if mn == signerAddress {
 			// check flipped signature
 			if !hasLowS(signature) {
-				log.Warn("[verifyMsgSignature] found evidence of attack", "signer", signerAddress, "message", signedHashToBeVerified.Hex())
+				warns.highSWarn().log("[verifyMsgSignature] found evidence of attack", "signer", signerAddress, "message", hash.Hex())
 				return false, signerAddress, utils.ErrInvalidSignature
 			}
 			return true, signerAddress, nil
 		}
 	}
-
-	log.Warn("[verifyMsgSignature] signer is not part of masternode list", "signer", signerAddress, "masternodes", masternodes)
+	warns.notMasternodeWarn().log("[verifyMsgSignature] signer is not part of masternode list", "signer", signerAddress, "masternodes", masternodes)
 	return false, signerAddress, nil
+}
+
+// sigWarns throttles the warnings a peer can cause for free with a signature:
+// a high S, or a key outside the committee.
+type sigWarns struct {
+	highS, notMasternode *warnThrottle
+}
+
+// peerSigWarns throttles the warnings for network messages and certificates.
+// Header validation does not share it, so a flood of bad votes cannot hide a
+// bad block's validator.
+var peerSigWarns = sigWarns{
+	highS:         &warnThrottle{interval: warnInterval},
+	notMasternode: &warnThrottle{interval: warnInterval},
+}
+
+func (w *sigWarns) highSWarn() *warnThrottle {
+	if w == nil {
+		return nil
+	}
+	return w.highS
+}
+
+func (w *sigWarns) notMasternodeWarn() *warnThrottle {
+	if w == nil {
+		return nil
+	}
+	return w.notMasternode
+}
+
+const warnInterval = 30 * time.Second
+
+// warnThrottle lets one warning through per interval and counts the ones it
+// holds back, so the next warning can report them. A nil throttle lets every
+// warning through.
+type warnThrottle struct {
+	interval   time.Duration
+	next       atomic.Int64 // UnixNano before which warnings are held back
+	suppressed atomic.Uint64
+}
+
+// allow reports whether a warning may be logged at now and, if so, how many
+// were held back since the last one.
+func (t *warnThrottle) allow(now time.Time) (bool, uint64) {
+	if t == nil {
+		return true, 0
+	}
+	next := t.next.Load()
+	if now.UnixNano() < next || !t.next.CompareAndSwap(next, now.Add(t.interval).UnixNano()) {
+		t.suppressed.Add(1)
+		return false, 0
+	}
+	return true, t.suppressed.Swap(0)
+}
+
+// log logs msg at Warn if t allows it, with the count of warnings held back,
+// and at Debug otherwise.
+func (t *warnThrottle) log(msg string, ctx ...interface{}) {
+	if ok, suppressed := t.allow(time.Now()); ok {
+		log.Warn(msg, append(ctx, "suppressed", suppressed)...)
+		return
+	}
+	log.Debug(msg, ctx...)
 }
 
 func (x *XDPoS_v2) getExtraFields(header *types.Header) (*types.QuorumCert, types.Round, []common.Address, error) {
@@ -512,13 +599,15 @@ func (x *XDPoS_v2) GetBlockByEpochNumber(chain consensus.ChainReader, targetEpoc
 // (r, s) -> (r, N-s) malleability.
 func hasLowS(signature types.Signature) bool {
 	if len(signature) != 65 {
-		log.Warn("[hasLowS] invalid signature length", "length", len(signature), "signature", common.Bytes2Hex(signature))
+		// Debug: a peer chooses the input. Both callers recover a key from the
+		// signature first, which needs 65 bytes, so they never reach this.
+		log.Debug("[hasLowS] invalid signature length", "length", len(signature), "signature", common.Bytes2Hex(signature))
 		return false
 	}
 	s := new(big.Int).SetBytes(signature[32:64])
 	isLowS := s.Cmp(secp256k1halfN) <= 0
 	if !isLowS {
-		log.Warn("[hasLowS] found a flipped signature",
+		log.Debug("[hasLowS] found a flipped signature",
 			"r", common.Bytes2Hex(signature[0:32]),
 			"s", common.Bytes2Hex(signature[32:64]),
 			"v", signature[64],

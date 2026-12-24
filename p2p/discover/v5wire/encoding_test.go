@@ -86,14 +86,132 @@ func TestHandshake(t *testing.T) {
 
 	// A -> B   FINDNODE (handshake packet)
 	findnode, _ := net.nodeA.encodeWithChallenge(t, net.nodeB, challenge, &Findnode{})
+	if net.nodeA.c.Session(net.nodeB.id(), net.nodeB.addr()) != nil {
+		t.Fatalf("node A session confirmed before receiving handshake response")
+	}
 	net.nodeB.expectDecode(t, FindnodeMsg, findnode)
+	if net.nodeB.c.Session(net.nodeA.id(), net.nodeA.addr()) == nil {
+		t.Fatalf("node B session not available after decoding handshake")
+	}
 	if len(net.nodeB.c.sc.handshakes) > 0 {
 		t.Fatalf("node B didn't remove handshake from challenge map")
 	}
+	if net.nodeA.c.Session(net.nodeB.id(), net.nodeB.addr()) != nil {
+		t.Fatalf("node A session confirmed before receiving handshake response")
+	}
 
 	// A <- B   NODES
-	nodes, _ := net.nodeB.encode(t, net.nodeA, &Nodes{Total: 1})
+	nodes, _ := net.nodeB.encode(t, net.nodeA, &Nodes{RespCount: 1})
 	net.nodeA.expectDecode(t, NodesMsg, nodes)
+	if net.nodeA.c.Session(net.nodeB.id(), net.nodeB.addr()) == nil {
+		t.Fatalf("node A session not confirmed after decoding handshake response")
+	}
+}
+
+// This test checks that handshake encoding leaves the session cache untouched
+// until the new session is explicitly stored.
+func TestEncodeHandshakeDefersSessionCache(t *testing.T) {
+	t.Parallel()
+	net := newHandshakeTest()
+	defer net.close()
+
+	net.nodeA.c.sc = NewSessionCache(1, &net.clock)
+	otherID := enode.ID{1}
+	otherAddr := "127.0.0.1:30303"
+	otherSession := &session{
+		writeKey: []byte("0123456789abcdef"),
+		readKey:  []byte("fedcba9876543210"),
+	}
+	net.nodeA.c.StoreSession(otherID, otherAddr, otherSession)
+
+	challenge := &Whoareyou{Node: net.nodeB.n(), IDNonce: testIDnonce}
+	_, _, session, err := net.nodeA.c.EncodeHandshake(net.nodeB.id(), net.nodeB.addr(), &Findnode{}, challenge)
+	if err != nil {
+		t.Fatalf("can't encode handshake: %v", err)
+	}
+	if session == nil {
+		t.Fatal("handshake did not return a session")
+	}
+	if got := net.nodeA.c.CachedSession(otherID, otherAddr); got != otherSession {
+		t.Fatalf("encoding handshake evicted cached session: got %p, want %p", got, otherSession)
+	}
+	if got := net.nodeA.c.CachedSession(net.nodeB.id(), net.nodeB.addr()); got != nil {
+		t.Fatalf("encoding handshake cached session before write: %p", got)
+	}
+
+	net.nodeA.c.StoreSession(net.nodeB.id(), net.nodeB.addr(), session)
+	if got := net.nodeA.c.CachedSession(net.nodeB.id(), net.nodeB.addr()); got != session {
+		t.Fatalf("stored session = %p, want %p", got, session)
+	}
+	if got := net.nodeA.c.CachedSession(otherID, otherAddr); got != nil {
+		t.Fatalf("full cache still contains other session after store: %p", got)
+	}
+}
+
+// This test checks that EncodeWithSession uses the supplied session after the
+// sender's cache entry has been removed.
+func TestEncodeWithSessionUsesRetainedSession(t *testing.T) {
+	t.Parallel()
+	net := newHandshakeTest()
+	defer net.close()
+
+	// Complete the handshake between A and B.
+	packet, _ := net.nodeA.encode(t, net.nodeB, &Findnode{})
+	resp := net.nodeB.expectDecode(t, UnknownPacket, packet)
+	challenge := &Whoareyou{
+		Nonce:     resp.(*Unknown).Nonce,
+		IDNonce:   testIDnonce,
+		RecordSeq: 0,
+	}
+	whoareyou, _ := net.nodeB.encode(t, net.nodeA, challenge)
+	net.nodeA.expectDecode(t, WhoareyouPacket, whoareyou)
+	findnode, _ := net.nodeA.encodeWithChallenge(t, net.nodeB, challenge, &Findnode{})
+	net.nodeB.expectDecode(t, FindnodeMsg, findnode)
+	nodes, _ := net.nodeB.encode(t, net.nodeA, &Nodes{RespCount: 1})
+	net.nodeA.expectDecode(t, NodesMsg, nodes)
+
+	session := net.nodeA.c.CachedSession(net.nodeB.id(), net.nodeB.addr())
+	if session == nil {
+		t.Fatal("node A has no cached session after handshake")
+	}
+	key := sessionID{id: net.nodeB.id(), addr: net.nodeB.addr()}
+	net.nodeA.c.sc.sessions.Remove(key)
+	if got := net.nodeA.c.CachedSession(net.nodeB.id(), net.nodeB.addr()); got != nil {
+		t.Fatalf("session still cached after removal: %p", got)
+	}
+
+	// A TALK reply encoded with the retained session must still be decodable by B.
+	talk := &TalkResponse{ReqID: []byte("talk"), Message: []byte("reply")}
+	enc, _, err := net.nodeA.c.EncodeWithSession(net.nodeB.id(), net.nodeB.addr(), talk, session)
+	if err != nil {
+		t.Fatalf("can't encode TALKRESP with retained session: %v", err)
+	}
+	decoded := net.nodeB.expectDecode(t, TalkResponseMsg, enc)
+	respTalk, ok := decoded.(*TalkResponse)
+	if !ok {
+		t.Fatalf("decoded packet type %T, want *TalkResponse", decoded)
+	}
+	if !bytes.Equal(respTalk.ReqID, talk.ReqID) || !bytes.Equal(respTalk.Message, talk.Message) {
+		t.Fatalf("wrong TALKRESP: reqid %q message %q", respTalk.ReqID, respTalk.Message)
+	}
+}
+
+// This test checks that a custom protocol ID is used and that packets with a
+// different protocol ID are rejected.
+func TestHandshake_customProtocolID(t *testing.T) {
+	t.Parallel()
+	customID := [6]byte{'x', 'd', 'c', '5', 't', 's'}
+	net := newHandshakeTestWithID(customID)
+	defer net.close()
+
+	packet, _ := net.nodeA.encode(t, net.nodeB, &Findnode{})
+	net.nodeB.expectDecode(t, UnknownPacket, packet)
+
+	// A codec using the default protocol ID must reject the packet.
+	codec := NewCodec(net.nodeB.ln, testKeyB, &net.clock, nil)
+	if _, _, _, err := codec.Decode(packet, net.nodeA.addr()); !errors.Is(err, errInvalidHeader) {
+		t.Fatalf("default protocol ID accepted custom packet: %v", err)
+	}
 }
 
 // This test checks that handshake attempts are removed within the timeout.
@@ -150,7 +268,7 @@ func TestHandshake_norecord(t *testing.T) {
 	net.nodeB.expectDecode(t, FindnodeMsg, findnode)
 
 	// A <- B   NODES
-	nodes, _ := net.nodeB.encode(t, net.nodeA, &Nodes{Total: 1})
+	nodes, _ := net.nodeB.encode(t, net.nodeA, &Nodes{RespCount: 1})
 	net.nodeA.expectDecode(t, NodesMsg, nodes)
 }
 
@@ -190,7 +308,7 @@ func TestHandshake_rekey(t *testing.T) {
 	net.nodeB.expectDecode(t, FindnodeMsg, findnode)
 
 	// A <- B   NODES
-	nodes, _ := net.nodeB.encode(t, net.nodeA, &Nodes{Total: 1})
+	nodes, _ := net.nodeB.encode(t, net.nodeA, &Nodes{RespCount: 1})
 	net.nodeA.expectDecode(t, NodesMsg, nodes)
 }
 
@@ -225,7 +343,7 @@ func TestHandshake_rekey2(t *testing.T) {
 	net.nodeB.expectDecode(t, FindnodeMsg, findnode)
 
 	// A <- B   NODES
-	nodes, _ := net.nodeB.encode(t, net.nodeA, &Nodes{Total: 1})
+	nodes, _ := net.nodeB.encode(t, net.nodeA, &Nodes{RespCount: 1})
 	net.nodeA.expectDecode(t, NodesMsg, nodes)
 }
 
@@ -248,20 +366,20 @@ func TestHandshake_BadHandshakeAttack(t *testing.T) {
 	net.nodeA.expectDecode(t, WhoareyouPacket, whoareyou)
 
 	// A -> B   FINDNODE
-	incorrect_challenge := &Whoareyou{
+	incorrectChallenge := &Whoareyou{
 		IDNonce:   [16]byte{5, 6, 7, 8, 9, 6, 11, 12},
 		RecordSeq: challenge.RecordSeq,
 		Node:      challenge.Node,
 		sent:      challenge.sent,
 	}
-	incorrect_findnode, _ := net.nodeA.encodeWithChallenge(t, net.nodeB, incorrect_challenge, &Findnode{})
-	incorrect_findnode2 := make([]byte, len(incorrect_findnode))
-	copy(incorrect_findnode2, incorrect_findnode)
+	incorrectFindNode, _ := net.nodeA.encodeWithChallenge(t, net.nodeB, incorrectChallenge, &Findnode{})
+	incorrectFindNode2 := make([]byte, len(incorrectFindNode))
+	copy(incorrectFindNode2, incorrectFindNode)
 
-	net.nodeB.expectDecodeErr(t, errInvalidNonceSig, incorrect_findnode)
+	net.nodeB.expectDecodeErr(t, errInvalidNonceSig, incorrectFindNode)
 
 	// Reject new findnode as previous handshake is now deleted.
-	net.nodeB.expectDecodeErr(t, errUnexpectedHandshake, incorrect_findnode2)
+	net.nodeB.expectDecodeErr(t, errUnexpectedHandshake, incorrectFindNode2)
 
 	// The findnode packet is again rejected even with a valid challenge this time.
 	findnode, _ := net.nodeA.encodeWithChallenge(t, net.nodeB, challenge, &Findnode{})
@@ -274,10 +392,47 @@ func TestDecodeErrorsV5(t *testing.T) {
 	net := newHandshakeTest()
 	defer net.close()
 
-	net.nodeA.expectDecodeErr(t, errTooShort, []byte{})
-	// TODO some more tests would be nice :)
-	// - check invalid authdata sizes
-	// - check invalid handshake data sizes
+	b := make([]byte, 0)
+	net.nodeA.expectDecodeErr(t, errTooShort, b)
+
+	b = make([]byte, 62)
+	net.nodeA.expectDecodeErr(t, errTooShort, b)
+
+	b = make([]byte, 63)
+	net.nodeA.expectDecodeErr(t, errInvalidHeader, b)
+
+	t.Run("invalid-handshake-datasize", func(t *testing.T) {
+		requiredNumber := 108
+
+		testDataFile := filepath.Join("testdata", "v5.1-ping-handshake"+".txt")
+		enc := hexFile(testDataFile)
+		//delete some byte from handshake to make it invalid
+		enc = enc[:len(enc)-requiredNumber]
+		net.nodeB.expectDecodeErr(t, errMsgTooShort, enc)
+	})
+
+	t.Run("invalid-auth-datasize", func(t *testing.T) {
+		testPacket := []byte{}
+		testDataFiles := []string{"v5.1-whoareyou", "v5.1-ping-handshake"}
+		for counter, name := range testDataFiles {
+			file := filepath.Join("testdata", name+".txt")
+			enc := hexFile(file)
+			if counter == 0 {
+				//make whoareyou header
+				testPacket = enc[:sizeofStaticPacketData-1]
+				testPacket = append(testPacket, 255)
+			}
+			if counter == 1 {
+				//append invalid auth size
+				testPacket = append(testPacket, enc[sizeofStaticPacketData:]...)
+			}
+		}
+
+		wantErr := "invalid auth size"
+		if _, err := net.nodeB.decode(testPacket); err == nil || !strings.HasPrefix(err.Error(), wantErr) {
+			t.Fatal(fmt.Errorf("(%s) got err %q, want %q", net.nodeB.ln.ID().TerminalString(), err, wantErr))
+		}
+	})
 }
 
 // This test checks that all test vectors can be decoded.
@@ -494,9 +649,13 @@ type handshakeTestNode struct {
 }
 
 func newHandshakeTest() *handshakeTest {
+	return newHandshakeTestWithID(DefaultProtocolID)
+}
+
+func newHandshakeTestWithID(protocolID [6]byte) *handshakeTest {
 	t := new(handshakeTest)
-	t.nodeA.init(testKeyA, net.IP{127, 0, 0, 1}, &t.clock)
-	t.nodeB.init(testKeyB, net.IP{127, 0, 0, 1}, &t.clock)
+	t.nodeA.init(testKeyA, net.IP{127, 0, 0, 1}, &t.clock, protocolID)
+	t.nodeB.init(testKeyB, net.IP{127, 0, 0, 1}, &t.clock, protocolID)
 	return t
 }
 
@@ -505,14 +664,14 @@ func (t *handshakeTest) close() {
 	t.nodeB.ln.Database().Close()
 }
 
-func (n *handshakeTestNode) init(key *ecdsa.PrivateKey, ip net.IP, clock mclock.Clock) {
+func (n *handshakeTestNode) init(key *ecdsa.PrivateKey, ip net.IP, clock mclock.Clock, protocolID [6]byte) {
 	db, _ := enode.OpenDB("")
 	n.ln = enode.NewLocalNode(db, key)
 	n.ln.SetStaticIP(ip)
 	if n.ln.Node().Seq() == 0 {
 		panic(fmt.Errorf("unexpected seq %d", n.ln.Node().Seq()))
 	}
-	n.c = NewCodec(n.ln, key, clock)
+	n.c = NewCodec(n.ln, key, clock, &protocolID)
 }
 
 func (n *handshakeTestNode) encode(t testing.TB, to handshakeTestNode, p Packet) ([]byte, Nonce) {

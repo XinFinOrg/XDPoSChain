@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/accounts"
@@ -22,6 +23,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/consensus/clique"
 	"github.com/XinFinOrg/XDPoSChain/consensus/misc"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
@@ -44,6 +46,8 @@ type XDPoS_v2 struct {
 	isInitilised bool                // status of v2 variables
 	whosTurn     common.Address      // Record waiting for who to mine
 
+	switchPin *params.V2SwitchBlockPin
+
 	snapshots       *lru.Cache[common.Hash, *SnapshotV2]            // Snapshots for gap block
 	signatures      *utils.SigLRU                                   // Signatures of recent blocks to speed up mining
 	epochSwitches   *lru.Cache[common.Hash, *types.EpochSwitchInfo] // infos of epoch: master nodes, epoch switch block info, parent of that info
@@ -62,10 +66,26 @@ type XDPoS_v2 struct {
 	minePeriodCh chan int
 	newRoundCh   chan types.Round
 
+	quit         chan struct{} // Closed by Close to stop the background goroutines
+	periodicDone chan struct{} // Closed by periodicJob on the way out
+	closeOnce    sync.Once
+
 	timeoutWorker *countdown.CountdownTimer // Timer to generate broadcast timeout msg if threashold reached
 	timeoutCount  int                       // number of timeout being sent
 
-	timeoutPool           *utils.Pool
+	timeoutPool *utils.Pool
+	// futureTimeouts holds at most one verified timeout per signer and gap
+	// number for futureTimeoutRound, which is currentRound+1 when it was
+	// filled: the same slots the timeout pool gives. The timeout pool is
+	// cleared on every new round, so these are kept apart and moved into it
+	// by setNewRound. Protected by lock.
+	futureTimeouts     map[futureTimeoutKey]*types.Timeout
+	futureTimeoutRound types.Round
+	// relayRound mirrors currentRound for RelayVote and RelayTimeout, which
+	// run without lock. voteRelay and timeoutRelay hold what they relayed.
+	relayRound            atomic.Uint64
+	voteRelay             relaySeen
+	timeoutRelay          relaySeen
 	votePool              *utils.Pool
 	currentRound          types.Round
 	highestSelfMinedRound types.Round
@@ -75,6 +95,10 @@ type XDPoS_v2 struct {
 	lockQuorumCert     *types.QuorumCert
 	highestTimeoutCert *types.TimeoutCert
 	highestCommitBlock *types.BlockInfo
+	// votedRoundErr is set when the highest voted round persisted by an
+	// earlier run cannot be read. The round is then unknown, and sendVote
+	// refuses to vote while it is set. Protected by lock.
+	votedRoundErr error
 
 	latestReward         map[string]interface{}
 	latestRewardBlocknum uint64
@@ -131,6 +155,7 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		config:       config,
 		db:           db,
 		isInitilised: false,
+		switchPin:    chainConfig.PinnedV2SwitchBlock(),
 
 		signatures: lru.NewCache[common.Hash, common.Address](utils.InMemorySnapshots),
 
@@ -141,6 +166,8 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		BroadcastCh:     make(chan interface{}),
 		minePeriodCh:    minePeriodCh,
 		newRoundCh:      newRoundCh,
+		quit:            make(chan struct{}),
+		periodicDone:    make(chan struct{}),
 
 		round2epochBlockInfo: lru.NewCache[types.Round, *types.BlockInfo](utils.InMemoryRound2Epochs),
 
@@ -166,6 +193,16 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		highestCommitBlock: nil,
 		ForensicsProcessor: NewForensics(),
 	}
+	// Resume from the highest round this node voted in before a restart, so
+	// that it does not vote in that round again. A record that cannot be read
+	// leaves the round unknown: the node keeps running but refuses to vote
+	// (see sendVote) rather than reading it as "never voted".
+	if round, err := rawdb.ReadXdposV2HighestVotedRound(db); err != nil {
+		engine.votedRoundErr = err
+		log.Error(votedRoundUnknownMsg, "err", err)
+	} else {
+		engine.highestVotedRound = types.Round(round)
+	}
 	// Add callback to the timer
 	timeoutTimer.OnTimeoutFn = engine.OnCountdownTimeout
 
@@ -173,6 +210,38 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 	config.V2.BuildConfigIndex()
 
 	return engine, nil
+}
+
+// Close stops the periodic pool hygiene job and the countdown timer, and
+// returns once both have exited, including any timeout callback already
+// running. It is safe to call more than once.
+func (x *XDPoS_v2) Close() error {
+	x.closeOnce.Do(func() {
+		// newEngine sets quit, periodicDone and timeoutWorker together, so a nil
+		// quit means no goroutine was ever started for this engine.
+		if x.quit == nil {
+			return
+		}
+		close(x.quit)
+		x.timeoutWorker.StopTimer()
+		// StopTimer joins the timer loop, not the callback goroutines it
+		// spawned. A callback that passed its quit check before the close holds
+		// x.lock for the whole timeout, so taking the lock waits it out.
+		x.lock.Lock()
+		x.lock.Unlock()
+		<-x.periodicDone
+	})
+	return nil
+}
+
+// quitClosed reports whether Close has started shutting the engine down.
+func (x *XDPoS_v2) quitClosed() bool {
+	select {
+	case <-x.quit:
+		return true
+	default:
+		return false
+	}
 }
 
 func (x *XDPoS_v2) UpdateParams(header *types.Header) {
@@ -191,7 +260,10 @@ func (x *XDPoS_v2) UpdateParams(header *types.Header) {
 	}
 	// avoid deadlock
 	go func() {
-		x.minePeriodCh <- currentConfig.MinePeriod
+		select {
+		case x.minePeriodCh <- currentConfig.MinePeriod:
+		case <-x.quit:
+		}
 	}()
 }
 
@@ -228,6 +300,46 @@ func (x *XDPoS_v2) Initial(chain consensus.ChainReader, header *types.Header) er
 	return nil
 }
 
+// ResetHighestVotedRound forgets the highest round this node has voted in, on
+// disk and in memory, including a record that could not be read. Only the
+// operator rollback at startup (--set-head) calls it: after a coordinated
+// rollback the network votes again in rounds this node may already have voted
+// in, and a kept record would refuse those votes until the rounds catch up.
+// Automatic rewinds must not call it, since the rounds this node voted in are
+// still live for the rest of the network.
+func (x *XDPoS_v2) ResetHighestVotedRound() error {
+	x.lock.Lock()
+	defer x.lock.Unlock()
+
+	if err := rawdb.DeleteXdposV2HighestVotedRound(x.db); err != nil {
+		return err
+	}
+	log.Warn("Cleared the highest voted round", "previous", x.highestVotedRound, "unreadable", x.votedRoundErr != nil)
+	x.highestVotedRound = 0
+	x.votedRoundErr = nil
+	return nil
+}
+
+// ensureInitialised runs initial once, for the paths that reach the engine before Initial did:
+// a node started below the v2 switch block meets its first v2 header in header verification or
+// in YourTurn. Both run concurrently with each other, so the flag is checked again under the
+// write lock that initial requires, and only one of them initialises.
+// Must not be called with x.lock held: RWMutex is not reentrant.
+func (x *XDPoS_v2) ensureInitialised(chain consensus.ChainReader, header *types.Header) error {
+	x.lock.RLock()
+	initialised := x.isInitilised
+	x.lock.RUnlock()
+	if initialised {
+		return nil
+	}
+	x.lock.Lock()
+	defer x.lock.Unlock()
+	if x.isInitilised {
+		return nil
+	}
+	return x.initial(chain, header)
+}
+
 // initial sets the v2 parameters from the chain. It must only be called while
 // holding x.lock, from either the startup path (Initial) or header verification.
 // The startup-only gap snapshot repair is deliberately kept in Initial, not here.
@@ -238,6 +350,13 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 		log.Info("[initial] Already initialized", "x.highestQuorumCert.ProposedBlockInfo.Hash", x.highestQuorumCert.ProposedBlockInfo.Hash)
 		x.isInitilised = true
 		return nil
+	}
+
+	// The first v2 snapshot is prepared before highestQuorumCert is set, which
+	// marks initialization done: a failure leaves initial to run again in full.
+	if _, err := x.getSnapshot(chain, x.bootstrapGapNumber(), true); err != nil {
+		log.Error("[initial] Error while preparing the first v2 snapshot", "v2switch", x.config.V2.SwitchBlock.Uint64(), "error", err)
+		return err
 	}
 
 	var quorumCert *types.QuorumCert
@@ -258,6 +377,7 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 		}
 		// can not call processQC because round is equal to default
 		x.currentRound = 1
+		x.relayRound.Store(1)
 		x.highestQuorumCert = quorumCert
 	} else {
 		log.Info("[initial] highest QC from current header")
@@ -269,38 +389,7 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 		if err != nil {
 			return err
 		}
-	}
-
-	// Initial first v2 snapshot
-	lastGapNum, _ := x.config.GapBlockNumber(x.config.V2.SwitchBlock.Uint64())
-	lastGapHeader := chain.GetHeaderByNumber(lastGapNum)
-	lastGapHash := lastGapHeader.Hash()
-
-	snap, err := loadSnapshot(x.db, lastGapHash)
-	reportBootstrapSnapshotLoad(x.db, lastGapNum, lastGapHash, err)
-
-	if snap == nil {
-		checkpointHeader := chain.GetHeaderByNumber(x.config.V2.SwitchBlock.Uint64())
-
-		log.Info("[initial] init first snapshot")
-		_, _, masternodes, err := x.getExtraFields(checkpointHeader)
-		if err != nil {
-			log.Error("[initial] Error while get masternodes", "error", err)
-			return err
-		}
-
-		if len(masternodes) == 0 {
-			log.Error("[initial] masternodes are empty", "v2switch", x.config.V2.SwitchBlock.Uint64())
-			return fmt.Errorf("masternodes are empty v2 switch number: %d", x.config.V2.SwitchBlock.Uint64())
-		}
-
-		snap := NewSnapshot(lastGapNum, lastGapHeader.Hash(), masternodes)
-		x.snapshots.Add(snap.Hash, snap)
-		err = StoreSnapshot(snap, x.db)
-		if err != nil {
-			log.Error("[initial] Error while store snapshot", "error", err)
-			return err
-		}
+		x.restoreCommittedBlock(chain, header)
 	}
 
 	// Initial timeout
@@ -308,7 +397,10 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 	log.Warn("[initial] miner wait period", "period", currentConfig.MinePeriod)
 	// avoid deadlock
 	go func() {
-		x.minePeriodCh <- currentConfig.MinePeriod
+		select {
+		case x.minePeriodCh <- currentConfig.MinePeriod:
+		case <-x.quit:
+		}
 	}()
 
 	// Kick-off the countdown timer
@@ -324,30 +416,15 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 	return nil
 }
 
-// reportBootstrapSnapshotLoad logs why initial() is about to rewrite the bootstrap snapshot.
-func reportBootstrapSnapshotLoad(db ethdb.KeyValueReader, number uint64, hash common.Hash, err error) {
-	switch {
-	case err == nil || snapshotNotStored(db, hash):
-		// A missing record is the normal first start: initial() writes it.
-	case errors.Is(err, errUnusableSnapshot):
-		log.Warn("[initial] stored bootstrap snapshot is unusable, rebuilding", "number", number, "hash", hash, "err", err)
-	default:
-		log.Warn("[initial] cannot read the stored bootstrap snapshot, rewriting it", "number", number, "hash", hash, "err", err)
-	}
-}
-
 // Check if it's my turn to mine a block. Note: The second return value `preIndex` is useless in V2 engine
 func (x *XDPoS_v2) YourTurn(chain consensus.ChainReader, parent *types.Header, signer common.Address) (bool, error) {
+	if err := x.ensureInitialised(chain, parent); err != nil {
+		log.Error("[YourTurn] Error while initialising last v2 variables", "ParentBlockHash", parent.Hash(), "Error", err)
+		return false, err
+	}
+
 	x.lock.RLock()
 	defer x.lock.RUnlock()
-
-	if !x.isInitilised {
-		err := x.initial(chain, parent)
-		if err != nil {
-			log.Error("[YourTurn] Error while initialising last v2 variables", "ParentBlockHash", parent.Hash(), "Error", err)
-			return false, err
-		}
-	}
 
 	waitedTime := time.Now().Unix() - int64(parent.Time)
 	minePeriod := x.config.V2.Config(uint64(x.currentRound)).MinePeriod
@@ -750,9 +827,32 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 		return false, nil
 	}
 
+	// A syncInfo comes from a peer, and every certificate signature costs a
+	// public key recovery, so refuse oversized certificates before any lookup
+	// or recovery. This is a relay rule only: verifyQC, which also checks the
+	// QC in every block header, keeps accepting what it did.
+	qc, tc := syncInfo.HighestQuorumCert, syncInfo.HighestTimeoutCert
+	if n, limit := len(qc.Signatures), x.certSignatureCap(qc.ProposedBlockInfo.Round); n > limit {
+		log.Debug("[VerifySyncInfoMessage] Disqualified syncInfo, QC has too many signatures", "qcRound", qc.ProposedBlockInfo.Round, "signatures", n, "limit", limit)
+		return false, nil
+	}
+	if tc != nil {
+		if n, limit := len(tc.Signatures), x.certSignatureCap(tc.Round); n > limit {
+			log.Debug("[VerifySyncInfoMessage] Disqualified syncInfo, TC has too many signatures", "tcRound", tc.Round, "signatures", n, "limit", limit)
+			return false, nil
+		}
+	}
+	// verifyQC fails, with an Error log, on a block this node does not have: a
+	// peer can name any hash, and an honest syncInfo can outrun its block. The
+	// node cannot process the QC before the block arrives either.
+	if chain.GetHeaderByHash(qc.ProposedBlockInfo.Hash) == nil {
+		log.Debug("[VerifySyncInfoMessage] Disqualified syncInfo, QC block is not known yet", "qcRound", qc.ProposedBlockInfo.Round, "qcNumber", qc.ProposedBlockInfo.Number, "qcHash", qc.ProposedBlockInfo.Hash)
+		return false, nil
+	}
+
 	err := x.verifyQC(chain, syncInfo.HighestQuorumCert, nil)
 	if err != nil {
-		log.Warn("[VerifySyncInfoMessage] SyncInfo message verification failed due to QC", "blockNum", syncInfo.HighestQuorumCert.ProposedBlockInfo.Number, "round", syncInfo.HighestQuorumCert.ProposedBlockInfo.Round, "error", err)
+		utils.SigFaultLog(err, log.Warn)("[VerifySyncInfoMessage] SyncInfo message verification failed due to QC", "blockNum", syncInfo.HighestQuorumCert.ProposedBlockInfo.Number, "round", syncInfo.HighestQuorumCert.ProposedBlockInfo.Round, "error", err)
 		return false, err
 	}
 
@@ -780,7 +880,7 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 				}
 				return true, nil
 			}
-			log.Warn("[VerifySyncInfoMessage] SyncInfo message verification failed due to TC", "gapNum", syncInfo.HighestTimeoutCert.GapNumber, "round", syncInfo.HighestTimeoutCert.Round, "error", err)
+			utils.SigFaultLog(err, log.Warn)("[VerifySyncInfoMessage] SyncInfo message verification failed due to TC", "gapNum", syncInfo.HighestTimeoutCert.GapNumber, "round", syncInfo.HighestTimeoutCert.Round, "error", err)
 			return false, err
 		}
 	} else {
@@ -788,6 +888,30 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 	}
 
 	return true, nil
+}
+
+// certSignatureCap is the most signatures a relayed certificate for round may
+// carry: twice the largest committee that can sign it. A certificate needs one
+// per masternode at most; the rest is room for the duplicates verifyQC
+// tolerates. That committee is bounded by:
+//   - the largest MaxMasternodes of any config in force at or before round:
+//     when a config lowers it, the committee chosen under the previous config
+//     signs until the next epoch switch;
+//   - the last V1 committee's limit, max(MaxMasternodesV2,
+//     common.MaxMasternodes): before the first V2 epoch switch, getTCEpochInfo
+//     verifies a TC against the switch block's committee, which V1 capped at
+//     MaxMasternodesV2 after TIPIncreaseMasternodesBlock and at
+//     common.MaxMasternodes before it.
+func (x *XDPoS_v2) certSignatureCap(round types.Round) int {
+	maxMasternodes := max(x.config.MaxMasternodesV2, common.MaxMasternodes)
+	x.config.V2.WithReadOnlyView(func(_ uint64, _ *big.Int, _ *params.V2Config, allConfigs map[uint64]*params.V2Config, _ []uint64) {
+		for switchRound, cfg := range allConfigs {
+			if cfg != nil && switchRound <= uint64(round) && cfg.MaxMasternodes > maxMasternodes {
+				maxMasternodes = cfg.MaxMasternodes
+			}
+		}
+	})
+	return 2 * maxMasternodes
 }
 
 func (x *XDPoS_v2) SyncInfoHandler(chain consensus.ChainReader, syncInfo *types.SyncInfo) error {
@@ -837,12 +961,14 @@ func (x *XDPoS_v2) VerifyVoteMessage(chain consensus.ChainReader, vote *types.Vo
 		return false, nil
 	}
 
-	// GapNumber is peer-controlled and getSnapshot reads a canonical header at any
-	// height. With a gap trigger only gap blocks and GapBlockNumber's chain-start
-	// fallback 0 pass. Without one, any GapNumber passes (faker chains only, since
-	// New rejects such a schedule). Bfter.Vote's epoch*3 window bounds the height.
-	if _, ok := x.config.GapTrigger(); ok && vote.GapNumber != 0 && !x.config.IsGapBlock(vote.GapNumber) {
-		log.Debug("[VerifyVoteMessage] Disqualified vote message as the gap number is not a gap block", "voteHash", vote.Hash(), "gapNumber", vote.GapNumber)
+	// GapNumber is peer-controlled and getSnapshot reads a canonical header at
+	// any height. With a gap trigger only gap blocks and GapBlockNumber's
+	// chain-start fallback 0 pass, at or below the head and within epoch*3 of
+	// it: a gap above the head has no header yet, and getSnapshot would log an
+	// Error for each such vote. Without a trigger, any GapNumber passes (faker
+	// chains only, since New rejects such a schedule).
+	if !x.gapNumberInWindow(chain, vote.GapNumber) {
+		log.Debug("[VerifyVoteMessage] Disqualified vote message as the gap number is not a gap block within reach of the head", "voteHash", vote.Hash(), "gapNumber", vote.GapNumber)
 		return false, nil
 	}
 
@@ -888,6 +1014,14 @@ func (x *XDPoS_v2) VerifyTimeoutMessage(chain consensus.ChainReader, timeoutMsg 
 		log.Debug("[VerifyTimeoutMessage] Disqualified timeout message as the proposed round does not match currentRound", "timeoutHash", timeoutMsg.Hash(), "timeoutRound", timeoutMsg.Round, "currentRound", x.currentRound)
 		return false, nil
 	}
+	// GapNumber is peer-controlled, and sendTimeout only signs a gap block it
+	// has (or the chain-start fallback 0). Anything else would cost a header
+	// and snapshot lookup, and a gap above the head an Error log from
+	// getSnapshot.
+	if !x.gapNumberInWindow(chain, timeoutMsg.GapNumber) {
+		log.Debug("[VerifyTimeoutMessage] Disqualified timeout message as the gap number is not a gap block within reach of the head", "timeoutHash", timeoutMsg.Hash(), "gapNumber", timeoutMsg.GapNumber)
+		return false, nil
+	}
 	snap, err := x.getSnapshot(chain, timeoutMsg.GapNumber, true)
 	if err != nil || snap == nil {
 		log.Error("[VerifyTimeoutMessage] Fail to get snapshot when verifying timeout message!", "messageGapNumber", timeoutMsg.GapNumber, "err", err)
@@ -904,7 +1038,9 @@ func (x *XDPoS_v2) VerifyTimeoutMessage(chain consensus.ChainReader, timeoutMsg 
 	}), timeoutMsg.Signature, snap.NextEpochCandidates)
 
 	if err != nil {
-		log.Warn("[VerifyTimeoutMessage] cannot verify timeout signature", "err", err)
+		// Debug: the caller gets the error, and a peer can produce it with
+		// every message it sends.
+		log.Debug("[VerifyTimeoutMessage] cannot verify timeout signature", "err", err)
 		return false, err
 	}
 
@@ -1063,14 +1199,12 @@ func (x *XDPoS_v2) verifyQC(blockChainReader consensus.ChainReader, quorumCert *
 
 	signatures, duplicates, err := RecoverUniqueSigners(signedVoteObj, quorumCert.Signatures)
 	if err != nil {
-		log.Error("[verifyQC] Error while getting unique signatures from QC", "qcBlockNum", quorumCert.ProposedBlockInfo.Number, "qcRound", quorumCert.ProposedBlockInfo.Round, "qcBlockHash", quorumCert.ProposedBlockInfo.Hash, "qcSignLen", len(quorumCert.Signatures), "error", err)
+		utils.SigFaultLog(err, log.Error)("[verifyQC] Error while getting unique signatures from QC", "qcBlockNum", quorumCert.ProposedBlockInfo.Number, "qcRound", quorumCert.ProposedBlockInfo.Round, "qcBlockHash", quorumCert.ProposedBlockInfo.Hash, "qcSignLen", len(quorumCert.Signatures), "error", err)
 		return err
 	}
 
 	if len(duplicates) != 0 {
-		for _, d := range duplicates {
-			log.Warn("[verifyQC] duplicated signature in QC", "duplicate", common.Bytes2Hex(d))
-		}
+		log.Warn("[verifyQC] duplicated signatures in QC", "count", len(duplicates), "qcRound", quorumCert.ProposedBlockInfo.Round)
 	}
 
 	qcRound := quorumCert.ProposedBlockInfo.Round
@@ -1099,8 +1233,8 @@ func (x *XDPoS_v2) verifyQC(blockChainReader consensus.ChainReader, quorumCert *
 					return errors.New("error while verfying QC message signatures")
 				}
 				if !verified {
-					log.Warn("[verifyQC] Signature not verified doing QC verification", "QC", quorumCert)
-					return errors.New("fail to verify QC due to signature mis-match")
+					log.Debug("[verifyQC] Signature not verified doing QC verification", "QC", quorumCert)
+					return fmt.Errorf("fail to verify QC due to signature mis-match: %w", utils.ErrSignerNotMasternode)
 				}
 				return nil
 			}
@@ -1176,9 +1310,11 @@ func (x *XDPoS_v2) processQC(blockChainReader consensus.ChainReader, incomingQuo
 func (x *XDPoS_v2) setNewRound(blockChainReader consensus.ChainReader, round types.Round) {
 	log.Info("[setNewRound] new round and reset pools and workers", "round", round)
 	x.currentRound = round
+	x.relayRound.Store(uint64(round))
 	x.timeoutCount = 0
 	x.timeoutWorker.Reset(blockChainReader, x.currentRound, x.highestQuorumCert.ProposedBlockInfo.Round)
 	x.timeoutPool.Clear()
+	x.replayFutureTimeouts(blockChainReader, round)
 	// don't need to clean vote pool, we have other process to clean and it's not good to clean here, some edge case may break
 	// for example round gets bump during collecting vote, so we have to keep vote.
 
@@ -1191,7 +1327,10 @@ func (x *XDPoS_v2) setNewRound(blockChainReader consensus.ChainReader, round typ
 
 func (x *XDPoS_v2) broadcastToBftChannel(msg interface{}) {
 	go func() {
-		x.BroadcastCh <- msg
+		select {
+		case x.BroadcastCh <- msg:
+		case <-x.quit:
+		}
 	}()
 }
 
@@ -1258,6 +1397,62 @@ func (x *XDPoS_v2) commitBlocks(blockChainReader consensus.ChainReader, proposed
 	return true, nil
 }
 
+// restoreCommittedBlock recovers highestCommitBlock at startup when processing the head's QC
+// did not set it. commitBlocks applies the 3-chain rule to that one QC only, so a timeout among
+// the three blocks below the head leaves the value nil. Every v2 header carries the QC of its
+// parent, so walking down from the head finds the most recent 3-chain on disk.
+//
+// The walk applies exactly the rule commitBlocks applies: the certified block, its parent and
+// its grandparent must have consecutive rounds. Committing on anything weaker would mark a block
+// final that is not, and the side-chain gate and reorg would then refuse a legitimate fork.
+// A block counts as certified only when its child's QC names it: ParentHash alone is no proof,
+// because verifyHeader ties the QC to the parent only within a batch, so a header verified on
+// its own may carry a valid QC for another block.
+// It walks at most Epoch blocks, a count of blocks rather than rounds; a chain with no 3-chain
+// in that many blocks leaves the value nil, and the gate keeps today's behaviour. It does not
+// run the forensics monitor that commitBlocks starts, because no new QC is being processed.
+// The caller holds x.lock.
+func (x *XDPoS_v2) restoreCommittedBlock(chain consensus.ChainReader, head *types.Header) {
+	if x.highestCommitBlock != nil || head.Number.Sign() == 0 {
+		return
+	}
+	// commitBlocks skips a certified block at or below SwitchBlock+2; so does this walk.
+	floor := new(big.Int).Add(x.config.V2.SwitchBlock, big.NewInt(2))
+
+	// Each candidate is the parent of child, and is certified only if child's QC names it; each
+	// further step moves down one block.
+	child := head
+	certified := chain.GetHeader(head.ParentHash, head.Number.Uint64()-1)
+	for i := uint64(0); certified != nil && certified.Number.Cmp(floor) > 0 && i < x.config.Epoch; i++ {
+		parent := chain.GetHeader(certified.ParentHash, certified.Number.Uint64()-1)
+		if parent == nil {
+			return
+		}
+		qc, _, _, err := x.getExtraFields(child)
+		if err != nil {
+			return
+		}
+		if qc != nil && qc.ProposedBlockInfo != nil && qc.ProposedBlockInfo.Hash == certified.Hash() {
+			grand := chain.GetHeader(parent.ParentHash, parent.Number.Uint64()-1)
+			if grand == nil {
+				return
+			}
+			_, r0, _, err0 := x.getExtraFields(certified)
+			_, r1, _, err1 := x.getExtraFields(parent)
+			_, r2, _, err2 := x.getExtraFields(grand)
+			if err0 != nil || err1 != nil || err2 != nil {
+				return
+			}
+			if r0 >= 2 && r1 == r0-1 && r2 == r0-2 {
+				x.highestCommitBlock = &types.BlockInfo{Number: grand.Number, Hash: grand.Hash(), Round: r2}
+				log.Info("[initial] Restored committed block", "number", grand.Number, "round", r2, "hash", grand.Hash())
+				return
+			}
+		}
+		child, certified = certified, parent
+	}
+}
+
 // Get master nodes over extra data of epoch switch block.
 func (x *XDPoS_v2) GetMasternodesFromEpochSwitchHeader(epochSwitchHeader *types.Header) []common.Address {
 	if epochSwitchHeader == nil {
@@ -1308,13 +1503,31 @@ func (x *XDPoS_v2) GetPenalties(chain consensus.ChainReader, header *types.Heade
 	return epochSwitchInfo.Penalties, nil
 }
 
-func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.Header) []common.Address {
-	epochSwitchInfo, err := x.getEpochSwitchInfo(chain, []*types.Header{header}, header.Hash())
+// GetStandbynodes reads the gap snapshot again instead of trusting
+// epochSwitchInfo.Standbynodes, which is cached empty when the snapshot was
+// missing (e.g. below the fast-sync pivot). A missing snapshot is an error, not
+// an empty pool: the reward checkpoint pays protectors and observers from it,
+// and paying no one would diverge from the network's state root.
+func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.Header) ([]common.Address, error) {
+	epochSwitchInfo, snapErr, err := x.getEpochSwitchInfoInternal(chain, []*types.Header{header}, header.Hash())
 	if err != nil {
-		log.Error("[GetStandbynodes] Adaptor v2 getEpochSwitchInfo has error", "err", err)
-		return []common.Address{}
+		return nil, err
 	}
-	return epochSwitchInfo.Standbynodes
+	number := epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()
+	if number == 0 {
+		return []common.Address{}, nil
+	}
+	if x.config.IsSubnet {
+		if snapErr != nil {
+			return nil, fmt.Errorf("cannot derive the standby pool of epoch switch block %d: %w", number, snapErr)
+		}
+		return epochSwitchInfo.Standbynodes, nil
+	}
+	snap, err := x.getSnapshot(chain, number, false)
+	if err != nil {
+		return nil, fmt.Errorf("cannot derive the standby pool of epoch switch block %d: %w", number, err)
+	}
+	return standbynodesFromSnapshot(snap, epochSwitchInfo.Masternodes, epochSwitchInfo.Penalties), nil
 }
 
 // Calculate masternodes for a block number and parent hash. In V2, truncating candidates[:MaxMasternodes] is done in this function.
@@ -1468,17 +1681,27 @@ func (x *XDPoS_v2) allowedToSend(chain consensus.ChainReader, blockHeader *types
 // Periodlly execution(Attached to engine initialisation during "new"). Used for pool cleaning etc
 func (x *XDPoS_v2) periodicJob() {
 	go func() {
+		defer close(x.periodicDone)
 		ticker := time.NewTicker(utils.PeriodicJobPeriod * time.Second)
 		defer ticker.Stop()
 		for {
-			<-ticker.C
-			x.hygieneVotePool()
-			x.hygieneTimeoutPool()
+			select {
+			case <-ticker.C:
+				x.hygieneVotePool()
+				x.hygieneTimeoutPool()
+			case <-x.quit:
+				return
+			}
 		}
 	}()
 }
 
+// GetLatestCommittedBlockInfo returns the highest committed block. It reads under x.lock because
+// commitBlocks writes the value under it, and it is called from outside the engine only, so no
+// caller already holds the lock.
 func (x *XDPoS_v2) GetLatestCommittedBlockInfo() *types.BlockInfo {
+	x.lock.RLock()
+	defer x.lock.RUnlock()
 	return x.highestCommitBlock
 }
 

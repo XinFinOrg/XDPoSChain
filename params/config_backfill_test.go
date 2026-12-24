@@ -147,6 +147,8 @@ func TestForEachChainConfigForkBlockCoversStandardAndXDCForks(t *testing.T) {
 		"TIPUpgradePenaltyBlock",
 		"TIPEpochHalvingBlock",
 		"TIPProportionalRewardBlock",
+		"TIPFoundationWalletBlock",
+		"TIPValidatorOrderBlock",
 	}
 
 	if !reflect.DeepEqual(got, want) {
@@ -435,6 +437,7 @@ func TestCheckConfigForkOrderRejectsEthereumTrioBeforeTheXDCAnchor(t *testing.T)
 				cfg.MergeBlock = nil
 				cfg.CancunBlock = nil
 				cfg.EIP1559Block = nil
+				cfg.TIPBaseFeeBurnBlock = nil
 				cfg.ShanghaiBlock = nil
 				cfg.PragueBlock = nil
 				cfg.OsakaBlock = nil
@@ -465,6 +468,7 @@ func TestCheckConfigForkOrderRejectsEthereumTrioBeforeTheXDCAnchor(t *testing.T)
 				cfg.MergeBlock = nil
 				cfg.CancunBlock = nil
 				cfg.EIP1559Block = nil
+				cfg.TIPBaseFeeBurnBlock = nil
 				cfg.ShanghaiBlock = nil
 				cfg.PragueBlock = nil
 				cfg.OsakaBlock = nil
@@ -1220,6 +1224,7 @@ func TestCheckConfigForkOrderHintsAreExecutable(t *testing.T) {
 		cfg.ShanghaiBlock = nil
 		cfg.CancunBlock = nil
 		cfg.EIP1559Block = nil
+		cfg.TIPBaseFeeBurnBlock = nil
 		cfg.PragueBlock = nil
 		cfg.OsakaBlock = nil
 		cfg.AmsterdamBlock = nil
@@ -1357,6 +1362,7 @@ func TestCheckConfigForkOrderHintRepairSurvivesHydration(t *testing.T) {
 		cfg.ShanghaiBlock = nil
 		cfg.CancunBlock = nil
 		cfg.EIP1559Block = nil
+		cfg.TIPBaseFeeBurnBlock = nil
 		cfg.PragueBlock = nil
 		cfg.OsakaBlock = nil
 		cfg.AmsterdamBlock = nil
@@ -1470,6 +1476,7 @@ func TestForEachChainConfigForkOrderSpecialCaseRuleCoversSpecialCaseConstraints(
 		{before: "Gas50xBlock", after: "Gas2500xBlock"},
 		{before: "Gas50xBlock", after: "TIPXDCXMinerDisableBlock"},
 		{before: "TIPFixedRewardBlock", after: "TIPProportionalRewardBlock"},
+		{before: "TIPProportionalRewardBlock", after: "TIPFoundationWalletBlock"},
 		{before: "EIP1559Block", after: "TIPBaseFeeBurnBlock"},
 		{before: "TIPTRC21FeeBlock", after: "TIPBaseFeeBurnBlock"},
 		{before: "Gas50xBlock", after: "TIPBaseFeeBurnBlock"},
