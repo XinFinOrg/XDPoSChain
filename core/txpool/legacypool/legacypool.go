@@ -749,20 +749,21 @@ func (pool *LegacyPool) validateAuth(tx *types.Transaction) error {
 // add validates a transaction and inserts it into the non-executable queue for later
 // pending promotion and execution. If the transaction is a replacement for an already
 // pending or queued one, it overwrites the previous transaction if its price is higher.
-func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
+// It also returns the transactions discarded to make room in a globally full pool.
+func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, evicted types.Transactions, err error) {
 	// If the transaction is already known, discard it
 	hash := tx.Hash()
 	if pool.all.Get(hash) != nil {
 		log.Trace("Discarding already known transaction", "hash", hash)
 		knownTxMeter.Mark(1)
-		return false, txpool.ErrAlreadyKnown
+		return false, nil, txpool.ErrAlreadyKnown
 	}
 
 	// If the transaction fails basic validation, discard it
 	if err := pool.validateTx(tx); err != nil {
 		log.Trace("Discarding invalid transaction", "hash", hash, "err", err)
 		invalidTxMeter.Mark(1)
-		return false, err
+		return false, nil, err
 	}
 	// already validated by this point
 	from, _ := types.Sender(pool.signer, tx)
@@ -775,7 +776,7 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 	)
 	if !hasPending && !hasQueued {
 		if err := pool.reserver.Hold(from); err != nil {
-			return false, err
+			return false, nil, err
 		}
 		defer func() {
 			// If the transaction is rejected by some post-validation check, remove
@@ -798,7 +799,8 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 	// does not grow the pool. Like any tx, it can be evicted after a reheap.
 	if pool.isSpecial(tx) && pool.IsSigner(from) &&
 		(pool.pendingNonces.get(from) == tx.Nonce() || (hasPending && pool.pending[from].Contains(tx.Nonce()))) {
-		return pool.promoteSpecialTx(from, tx)
+		replaced, err := pool.promoteSpecialTx(from, tx)
+		return replaced, nil, err
 	}
 
 	// If the transaction pool is full, discard underpriced transactions
@@ -807,7 +809,7 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 		if pool.priced.Underpriced(tx) {
 			log.Trace("Discarding underpriced transaction", "hash", hash, "gasTipCap", tx.GasTipCap(), "gasFeeCap", tx.GasFeeCap())
 			underpricedTxMeter.Mark(1)
-			return false, txpool.ErrUnderpriced
+			return false, nil, txpool.ErrUnderpriced
 		}
 		// We're about to replace a transaction. The reorg does a more thorough
 		// analysis of what to remove and how, but it runs async. We don't want to
@@ -815,7 +817,7 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 		// replacements to 25% of the slots
 		if pool.changesSinceReorg > int(pool.config.GlobalSlots/4) {
 			throttleTxMeter.Mark(1)
-			return false, ErrTxPoolOverflow
+			return false, nil, ErrTxPoolOverflow
 		}
 
 		// New transaction is better than our worse ones, make room for it.
@@ -826,7 +828,7 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 		if !success {
 			log.Trace("Discarding overflown transaction", "hash", hash)
 			overflowedTxMeter.Mark(1)
-			return false, ErrTxPoolOverflow
+			return false, nil, ErrTxPoolOverflow
 		}
 
 		// If the new transaction is a future transaction it should never churn pending transactions
@@ -845,7 +847,7 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 					pool.priced.Put(dropTx)
 				}
 				log.Trace("Discarding future transaction replacing pending tx", "hash", hash)
-				return false, ErrFutureReplacePending
+				return false, nil, ErrFutureReplacePending
 			}
 		}
 
@@ -858,6 +860,7 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 			dropped := pool.removeTx(tx.Hash(), false, sender != from) // Don't unreserve the sender of the tx being added if last from the acc
 
 			pool.changesSinceReorg += dropped
+			evicted = append(evicted, tx)
 		}
 	}
 
@@ -867,7 +870,7 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 		inserted, old := list.Add(tx, pool.config.PriceBump, pool.isSpecial)
 		if !inserted {
 			pendingDiscardMeter.Mark(1)
-			return false, txpool.ErrReplaceUnderpriced
+			return false, evicted, txpool.ErrReplaceUnderpriced
 		}
 		// New transaction is better, replace old one
 		if old != nil {
@@ -882,27 +885,21 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 
 		// Successful replacement. If needed, bump the heartbeat giving more time to queued txs.
 		pool.queue.bump(from)
-		return old != nil, nil
+		return old != nil, evicted, nil
 	}
 	// New transaction isn't replacing a pending one, push into queue
 	replaced, err = pool.enqueueTx(hash, tx, true)
 	if err != nil {
-		return false, err
+		return false, evicted, err
 	}
 
 	log.Trace("Pooled new future transaction", "hash", hash, "from", from, "to", tx.To())
-	return replaced, nil
+	return replaced, evicted, nil
 }
 
-// admitFutureTx reports whether tx may enter the account's future queue.
-// A transaction above everything queued is refused here so the caller observes
-// the rejection instead of the post-insertion trim silently dropping it.
-// Everything else is admitted: a replacement never grows the queue, a
-// transaction that fills or extends the run from the pending nonce is
-// executable after the batch, and a lower gap filler survives the trim that
-// drops the highest entries. Entries superseded at their nonce are dropped by
-// promoteSpecialTx, so the queue counts promotable entries only. This
-// predicate does not modify the pool.
+// admitFutureTx reports whether tx fits the account's future queue under
+// AccountQueue, counting the executable run from the pending nonce as
+// capacity-free because it is promoted after the batch.
 func (pool *LegacyPool) admitFutureTx(from common.Address, tx *types.Transaction) error {
 	list, ok := pool.queue.get(from)
 	if !ok || uint64(list.Len()) < pool.config.AccountQueue {
@@ -929,7 +926,7 @@ func (pool *LegacyPool) admitFutureTx(from common.Address, tx *types.Transaction
 	if last := list.LastElement(); last != nil && tx.Nonce() < last.Nonce() {
 		return nil
 	}
-	return fmt.Errorf("%w: queued %d txs", txpool.ErrAccountLimitExceeded, list.Len())
+	return pool.futureQueueLimitError(from)
 }
 
 // contiguousRun counts the consecutive queued nonces starting at next.
@@ -1186,15 +1183,33 @@ func (pool *LegacyPool) Add(txs []*types.Transaction, sync bool) []error {
 // If adding the transaction returns an error, we set the error in the errs slice.
 // Requires len(txs) == len(errs).
 //
-// enforceQueueLimit applies the per-account queue bound at admission.
+// enforceQueueLimit applies the per-account queue bound at admission and
+// reports transactions this pass withdraws in errs.
 // Reinjected reorg transactions bypass it so a reorg cannot reject its own
 // transactions. The global bound and the promotion step can still drop them.
+// Promotion-time drops (AccountQueue cap, GlobalQueue truncate, Forward/Filter)
+// happen afterwards and still return nil.
 func (pool *LegacyPool) addTxsLocked(txs []*types.Transaction, errs []error, enforceQueueLimit bool) *accountSet {
 	var (
 		dirty = newAccountSet(pool.signer)
 		valid int64
 	)
-	for i, tx := range txs {
+	var order []int
+	if enforceQueueLimit {
+		order = batchOrder(pool, txs, errs)
+	} else {
+		for i := range txs {
+			if errs[i] == nil {
+				order = append(order, i)
+			}
+		}
+	}
+	var results *batchResults
+	if enforceQueueLimit {
+		results = newBatchResults(pool, txs, errs, &valid)
+	}
+	for _, i := range order {
+		tx := txs[i]
 		if errs[i] != nil {
 			continue
 		}
@@ -1220,68 +1235,51 @@ func (pool *LegacyPool) addTxsLocked(txs []*types.Transaction, errs []error, enf
 					errs[i] = verr
 					continue
 				}
+				if uint64(pool.all.Slots()+numSlots(tx)) > pool.config.GlobalSlots+pool.config.GlobalQueue && pool.priced.Underpriced(tx) {
+					log.Trace("Discarding underpriced transaction", "hash", tx.Hash(), "gasTipCap", tx.GasTipCap(), "gasFeeCap", tx.GasFeeCap())
+					underpricedTxMeter.Mark(1)
+					errs[i] = txpool.ErrUnderpriced
+					continue
+				}
 				queuedAdmissionMeter.Mark(1)
 				errs[i] = err
 				continue
 			}
 		}
-		replaced, err := pool.add(tx)
-		errs[i] = err
+		replaced, evicted, err := pool.add(tx)
 		if err != nil {
-			continue
+			errs[i] = err
 		}
-		// Enforce the bound after insertion: a rejected insertion must leave
-		// the queue untouched, and one into a globally full pool may have
-		// dropped the prefix the admission relied on. Trim the highest gapped
-		// entries, the same ones promotion drops.
 		if enforceQueueLimit {
-			var rejected bool
-			// A reset can leave the queue far above AccountQueue, so the trim
-			// may evict many entries. Collect the victims from one sorted
-			// snapshot and drop them in one pass: removing one at a time
-			// invalidates the sort cache and scans the nonce heap per victim,
-			// both quadratic on a large trim under the pool mutex.
-			if pool.futureQueueOverLimit(from) {
-				list, _ := pool.queue.get(from)
-				snapshot := list.Flatten()
-				next := pool.pendingNonces.get(from)
-				run := contiguousRun(list, next)
-				// Trim only gapped entries: the contiguous run from the pending
-				// nonce is executable after the batch, so evicting it would drop
-				// transactions the admission bound deliberately excluded.
-				over := list.Len() - int(run) - int(pool.config.AccountQueue)
-				victims := make(types.Transactions, 0, over)
-				queued := list.Len()
-				for j := len(snapshot) - 1; j >= 0 && len(victims) < over; j-- {
-					victim := snapshot[j]
-					// A replacement takes an existing slot, so keep it and trim
-					// the next gapped entry
-					if replacingQueued && victim.Hash() == tx.Hash() {
-						continue
-					}
-					if victim.Nonce() >= next && victim.Nonce() < next+run {
-						continue
-					}
-					if victim.Hash() == tx.Hash() {
-						errs[i] = fmt.Errorf("%w: queued %d txs", txpool.ErrAccountLimitExceeded, queued)
-						queuedAdmissionMeter.Mark(1)
-						rejected = true
-					}
-					victims = append(victims, victim)
-					queued--
-				}
-				pool.removeQueuedTxs(from, victims)
-				trimmed := len(victims)
-				if rejected {
-					trimmed--
-				}
-				if trimmed > 0 {
-					queuedAdmissionTrimMeter.Mark(int64(trimmed))
-				}
+			// Report this batch's victims; other senders keep their demoted
+			// tail for promotion instead of being trimmed here.
+			for _, victim := range evicted {
+				results.withdraw(victim)
 			}
-			if rejected {
+			if err != nil {
 				continue
 			}
+			results.added(i, tx)
+			var protect *types.Transaction
+			if replacingQueued {
+				protect = tx
+			}
+			trimmed := 0
+			for _, victim := range pool.trimFutureQueue(from, protect) {
+				if !results.withdraw(victim) {
+					trimmed++
+				}
+			}
+			if trimmed > 0 {
+				queuedAdmissionTrimMeter.Mark(int64(trimmed))
+			}
+			if !replaced && results.has(tx) {
+				dirty.addTx(tx)
+			}
+			continue
+		}
+		if err != nil {
+			continue
 		}
 		if !replaced {
 			dirty.addTx(tx)
@@ -1290,6 +1288,42 @@ func (pool *LegacyPool) addTxsLocked(txs []*types.Transaction, errs []error, enf
 	}
 	validTxMeter.Mark(valid)
 	return dirty
+}
+
+// trimFutureQueue evicts the highest gapped queued transactions of from until
+// its future queue is back within AccountQueue, skipping the executable run
+// promoted after the batch. protect keeps a replacement from being evicted
+// for another gapped entry since it reuses the replaced transaction's slot.
+func (pool *LegacyPool) trimFutureQueue(from common.Address, protect *types.Transaction) types.Transactions {
+	if !pool.futureQueueOverLimit(from) {
+		return nil
+	}
+	list, ok := pool.queue.get(from)
+	if !ok {
+		return nil
+	}
+	snapshot := list.Flatten()
+	next := pool.pendingNonces.get(from)
+	run := contiguousRun(list, next)
+	over := list.Len() - int(run) - int(pool.config.AccountQueue)
+	if over <= 0 {
+		return nil
+	}
+	victims := make(types.Transactions, 0, over)
+	for j := len(snapshot) - 1; j >= 0 && len(victims) < over; j-- {
+		victim := snapshot[j]
+		if victim.Nonce() >= next && victim.Nonce() < next+run {
+			continue
+		}
+		if protect != nil && victim.Hash() == protect.Hash() {
+			continue
+		}
+		victims = append(victims, victim)
+	}
+	if len(victims) > 0 {
+		pool.removeQueuedTxs(from, victims)
+	}
+	return victims
 }
 
 // Status returns the status (unknown/pending/queued) of a batch of transactions

@@ -18,20 +18,62 @@ package discover
 
 import (
 	"fmt"
+	"net"
 
 	"github.com/XinFinOrg/XDPoSChain/metrics"
 )
 
 const (
 	moduleName = "discover"
+	// ingressMeterName is the prefix of the per-packet inbound metrics.
+	ingressMeterName = moduleName + "/ingress"
+
+	// egressMeterName is the prefix of the per-packet outbound metrics.
+	egressMeterName = moduleName + "/egress"
 )
 
 var (
-	bucketsCounter []*metrics.Counter
+	bucketsCounter      []*metrics.Counter
+	ingressTrafficMeter = metrics.NewRegisteredMeter(ingressMeterName, nil)
+	egressTrafficMeter  = metrics.NewRegisteredMeter(egressMeterName, nil)
 )
 
 func init() {
 	for i := 0; i < nBuckets; i++ {
 		bucketsCounter = append(bucketsCounter, metrics.NewRegisteredCounter(fmt.Sprintf("%s/bucket/%d/count", moduleName, i), nil))
 	}
+}
+
+// meteredUdpConn is a wrapper around a net.UDPConn that meters both the
+// inbound and outbound network traffic.
+type meteredUdpConn struct {
+	UDPConn
+	// skipRead is set for SharedUDPConn: its reads replay packets already
+	// counted by the primary listener's socket read.
+	skipRead bool
+}
+
+func newMeteredConn(conn UDPConn) UDPConn {
+	// Short circuit if metrics are disabled
+	if !metrics.Enabled() {
+		return conn
+	}
+	_, shared := conn.(*SharedUDPConn)
+	return &meteredUdpConn{UDPConn: conn, skipRead: shared}
+}
+
+// Read delegates a network read to the underlying connection, bumping the udp ingress traffic meter along the way.
+func (c *meteredUdpConn) ReadFromUDP(b []byte) (n int, addr *net.UDPAddr, err error) {
+	n, addr, err = c.UDPConn.ReadFromUDP(b)
+	if !c.skipRead {
+		ingressTrafficMeter.Mark(int64(n))
+	}
+	return n, addr, err
+}
+
+// Write delegates a network write to the underlying connection, bumping the udp egress traffic meter along the way.
+func (c *meteredUdpConn) WriteToUDP(b []byte, addr *net.UDPAddr) (n int, err error) {
+	n, err = c.UDPConn.WriteToUDP(b, addr)
+	egressTrafficMeter.Mark(int64(n))
+	return n, err
 }

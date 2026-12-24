@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/consensus/misc/eip1559"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool/legacypool"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
@@ -222,6 +223,18 @@ func (tracker *TxTracker) recheck(journalCheck bool) []*types.Transaction {
 	} else {
 		floor = tracker.pool.MinGasPrice()
 	}
+	// The TIPRandomizeDisable sweep also drops a now-regular randomize tx whose
+	// fee cap is below the pending base fee, which can sit above the floor
+	// before Gas50x. Admission does not check the base fee, so resubmitting it
+	// would put an unminable tx back in pending and stall the sender's nonce.
+	var baseFee *big.Int
+	if tracker.chainConfig != nil {
+		baseFee = eip1559.CalcBaseFeeForBlockNumber(tracker.chainConfig, pendingNum)
+	}
+	belowSweptBaseFee := func(tx *types.Transaction) bool {
+		to := tx.To()
+		return baseFee != nil && to != nil && *to == common.RandomizeSMCBinary && tx.GasFeeCapIntCmp(baseFee) < 0
+	}
 
 	for sender, txs := range tracker.byAddr {
 		// Wipe the stales
@@ -244,7 +257,7 @@ func (tracker *TxTracker) recheck(journalCheck bool) []*types.Transaction {
 			// reinstates them, and the pool does not bring back what it swept.
 			// They stay tracked, so recheck picks them up again on its own.
 			// Special transactions are exempt, exactly as during admission.
-			if !tx.IsSpecialTransaction(tracker.chainConfig, pendingNum) && (tx.GasPrice().Sign() == 0 || tx.GasPriceIntCmp(floor) < 0) {
+			if !tx.IsSpecialTransaction(tracker.chainConfig, pendingNum) && (tx.GasPrice().Sign() == 0 || tx.GasPriceIntCmp(floor) < 0 || belowSweptBaseFee(tx)) {
 				numBelowFloor++
 				continue
 			}

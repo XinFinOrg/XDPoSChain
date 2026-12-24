@@ -156,8 +156,8 @@ func TestTIPRandomizeDisableCoinbaseFeeCredit(t *testing.T) {
 			gotCoinbaseBalance := statedb.GetBalance(coinbase)
 			if tt.wantCoinbaseCredit {
 				expectedTip := new(big.Int).Mul(new(big.Int).SetUint64(res.UsedGas), tip)
-				if gotCoinbaseBalance.Cmp(expectedTip) < 0 {
-					t.Fatalf("coinbase did not receive expected tip: have %v, want at least %v", gotCoinbaseBalance, expectedTip)
+				if gotCoinbaseBalance.Cmp(expectedTip) != 0 {
+					t.Fatalf("coinbase did not receive expected tip: have %v, want %v", gotCoinbaseBalance, expectedTip)
 				}
 			} else if gotCoinbaseBalance.Sign() != 0 {
 				t.Fatalf("special tx credited coinbase: have %v, want 0", gotCoinbaseBalance)
