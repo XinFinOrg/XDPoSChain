@@ -853,6 +853,11 @@ func (t *UDPv5) readLoop() {
 
 // dispatchReadPacket sends a packet into the dispatch loop.
 func (t *UDPv5) dispatchReadPacket(from *net.UDPAddr, content []byte) bool {
+	// Unwrap IPv4-in-6 source address.
+	if ip4 := from.IP.To4(); ip4 != nil {
+		from = &net.UDPAddr{IP: ip4, Port: from.Port, Zone: from.Zone}
+	}
+
 	select {
 	case t.packetInCh <- ReadPacket{content, from}:
 		return true
@@ -887,7 +892,9 @@ func (t *UDPv5) handlePacket(rawpacket []byte, fromAddr *net.UDPAddr) error {
 	}
 	if fromNode != nil {
 		// Handshake succeeded, add to table.
-		t.tab.addSeenNode(wrapNode(fromNode))
+		if t.netrestrict == nil || t.netrestrict.Contains(fromNode.IP()) {
+			t.tab.addInboundNode(wrapNode(fromNode))
+		}
 	}
 	if packet.Kind() != v5wire.WhoareyouPacket {
 		// WHOAREYOU logged separately to report errors.

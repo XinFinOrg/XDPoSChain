@@ -56,7 +56,42 @@ var (
 	MainnetGenesisHash = common.HexToHash("0x4a9d748bd78a8d0385b67788c2435dcdb914f98a96250b68863a1f8b7642d6b1") // XDC Mainnet genesis hash to enforce below configs on
 	TestnetGenesisHash = common.HexToHash("0xbdea512b4f12ff1135ec92c00dc047ffb93890c2ea1aa0eefe9b013d80640075") // XDC Testnet genesis hash to enforce below configs on
 	DevnetGenesisHash  = common.HexToHash("0x50e63112ebf55bba9115ea875eedc3f6c62b42440d23786323e2678a9848b7ac") // XDC Devnet genesis hash to enforce below configs on
+
+	MainnetV2SwitchBlockHash = common.HexToHash("0x83b8e385682ca0faa29e0cc4dbf7de08512ec36bc7d4f0cf173ca5a6dbf034dc") // XDC Mainnet block mainnetV2SwitchBlock
+	TestnetV2SwitchBlockHash = common.HexToHash("0x5ac967a20d0826edb4e50d0d6ceb6c2f3ae3356b43b28b307756e42e0bd35905") // XDC Testnet block testnetV2SwitchBlock
 )
+
+// V2SwitchBlockPin is the canonical hash of a network's v2 switch block.
+type V2SwitchBlockPin struct {
+	Number uint64
+	Hash   common.Hash
+}
+
+var v2SwitchBlockPins = map[uint64]V2SwitchBlockPin{
+	XDCMainnetChainConfig.ChainID.Uint64(): {Number: mainnetV2SwitchBlock, Hash: MainnetV2SwitchBlockHash},
+	TestnetChainConfig.ChainID.Uint64():    {Number: testnetV2SwitchBlock, Hash: TestnetV2SwitchBlockHash},
+}
+
+// PinnedV2SwitchBlock returns the pin for this chain's v2 switch block, or nil.
+//
+// The first v2 epoch starts from the masternode list in the switch header, and
+// v1 headers are not always fully verified: Apothem never compares checkpoint
+// signer lists, and a fast sync may skip them on XDC mainnet. The pin
+// authenticates that list (see docs/upgrade.md, "V2 Switch Block Pins").
+//
+// A pin applies only to its chain ID with the same switch block. Devnet is not
+// pinned: several chains share its chain ID and switch block with different
+// genesis blocks.
+func (c *ChainConfig) PinnedV2SwitchBlock() *V2SwitchBlockPin {
+	if c == nil || c.ChainID == nil || !c.ChainID.IsUint64() || c.XDPoS == nil || c.XDPoS.V2 == nil || c.XDPoS.V2.SwitchBlock == nil {
+		return nil
+	}
+	pin, ok := v2SwitchBlockPins[c.ChainID.Uint64()]
+	if !ok || !c.XDPoS.V2.SwitchBlock.IsUint64() || c.XDPoS.V2.SwitchBlock.Uint64() != pin.Number {
+		return nil
+	}
+	return &pin
+}
 
 var (
 	MainnetV2Configs = map[uint64]*V2Config{
@@ -349,13 +384,14 @@ var (
 		Clique:                      nil,
 		Ethash:                      nil,
 		XDPoS: &XDPoSConfig{
-			Period:               2,
-			Epoch:                900,
-			Reward:               5000,
-			RewardCheckpoint:     900,
-			Gap:                  450,
-			FoundationWalletAddr: common.HexToAddress("xdc92a289fe95a85c53b8d0d113cbaef0c1ec98ac65"),
-			MaxMasternodesV2:     108,
+			Period:                  2,
+			Epoch:                   900,
+			Reward:                  5000,
+			RewardCheckpoint:        900,
+			Gap:                     450,
+			FoundationWalletAddr:    common.HexToAddress("xdc92a289fe95a85c53b8d0d113cbaef0c1ec98ac65"),
+			NewFoundationWalletAddr: common.HexToAddress("xdce6b314e76Bd22Bd6917690504Fe5B15Ab8356662"),
+			MaxMasternodesV2:        108,
 			V2: &V2{
 				SwitchEpoch:   mainnetV2SwitchBlock / 900,
 				SwitchBlock:   big.NewInt(int64(mainnetV2SwitchBlock)),
@@ -438,7 +474,7 @@ var (
 		TIPXDCXLendingBlock:         big.NewInt(23779191),
 		TIPXDCXCancellationFeeBlock: big.NewInt(23779191),
 		TIPTRC21FeeBlock:            big.NewInt(23779191),
-		TIPBaseFeeBurnBlock:         nil,
+		TIPBaseFeeBurnBlock:         big.NewInt(87065000),
 		Gas50xBlock:                 big.NewInt(56828700),
 		Gas2500xBlock:               big.NewInt(83600000),
 		BerlinBlock:                 big.NewInt(61290000),
@@ -465,13 +501,14 @@ var (
 		Clique:                      nil,
 		Ethash:                      nil,
 		XDPoS: &XDPoSConfig{
-			Period:               2,
-			Epoch:                900,
-			Reward:               5000,
-			RewardCheckpoint:     900,
-			Gap:                  450,
-			FoundationWalletAddr: common.HexToAddress("xdc746249c61f5832c5eed53172776b460491bdcd5c"),
-			MaxMasternodesV2:     15,
+			Period:                  2,
+			Epoch:                   900,
+			Reward:                  5000,
+			RewardCheckpoint:        900,
+			Gap:                     450,
+			FoundationWalletAddr:    common.HexToAddress("xdc746249c61f5832c5eed53172776b460491bdcd5c"),
+			NewFoundationWalletAddr: common.HexToAddress("xdce6b314e76Bd22Bd6917690504Fe5B15Ab8356662"),
+			MaxMasternodesV2:        15,
 			V2: &V2{
 				SwitchEpoch:   testnetV2SwitchBlock / 900,
 				SwitchBlock:   big.NewInt(int64(testnetV2SwitchBlock)),
@@ -522,7 +559,7 @@ var (
 		TIPUpgradePenaltyBlock:      big.NewInt(50000),
 		TIPEpochHalvingBlock:        nil,
 		TIPProportionalRewardBlock:  big.NewInt(50000),
-		TIPFoundationWalletBlock:    nil,
+		TIPFoundationWalletBlock:    big.NewInt(2178900),
 		TIPValidatorOrderBlock:      nil,
 		TRC21IssuerSMC:              common.HexToAddress("0x8c0faeb5C6bEd2129b8674F262Fd45c4e9468bee"),
 		XDCXListingSMC:              common.HexToAddress("0xDE34dD0f536170993E8CFF639DdFfCF1A85D3E53"),
@@ -531,13 +568,14 @@ var (
 		Clique:                      nil,
 		Ethash:                      nil,
 		XDPoS: &XDPoSConfig{
-			Period:               2,
-			Epoch:                900,
-			Reward:               1026,
-			RewardCheckpoint:     900,
-			Gap:                  450,
-			FoundationWalletAddr: common.HexToAddress("0xf8b10955abe83acfdae2dbd4b5d351fc5e1c3672"),
-			MaxMasternodesV2:     18,
+			Period:                  2,
+			Epoch:                   900,
+			Reward:                  1026,
+			RewardCheckpoint:        900,
+			Gap:                     450,
+			FoundationWalletAddr:    common.HexToAddress("0xf8b10955abe83acfdae2dbd4b5d351fc5e1c3672"),
+			NewFoundationWalletAddr: common.HexToAddress("0x49c313eA1213F443467C6206255f6F3f1C86F126"),
+			MaxMasternodesV2:        18,
 			V2: &V2{
 				SwitchEpoch:   devnetV2SwitchBlock / 900,
 				SwitchBlock:   big.NewInt(int64(devnetV2SwitchBlock)),

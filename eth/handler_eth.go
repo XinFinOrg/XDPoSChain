@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/common/lru"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/eth/fetcher"
@@ -235,28 +236,28 @@ func (pm *handler) Handle(p *ethproto.Peer, packet ethproto.Packet, size uint32)
 
 		// The sender never resends a message it marked as known to us, so queue
 		// it while synchronising instead of dropping it.
-		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, p.ID(), hash, size, vote) {
+		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, bftConn{p.ID(), p.ConnID()}, hash, size, vote) {
 			break
 		}
-		pm.handleVote(p.ID(), vote, hash)
+		pm.handleVote(bftConn{p.ID(), p.ConnID()}, vote, hash, size, false)
 
 	case *ethproto.TimeoutPacket:
 		timeout := (*types.Timeout)(packet)
 		p.MarkTimeout(timeout.Hash())
 
-		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, p.ID(), timeout.Hash(), size, timeout) {
+		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, bftConn{p.ID(), p.ConnID()}, timeout.Hash(), size, timeout) {
 			break
 		}
-		pm.handleTimeout(p.ID(), timeout)
+		pm.handleTimeout(bftConn{p.ID(), p.ConnID()}, timeout, size, false)
 
 	case *ethproto.SyncInfoPacket:
 		syncInfo := (*types.SyncInfo)(packet)
 		p.MarkSyncInfo(syncInfo.Hash())
 
-		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, p.ID(), syncInfo.Hash(), size, syncInfo) {
+		if pm.bftQueue.enqueueIf(pm.downloader.Synchronising, bftConn{p.ID(), p.ConnID()}, syncInfo.Hash(), size, syncInfo) {
 			break
 		}
-		pm.handleSyncInfo(p.ID(), syncInfo)
+		pm.handleSyncInfo(bftConn{p.ID(), p.ConnID()}, syncInfo, size, false)
 	}
 	return nil
 }
@@ -276,38 +277,60 @@ func (pm *handler) handleTransactions(peer *ethproto.Peer, txs []*types.Transact
 	pm.txFetcher.Enqueue(peer.ID(), txs, direct)
 }
 
-// handleVote passes a vote to the BFT handler unless it is already known.
-func (pm *handler) handleVote(peer string, vote *types.Vote, hash common.Hash) {
+// handleVote passes a vote of size bytes on the wire from conn to the BFT
+// handler unless it is already known. replay marks a vote queued during a
+// sync; see dispatchBFT.
+func (pm *handler) handleVote(from bftConn, vote *types.Vote, hash common.Hash, size uint32, replay bool) {
 	// The wire decoder rejects a vote without ProposedBlockInfo, so this only guards internal callers
 	if vote == nil || vote.ProposedBlockInfo == nil || vote.ProposedBlockInfo.Number == nil {
 		return
 	}
-	if pm.knownVotes.Contains(hash) {
-		log.Trace("Discarded vote, known vote", "vote hash", hash, "voted block hash", vote.ProposedBlockInfo.Hash.Hex(), "number", vote.ProposedBlockInfo.Number, "round", vote.ProposedBlockInfo.Round)
-		return
-	}
-	pm.knownVotes.Add(hash, struct{}{})
-	go pm.bft.Vote(peer, vote)
+	pm.dispatchBFT(from, bftVoteLane, "vote", hash, size, replay, pm.knownVotes, func() error { return pm.bft.Vote(from.peer, vote) })
 }
 
 // handleTimeout passes a timeout to the BFT handler unless it is already known.
-func (pm *handler) handleTimeout(peer string, timeout *types.Timeout) {
-	if pm.knownTimeouts.Contains(timeout.Hash()) {
-		log.Trace("Discarded Timeout, known Timeout", "Signature", timeout.Signature, "hash", timeout.Hash(), "round", timeout.Round)
-		return
-	}
-	pm.knownTimeouts.Add(timeout.Hash(), struct{}{})
-	go pm.bft.Timeout(peer, timeout)
+// size and replay are as for handleVote.
+func (pm *handler) handleTimeout(from bftConn, timeout *types.Timeout, size uint32, replay bool) {
+	pm.dispatchBFT(from, bftVoteLane, "timeout", timeout.Hash(), size, replay, pm.knownTimeouts, func() error { return pm.bft.Timeout(from.peer, timeout) })
 }
 
 // handleSyncInfo passes a syncInfo to the BFT handler unless it is already known.
-func (pm *handler) handleSyncInfo(peer string, syncInfo *types.SyncInfo) {
-	if pm.knownSyncInfos.Contains(syncInfo.Hash()) {
-		log.Trace("Discarded SyncInfo, known SyncInfo", "hash", syncInfo.Hash())
+// size and replay are as for handleVote.
+func (pm *handler) handleSyncInfo(from bftConn, syncInfo *types.SyncInfo, size uint32, replay bool) {
+	pm.dispatchBFT(from, bftSyncInfoLane, "syncInfo", syncInfo.Hash(), size, replay, pm.knownSyncInfos, func() error { return pm.bft.SyncInfo(from.peer, syncInfo) })
+}
+
+// dispatchBFT queues run on the BFT workers of lane, unless hash is known.
+//
+// A live message marks hash known only once it is admitted, and a refused one
+// never does, so a copy relayed by another peer, or replayed, is skipped only
+// when a copy was admitted. Copies from two peers that pass the known check
+// at once may both be admitted; that costs a second verification and is
+// otherwise harmless. A live message is dropped if the lane is full, or the
+// peer is at maxPendingBFTMsgsPerPeer or maxPendingBFTBytesPerPeer, or at the
+// lane's own per-peer bound (maxPendingSyncInfosPerPeer for syncInfos).
+//
+// A replayed message, one queued during a sync, waits for room instead and
+// ignores the live bounds: its sender marked it known and will not send it
+// again, and copies from other peers were deduplicated in the sync queue, so
+// dropping it would lose it. It is marked known before the wait, so live
+// copies meanwhile are skipped, and dropped only on shutdown.
+func (pm *handler) dispatchBFT(from bftConn, lane bftLaneKind, kind string, hash common.Hash, size uint32, replay bool, known *lru.Cache[common.Hash, struct{}], run func() error) {
+	if known.Contains(hash) {
+		log.Trace("Discarded known BFT message", "peer", from.peer, "kind", kind, "hash", hash)
 		return
 	}
-	pm.knownSyncInfos.Add(syncInfo.Hash(), struct{}{})
-	go pm.bft.SyncInfo(peer, syncInfo)
+	if replay {
+		known.Add(hash, struct{}{})
+		if pm.bftDispatch.submitWait(lane, from, size, run, pm.quitSync) {
+			return
+		}
+	} else if pm.bftDispatch.submit(lane, from, size, run) {
+		known.Add(hash, struct{}{})
+		return
+	}
+	bftDroppedMeter.Mark(1)
+	log.Debug("Dropped BFT message, no room to queue it", "peer", from.peer, "kind", kind, "hash", hash, "replay", replay)
 }
 
 // drainBFTQueue processes the BFT messages queued during a sync. It does
@@ -322,11 +345,11 @@ func (pm *handler) drainBFTQueue() {
 	for _, m := range msgs {
 		switch v := m.msg.(type) {
 		case *types.Vote:
-			pm.handleVote(m.peer, v, v.Hash())
+			pm.handleVote(m.from, v, m.hash, m.size, true)
 		case *types.Timeout:
-			pm.handleTimeout(m.peer, v)
+			pm.handleTimeout(m.from, v, m.size, true)
 		case *types.SyncInfo:
-			pm.handleSyncInfo(m.peer, v)
+			pm.handleSyncInfo(m.from, v, m.size, true)
 		}
 	}
 }

@@ -18,8 +18,12 @@ package discover
 
 import (
 	"crypto/ecdsa"
+	crand "crypto/rand"
+	"encoding/binary"
 	"errors"
+	"math/rand"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common/mclock"
@@ -42,26 +46,40 @@ type Config struct {
 	// These settings are required and configure the UDP listener:
 	PrivateKey *ecdsa.PrivateKey
 
-	// These settings are optional:
+	// All remaining settings are optional.
+
+	// Packet handling configuration:
 	NetRestrict *netutil.Netlist  // list of allowed IP networks
-	Bootnodes   []*enode.Node     // list of bootstrap nodes
 	Unhandled   chan<- ReadPacket // unhandled packets are sent on this channel
-	Log         log.Logger        // if set, log messages go here
 
-	// V5ProtocolID configures the discv5 protocol identifier. This is only
-	// useful in specific cases, such as running a custom discovery network
-	// in tests.
+	// Node table configuration:
+	Bootnodes       []*enode.Node // list of bootstrap nodes
+	PingInterval    time.Duration // speed of node liveness check
+	RefreshInterval time.Duration // used in bucket refresh
+
+	// The options below are useful in very specific cases, like in unit tests.
 	V5ProtocolID *[6]byte
-
+	Log          log.Logger         // if set, log messages go here
 	ValidSchemes enr.IdentityScheme // allowed identity schemes
 	Clock        mclock.Clock
-	// PingInterval is the interval between table revalidation pings. It must be
-	// positive: non-positive values are replaced by the default, and very small
-	// values make the table revalidate continuously.
-	PingInterval time.Duration
 }
 
 func (cfg Config) withDefaults() Config {
+	// Node table configuration:
+	if cfg.PingInterval <= 0 {
+		if cfg.PingInterval < 0 {
+			if cfg.Log == nil {
+				cfg.Log = log.Root()
+			}
+			cfg.Log.Warn("Negative table revalidation interval, using default", "interval", cfg.PingInterval, "default", 3*time.Second)
+		}
+		cfg.PingInterval = 3 * time.Second
+	}
+	if cfg.RefreshInterval == 0 {
+		cfg.RefreshInterval = 30 * time.Minute
+	}
+
+	// Debug/test settings:
 	if cfg.Log == nil {
 		cfg.Log = log.Root()
 	}
@@ -70,12 +88,6 @@ func (cfg Config) withDefaults() Config {
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = mclock.System{}
-	}
-	if cfg.PingInterval <= 0 {
-		if cfg.PingInterval < 0 {
-			cfg.Log.Warn("Negative table revalidation interval, using default", "interval", cfg.PingInterval, "default", revalidateInterval)
-		}
-		cfg.PingInterval = revalidateInterval
 	}
 	return cfg
 }
@@ -114,4 +126,45 @@ func (s *SharedUDPConn) ReadFromUDP(b []byte) (n int, addr *net.UDPAddr, err err
 // Close implements UDPConn. It does not close the underlying connection.
 func (s *SharedUDPConn) Close() error {
 	return nil
+}
+
+type randomSource interface {
+	Intn(int) int
+	Int63n(int64) int64
+	Shuffle(int, func(int, int))
+}
+
+// reseedingRandom is a random number generator that tracks when it was last re-seeded.
+type reseedingRandom struct {
+	mu  sync.Mutex
+	cur *rand.Rand
+}
+
+func (r *reseedingRandom) seed() {
+	var b [8]byte
+	crand.Read(b[:])
+	seed := binary.BigEndian.Uint64(b[:])
+	new := rand.New(rand.NewSource(int64(seed)))
+
+	r.mu.Lock()
+	r.cur = new
+	r.mu.Unlock()
+}
+
+func (r *reseedingRandom) Intn(n int) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cur.Intn(n)
+}
+
+func (r *reseedingRandom) Int63n(n int64) int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cur.Int63n(n)
+}
+
+func (r *reseedingRandom) Shuffle(n int, swap func(i, j int)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cur.Shuffle(n, swap)
 }

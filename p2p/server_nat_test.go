@@ -18,6 +18,7 @@ package p2p
 
 import (
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,6 +36,7 @@ func TestServerPortMapping(t *testing.T) {
 			PrivateKey: newkey(),
 			NoDial:     true,
 			ListenAddr: ":0",
+			DiscAddr:   ":0",
 			NAT:        mockNAT,
 			Logger:     testlog.Logger(t, log.LvlTrace),
 			clock:      clock,
@@ -77,6 +79,25 @@ func TestServerPortMapping(t *testing.T) {
 	if enr.UDP() != 30000 {
 		t.Error("wrong UDP port in ENR:", enr.UDP())
 	}
+	initialRequests := mockNAT.mappingRequests()
+	if len(initialRequests) != 2 {
+		t.Fatalf("wrong initial mapping request count: got %d, want 2", len(initialRequests))
+	}
+	initialPorts := make(map[string]int)
+	for _, req := range initialRequests {
+		if req.extport != 0 {
+			t.Errorf("initial %s mapping requested external port %d, want 0", req.protocol, req.extport)
+		}
+		if req.intport == 0 {
+			t.Errorf("initial %s mapping requested zero internal port", req.protocol)
+		}
+		initialPorts[req.protocol] = req.intport
+	}
+	for _, protocol := range []string{"TCP", "UDP"} {
+		if _, ok := initialPorts[protocol]; !ok {
+			t.Errorf("missing initial %s mapping request", protocol)
+		}
+	}
 
 	// An unchanged external IP must not terminate the mapping loop.
 	clock.Run(extipRetryInterval + time.Second)
@@ -100,6 +121,24 @@ func TestServerPortMapping(t *testing.T) {
 	if n := mockNAT.mapRequests.Load(); n < 4 {
 		t.Fatalf("port mappings were not refreshed: got %d requests, want at least 4", n)
 	}
+	refreshes := mockNAT.mappingRequests()
+	if len(refreshes) < 4 {
+		t.Fatalf("wrong refresh mapping request count: got %d, want at least 4", len(refreshes))
+	}
+	for _, req := range refreshes[2:] {
+		if req.extport != int(mockNAT.mappedPort) {
+			t.Errorf("refresh %s mapping requested external port %d, want mapped port %d", req.protocol, req.extport, mockNAT.mappedPort)
+		}
+		if want := initialPorts[req.protocol]; req.intport != want {
+			t.Errorf("refresh %s mapping requested internal port %d, want %d", req.protocol, req.intport, want)
+		}
+	}
+}
+
+type natMappingRequest struct {
+	protocol string
+	extport  int
+	intport  int
 }
 
 type mockNAT struct {
@@ -107,11 +146,23 @@ type mockNAT struct {
 	mapRequests   atomic.Int32
 	unmapRequests atomic.Int32
 	ipRequests    atomic.Int32
+
+	mu       sync.Mutex
+	mappings []natMappingRequest
 }
 
 func (m *mockNAT) AddMapping(protocol string, extport, intport int, name string, lifetime time.Duration) (uint16, error) {
+	m.mu.Lock()
+	m.mappings = append(m.mappings, natMappingRequest{protocol: protocol, extport: extport, intport: intport})
 	m.mapRequests.Add(1)
+	m.mu.Unlock()
 	return m.mappedPort, nil
+}
+
+func (m *mockNAT) mappingRequests() []natMappingRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]natMappingRequest(nil), m.mappings...)
 }
 
 func (m *mockNAT) DeleteMapping(protocol string, extport, intport int) error {

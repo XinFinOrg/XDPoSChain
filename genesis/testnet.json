@@ -20,6 +20,7 @@
     "tipXDCXLendingBlock": 23779191,
     "tipXDCXCancellationFeeBlock": 23779191,
     "tipTRC21FeeBlock": 23779191,
+    "tipBaseFeeBurnBlock": 87065000,
     "gas50xBlock": 56828700,
     "gas2500xBlock": 83600000,
     "berlinBlock": 61290000,
@@ -46,6 +47,7 @@
       "rewardCheckpoint": 900,
       "gap": 450,
       "foundationWalletAddr": "xdc746249c61f5832c5eed53172776b460491bdcd5c",
+      "newFoundationWalletAddr": "xdce6b314e76Bd22Bd6917690504Fe5B15Ab8356662",
       "maxMasternodesV2": 15,
       "v2": {
         "switchEpoch": 63143,
