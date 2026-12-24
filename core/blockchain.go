@@ -3524,6 +3524,25 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ve
 	return it.index, events, logs, nil
 }
 
+// ancestorNeedsRebuild reports whether a stored ancestor header lacks execution
+// artifacts required to verify a descendant: normally its state trie root, plus
+// stored receipts for unexecuted non-canonical sidechain blocks on pre-TIPSigning
+// subnets (whose comeback check validates receipt status even if the state root
+// happens to resolve through a canonical block at a different height).
+func (bc *BlockChain) ancestorNeedsRebuild(h *types.Header) bool {
+	if h == nil {
+		return false
+	}
+	if !bc.HasState(h.Root) {
+		return true
+	}
+	return bc.chainConfig.IsSubnet() &&
+		!bc.chainConfig.IsTIPSigning(h.Number) &&
+		h.Number.Sign() > 0 &&
+		!bc.HasExecutedBlock(h.Hash(), h.Number.Uint64()) &&
+		bc.GetCanonicalHash(h.Number.Uint64()) != h.Hash()
+}
+
 // reimportPrunedAncestors re-executes from and the stored ancestors behind it that carry no
 // state, so that a block on top of the rebuilt range has a state to be verified and executed
 // against.
@@ -3551,25 +3570,6 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ve
 // memory heavy - and the blocks are read back in batches, exactly as the sidechain import
 // does; the events and logs of the last batch are returned, the earlier ones dropped for the
 // same memory reason as in the loop that imports them.
-// ancestorNeedsRebuild reports whether a stored ancestor header lacks execution
-// artifacts required to verify a descendant: normally its state trie root, plus
-// stored receipts for unexecuted non-canonical sidechain blocks on pre-TIPSigning
-// subnets (whose comeback check validates receipt status even if the state root
-// happens to resolve through a canonical block at a different height).
-func (bc *BlockChain) ancestorNeedsRebuild(h *types.Header) bool {
-	if h == nil {
-		return false
-	}
-	if !bc.HasState(h.Root) {
-		return true
-	}
-	return bc.chainConfig.IsSubnet() &&
-		!bc.chainConfig.IsTIPSigning(h.Number) &&
-		h.Number.Sign() > 0 &&
-		!bc.HasExecutedBlock(h.Hash(), h.Number.Uint64()) &&
-		bc.GetCanonicalHash(h.Number.Uint64()) != h.Hash()
-}
-
 func (bc *BlockChain) reimportPrunedAncestors(from *types.Header, localTd, externTd *big.Int) (events []interface{}, logs []*types.Log, err error) {
 	if from == nil {
 		return nil, nil, localConditionf("segment has no stored ancestor")
