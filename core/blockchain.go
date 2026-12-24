@@ -3368,9 +3368,13 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 					// on a stateless side block cannot make this node re-execute its
 					// ancestors. A parent without a total difficulty record is left there too:
 					// the verification reports the missing record the way every other read of
-					// it does.
-					if errors.Is(probeErr, consensus.ErrGapSnapshotUnavailable) && bc.GetTd(parent.Hash(), parent.Number.Uint64()) != nil {
-						rebuiltEvents, rebuiltLogs, rebuildErr = bc.rebuildPrunedAncestors(parent)
+					// it does. A non-canonical parent at or below the canonical committed block
+					// is skipped as well, since a fork below finality can never be adopted.
+					if parentNum := parent.Number.Uint64(); errors.Is(probeErr, consensus.ErrGapSnapshotUnavailable) && bc.GetTd(parent.Hash(), parentNum) != nil {
+						committed, ok := bc.canonicalCommittedNumber()
+						if !ok || parentNum > committed || bc.GetCanonicalHash(parentNum) == parent.Hash() {
+							rebuiltEvents, rebuiltLogs, rebuildErr = bc.rebuildPrunedAncestors(parent)
+						}
 					}
 				} else {
 					headTd, tdErr := bc.headTd(before)

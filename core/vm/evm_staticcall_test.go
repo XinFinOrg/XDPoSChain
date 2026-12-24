@@ -134,7 +134,7 @@ func TestStaticCallTouchAndWriteProtection(t *testing.T) {
 				BaseFee:     big.NewInt(0),
 			}
 			evm := NewEVM(blockCtx, statedb, nil, tc.cfg, Config{})
-			if _, _, err := evm.StaticCall(caller, ecrecoverAddr, make([]byte, 128), NewGasBudget(100_000)); err != nil {
+			if _, _, err := evm.StaticCall(caller, ecrecoverAddr, make([]byte, 128), NewGasBudget(100_000, 0)); err != nil {
 				t.Fatalf("StaticCall(0x01) failed: %v", err)
 			}
 			statedb.Finalise(true) // EIP-158/161 deleteEmptyObjects
@@ -151,7 +151,7 @@ func TestStaticCallTouchAndWriteProtection(t *testing.T) {
 			statedb2.CreateAccount(writerAddr)
 			statedb2.SetCode(writerAddr, sstoreCode)
 			evm2 := NewEVM(blockCtx, statedb2, nil, tc.cfg, Config{})
-			_, _, err = evm2.StaticCall(caller, writerAddr, nil, NewGasBudget(100_000))
+			_, _, err = evm2.StaticCall(caller, writerAddr, nil, NewGasBudget(100_000, 0))
 			if tc.wantWriteProtect {
 				if err == nil || !strings.Contains(err.Error(), ErrWriteProtection.Error()) {
 					t.Fatalf("StaticCall(SSTORE) err = %v, want %q", err, ErrWriteProtection)

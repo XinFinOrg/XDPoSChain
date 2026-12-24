@@ -31,10 +31,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/log"
 )
 
-type receiptReader interface {
-	GetReceiptsByHash(common.Hash) types.Receipts
-}
-
 // newSubnetPenaltyHook returns the subnet HookPenalty. The engine calls it when
 // it derives the snapshot of a gap block, with number the gap block and
 // parentHash its parent; candidates are not used. It follows the penalty rules
@@ -149,7 +145,7 @@ func newSubnetPenaltyHook(adaptor *XDPoS.XDPoS, bc *core.BlockChain) func(consen
 					// yet, fail locally without caching an empty exclusion set.
 					if !chain.Config().IsTIPSigning(block.Number()) {
 						var receipts types.Receipts
-						if rr, ok := chain.(receiptReader); ok {
+						if rr, ok := chain.(receiptsReader); ok {
 							receipts = rr.GetReceiptsByHash(blockHash)
 						} else if bc != nil {
 							receipts = bc.GetReceiptsByHash(blockHash)

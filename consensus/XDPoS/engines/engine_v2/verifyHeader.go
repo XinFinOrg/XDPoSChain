@@ -206,11 +206,6 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 		}
 		masterNodes = x.GetMasternodes(chain, header)
 	}
-	if x.config.IsSubnet {
-		if err := x.verifySubnetHeader(chain, header, fullVerify); err != nil {
-			return err
-		}
-	}
 
 	verified, validatorAddress, err := verifySignature(sigHash(header), header.Validator, masterNodes, nil)
 	if err != nil {
@@ -234,6 +229,15 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 	if masterNodes[leaderIndex] != validatorAddress {
 		log.Warn("[verifyHeader] Invalid blocker proposer, not its turn", "curIndex", curIndex, "leaderIndex", leaderIndex, "Hash", header.Hash().Hex(), "masterNodes[leaderIndex]", masterNodes[leaderIndex], "validatorAddress", validatorAddress)
 		return utils.ErrNotItsTurn
+	}
+
+	// Check subnet fields after the seal and leader turn so a forged or
+	// off-turn header cannot return ErrGapSnapshotUnavailable and trigger
+	// pruned-ancestor rebuilds.
+	if x.config.IsSubnet {
+		if err := x.verifySubnetHeader(chain, header, fullVerify); err != nil {
+			return err
+		}
 	}
 
 	// Only a full verification is a verdict worth remembering: the cache does not record the
