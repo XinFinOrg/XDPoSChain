@@ -1926,7 +1926,9 @@ func (d *Downloader) processHeaders(origin uint64, pivot uint64, td *big.Int) er
 		// can trail the headers the peer already delivered. A bailing peer
 		// never advances it, keeping the stalling-peer detection intact.
 		lastInserted *types.Header
+		timer        = time.NewTimer(time.Second)
 	)
+	defer timer.Stop()
 	defer func() {
 		if len(rollback) > 0 {
 			// Flatten the headers and roll them back
@@ -2067,11 +2069,18 @@ func (d *Downloader) processHeaders(origin uint64, pivot uint64, td *big.Int) er
 				if mode == FullSync || mode == FastSync {
 					// If we've reached the allowed number of pending headers, stall a bit
 					for d.queue.PendingBlocks() >= maxQueuedHeaders || d.queue.PendingReceipts() >= maxQueuedHeaders {
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						timer.Reset(time.Second)
 						select {
 						case <-d.cancelCh:
 							rollbackErr = errCanceled
 							return errCanceled
-						case <-time.After(time.Second):
+						case <-timer.C:
 						}
 					}
 					// Otherwise insert the headers for content retrieval
@@ -2465,7 +2474,9 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 	var (
 		oldPivot *fetchResult   // Locked in pivot block, might change eventually
 		oldTail  []*fetchResult // Downloaded content after the pivot
+		timer    = time.NewTimer(time.Second)
 	)
+	defer timer.Stop()
 	for {
 		// Wait for the next batch of downloaded data to be available, and if the pivot
 		// block became stale, move the goalpost
@@ -2539,6 +2550,13 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 				oldPivot = P
 			}
 			// Wait for completion, occasionally checking for pivot staleness
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(time.Second)
 			select {
 			case <-sync.done:
 				if sync.err != nil {
@@ -2586,6 +2604,9 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 						return err
 					}
 				}
+				if err := d.generatePivotGapSnapshot(P.Header); err != nil {
+					return err
+				}
 				if d.pivotHash != (common.Hash{}) {
 					if anchor, ok := d.blockchain.(fastSyncPivotTrust); ok {
 						if err := anchor.TrustFastSyncPivot(P.Header); err != nil {
@@ -2598,7 +2619,7 @@ func (d *Downloader) processFastSyncContent(latest *types.Header) error {
 				}
 				oldPivot = nil
 
-			case <-time.After(time.Second):
+			case <-timer.C:
 				oldTail = afterP
 				continue
 			}
@@ -2643,27 +2664,53 @@ func (d *Downloader) syncGapPivots(P *fetchResult, gapNumbers []uint64, pendingG
 		if !ok {
 			return fmt.Errorf("gap pivot block hash %d not found", gapNum)
 		}
-		statedb, err := state.New(root, state.NewDatabase(d.stateDB))
-		if err != nil {
-			log.Error("Failed to create state for gap pivot snapshot", "number", gapNum, "root", root, "err", err)
+		if err := d.storeGapSnapshot(gapNum, gapHash, root); err != nil {
 			return err
 		}
-		snap, err := d.generateSnapshot(statedb, gapNum, gapHash)
-		if err != nil {
-			// Abort fast sync instead of persisting an empty or partial
-			// snapshot that would permanently mask the gap. A normal chain
-			// always has masternode candidates at a gap block, so this
-			// failure means the gap block state itself is abnormal: retrying
-			// fast sync hits the same block again. The operator must resync
-			// with a clean data directory or restore valid gap block state
-			// before fast sync can complete.
-			log.Error("Failed to generate snapshot for gap pivot", "number", gapNum, "hash", gapHash, "err", err)
-			return err
-		}
-		log.Info("Gap pivot snapshot generated", "number", gapNum, "hash", gapHash.Hex(), "candidates", len(snap.NextEpochCandidates))
 		syncedGaps[gapNum] = true
 	}
 	log.Info("All gap pivot state syncs complete", "count", len(gapNumbers))
+	return nil
+}
+
+// generatePivotGapSnapshot persists the V2 masternode snapshot of the fast-sync
+// pivot itself when it lands directly on a V2 gap block. gapPivotNumbers only
+// lists gap blocks strictly below the pivot, and commitPivotBlock does not
+// execute the pivot block, so without this step the pivot's already-synced
+// state would never yield a snapshot before full sync begins at P+1.
+func (d *Downloader) generatePivotGapSnapshot(header *types.Header) error {
+	chainCfg := d.blockchain.Config()
+	if chainCfg == nil || chainCfg.XDPoS == nil {
+		return nil
+	}
+	cfg := chainCfg.XDPoS
+	if !cfg.IsGapBlock(header.Number.Uint64()) || cfg.BlockConsensusVersion(header.Number) != params.ConsensusEngineVersion2 {
+		return nil
+	}
+	return d.storeGapSnapshot(header.Number.Uint64(), header.Hash(), header.Root)
+}
+
+// storeGapSnapshot opens the already-synced state trie at root and persists
+// the derived V2 masternode snapshot for the gap block.
+func (d *Downloader) storeGapSnapshot(number uint64, hash, root common.Hash) error {
+	statedb, err := state.New(root, state.NewDatabase(d.stateDB))
+	if err != nil {
+		log.Error("Failed to create state for gap pivot snapshot", "number", number, "root", root, "err", err)
+		return err
+	}
+	snap, err := d.generateSnapshot(statedb, number, hash)
+	if err != nil {
+		// Abort fast sync instead of persisting an empty or partial
+		// snapshot that would permanently mask the gap. A normal chain
+		// always has masternode candidates at a gap block, so this
+		// failure means the gap block state itself is abnormal: retrying
+		// fast sync hits the same block again. The operator must resync
+		// with a clean data directory or restore valid gap block state
+		// before fast sync can complete.
+		log.Error("Failed to generate snapshot for gap pivot", "number", number, "hash", hash, "err", err)
+		return err
+	}
+	log.Info("Gap pivot snapshot generated", "number", number, "hash", hash.Hex(), "candidates", len(snap.NextEpochCandidates))
 	return nil
 }
 

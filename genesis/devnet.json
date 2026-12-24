@@ -34,6 +34,7 @@
     "osakaBlock": 1218600,
     "dynamicGasLimitBlock": 50000,
     "tipProportionalRewardBlock": 50000,
+    "tipFoundationWalletBlock": 2178900,
     "tipUpgradePenaltyBlock": 50000,
     "trc21IssuerSMC": "0x8c0faeb5C6bEd2129b8674F262Fd45c4e9468bee",
     "xdcxListingSMC": "0xDE34dD0f536170993E8CFF639DdFfCF1A85D3E53",
@@ -46,6 +47,7 @@
       "rewardCheckpoint": 900,
       "gap": 450,
       "foundationWalletAddr": "0xf8b10955abe83acfdae2dbd4b5d351fc5e1c3672",
+      "newFoundationWalletAddr": "0x49c313eA1213F443467C6206255f6F3f1C86F126",
       "maxMasternodesV2": 18,
       "SkipV1Validation": false,
       "v2": {
