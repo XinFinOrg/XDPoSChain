@@ -103,7 +103,8 @@ var (
 
 	// ErrQCConflictsWithCommit is a QC above the committed round whose block is
 	// not on the committed chain. processQC refuses it before it can move
-	// highestQC, the lock or the commit.
+	// highestQC, the lock or the commit. The verdict comes from this node's own
+	// commit, so a caller must not penalise the peer that sent the QC.
 	ErrQCConflictsWithCommit = errors.New("quorum certificate conflicts with the committed block")
 )
 

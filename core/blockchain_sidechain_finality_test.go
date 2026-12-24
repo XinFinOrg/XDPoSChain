@@ -192,9 +192,9 @@ func TestFreshBlockCommittedReorgRefusalIsLocal(t *testing.T) {
 	}
 }
 
-// TestHeadExtensionBelowCommittedIsRefused covers a head rewound below the committed block: a
-// fork off the new head reaches the committed height by extending the head, without a reorg,
-// and must still not put another block at that height.
+// TestHeadExtensionBelowCommittedIsRefused covers a full head left below the committed block,
+// which a rewind to the last block with state does: a fork off that head reaches the committed
+// height by extending the head, without a reorg, and must still not put another block there.
 func TestHeadExtensionBelowCommittedIsRefused(t *testing.T) {
 	chain, genesis, cfg, engine := newShortEpochXDPoSChain(t)
 	t.Cleanup(chain.Stop)
@@ -204,12 +204,8 @@ func TestHeadExtensionBelowCommittedIsRefused(t *testing.T) {
 		t.Fatalf("block %d: failed to insert into chain: %v", n, err)
 	}
 	engine.EngineV2.SetHighestCommitBlockFaker(&types.BlockInfo{Number: main[1].Number(), Hash: main[1].Hash()})
-	if err := chain.SetHead(1); err != nil {
-		t.Fatalf("failed to rewind the head: %v", err)
-	}
-	if h := chain.CurrentBlock(); h.Hash() != main[0].Hash() {
-		t.Fatalf("precondition: head is #%d, want #1", h.Number.Uint64())
-	}
+	// Rewind the full head to #1 the way repair does, leaving the canonical chain at #2.
+	chain.currentBlock.Store(main[0].Header())
 
 	_, err := chain.InsertChain(fork)
 	if !errors.Is(err, errCommittedReorg) {

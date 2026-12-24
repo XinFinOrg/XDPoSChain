@@ -1067,9 +1067,8 @@ func (bc *BlockChain) loadLastState() error {
 // delete minimal data from disk whilst retaining chain consistency. An unusable
 // head marker is reported as ErrResetRequired rather than reset from here.
 //
-// On XDPoS the engine's committed block is not rewound: after a rewind below
-// it, the reorg guard and processQC keep enforcing it until the node restarts
-// and recovers the commit from the new head.
+// On XDPoS a rewind below the committed block drops it, and the engine
+// recovers the commit from the new head (see XDPoS_v2.RewindCommittedBlock).
 func (bc *BlockChain) SetHead(head uint64) error {
 	if err := bc.setHeadBeyondRoot(head); err != nil {
 		return err
@@ -1223,6 +1222,11 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64) error {
 
 	if err := bc.loadLastState(); err != nil {
 		return err
+	}
+	// Under chainmu, so no block is imported against a committed block this rewind removed.
+	// The engine initialises from the header head at startup as well.
+	if xdpos, ok := bc.Engine().(*XDPoS.XDPoS); ok && xdpos.EngineV2 != nil {
+		xdpos.EngineV2.RewindCommittedBlock(bc, bc.CurrentHeader())
 	}
 	elapsed := time.Since(start)
 	// Average rate over the whole rewind, i.e. the starting height down to the
@@ -2672,9 +2676,9 @@ func (bc *BlockChain) adoptHead(block *types.Block, current *types.Header, snap 
 		// side-block lookup must not interleave between this block's lookup write
 		// and the canonical markers it belongs to.
 		bc.txLookupLock.Lock()
-		// The head can trail the committed block, after a rewind below it, and then reaches
-		// the committed height by extension rather than by reorg, so the committed block is
-		// held and checked here as well.
+		// The head can trail the committed block, after a repair to the last block with state,
+		// and then reaches the committed height by extension rather than by reorg, so the
+		// committed block is held and checked here as well.
 		committed, release := bc.holdCommittedBlock()
 		if committed != nil && committed.Number != nil && current.Number.Cmp(committed.Number) < 0 {
 			if err := refuseCommittedReorg(current, nil, []*types.Header{block.Header()}, committed); err != nil {

@@ -193,15 +193,7 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 			Round:      types.Round(0),
 			Signatures: []types.Signature{},
 		},
-		highestQuorumCert: &types.QuorumCert{
-			ProposedBlockInfo: &types.BlockInfo{
-				Hash:   common.Hash{},
-				Round:  types.Round(0),
-				Number: big.NewInt(0),
-			},
-			Signatures: []types.Signature{},
-			GapNumber:  0,
-		},
+		highestQuorumCert:  blankQuorumCert(),
 		highestVotedRound:  types.Round(0),
 		ForensicsProcessor: NewForensics(),
 
@@ -224,6 +216,19 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 	config.V2.BuildConfigIndex()
 
 	return engine, nil
+}
+
+// blankQuorumCert certifies no block: initial reads its zero hash as not initialised.
+func blankQuorumCert() *types.QuorumCert {
+	return &types.QuorumCert{
+		ProposedBlockInfo: &types.BlockInfo{
+			Hash:   common.Hash{},
+			Round:  types.Round(0),
+			Number: big.NewInt(0),
+		},
+		Signatures: []types.Signature{},
+		GapNumber:  0,
+	}
 }
 
 // Close stops the periodic pool hygiene job and the countdown timer, and
@@ -335,9 +340,9 @@ func (x *XDPoS_v2) ResetHighestVotedRound() error {
 }
 
 // ensureInitialised runs initial once, for the paths that reach the engine before Initial did:
-// a node started below the v2 switch block meets its first v2 header in header verification or
-// in YourTurn. Both run concurrently with each other, so the flag is checked again under the
-// write lock that initial requires, and only one of them initialises.
+// a node started below the v2 switch block, or rewound to it or below, meets its first v2 header
+// in header verification or in YourTurn. Both run concurrently with each other, so the flag is
+// checked again under the write lock that initial requires, and only one of them initialises.
 // Must not be called with x.lock held: RWMutex is not reentrant.
 func (x *XDPoS_v2) ensureInitialised(chain consensus.ChainReader, header *types.Header) error {
 	x.lock.RLock()
@@ -1271,7 +1276,7 @@ func (x *XDPoS_v2) processQC(blockChainReader consensus.ChainReader, incomingQuo
 	}
 	// A QC at or below the committed round cannot move the commit, and
 	// one for a branch off the commit must not move highestQC or the lock onto
-	// that branch. processQC and the startup restore keep both above the
+	// that branch. processQC and the restore in initial keep both above the
 	// commit.
 	if committed != nil && incomingQuorumCert.ProposedBlockInfo.Round <= committed.Round {
 		log.Debug("[processQC] Skipping a QC at or below the committed round", "qcNumber", incomingQuorumCert.ProposedBlockInfo.Number, "qcRound", incomingQuorumCert.ProposedBlockInfo.Round, "committedRound", committed.Round)
@@ -1447,6 +1452,7 @@ func (x *XDPoS_v2) conflictsWithCommittedBlock(chain consensus.ChainReader, qc *
 		if parent == nil {
 			// A stored header always has its parent, so an ancestry that stops
 			// short of the committed height cannot be shown to extend it.
+			log.Warn("[conflictsWithCommittedBlock] Missing an ancestor of the certified block, treating its QC as conflicting", "number", header.Number.Uint64()-1, "hash", header.ParentHash, "qcNumber", qc.ProposedBlockInfo.Number, "qcHash", certified)
 			return true
 		}
 		header = parent
@@ -1458,7 +1464,41 @@ func (x *XDPoS_v2) conflictsWithCommittedBlock(chain consensus.ChainReader, qc *
 	return false
 }
 
-// restoreCommittedBlock recovers highestCommitBlock at startup when processing the head's QC
+// RewindCommittedBlock drops a committed block above head, which would refuse every other branch
+// at its height, and recovers the commit, highestQuorumCert and the lock from head. The round and
+// the highest voted round are kept: they are still live for the rest of the network.
+//
+// The rewound blocks must already be deleted, or a QC for one of them can move the commit back.
+// The caller must not hold the committed block (see HoldCommittedBlock).
+func (x *XDPoS_v2) RewindCommittedBlock(chain consensus.ChainReader, head *types.Header) {
+	x.lock.Lock()
+	defer x.lock.Unlock()
+
+	dropped := x.highestCommitBlock.Load()
+	if dropped == nil || dropped.Number == nil || dropped.Number.Cmp(head.Number) <= 0 {
+		return
+	}
+	x.publishCommittedBlock(nil)
+	x.highestQuorumCert = blankQuorumCert()
+	x.lockQuorumCert = nil
+	x.isInitilised = false
+	// At or below the switch block, ensureInitialised runs initial at the next v2 header.
+	if head.Number.Cmp(x.config.V2.SwitchBlock) > 0 {
+		if err := x.initial(chain, head); err != nil {
+			log.Error("[RewindCommittedBlock] Failed to initialise from the new head, retrying at the next v2 header", "head", head.Number, "hash", head.Hash(), "err", err)
+		}
+		// initial arms the timer only when it raises the round.
+		x.timeoutWorker.Reset(chain, x.currentRound, x.highestQuorumCert.ProposedBlockInfo.Round)
+	}
+
+	ctx := []any{"droppedNumber", dropped.Number, "droppedRound", dropped.Round, "droppedHash", dropped.Hash, "head", head.Number, "headHash", head.Hash()}
+	if committed := x.highestCommitBlock.Load(); committed != nil {
+		ctx = append(ctx, "committedNumber", committed.Number, "committedRound", committed.Round, "committedHash", committed.Hash)
+	}
+	log.Warn("Chain rewound below the committed block, it is no longer enforced", ctx...)
+}
+
+// restoreCommittedBlock recovers highestCommitBlock in initial when processing the head's QC
 // did not set it. commitBlocks applies the 3-chain rule to that one QC only, so a timeout among
 // the three blocks below the head leaves the value nil. Every v2 header carries the QC of its
 // parent, so walking down from the head finds the most recent 3-chain on disk.
@@ -1768,8 +1808,12 @@ func (x *XDPoS_v2) HoldCommittedBlock() (*types.BlockInfo, func()) {
 // publishCommittedBlock makes info the committed block. The caller holds x.lock. Taking
 // commitMu waits out a reorg that holds the committed block (see HoldCommittedBlock).
 func (x *XDPoS_v2) publishCommittedBlock(info *types.BlockInfo) {
+	start := time.Now()
 	x.commitMu.Lock()
 	defer x.commitMu.Unlock()
+	if waited := time.Since(start); waited > time.Second {
+		log.Warn("[publishCommittedBlock] A reorg held up the commit, votes and timeouts were paused", "waited", waited)
+	}
 	x.highestCommitBlock.Store(info)
 }
 
