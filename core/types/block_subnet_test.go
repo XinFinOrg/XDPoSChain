@@ -21,9 +21,12 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
 )
 
@@ -341,5 +344,80 @@ func TestHeaderJSONSubnetAndLegacyRoundTrip(t *testing.T) {
 	bfBlob, _ := json.Marshal(withBaseFee)
 	if err := json.Unmarshal(bfBlob, &bad); !errors.Is(err, errSubnetHeaderBaseFee) {
 		t.Fatalf("expected errSubnetHeaderBaseFee, got %v", err)
+	}
+}
+
+// Real XDC mainnet epoch switch headers, one before and one after the base fee,
+// both with validators and penalties. The RLP and JSON in testdata were produced
+// by the header codec this branch replaces (reflection RLP and gen_header_json.go),
+// from the eth_getBlockByNumber output of an XDC mainnet node, and that codec gave
+// the block hashes below. They pin the legacy wire format of the custom codec.
+func TestLegacyHeaderMainnetGoldenVectors(t *testing.T) {
+	for _, tc := range []struct {
+		number  uint64
+		hash    common.Hash
+		baseFee bool
+	}{
+		{83886615, common.HexToHash("0xfc0b8c662282e30e8e3797e3719f11bacf921f6e3016fe1f3f303f9fbf81bded"), false},
+		{110701602, common.HexToHash("0x9b027cd03a6af9af009688eb163ea621fbd08d817205637cadf0a20ee39a2450"), true},
+	} {
+		t.Run(new(big.Int).SetUint64(tc.number).String(), func(t *testing.T) {
+			name := filepath.Join("testdata", "xdc_mainnet_header_"+new(big.Int).SetUint64(tc.number).String())
+			rlpHex, err := os.ReadFile(name + ".rlp")
+			if err != nil {
+				t.Fatal(err)
+			}
+			enc, err := hexutil.Decode("0x" + string(bytes.TrimSpace(rlpHex)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantJSON, err := os.ReadFile(name + ".json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantJSON = bytes.TrimSpace(wantJSON)
+
+			var fromRLP Header
+			if err := rlp.DecodeBytes(enc, &fromRLP); err != nil {
+				t.Fatalf("decode RLP: %v", err)
+			}
+			if fromRLP.Subnet {
+				t.Fatal("mainnet header decoded as subnet")
+			}
+			if fromRLP.Number.Uint64() != tc.number || (fromRLP.BaseFee != nil) != tc.baseFee {
+				t.Fatalf("decoded number %v base fee %v", fromRLP.Number, fromRLP.BaseFee)
+			}
+			if len(fromRLP.Validators) == 0 || len(fromRLP.Penalties) == 0 {
+				t.Fatal("vector lost its validators or penalties")
+			}
+			if got := fromRLP.Hash(); got != tc.hash {
+				t.Fatalf("hash %s, want %s", got.Hex(), tc.hash.Hex())
+			}
+			reenc, err := rlp.EncodeToBytes(&fromRLP)
+			if err != nil {
+				t.Fatalf("encode RLP: %v", err)
+			}
+			if !bytes.Equal(reenc, enc) {
+				t.Fatal("RLP re-encoding differs from the mainnet encoding")
+			}
+
+			gotJSON, err := json.Marshal(&fromRLP)
+			if err != nil {
+				t.Fatalf("marshal JSON: %v", err)
+			}
+			if !bytes.Equal(gotJSON, wantJSON) {
+				t.Fatalf("JSON differs from the previous codec\n got %s\nwant %s", gotJSON, wantJSON)
+			}
+			var fromJSON Header
+			if err := json.Unmarshal(wantJSON, &fromJSON); err != nil {
+				t.Fatalf("unmarshal JSON: %v", err)
+			}
+			if fromJSON.Subnet {
+				t.Fatal("mainnet JSON header decoded as subnet")
+			}
+			if got := fromJSON.Hash(); got != tc.hash {
+				t.Fatalf("JSON round trip hash %s, want %s", got.Hex(), tc.hash.Hex())
+			}
+		})
 	}
 }
