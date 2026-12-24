@@ -1782,6 +1782,8 @@ func activeForksLegacyMapSort(c *ChainConfig, block *big.Int) []string {
 		"TIPProportionalReward":  c.IsTIPProportionalReward(block),
 		"TIPFoundationWallet":    c.IsTIPFoundationWallet(block),
 		"TIPValidatorOrder":      c.IsTIPValidatorOrder(block),
+		"TIPRandomizeDisable":    c.IsTIPRandomizeDisable(block),
+		"TIPSignTxRules":         c.IsTIPSignTxRules(block),
 		"Prague":                 c.IsPrague(block),
 		"Osaka":                  c.IsOsaka(block),
 		"Amsterdam":              c.IsAmsterdam(block),

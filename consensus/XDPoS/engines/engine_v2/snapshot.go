@@ -11,6 +11,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
+	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/log"
 )
@@ -136,13 +137,82 @@ func (x *XDPoS_v2) getSnapshot(chain consensus.ChainReader, number uint64, isGap
 		// the batch under verification. core's classification reads the sentinel as local.
 		return nil, fmt.Errorf("%w: gap block %v", consensus.ErrMissingCanonicalGapHeader, gapBlockNum)
 	}
+	return x.loadSnapshotForGapHeader(chain, gapBlockNum, gapHeader, nil, true)
+}
+
+// getSnapshotForHeader resolves the epoch gap header for header by walking
+// parent hashes from header down to GapBlockNumber(header.Number), never
+// consulting the canonical chain by number. This ensures block validation on
+// competing branches uses each branch's own candidate snapshot.
+func (x *XDPoS_v2) getSnapshotForHeader(chain consensus.ChainReader, header *types.Header) (*SnapshotV2, error) {
+	if header == nil || header.Number == nil {
+		return nil, fmt.Errorf("[getSnapshotForHeader] missing header")
+	}
+	if !header.Number.IsUint64() {
+		return nil, fmt.Errorf("[getSnapshotForHeader] invalid header number %v", header.Number)
+	}
+	number := header.Number.Uint64()
+	if x.config.Epoch == 0 {
+		// A config error, not a consensus sentinel: core reads the sentinels as
+		// a local condition of the chain data
+		return nil, fmt.Errorf("[getSnapshotForHeader] XDPoS.Epoch is unset, so no gap block backs number %d", number)
+	}
+	gapBlockNum, ok := x.config.GapBlockNumber(number)
+	if !ok {
+		return nil, fmt.Errorf("[getSnapshotForHeader] invalid XDPoS gap schedule for number %d", number)
+	}
+
+	switchBlock, hasSwitchBlock := x.v2SwitchBlock()
+	var switchHeader *types.Header
+
+	cur := header
+	curNum := number
+	for {
+		if hasSwitchBlock && curNum == switchBlock {
+			switchHeader = cur
+		}
+		if curNum == gapBlockNum {
+			break
+		}
+		prevNum := curNum - 1
+		parent := chain.GetHeader(cur.ParentHash, prevNum)
+		if parent == nil || parent.Number == nil || !parent.Number.IsUint64() || parent.Number.Uint64() != prevNum {
+			return nil, fmt.Errorf("%w: ancestor %d (%s) for header %d (%s)",
+				consensus.ErrUnknownAncestor, prevNum, cur.ParentHash.Hex(), number, header.Hash().Hex())
+		}
+		cur = parent
+		curNum = prevNum
+	}
+	return x.loadSnapshotForGapHeader(chain, gapBlockNum, cur, switchHeader, false)
+}
+
+func (x *XDPoS_v2) v2SwitchBlock() (uint64, bool) {
+	if x.config.V2 == nil || x.config.V2.SwitchBlock == nil || !x.config.V2.SwitchBlock.IsUint64() {
+		return 0, false
+	}
+	return x.config.V2.SwitchBlock.Uint64(), true
+}
+
+func (x *XDPoS_v2) loadSnapshotForGapHeader(chain consensus.ChainReader, gapBlockNum uint64, gapHeader *types.Header, switchHeader *types.Header, allowCanonicalSwitchFallback bool) (*SnapshotV2, error) {
 	gapBlockHash := gapHeader.Hash()
 	log.Debug("get snapshot from gap block", "number", gapBlockNum, "hash", gapBlockHash.Hex())
 
-	// The bootstrap snapshot is not derived from its gap block, so the gap hash
-	// does not identify it: it is checked against the switch header instead.
-	if gapBlockNum == x.bootstrapGapNumber() {
-		return x.bootstrapSnapshot(chain, gapBlockNum, gapBlockHash)
+	if switchBlock, ok := x.v2SwitchBlock(); ok {
+		if lastGapNum, ok := x.config.GapBlockNumber(switchBlock); ok && gapBlockNum == lastGapNum {
+			if allowCanonicalSwitchFallback {
+				// The bootstrap snapshot is not derived from its gap block, so the gap
+				// hash does not identify it: check it against the switch header.
+				return x.bootstrapSnapshot(chain, gapBlockNum, gapBlockHash)
+			}
+			// For a read-only parent-hash lookup on the V2 bootstrap gap block, derive
+			// the bootstrap snapshot directly from the walked switch header (honoring
+			// the switch-block pin) without consulting or mutating shared cache/DB
+			// state. Two competing branches can share gapBlockHash while diverging
+			// before SwitchBlock with different switch-header masternode lists.
+			if switchHeader != nil {
+				return x.buildBootstrapSnapshotFromHeader(switchHeader, switchBlock, lastGapNum, gapBlockHash)
+			}
+		}
 	}
 
 	// If an in-memory SnapshotV2 was found, use that
@@ -153,8 +223,13 @@ func (x *XDPoS_v2) getSnapshot(chain consensus.ChainReader, number uint64, isGap
 	// If an on-disk checkpoint snapshot can be found, use that
 	snap, err := loadSnapshot(x.db, gapBlockHash)
 	if err != nil {
+		if !allowCanonicalSwitchFallback {
+			if derived, ok := x.deriveUnstoredSidechainSnapshot(chain, gapBlockNum, gapHeader); ok {
+				return derived, nil
+			}
+		}
 		// Reported as a sentinel rather than as a bare error: the header above is this node's
-		// own canonical gap block, so an entry that is absent, unreadable, undecodable or empty is
+		// own gap block, so an entry that is absent, unreadable, undecodable or empty is
 		// a condition of its database rather than a fault of the batch under verification. core's
 		// classification reads the sentinel as local, and the storage or decoding error stays
 		// the cause.
@@ -169,6 +244,69 @@ func (x *XDPoS_v2) getSnapshot(chain consensus.ChainReader, number uint64, isGap
 	log.Trace("Loaded snapshot from disk", "number", gapBlockNum, "hash", gapBlockHash)
 	x.snapshots.Add(snap.Hash, snap)
 	return snap, nil
+}
+
+type stateAtReader interface {
+	StateAt(root common.Hash) (*state.StateDB, error)
+}
+
+// deriveUnstoredSidechainSnapshot derives a V2 gap snapshot read-only from the
+// gap block's committed state when no snapshot record exists in x.db yet (for
+// example, while validating a sidechain branch before reorg() persists its gap
+// snapshots). It never writes to x.db or x.snapshots.
+func (x *XDPoS_v2) deriveUnstoredSidechainSnapshot(chain consensus.ChainReader, gapBlockNum uint64, gapHeader *types.Header) (*SnapshotV2, bool) {
+	switchBlock, ok := x.v2SwitchBlock()
+	if !ok || gapBlockNum <= switchBlock {
+		return nil, false
+	}
+	gapBlockHash := gapHeader.Hash()
+	if !snapshotNotStored(x.db, gapBlockHash) {
+		return nil, false
+	}
+	reader, ok := chain.(stateAtReader)
+	if !ok {
+		return nil, false
+	}
+	statedb, err := reader.StateAt(gapHeader.Root)
+	if err != nil {
+		log.Debug("[getSnapshotForHeader] cannot open gap block state for unstored sidechain snapshot",
+			"number", gapBlockNum, "hash", gapBlockHash, "root", gapHeader.Root, "err", err)
+		return nil, false
+	}
+	snap, err := BuildSnapshotFromState(statedb, gapBlockNum, gapBlockHash)
+	if err != nil {
+		log.Debug("[getSnapshotForHeader] cannot derive unstored sidechain gap snapshot from state",
+			"number", gapBlockNum, "hash", gapBlockHash, "err", err)
+		return nil, false
+	}
+	log.Trace("Derived unstored sidechain gap snapshot from state", "number", gapBlockNum, "hash", gapBlockHash)
+	return snap, true
+}
+
+// buildBootstrapSnapshotFromHeader derives the V2 switch gap snapshot read-only
+// from a walked switch header without reading or mutating x.db or x.snapshots.
+// Errors on a canonical switch header are wrapped in ErrGapSnapshotUnavailable
+// (local DB fault), while errors on a non-canonical switch header stay bare.
+func (x *XDPoS_v2) buildBootstrapSnapshotFromHeader(switchHeader *types.Header, switchBlock, gapBlockNum uint64, gapBlockHash common.Hash) (*SnapshotV2, error) {
+	canonical := rawdb.ReadCanonicalHash(x.db, switchBlock) == switchHeader.Hash()
+	wrap := func(err error) error {
+		err = fmt.Errorf("bootstrap gap block %v (%s): %w", gapBlockNum, gapBlockHash.Hex(), err)
+		if canonical {
+			return fmt.Errorf("%w: %w", consensus.ErrGapSnapshotUnavailable, err)
+		}
+		return err
+	}
+	if err := utils.CheckSwitchBlockPin(x.switchPin, switchHeader); err != nil {
+		return nil, wrap(err)
+	}
+	_, _, masternodes, err := x.getExtraFields(switchHeader)
+	if err != nil {
+		return nil, wrap(fmt.Errorf("reading masternodes from v2 switch header %d: %w", switchBlock, err))
+	}
+	if len(masternodes) == 0 {
+		return nil, wrap(fmt.Errorf("no masternodes at v2 switch block %d", switchBlock))
+	}
+	return NewSnapshot(gapBlockNum, gapBlockHash, masternodes), nil
 }
 
 // bootstrapGapNumber is the gap block whose snapshot the first v2 epoch reads.

@@ -545,7 +545,7 @@ func (pool *LegacyPool) Pending(filter txpool.PendingFilter) map[common.Address]
 		if filter.MinTip != nil || filter.GasLimitCap != 0 {
 			for i, tx := range txs {
 				if filter.MinTip != nil {
-					if !tx.IsSpecialTransaction() && tx.EffectiveGasTipIntCmp(filter.MinTip, filter.BaseFee) < 0 {
+					if !pool.isSpecial(tx) && tx.EffectiveGasTipIntCmp(filter.MinTip, filter.BaseFee) < 0 {
 						txs = txs[:i]
 						break
 					}
@@ -602,12 +602,33 @@ func (pool *LegacyPool) ValidateTxBasics(tx *types.Transaction) error {
 // rules and adheres to some heuristic limits of the local node (price and size).
 func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
 	// ValidateTxBasics ran without the pool lock, so the head may have crossed
-	// a fork boundary since. Re-check the cap of the head the transaction
-	// actually lands under: the reset sweep cannot catch a transaction that was
-	// not pooled yet.
+	// a fork boundary since. Re-check the cap and special-transaction rules
+	// against the head the transaction actually lands under: the reset sweep
+	// cannot catch a transaction that was not pooled yet.
 	if head := pool.currentHead.Load(); head != nil {
 		if err := core.CheckGasLimitCap(tx.Gas(), pool.chainconfig.Rules(head.Number)); err != nil {
 			return err
+		}
+	}
+	if pool.isSpecial(tx) {
+		if pool.isSigner != nil {
+			from, err := types.Sender(pool.signer, tx)
+			if err != nil {
+				return fmt.Errorf("%w: %v", txpool.ErrInvalidSender, err)
+			}
+			if !pool.isSigner(from) {
+				return fmt.Errorf("%w: %s", txpool.ErrSpecialTxNotFromSigner, from.Hex())
+			}
+		}
+		if err := core.CheckSignTxFields(pool.chainconfig, pool.pendingBlockNumber(), tx); err != nil {
+			return err
+		}
+	} else {
+		if tx.GasPrice().Sign() == 0 {
+			return txpool.ErrZeroGasPrice
+		}
+		if minTip := pool.gasTip.Load(); minTip != nil && tx.GasTipCapIntCmp(minTip.ToBig()) < 0 {
+			return fmt.Errorf("%w: gas tip cap %v, minimum needed %v", txpool.ErrTxGasPriceTooLow, tx.GasTipCap(), minTip.ToBig())
 		}
 	}
 	opts := &txpool.ValidationOptionsWithState{
@@ -776,7 +797,7 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, evicted types
 	// the pool-full check and is kept out of the price heap at admission, so a
 	// sign tx is not refused on price. A replacement takes the old tx's slot and
 	// does not grow the pool. Like any tx, it can be evicted after a reheap.
-	if tx.IsSpecialTransaction() && pool.IsSigner(from) &&
+	if pool.isSpecial(tx) && pool.IsSigner(from) &&
 		(pool.pendingNonces.get(from) == tx.Nonce() || (hasPending && pool.pending[from].Contains(tx.Nonce()))) {
 		replaced, err := pool.promoteSpecialTx(from, tx)
 		return replaced, nil, err
@@ -846,7 +867,7 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, evicted types
 	// Try to replace an existing transaction in the pending pool
 	if list := pool.pending[from]; list != nil && list.Contains(tx.Nonce()) {
 		// Nonce already pending, check if required price bump is met
-		inserted, old := list.Add(tx, pool.config.PriceBump)
+		inserted, old := list.Add(tx, pool.config.PriceBump, pool.isSpecial)
 		if !inserted {
 			pendingDiscardMeter.Mark(1)
 			return false, evicted, txpool.ErrReplaceUnderpriced
@@ -952,7 +973,7 @@ func (pool *LegacyPool) isGapped(from common.Address, tx *types.Transaction) boo
 //
 // Note, this method assumes the pool lock is held!
 func (pool *LegacyPool) enqueueTx(hash common.Hash, tx *types.Transaction, addAll bool) (bool, error) {
-	replaced, err := pool.queue.add(tx)
+	replaced, err := pool.queue.add(tx, pool.isSpecial)
 	if err != nil {
 		return false, err
 	}
@@ -983,7 +1004,7 @@ func (pool *LegacyPool) promoteTx(addr common.Address, hash common.Hash, tx *typ
 	}
 	list := pool.pending[addr]
 
-	inserted, old := list.Add(tx, pool.config.PriceBump)
+	inserted, old := list.Add(tx, pool.config.PriceBump, pool.isSpecial)
 	if !inserted {
 		// An older transaction was better, discard this
 		pool.all.Remove(hash)
@@ -1593,6 +1614,14 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 				log.Info("Dropped transactions below raised gas price floor", "dropped", dropped, "floor", floor, "previous", previous)
 			}
 		}
+		// Discard randomize-contract transactions invalidated by crossing
+		// TIPRandomizeDisable in either direction. Must precede promoteExecutables
+		// so dropped queued txs cannot be promoted back into pending.
+		if moved {
+			if dropped := pool.sweepTIPRandomizeDisableCross(oldPoolHead, newPoolHead); dropped > 0 {
+				log.Info("Dropped randomize transactions across TIPRandomizeDisable boundary", "dropped", dropped, "oldHead", oldPoolHead.Number, "newHead", newPoolHead.Number)
+			}
+		}
 		// Nonces were reset, discard any events that became stale. Skip it when
 		// the reset was aborted: pendingNonces still holds the pool's virtual
 		// nonces, so pruning would drop events for pending replacements.
@@ -1769,7 +1798,18 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) bool {
 	// Inject any transactions discarded due to reorgs
 	log.Debug("Reinjecting stale transactions", "count", len(reinject))
 	core.SenderCacher().Recover(pool.signer, reinject)
-	pool.addTxsLocked(reinject, make([]error, len(reinject)), false)
+	// Reinjected transactions skip the basic validation Add runs. A special
+	// transaction runs it anyway: the pool admits fewer of them than block
+	// validation does before TIPSignTxRules, so a dropped block can carry
+	// special transactions the pool would refuse. While syncing the signer
+	// check answers false, so reinjected special transactions are dropped.
+	errs := make([]error, len(reinject))
+	for i, tx := range reinject {
+		if pool.isSpecial(tx) {
+			errs[i] = pool.ValidateTxBasics(tx)
+		}
+	}
+	pool.addTxsLocked(reinject, errs, false)
 	return true
 }
 
@@ -2008,7 +2048,7 @@ func (pool *LegacyPool) sweepUnderpriced(minGasPrice *big.Int) int {
 		return 0
 	}
 	return pool.dropWhere(func(tx *types.Transaction) bool {
-		return tx.IsSpecialTransaction() || tx.GasPriceIntCmp(minGasPrice) >= 0
+		return pool.isSpecial(tx) || tx.GasPriceIntCmp(minGasPrice) >= 0
 	}, "below-gas-price-floor")
 }
 
@@ -2053,6 +2093,85 @@ func (pool *LegacyPool) SetSigner(f func(address common.Address) bool) {
 // IsSigner checks if the given address is a signer.
 func (pool *LegacyPool) IsSigner(addr common.Address) bool {
 	return pool.isSigner != nil && pool.isSigner(addr)
+}
+
+// sweepTIPRandomizeDisableCross sweeps pooled randomize-contract (0x90)
+// transactions when the pending block height crosses TIPRandomizeDisableBlock.
+//
+// Crossing forward turns 0x90 into a regular contract, so zero-price,
+// below-floor, below-tip, or below-base-fee 0x90 transactions become unmineable
+// and would stall the sender's nonce sequence (including subsequent BlockSigners
+// transactions). Crossing backward restores signer-only admission for 0x90, so
+// any non-signer 0x90 transaction must be dropped.
+func (pool *LegacyPool) sweepTIPRandomizeDisableCross(oldHead, newHead *types.Header) int {
+	if oldHead == nil || newHead == nil || oldHead.Number == nil || newHead.Number == nil {
+		return 0
+	}
+	oldNext := txpool.PendingBlockNumber(oldHead.Number)
+	newNext := txpool.PendingBlockNumber(newHead.Number)
+	oldDisabled := pool.chainconfig.IsTIPRandomizeDisable(oldNext)
+	newDisabled := pool.chainconfig.IsTIPRandomizeDisable(newNext)
+
+	switch {
+	case !oldDisabled && newDisabled:
+		minGasPrice := params.GetMinGasPrice(newNext, pool.chainconfig)
+		var minTip *big.Int
+		if tip := pool.gasTip.Load(); tip != nil {
+			minTip = tip.ToBig()
+		}
+		var pendingBaseFee *big.Int
+		if pool.chainconfig.IsEIP1559(newNext) {
+			pendingBaseFee = eip1559.CalcBaseFeeForBlockNumber(pool.chainconfig, newNext)
+		}
+		return pool.dropWhere(func(tx *types.Transaction) bool {
+			if to := tx.To(); to == nil || *to != common.RandomizeSMCBinary {
+				return true
+			}
+			if tx.GasPrice().Sign() == 0 {
+				return false
+			}
+			if minGasPrice != nil && tx.GasPriceIntCmp(minGasPrice) < 0 {
+				return false
+			}
+			if minTip != nil && tx.GasTipCapIntCmp(minTip) < 0 {
+				return false
+			}
+			if pendingBaseFee != nil && tx.GasFeeCapIntCmp(pendingBaseFee) < 0 {
+				return false
+			}
+			return true
+		}, "randomize-disable-fork")
+
+	case oldDisabled && !newDisabled:
+		if pool.isSigner == nil {
+			return 0
+		}
+		return pool.dropWhere(func(tx *types.Transaction) bool {
+			if to := tx.To(); to == nil || *to != common.RandomizeSMCBinary {
+				return true
+			}
+			from, err := types.Sender(pool.signer, tx)
+			return err == nil && pool.isSigner(from)
+		}, "randomize-disable-rewind-non-signer")
+	}
+	return 0
+}
+
+// pendingBlockNumber returns the height of the block pending on top of the
+// pool's current head, or nil if no head is set.
+func (pool *LegacyPool) pendingBlockNumber() *big.Int {
+	head := pool.currentHead.Load()
+	if head == nil {
+		return nil
+	}
+	return txpool.PendingBlockNumber(head.Number)
+}
+
+// isSpecial reports whether tx gets special-transaction treatment, judged at
+// the block after the pool's head: the earliest block it can be mined in, so
+// the pool agrees with the miner and block processing at a fork boundary.
+func (pool *LegacyPool) isSpecial(tx *types.Transaction) bool {
+	return tx.IsSpecialTransaction(pool.chainconfig, pool.pendingBlockNumber())
 }
 
 // accountSet is simply a set of addresses to check for existence, and a signer
