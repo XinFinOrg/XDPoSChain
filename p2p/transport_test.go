@@ -24,7 +24,7 @@ import (
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/crypto"
-	"github.com/XinFinOrg/XDPoSChain/p2p/simulations/pipes"
+	"github.com/XinFinOrg/XDPoSChain/p2p/pipes"
 	"github.com/davecgh/go-spew/spew"
 )
 
