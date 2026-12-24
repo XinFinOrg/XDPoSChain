@@ -11,6 +11,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/eth/hooks"
+	"github.com/XinFinOrg/XDPoSChain/internal/testshort"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/rpc"
 	"github.com/stretchr/testify/assert"
@@ -275,10 +276,11 @@ func TestGetBlockByEpochNumber(t *testing.T) {
 
 // TestGetSigningTxCountByEpochMatchesRewardWindow checks that the count for an epoch is the one
 // the reward hook pays for it. The epoch before 3600 has the sign slots 2715..3585: the previous
-// epoch switch 2700 is a multiple of MergeSignRange but not a slot, and a signature for the last
-// slot that is only mined in the next epoch (block 3700) still counts.
+// epoch switch 2700 is a multiple of MergeSignRange but not a slot, and signatures for its last
+// slots that are only mined in the epoch switch block 3600 or later in the next epoch (block
+// 3700) still count, while one mined in the next epoch switch block 4500 does not.
 func TestGetSigningTxCountByEpochMatchesRewardWindow(t *testing.T) {
-	skipLongInShortMode(t)
+	testshort.Skip(t)
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	require.NoError(t, err)
 	var config params.ChainConfig
@@ -292,7 +294,9 @@ func TestGetSigningTxCountByEpochMatchesRewardWindow(t *testing.T) {
 	api := adaptor.APIs(blockchain)[0].Service.(*XDPoS.API)
 
 	header2700 := blockchain.GetHeaderByNumber(epoch * 3)
+	header2701 := blockchain.GetHeaderByNumber(epoch*3 + 1)
 	header3599 := blockchain.GetHeaderByNumber(epoch*4 - 1)
+	header3600 := blockchain.GetHeaderByNumber(epoch * 4)
 	header3700 := blockchain.GetHeaderByNumber(epoch*4 + 100)
 	header4500 := blockchain.GetHeaderByNumber(epoch * 5)
 	require.Contains(t, adaptor.GetMasternodesFromCheckpointHeader(header2700), acc1Addr)
@@ -304,31 +308,46 @@ func TestGetSigningTxCountByEpochMatchesRewardWindow(t *testing.T) {
 		}
 	}
 	require.Len(t, slots, 59)
-	last := slots[len(slots)-1]
+	first, beforeLast, last := slots[0], slots[len(slots)-2], slots[len(slots)-1]
+	require.Equal(t, uint64(2715), first.Number.Uint64())
 	require.Equal(t, uint64(3585), last.Number.Uint64())
 
-	// signer signs every slot, but its signature for the last one is mined in the next epoch;
-	// acc1 signs the previous epoch switch block and two slots.
-	var txs []*types.Transaction
-	for _, h := range slots[:len(slots)-1] {
+	sign := func(h *types.Header) *types.Transaction {
 		tx, err := signingTxWithSignerFn(h, 0, signer, signFn)
 		require.NoError(t, err)
-		txs = append(txs, tx)
+		return tx
 	}
-	for _, h := range []*types.Header{header2700, slots[0], slots[1]} {
+	signAcc1 := func(h *types.Header) *types.Transaction {
 		tx, err := signingTxWithKey(h, 0, acc1Key)
 		require.NoError(t, err)
-		txs = append(txs, tx)
+		return tx
+	}
+
+	// signer signs every slot, but each boundary slot is signed in one block only:
+	//   - 2715 only in the next epoch switch 4500, which is outside the window, so it is not counted;
+	//   - 3570 only in 3700, a block of the next epoch before its switch;
+	//   - 3585 only in the epoch switch block 3600, where the forward walk starts.
+	// slots[1] is signed twice, which the per-slot dedup collapses.
+	// acc1 signs the previous epoch switch block 2700, the non-slot block 2701 and two slots.
+	var txs []*types.Transaction
+	for _, h := range slots[1 : len(slots)-2] {
+		txs = append(txs, sign(h))
+	}
+	dup, err := signingTxWithSignerFn(slots[1], 1, signer, signFn)
+	require.NoError(t, err)
+	txs = append(txs, dup)
+	for _, h := range []*types.Header{header2700, header2701, slots[0], slots[1]} {
+		txs = append(txs, signAcc1(h))
 	}
 	adaptor.CacheSigningTxs(header3599.Hash(), txs)
-	late, err := signingTxWithSignerFn(last, 0, signer, signFn)
-	require.NoError(t, err)
-	adaptor.CacheSigningTxs(header3700.Hash(), []*types.Transaction{late})
+	adaptor.CacheSigningTxs(header3600.Hash(), []*types.Transaction{sign(last)})
+	adaptor.CacheSigningTxs(header3700.Hash(), []*types.Transaction{sign(beforeLast)})
+	adaptor.CacheSigningTxs(header4500.Hash(), []*types.Transaction{sign(first)})
 
 	got, err := api.GetSigningTxCountByEpoch(rpc.BlockNumber(epoch * 4))
 	require.NoError(t, err)
-	require.Equal(t, uint64(59), got[signer], "the late-mined signature for slot 3585 counts")
-	require.Equal(t, uint64(2), got[acc1Addr], "the switch block 2700 is not a sign slot")
+	require.Equal(t, uint64(58), got[signer], "slots signed in 3600 and 3700 count, the one signed in 4500 does not")
+	require.Equal(t, uint64(2), got[acc1Addr], "the switch block 2700 and the non-slot block 2701 are not sign slots")
 
 	round4500, err := adaptor.EngineV2.GetRoundNumber(header4500)
 	require.NoError(t, err)
@@ -339,4 +358,29 @@ func TestGetSigningTxCountByEpochMatchesRewardWindow(t *testing.T) {
 		require.Equal(t, log.Sign, got[addr], "sign count of %s differs from the reward hook", addr.Hex())
 	}
 	require.Len(t, paid[hooks.MasterNodeBeneficiary], 2)
+
+	// The latest epoch: 5400 is not mined yet, so signatures are gathered up to the head 4510.
+	head := blockchain.CurrentHeader()
+	require.Equal(t, epoch*5+10, head.Number.Uint64())
+	adaptor.CacheSigningTxs(head.Hash(), []*types.Transaction{signAcc1(blockchain.GetHeaderByNumber(epoch*5 - 15))})
+	got, err = api.GetSigningTxCountByEpoch(rpc.BlockNumber(epoch * 5))
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), got[acc1Addr], "a signature mined in the head block counts for the latest epoch")
+
+	// The first v2 block is an epoch switch to the engine but not to the reward hook.
+	_, err = api.GetSigningTxCountByEpoch(rpc.BlockNumber(config.XDPoS.V2.SwitchBlock.Uint64() + 1))
+	require.ErrorContains(t, err, "not an epoch switch block")
+
+	// A v1 epoch is paid by the v1 hook, which counts the closing checkpoint 900 as a slot. The
+	// last v1 epoch closes at the v2 switch block 1800 and is paid by the v2 hook, which does not.
+	header900 := blockchain.GetHeaderByNumber(epoch)
+	header1800 := blockchain.GetHeaderByNumber(epoch * 2)
+	adaptor.CacheSigningTxs(blockchain.GetHeaderByNumber(epoch+1).Hash(), []*types.Transaction{signAcc1(header900)})
+	adaptor.CacheSigningTxs(blockchain.GetHeaderByNumber(epoch*2+1).Hash(), []*types.Transaction{signAcc1(header1800)})
+	got, err = api.GetSigningTxCountByEpoch(rpc.BlockNumber(epoch))
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), got[acc1Addr], "the v1 checkpoint 900 is a sign slot of the epoch it closes")
+	got, err = api.GetSigningTxCountByEpoch(rpc.BlockNumber(epoch * 2))
+	require.NoError(t, err)
+	require.Zero(t, got[acc1Addr], "the v2 switch block 1800 is not a sign slot")
 }
