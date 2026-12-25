@@ -40,6 +40,7 @@
       "rewardCheckpoint": 900,
       "gap": 450,
       "foundationWalletAddr": "xdc92a289fe95a85c53b8d0d113cbaef0c1ec98ac65",
+      "newFoundationWalletAddr": "xdce6b314e76Bd22Bd6917690504Fe5B15Ab8356662",
       "maxMasternodesV2": 108,
       "v2": {
         "switchEpoch": 89300,

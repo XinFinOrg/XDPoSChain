@@ -34,6 +34,10 @@ import (
 )
 
 var (
+	errIndexerStopped = errors.New("indexer stopped")
+)
+
+var (
 	mapCountGauge           = metrics.NewRegisteredGauge("filtermaps/maps/count", nil)          // actual number of rendered maps
 	mapLogValueMeter        = metrics.NewRegisteredMeter("filtermaps/maps/logvalues", nil)      // number of log values processed
 	mapBlockMeter           = metrics.NewRegisteredMeter("filtermaps/maps/blocks", nil)         // number of block delimiters processed
@@ -105,8 +109,10 @@ type FilterMaps struct {
 	// read and written both by exported functions and the indexer.
 	// Note that if both indexLock and matchersLock needs to be locked then
 	// indexLock should be locked first.
-	matchersLock sync.Mutex
-	matchers     map[*FilterMapsMatcherBackend]struct{}
+	matchersLock        sync.Mutex
+	matchers            map[*FilterMapsMatcherBackend]struct{}
+	matcherSyncMu       sync.Mutex
+	matcherSyncRequests map[*FilterMapsMatcherBackend]map[*matcherSyncRequest]struct{}
 
 	// fields only accessed by the indexer (no mutex required).
 	renderSnapshots                                              *lru.Cache[uint64, *renderedMap]
@@ -118,15 +124,16 @@ type FilterMaps struct {
 	ptrTailUnindexMap                                            uint32
 
 	targetView            *ChainView
-	matcherSyncRequests   []*FilterMapsMatcherBackend
 	historyCutoff         uint64
 	finalBlock, lastFinal uint64
 	lastFinalEpoch        uint32
+	targetMetadataChanged bool
+	tailMaintenance       bool
 	stop                  bool
 	targetCh              chan targetUpdate
 	blockProcessingCh     chan bool
 	blockProcessing       bool
-	matcherSyncCh         chan *FilterMapsMatcherBackend
+	matcherSyncCh         chan *matcherSyncRequest
 	waitIdleCh            chan chan bool
 	tailRenderer          *mapRenderer
 
@@ -261,7 +268,7 @@ func NewFilterMaps(db ethdb.KeyValueStore, initView *ChainView, historyCutoff, f
 		cleanedEpochsBefore: max(rs.MapsFirst>>params.logMapsPerEpoch, 1) - 1,
 		historyCutoff:       historyCutoff,
 		finalBlock:          finalBlock,
-		matcherSyncCh:       make(chan *FilterMapsMatcherBackend),
+		matcherSyncCh:       make(chan *matcherSyncRequest),
 		matchers:            make(map[*FilterMapsMatcherBackend]struct{}),
 		filterMapCache:      lru.NewCache[uint32, filterMap](cachedFilterMaps),
 		lastBlockCache:      lru.NewCache[uint32, lastBlockOfMap](cachedLastBlocks),
@@ -373,9 +380,6 @@ func (f *FilterMaps) init() error {
 		return err
 	}
 
-	f.indexLock.Lock()
-	defer f.indexLock.Unlock()
-
 	var bestIdx, bestLen int
 	for idx, checkpointList := range checkpoints {
 		// binary search for the last matching epoch head
@@ -383,11 +387,17 @@ func (f *FilterMaps) init() error {
 		for min < max {
 			mid := (min + max + 1) / 2
 			cp := checkpointList[mid-1]
-			if cp.BlockNumber <= f.targetView.HeadNumber() && f.targetView.BlockId(cp.BlockNumber) == cp.BlockId {
-				min = mid
-			} else {
-				max = mid - 1
+			if cp.BlockNumber <= f.targetView.HeadNumber() {
+				blockId, ok := f.targetView.blockHashWhile(cp.BlockNumber, f.isShuttingDown)
+				if !ok {
+					return errIndexerStopped
+				}
+				if blockId == cp.BlockId {
+					min = mid
+					continue
+				}
 			}
+			max = mid - 1
 		}
 		if max > bestLen {
 			bestIdx, bestLen = idx, max
@@ -400,6 +410,10 @@ func (f *FilterMaps) init() error {
 	if initBlockNumber < f.historyCutoff {
 		return errors.New("cannot start indexing before history cutoff point")
 	}
+
+	f.indexLock.Lock()
+	defer f.indexLock.Unlock()
+
 	batch := f.db.NewBatch()
 	for epoch := range bestLen {
 		cp := checkpoints[bestIdx][epoch]

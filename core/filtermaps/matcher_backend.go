@@ -18,18 +18,30 @@ package filtermaps
 
 import (
 	"context"
+	"errors"
+	"sync"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 )
 
+var errMatcherClosed = errors.New("matcher backend closed")
+
 // FilterMapsMatcherBackend implements MatcherBackend.
 type FilterMapsMatcherBackend struct {
-	f *FilterMaps
+	f         *FilterMaps
+	closeOnce sync.Once
+	closedCh  chan struct{}
 
-	// these fields should be accessed under f.matchersLock mutex.
+	// this field should be accessed under f.matchersLock mutex.
 	validBlocks common.Range[uint64]
-	syncCh      chan SyncRange
+}
+
+// matcherSyncRequest is a pending SyncLogIndex request.
+type matcherSyncRequest struct {
+	fm      *FilterMapsMatcherBackend
+	ctx     context.Context
+	replyCh chan SyncRange
 }
 
 // NewMatcherBackend returns a FilterMapsMatcherBackend after registering it in
@@ -43,7 +55,7 @@ func (f *FilterMaps) NewMatcherBackend() *FilterMapsMatcherBackend {
 		f.indexLock.RUnlock()
 	}()
 
-	fm := &FilterMapsMatcherBackend{f: f}
+	fm := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
 	if f.indexedRange.initialized {
 		fm.validBlocks = f.indexedRange.blocks
 	}
@@ -61,10 +73,23 @@ func (fm *FilterMapsMatcherBackend) GetParams() *Params {
 // any SyncLogIndex calls are cancelled.
 // Close implements MatcherBackend.
 func (fm *FilterMapsMatcherBackend) Close() {
+	fm.closeOnce.Do(func() {
+		close(fm.closedCh)
+		fm.f.removeMatcherBackendSyncRequests(fm)
+	})
 	fm.f.matchersLock.Lock()
 	defer fm.f.matchersLock.Unlock()
 
 	delete(fm.f.matchers, fm)
+}
+
+func (fm *FilterMapsMatcherBackend) isClosed() bool {
+	select {
+	case <-fm.closedCh:
+		return true
+	default:
+		return false
+	}
 }
 
 // GetFilterMapRows returns the given row of the given map. An empty row may be
@@ -103,7 +128,14 @@ func (fm *FilterMapsMatcherBackend) GetBlockLvPointer(ctx context.Context, block
 		if fm.f.indexedRange.blocks.Count() > 0 {
 			// return index at the beginning of the last, partially indexed
 			// block (after the last fully indexed one)
-			blockNumber = fm.f.indexedRange.blocks.Last()
+			blockNumber = fm.f.indexedRange.blocks.AfterLast()
+			if _, err := fm.f.getBlockLvPointer(blockNumber); err != nil {
+				// The partially indexed block's pointer may not be committed
+				// yet while a temporary range is being written; fall back to
+				// the last fully indexed block, which is then not covered.
+				blockNumber = fm.f.indexedRange.blocks.Last()
+				fm.narrowValidBlocks(blockNumber)
+			}
 		}
 	}
 	return fm.f.getBlockLvPointer(blockNumber)
@@ -136,71 +168,166 @@ func (fm *FilterMapsMatcherBackend) GetLogByLvIndex(ctx context.Context, lvIndex
 	}
 	// Retrieving the receipts is expensive and does not access the log index.
 	// Do it without holding the lock so that it does not delay the indexer.
-	return fm.f.getLogInBlock(view, blockNumber, lvPointer, lvIndex)
+	log, err := fm.f.getLogInBlock(view, blockNumber, lvPointer, lvIndex)
+	if err == nil {
+		return log, nil
+	}
+	// A rewind between releasing the index lock and reading the receipts can
+	// remove the candidate block's header and receipts. Re-check whether the
+	// candidate is still valid under the current index state and available on
+	// the chain; if it is not, invalidate the affected range and report the log
+	// as unverified instead of returning a hard error.
+	unverified, checkErr := fm.logBlockUnverified(view, blockNumber, lvIndex)
+	if checkErr != nil {
+		return nil, checkErr
+	}
+	if unverified {
+		return nil, nil
+	}
+	return nil, err
 }
 
-// synced signals to the matcher that has triggered a synchronisation that it
-// has been finished and the log index is consistent with the chain head passed
-// as a parameter.
-//
-// Note that if the log index head was far behind the chain head then it might not
-// be synced up to the given head in a single step. Still, the latest chain head
-// should be passed as a parameter and the existing log index should be consistent
-// with that chain.
-//
-// Note: acquiring the indexLock read lock is unnecessary here, as this function
-// is always called within the indexLoop.
-func (fm *FilterMapsMatcherBackend) synced() {
-	fm.f.matchersLock.Lock()
-	defer fm.f.matchersLock.Unlock()
+// logBlockUnverified reports whether the candidate block is no longer valid
+// under the current index state or no longer available on the underlying
+// chain, narrowing validBlocks so the next SyncLogIndex excludes the affected
+// range. Index read errors are returned.
+func (fm *FilterMapsMatcherBackend) logBlockUnverified(view *ChainView, blockNumber, lvIndex uint64) (bool, error) {
+	f := fm.f
+	f.indexLock.RLock()
+	defer f.indexLock.RUnlock()
 
-	indexedBlocks := fm.f.indexedRange.blocks
-	if !fm.f.indexedRange.headIndexed && !indexedBlocks.IsEmpty() {
-		indexedBlocks.SetAfterLast(indexedBlocks.Last()) // remove partially indexed last block
+	currentView := f.indexedView
+	currentBlock, _, ok, err := f.getLogBlock(lvIndex)
+	if err != nil {
+		return false, err
 	}
-	fm.syncCh <- SyncRange{
-		IndexedView:   fm.f.indexedView,
-		ValidBlocks:   fm.validBlocks,
+	invalidated := !ok || currentBlock != blockNumber || currentView == nil || view == nil
+	if !invalidated {
+		if blockNumber > currentView.HeadNumber() || blockNumber > view.HeadNumber() {
+			invalidated = true
+		} else {
+			hash := view.BlockId(blockNumber)
+			invalidated = hash == (common.Hash{}) || currentView.BlockId(blockNumber) != hash
+			if !invalidated && view.chain.GetHeader(hash, blockNumber) == nil {
+				// A rewind can delete a block before the indexer replaces the
+				// views, while both views still resolve its cached hash.
+				invalidated = true
+			}
+		}
+	}
+	if !invalidated {
+		return false, nil
+	}
+	fm.narrowValidBlocks(blockNumber)
+	return true, nil
+}
+
+// synced delivers the sync response to the request's caller, or discards the
+// request if it is abandoned.
+func (req *matcherSyncRequest) synced() {
+	if req.ctx.Err() != nil {
+		return
+	}
+	fm := req.fm
+	f := fm.f
+	select {
+	case <-f.disabledCh:
+		return
+	default:
+	}
+
+	f.matchersLock.Lock()
+	defer f.matchersLock.Unlock()
+	if fm.isClosed() {
+		return
+	}
+	if _, ok := f.matchers[fm]; !ok {
+		return
+	}
+	indexedBlocks := f.indexedRange.blocks
+	if !f.indexedRange.headIndexed && !indexedBlocks.IsEmpty() {
+		if _, err := f.getBlockLvPointer(indexedBlocks.AfterLast()); err != nil {
+			// The search clamp falls back to the last indexed block when the
+			// boundary pointer is missing, so that block is not covered.
+			indexedBlocks.SetAfterLast(indexedBlocks.Last())
+		}
+	}
+	syncRange := SyncRange{
+		IndexedView:   f.indexedView,
+		ValidBlocks:   fm.validBlocks.Intersection(indexedBlocks),
 		IndexedBlocks: indexedBlocks,
 	}
-	fm.validBlocks = indexedBlocks
-	fm.syncCh = nil
+	select {
+	case req.replyCh <- syncRange:
+		fm.validBlocks = indexedBlocks
+	case <-req.ctx.Done():
+	case <-fm.closedCh:
+	case <-f.disabledCh:
+	case <-f.closeCh:
+	}
 }
 
 // SyncLogIndex requests a consistent snapshot of the log index. It blocks until
-// the indexer has processed the request or the context is cancelled.
+// the indexer has processed the request, the context is cancelled, or the
+// backend is closed.
 //
-// The returned SyncRange is consistent with its IndexedView, but the index is
-// not necessarily synced up to the view's head: if a head render is still in
-// progress then the request can be answered with the maps written so far. Use
-// IndexedBlocks (and ValidBlocks) to determine which blocks are covered; logs
-// outside those ranges may be missing. The valid range has not been changed and
-// has been consistent with all states of the chain since the previous
-// SyncLogIndex or the creation of the matcher backend.
+// A reply is deferred while a temporary index range is active or the indexed
+// view does not match the target view. The returned SyncRange is consistent
+// with its IndexedView, but the index is not necessarily synced up to the
+// view's head: if a head render is still in progress then the request can be
+// answered with the maps written so far. Use IndexedBlocks (and ValidBlocks) to
+// determine which blocks are covered; logs outside those ranges may be missing.
+// The valid range has not been changed and has been consistent with all states
+// of the chain since the previous SyncLogIndex or the creation of the matcher
+// backend.
 func (fm *FilterMapsMatcherBackend) SyncLogIndex(ctx context.Context) (SyncRange, error) {
-	syncCh := make(chan SyncRange, 1)
-	fm.f.matchersLock.Lock()
-	fm.syncCh = syncCh
-	fm.f.matchersLock.Unlock()
+	select {
+	case <-fm.closedCh:
+		return SyncRange{}, errMatcherClosed
+	default:
+	}
+	req := &matcherSyncRequest{
+		fm:      fm,
+		ctx:     ctx,
+		replyCh: make(chan SyncRange),
+	}
+	fm.f.addMatcherSyncRequest(req)
+	defer fm.f.removeMatcherSyncRequest(req)
 
 	select {
-	case fm.f.matcherSyncCh <- fm:
+	case vr := <-req.replyCh:
+		return vr, nil
+	case fm.f.matcherSyncCh <- req:
 	case <-ctx.Done():
 		return SyncRange{}, ctx.Err()
+	case <-fm.closedCh:
+		return SyncRange{}, errMatcherClosed
 	case <-fm.f.disabledCh:
 		// Note: acquiring the indexLock read lock is unnecessary here,
 		// as the indexer has already been terminated.
 		return SyncRange{IndexedView: fm.f.indexedView}, nil
+	case <-fm.f.closeCh:
+		fm.f.indexLock.RLock()
+		view := fm.f.indexedView
+		fm.f.indexLock.RUnlock()
+		return SyncRange{IndexedView: view}, nil
 	}
 	select {
-	case vr := <-syncCh:
+	case vr := <-req.replyCh:
 		return vr, nil
 	case <-ctx.Done():
 		return SyncRange{}, ctx.Err()
+	case <-fm.closedCh:
+		return SyncRange{}, errMatcherClosed
 	case <-fm.f.disabledCh:
 		// Note: acquiring the indexLock read lock is unnecessary here,
 		// as the indexer has already been terminated.
 		return SyncRange{IndexedView: fm.f.indexedView}, nil
+	case <-fm.f.closeCh:
+		fm.f.indexLock.RLock()
+		view := fm.f.indexedView
+		fm.f.indexLock.RUnlock()
+		return SyncRange{IndexedView: view}, nil
 	}
 }
 
@@ -222,4 +349,13 @@ func (f *FilterMaps) updateMatchersValidRange() {
 		}
 		fm.validBlocks = fm.validBlocks.Intersection(f.indexedRange.blocks)
 	}
+}
+
+// narrowValidBlocks limits the valid block range to blocks before the given
+// block number.
+func (fm *FilterMapsMatcherBackend) narrowValidBlocks(before uint64) {
+	fm.f.matchersLock.Lock()
+	defer fm.f.matchersLock.Unlock()
+
+	fm.validBlocks = fm.validBlocks.Intersection(common.NewRange(uint64(0), before))
 }

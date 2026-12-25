@@ -16,7 +16,120 @@
 
 package filtermaps
 
-import "testing"
+import (
+	"errors"
+	"testing"
+
+	"github.com/XinFinOrg/XDPoSChain/common"
+)
+
+// TestLastMapBoundaryBeforeRetryProgress checks that retrying from a rejected
+// boundary always moves to an earlier map in every rendering branch.
+func TestLastMapBoundaryBeforeRetryProgress(t *testing.T) {
+	f := &FilterMaps{Params: Params{
+		logMapsPerEpoch: 2,
+		mapsPerEpoch:    4,
+	}}
+	f.indexedRange.initialized = true
+	// With no partial tail epoch, renderBefore=9 takes the epoch-aligned branch.
+	f.indexedRange.maps = common.NewRange(uint32(12), uint32(8))
+	for _, renderBefore := range []uint32{9, 13, 14, 21} {
+		mapIndex, ok := f.lastMapBoundaryBefore(renderBefore)
+		if !ok {
+			t.Fatalf("lastMapBoundaryBefore(%d) returned no boundary", renderBefore)
+		}
+		next, ok := f.lastMapBoundaryBefore(mapIndex + 1)
+		if ok && next >= mapIndex {
+			t.Fatalf("retry after rejected boundary %d returned %d (renderBefore %d)", mapIndex, next, renderBefore)
+		}
+	}
+}
+
+// TestLastCanonicalMapBoundaryBeforeRetry checks that rejecting a map boundary
+// retries the immediately preceding boundary in lastCanonicalMapBoundaryBefore.
+func TestLastCanonicalMapBoundaryBeforeRetry(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(400, 1, 1, 1, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	fm := ts.fm
+	fm.Stop()
+	ts.fm = nil
+
+	const (
+		rejectedMap = uint32(19)
+		acceptedMap = rejectedMap - 1
+	)
+	rejectedBlock, rejectedBlockId, err := fm.getLastBlockOfMap(rejectedMap)
+	if err != nil {
+		t.Fatalf("failed to retrieve last block of map %d: %v", rejectedMap, err)
+	}
+	acceptedBlock, acceptedBlockId, err := fm.getLastBlockOfMap(acceptedMap)
+	if err != nil {
+		t.Fatalf("failed to retrieve last block of map %d: %v", acceptedMap, err)
+	}
+	if acceptedBlock >= rejectedBlock {
+		t.Fatalf("accepted boundary block %d is not before rejected boundary block %d", acceptedBlock, rejectedBlock)
+	}
+	view := NewChainView(ts.chain, rejectedBlock, ts.chain.GetCanonicalHash(rejectedBlock))
+	if view == nil {
+		t.Fatal("failed to create chain view")
+	}
+	fm.indexLock.Lock()
+	fm.indexedRange.maps = common.NewRange(uint32(0), rejectedMap+1)
+	fm.indexedRange.headIndexed = false
+	fm.indexedRange.headDelimiter = 0
+	fm.targetView = view
+	fm.indexLock.Unlock()
+
+	nextMap, startBlock, lvPtr, err := fm.lastCanonicalMapBoundaryBefore(rejectedMap+2, nil)
+	if err != nil {
+		t.Fatalf("lastCanonicalMapBoundaryBefore error: %v", err)
+	}
+	if nextMap != rejectedMap {
+		t.Fatalf("nextMap = %d, want %d", nextMap, rejectedMap)
+	}
+	if startBlock != acceptedBlock {
+		t.Fatalf("startBlock = %d, want %d", startBlock, acceptedBlock)
+	}
+	wantLvPtr, err := fm.getBlockLvPointer(acceptedBlock)
+	if err != nil {
+		t.Fatalf("failed to retrieve pointer of block %d: %v", acceptedBlock, err)
+	}
+	if lvPtr != wantLvPtr {
+		t.Fatalf("startLvPtr = %d, want %d", lvPtr, wantLvPtr)
+	}
+	if _, _, _, err := fm.lastCanonicalMapBoundaryBefore(rejectedMap+2, func() bool { return true }); !errors.Is(err, errIndexerStopped) {
+		t.Fatalf("stopped boundary selection error = %v, want %v", err, errIndexerStopped)
+	}
+
+	head := rejectedBlock + 1
+	headHash := testBlockHash(0xf, head)
+	chain := &reorgTestChain{canonical: map[uint64]common.Hash{
+		head:          headHash,
+		rejectedBlock: testBlockHash(0xe, rejectedBlock),
+		acceptedBlock: acceptedBlockId,
+	}}
+	if chain.canonical[rejectedBlock] == rejectedBlockId {
+		t.Fatal("reorg test chain reused rejected boundary id")
+	}
+	reorgView := NewChainView(chain, head, headHash)
+	if reorgView == nil {
+		t.Fatal("failed to create reorg chain view")
+	}
+	fm.indexLock.Lock()
+	fm.targetView = reorgView
+	fm.indexLock.Unlock()
+	nextMap, startBlock, lvPtr, err = fm.lastCanonicalMapBoundaryBefore(rejectedMap+2, nil)
+	if err != nil {
+		t.Fatalf("lastCanonicalMapBoundaryBefore reorg error: %v", err)
+	}
+	if nextMap != rejectedMap || startBlock != acceptedBlock || lvPtr != wantLvPtr {
+		t.Fatalf("reorg retry = (%d, %d, %d), want (%d, %d, %d)", nextMap, startBlock, lvPtr, rejectedMap, acceptedBlock, wantLvPtr)
+	}
+}
 
 // TestLogIteratorUpdateChainViewShortened checks that the log iterator rejects
 // a target view update that shortens the chain down to the block the iterator
@@ -75,5 +188,41 @@ func TestLogIteratorUpdateChainViewShortened(t *testing.T) {
 	}
 	if !it2.updateChainView(shortView) {
 		t.Fatal("updateChainView rejected a valid update for a finished iterator")
+	}
+}
+
+func TestLastCanonicalMapBoundaryBeforeStopCheck(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(400, 1, 1, 1, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	fm := ts.fm
+	fm.Stop()
+	ts.fm = nil
+
+	const rejectedMap = uint32(19)
+	view := NewChainView(ts.chain, 0, ts.chain.GetCanonicalHash(0))
+	if view == nil {
+		t.Fatal("failed to create chain view")
+	}
+	fm.indexLock.Lock()
+	fm.indexedRange.maps = common.NewRange(uint32(0), rejectedMap+1)
+	fm.indexedRange.headIndexed = false
+	fm.indexedRange.headDelimiter = 0
+	fm.targetView = view
+	fm.indexLock.Unlock()
+
+	calls := 0
+	_, _, _, err := fm.lastCanonicalMapBoundaryBefore(rejectedMap+2, func() bool {
+		calls++
+		return calls > 1
+	})
+	if !errors.Is(err, errIndexerStopped) {
+		t.Fatalf("boundary selection error = %v, want %v", err, errIndexerStopped)
+	}
+	if calls < 2 {
+		t.Fatalf("stop callback called %d times, want at least 2", calls)
 	}
 }
