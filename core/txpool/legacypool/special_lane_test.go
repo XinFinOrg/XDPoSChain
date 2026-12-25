@@ -305,6 +305,9 @@ func TestSpecialLaneQueueAdmissionExempt(t *testing.T) {
 		testAddBalance(pool, addr, new(big.Int).Mul(big.NewInt(params.Ether), big.NewInt(10)))
 
 		// Reverse-nonce batch containing 4 gapped regulars (2..5) + 2 specials (10, 11).
+		// Sorted-batch admission processes ascending nonces per sender, so reg2 and reg3
+		// fill AccountQueue, reg4 and reg5 are rejected with ErrAccountLimitExceeded, and
+		// spec10/spec11 remain exempt.
 		spec11 := makeRandomizeTx(pool.signer, key, 11, common.Big0, 11)
 		spec10 := makeSignTx(pool.signer, key, 10, 15, 10)
 		reg5 := makeRegularTx(pool.signer, key, 5, minPrice)
@@ -312,21 +315,42 @@ func TestSpecialLaneQueueAdmissionExempt(t *testing.T) {
 		reg3 := makeRegularTx(pool.signer, key, 3, minPrice)
 		reg2 := makeRegularTx(pool.signer, key, 2, minPrice)
 
-		errs := pool.Add([]*types.Transaction{spec11, spec10, reg5, reg4, reg3, reg2}, true)
+		batch := []*types.Transaction{spec11, spec10, reg5, reg4, reg3, reg2}
+		errs := pool.Add(batch, true)
 		for i, err := range errs {
+			if batch[i] == reg4 || batch[i] == reg5 {
+				if !errors.Is(err, txpool.ErrAccountLimitExceeded) {
+					t.Fatalf("batch Add[%d] (nonce %d): err = %v, want %v", i, batch[i].Nonce(), err, txpool.ErrAccountLimitExceeded)
+				}
+				continue
+			}
 			if err != nil {
-				t.Fatalf("batch Add[%d]: %v", i, err)
+				t.Fatalf("batch Add[%d] (nonce %d): %v", i, batch[i].Nonce(), err)
 			}
 		}
 		// Only lowest 2 regular nonces (2, 3) plus both specials (10, 11) should remain.
 		for _, want := range []*types.Transaction{reg2, reg3, spec10, spec11} {
 			if pool.all.Get(want.Hash()) == nil {
-				t.Fatalf("expected tx nonce %d to survive AccountQueue trim", want.Nonce())
+				t.Fatalf("expected tx nonce %d to survive AccountQueue admission", want.Nonce())
 			}
 		}
 		for _, dropped := range []*types.Transaction{reg4, reg5} {
 			if pool.all.Get(dropped.Hash()) != nil {
-				t.Fatalf("expected excess regular tx nonce %d to be trimmed", dropped.Nonce())
+				t.Fatalf("expected excess regular tx nonce %d to be rejected", dropped.Nonce())
+			}
+		}
+		// A later batch of lower regular nonces (1) triggers trimFutureQueue: it must
+		// trim the highest gapped regular (reg3) while keeping special-lane txs (10, 11).
+		reg1 := makeRegularTx(pool.signer, key, 1, minPrice)
+		if err := pool.addRemoteSync(reg1); err != nil {
+			t.Fatalf("add lower gapped regular nonce 1: %v", err)
+		}
+		if pool.all.Get(reg3.Hash()) != nil {
+			t.Fatal("expected highest gapped regular tx (nonce 3) to be trimmed")
+		}
+		for _, want := range []*types.Transaction{reg1, reg2, spec10, spec11} {
+			if pool.all.Get(want.Hash()) == nil {
+				t.Fatalf("expected tx nonce %d to survive trimFutureQueue", want.Nonce())
 			}
 		}
 		if err := validatePoolInternals(pool); err != nil {
