@@ -72,21 +72,28 @@ func (f *FilterMaps) indexerLoop() {
 				}
 				f.lastFinal = f.finalBlock
 			}
+			f.targetMetadataChanged = false
 			// always attempt unindexing before indexing the tail in order to
 			// ensure that a potentially dirty previously unindexed epoch is
 			// always cleaned up before any new maps are rendered.
+			f.tailMaintenance = true
 			if done, err := f.tryUnindexTail(); err != nil {
+				f.tailMaintenance = false
 				f.disableForError("tail unindexing", err)
 				return
 			} else if !done {
+				f.tailMaintenance = false
 				continue
 			}
 			if done, err := f.tryIndexTail(); err != nil {
+				f.tailMaintenance = false
 				f.disableForError("tail rendering", err)
 				return
 			} else if !done {
+				f.tailMaintenance = false
 				continue
 			}
+			f.tailMaintenance = false
 			// tail indexing/unindexing is done; if head is also indexed then
 			// wait here until there is a new head
 			f.waitForNewHead()
@@ -162,7 +169,7 @@ func (f *FilterMaps) WaitIdle() {
 // waitForNewHead blocks until there is a new target head to index and block
 // processing has been finished.
 func (f *FilterMaps) waitForNewHead() {
-	for !f.stop && (f.blockProcessing || f.targetHeadIndexed()) {
+	for !f.stop && (f.blockProcessing || (f.targetHeadIndexed() && !f.targetMetadataChanged)) {
 		f.processSingleEvent(true)
 	}
 }
@@ -208,12 +215,7 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 		case <-f.closeCh:
 			f.stop = true
 		case ch := <-f.waitIdleCh:
-			select {
-			case target := <-f.targetCh:
-				f.setTarget(target)
-			default:
-			}
-			ch <- !f.blockProcessing && f.targetHeadIndexed()
+			ch <- f.waitIdleReply()
 		}
 	} else {
 		select {
@@ -231,8 +233,24 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 	return true
 }
 
+func (f *FilterMaps) waitIdleReply() bool {
+	select {
+	case target := <-f.targetCh:
+		f.setTarget(target)
+	default:
+	}
+	select {
+	case f.blockProcessing = <-f.blockProcessingCh:
+	default:
+	}
+	return !f.blockProcessing && !f.targetMetadataChanged && !f.tailMaintenance && f.targetHeadIndexed()
+}
+
 // setTarget updates the target chain view of the iterator.
 func (f *FilterMaps) setTarget(target targetUpdate) {
+	if f.historyCutoff != target.historyCutoff || f.finalBlock != target.finalBlock {
+		f.targetMetadataChanged = true
+	}
 	f.targetView = target.targetView
 	f.historyCutoff = target.historyCutoff
 	f.finalBlock = target.finalBlock
@@ -369,6 +387,9 @@ func (f *FilterMaps) tryIndexTail() (bool, error) {
 // Note that unindexing is very quick as it only removes continuous ranges of
 // data from the database and is also called while running head indexing.
 func (f *FilterMaps) tryUnindexTail() (bool, error) {
+	wasTailMaintenance := f.tailMaintenance
+	f.tailMaintenance = true
+	defer func() { f.tailMaintenance = wasTailMaintenance }()
 	firstEpoch := f.mapEpoch(f.indexedRange.maps.First())
 	if f.indexedRange.tailPartialEpoch > 0 && firstEpoch > 0 {
 		firstEpoch--

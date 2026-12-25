@@ -122,6 +122,8 @@ type FilterMaps struct {
 	historyCutoff         uint64
 	finalBlock, lastFinal uint64
 	lastFinalEpoch        uint32
+	targetMetadataChanged bool
+	tailMaintenance       bool
 	stop                  bool
 	targetCh              chan targetUpdate
 	blockProcessingCh     chan bool
