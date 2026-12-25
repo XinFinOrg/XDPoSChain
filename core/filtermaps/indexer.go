@@ -192,7 +192,7 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 	}
 	// Note: acquiring the indexLock read lock is unnecessary here,
 	// as this function is always called within the indexLoop.
-	ready := !f.hasTempRange
+	ready := !f.hasTempRange && equalViews(f.indexedView, f.targetView)
 	var pending []*matcherSyncRequest
 	for _, req := range f.matcherSyncRequests {
 		if req.ctx.Err() != nil {
@@ -485,5 +485,7 @@ func (f *FilterMaps) tailPartialBlocks() uint64 {
 // targetHeadIndexed returns true if the current log index is consistent with
 // targetView with its head block fully rendered.
 func (f *FilterMaps) targetHeadIndexed() bool {
-	return equalViews(f.targetView, f.indexedView) && f.indexedRange.headIndexed
+	return equalViews(f.targetView, f.indexedView) && f.indexedRange.headIndexed &&
+		!f.indexedRange.blocks.IsEmpty() &&
+		f.indexedRange.blocks.Last() == f.targetView.HeadNumber()
 }

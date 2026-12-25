@@ -263,13 +263,15 @@ func (req *matcherSyncRequest) synced() {
 // the indexer has processed the request, the context is cancelled, or the
 // backend is closed.
 //
-// The returned SyncRange is consistent with its IndexedView, but the index is
-// not necessarily synced up to the view's head: if a head render is still in
-// progress then the request can be answered with the maps written so far. Use
-// IndexedBlocks (and ValidBlocks) to determine which blocks are covered; logs
-// outside those ranges may be missing. The valid range has not been changed and
-// has been consistent with all states of the chain since the previous
-// SyncLogIndex or the creation of the matcher backend.
+// A reply is deferred while a temporary index range is active or the indexed
+// view does not match the target view. The returned SyncRange is consistent
+// with its IndexedView, but the index is not necessarily synced up to the
+// view's head: if a head render is still in progress then the request can be
+// answered with the maps written so far. Use IndexedBlocks (and ValidBlocks) to
+// determine which blocks are covered; logs outside those ranges may be missing.
+// The valid range has not been changed and has been consistent with all states
+// of the chain since the previous SyncLogIndex or the creation of the matcher
+// backend.
 func (fm *FilterMapsMatcherBackend) SyncLogIndex(ctx context.Context) (SyncRange, error) {
 	select {
 	case <-fm.closedCh:
