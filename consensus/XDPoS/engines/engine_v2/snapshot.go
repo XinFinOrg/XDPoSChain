@@ -297,6 +297,9 @@ func BuildSnapshotFromState(statedb *state.StateDB, number uint64, hash common.H
 // the penalties themselves, which takes the bodies of the epoch before the gap
 // block; see XDPoS_v2.BuildGapSnapshot for the one that can.
 func BuildSubnetSnapshotFromState(statedb *state.StateDB, number uint64, hash common.Hash, penalties []common.Address) (*SnapshotV2, error) {
+	if err := checkSubnetPenalties(number, hash, penalties); err != nil {
+		return nil, err
+	}
 	snap, err := buildSubnetSnapshot(statedb, number, hash)
 	if err != nil {
 		return nil, err
@@ -326,6 +329,17 @@ func buildSubnetSnapshot(statedb *state.StateDB, number uint64, hash common.Hash
 		return nil, fmt.Errorf("%w: gap block %d (%s) has %d, limit %d", ErrTooManySubnetCandidates, number, hash.Hex(), len(candidates), types.MaxHeaderAddresses)
 	}
 	return buildSnapshotFromCandidates(statedb, candidates, number, hash)
+}
+
+// checkSubnetPenalties refuses more next-epoch penalties than the block after
+// the gap block can publish: it carries them in Penalties, which SanityCheck
+// caps at types.MaxHeaderAddresses like NextValidators. Both subnet snapshot
+// paths apply it.
+func checkSubnetPenalties(number uint64, hash common.Hash, penalties []common.Address) error {
+	if len(penalties) > types.MaxHeaderAddresses {
+		return fmt.Errorf("%w: gap block %d (%s) has %d penalties, limit %d", ErrTooManySubnetPenalties, number, hash.Hex(), len(penalties), types.MaxHeaderAddresses)
+	}
+	return nil
 }
 
 // buildSnapshotFromCandidates sorts the candidates read from statedb by their

@@ -232,10 +232,8 @@ func (x *XDPoS_v2) BuildGapSnapshot(chain consensus.ChainReader, statedb *state.
 	if err != nil {
 		return nil, fmt.Errorf("computing the next-epoch penalties of gap block %d (%s): %w", number, hash.Hex(), err)
 	}
-	// The block after the gap block publishes the penalties too, under the same
-	// header size limit as the candidates.
-	if len(penalties) > types.MaxHeaderAddresses {
-		return nil, fmt.Errorf("%w: gap block %d (%s) has %d penalties, limit %d", ErrTooManySubnetPenalties, number, hash.Hex(), len(penalties), types.MaxHeaderAddresses)
+	if err := checkSubnetPenalties(number, hash, penalties); err != nil {
+		return nil, err
 	}
 	snap.NextEpochPenalties = penalties
 	for i, p := range snap.NextEpochPenalties {

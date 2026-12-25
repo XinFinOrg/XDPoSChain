@@ -1395,30 +1395,49 @@ func TestSubnetSnapshotCandidateBound(t *testing.T) {
 	}
 }
 
-// TestSubnetGapSnapshotPenaltyBound checks that BuildGapSnapshot refuses more
-// next-epoch penalties than the block after the gap block can publish.
-func TestSubnetGapSnapshotPenaltyBound(t *testing.T) {
-	for _, tc := range []struct {
-		n       int
-		wantErr bool
-	}{{types.MaxHeaderAddresses, false}, {types.MaxHeaderAddresses + 1, true}} {
-		penalties := make([]common.Address, tc.n)
-		for i := range penalties {
-			penalties[i] = common.BigToAddress(big.NewInt(int64(i + 1)))
-		}
-		x := &XDPoS_v2{
-			config: &params.XDPoSConfig{Epoch: testRepairEpoch, Gap: testRepairGap, IsSubnet: true, V2: &params.V2{SwitchBlock: big.NewInt(0)}},
-			HookPenalty: func(consensus.ChainReader, *big.Int, common.Hash, []common.Address) ([]common.Address, error) {
-				return penalties, nil
-			},
-		}
-		header := &types.Header{Number: big.NewInt(int64(testRepairEpoch - testRepairGap)), ParentHash: common.Hash{0x01}}
-		_, err := x.BuildGapSnapshot(nil, newSubnetCandidateState(t, 4), header)
-		if tc.wantErr != errors.Is(err, ErrTooManySubnetPenalties) {
-			t.Fatalf("%d penalties: error = %v, want ErrTooManySubnetPenalties: %v", tc.n, err, tc.wantErr)
-		}
-		if !tc.wantErr && err != nil {
-			t.Fatalf("%d penalties: unexpected error %v", tc.n, err)
-		}
+// TestSubnetSnapshotPenaltyBound checks that both subnet snapshot paths refuse
+// more next-epoch penalties than the block after the gap block can publish.
+func TestSubnetSnapshotPenaltyBound(t *testing.T) {
+	header := &types.Header{Number: big.NewInt(int64(testRepairEpoch - testRepairGap)), ParentHash: common.Hash{0x01}}
+	paths := map[string]func(*state.StateDB, []common.Address) (*SnapshotV2, error){
+		"BuildSubnetSnapshotFromState": func(statedb *state.StateDB, penalties []common.Address) (*SnapshotV2, error) {
+			return BuildSubnetSnapshotFromState(statedb, header.Number.Uint64(), header.Hash(), penalties)
+		},
+		"BuildGapSnapshot": func(statedb *state.StateDB, penalties []common.Address) (*SnapshotV2, error) {
+			x := &XDPoS_v2{
+				config: &params.XDPoSConfig{Epoch: testRepairEpoch, Gap: testRepairGap, IsSubnet: true, V2: &params.V2{SwitchBlock: big.NewInt(0)}},
+				HookPenalty: func(consensus.ChainReader, *big.Int, common.Hash, []common.Address) ([]common.Address, error) {
+					return penalties, nil
+				},
+			}
+			return x.BuildGapSnapshot(nil, statedb, header)
+		},
+	}
+	for name, build := range paths {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				n       int
+				wantErr bool
+			}{{types.MaxHeaderAddresses, false}, {types.MaxHeaderAddresses + 1, true}} {
+				penalties := make([]common.Address, tc.n)
+				for i := range penalties {
+					penalties[i] = common.BigToAddress(big.NewInt(int64(i + 1)))
+				}
+				snap, err := build(newSubnetCandidateState(t, 4), penalties)
+				if tc.wantErr != errors.Is(err, ErrTooManySubnetPenalties) {
+					t.Fatalf("%d penalties: error = %v, want ErrTooManySubnetPenalties: %v", tc.n, err, tc.wantErr)
+				}
+				if tc.wantErr {
+					continue
+				}
+				if err != nil {
+					t.Fatalf("%d penalties: unexpected error %v", tc.n, err)
+				}
+				packed := &types.Header{Number: big.NewInt(1), Difficulty: big.NewInt(1), Subnet: true, Penalties: types.PackAddresses(snap.NextEpochPenalties)}
+				if err := packed.SanityCheck(); err != nil {
+					t.Fatalf("%d penalties: published header fails SanityCheck: %v", tc.n, err)
+				}
+			}
+		})
 	}
 }
