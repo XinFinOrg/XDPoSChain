@@ -116,6 +116,109 @@ func TestWaitIdleDrainsPendingBlockProcessing(t *testing.T) {
 	}
 }
 
+// TestWaitIdleReturnsOnStop checks that WaitIdle does not stay blocked after
+// the indexer shuts down while tail maintenance is still pending.
+func TestWaitIdleReturnsOnStop(t *testing.T) {
+	f := &FilterMaps{
+		closeCh:    make(chan struct{}),
+		disabledCh: make(chan struct{}),
+		waitIdleCh: make(chan chan bool),
+	}
+	go func() {
+		ch := <-f.waitIdleCh
+		ch <- false
+		close(f.closeCh)
+	}()
+	done := make(chan struct{})
+	go func() {
+		f.WaitIdle()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("WaitIdle remained blocked after Stop")
+	}
+}
+
+// TestSyncLogIndexWaitsForTargetAgreement checks that deferred sync requests
+// are not answered with the old indexed view while the target view differs.
+func TestSyncLogIndexWaitsForTargetAgreement(t *testing.T) {
+	oldView := &ChainView{headNumber: 1, hashes: []common.Hash{{0x01}}}
+	newView := &ChainView{headNumber: 1, hashes: []common.Hash{{0x02}}}
+	f := &FilterMaps{
+		closeCh:           make(chan struct{}),
+		disabledCh:        make(chan struct{}),
+		waitIdleCh:        make(chan chan bool),
+		targetCh:          make(chan targetUpdate, 1),
+		blockProcessingCh: make(chan bool, 1),
+		matcherSyncCh:     make(chan *matcherSyncRequest),
+		matchers:          make(map[*FilterMapsMatcherBackend]struct{}),
+		indexedView:       oldView,
+		targetView:        newView,
+		indexedRange: filterMapsRange{
+			initialized: true,
+			headIndexed: true,
+			blocks:      common.NewRange(uint64(0), 2),
+		},
+	}
+	mb := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
+	f.matchers[mb] = struct{}{}
+	replyCh := make(chan SyncRange, 1)
+	req := &matcherSyncRequest{fm: mb, ctx: context.Background(), replyCh: replyCh}
+	f.addMatcherSyncRequest(req)
+
+	f.processSingleEvent(false)
+	select {
+	case sr := <-replyCh:
+		t.Fatalf("SyncLogIndex answered before view agreement: %+v", sr)
+	default:
+	}
+	if pending := pendingMatcherSyncRequests(f); len(pending) != 1 {
+		t.Fatalf("pending sync requests = %d, want 1", len(pending))
+	}
+
+	f.targetView = oldView
+	f.processSingleEvent(false)
+	select {
+	case sr := <-replyCh:
+		if sr.IndexedView != oldView {
+			t.Fatalf("IndexedView = %p, want %p", sr.IndexedView, oldView)
+		}
+	default:
+		t.Fatal("SyncLogIndex was not answered after view agreement")
+	}
+	if pending := pendingMatcherSyncRequests(f); len(pending) != 0 {
+		t.Fatalf("pending sync requests = %d, want 0", len(pending))
+	}
+}
+
+// TestTargetHeadIndexedRequiresTargetHead checks that the indexed block range
+// must end at the target head.
+func TestTargetHeadIndexedRequiresTargetHead(t *testing.T) {
+	view := &ChainView{headNumber: 10, hashes: []common.Hash{{0x01}}}
+	f := &FilterMaps{
+		targetView:  view,
+		indexedView: view,
+		indexedRange: filterMapsRange{
+			initialized: true,
+			headIndexed: true,
+			blocks:      common.NewRange(uint64(0), 10),
+		},
+	}
+	if f.targetHeadIndexed() {
+		t.Fatal("indexed range ending before target head reported indexed")
+	}
+	f.indexedRange.blocks = common.NewRange(uint64(0), 11)
+	if !f.targetHeadIndexed() {
+		t.Fatal("full indexed range not reported indexed")
+	}
+	f.indexedRange.blocks = common.NewRange(uint64(0), 0)
+	if f.targetHeadIndexed() {
+		t.Fatal("empty indexed range reported indexed")
+	}
+}
+
 func TestIndexerRandomRange(t *testing.T) {
 	ts := newTestSetup(t)
 	defer ts.close()

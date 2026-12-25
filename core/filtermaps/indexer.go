@@ -34,7 +34,7 @@ const (
 // current targetView.
 func (f *FilterMaps) indexerLoop() {
 	defer func() {
-		f.matcherSyncRequests = nil
+		f.clearMatcherSyncRequests()
 		f.closeWg.Done()
 	}()
 
@@ -159,7 +159,7 @@ func (f *FilterMaps) SetBlockProcessing(blockProcessing bool) {
 }
 
 // WaitIdle blocks until the indexer is in an idle state while synced up to the
-// latest targetView.
+// latest targetView or has been stopped.
 func (f *FilterMaps) WaitIdle() {
 	for {
 		ch := make(chan bool)
@@ -169,6 +169,9 @@ func (f *FilterMaps) WaitIdle() {
 				return
 			}
 		case <-f.disabledCh:
+			f.closeWg.Wait()
+			return
+		case <-f.closeCh:
 			f.closeWg.Wait()
 			return
 		}
@@ -202,24 +205,19 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 	// Note: acquiring the indexLock read lock is unnecessary here,
 	// as this function is always called within the indexLoop.
 	ready := !f.hasTempRange && equalViews(f.indexedView, f.targetView)
-	var pending []*matcherSyncRequest
-	for _, req := range f.matcherSyncRequests {
-		if req.ctx.Err() != nil {
-			continue
-		}
-		if ready {
+	if ready {
+		for _, req := range f.takeMatcherSyncRequests() {
+			if req.ctx.Err() != nil || req.fm.isClosed() {
+				continue
+			}
 			req.synced()
-			continue
 		}
-		pending = append(pending, req)
 	}
-	f.matcherSyncRequests = pending
 	if blocking {
 		select {
 		case target := <-f.targetCh:
 			f.setTarget(target)
-		case req := <-f.matcherSyncCh:
-			f.matcherSyncRequests = append(f.matcherSyncRequests, req)
+		case <-f.matcherSyncCh:
 		case f.blockProcessing = <-f.blockProcessingCh:
 		case <-f.closeCh:
 			f.stop = true
@@ -230,8 +228,7 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 		select {
 		case target := <-f.targetCh:
 			f.setTarget(target)
-		case req := <-f.matcherSyncCh:
-			f.matcherSyncRequests = append(f.matcherSyncRequests, req)
+		case <-f.matcherSyncCh:
 		case f.blockProcessing = <-f.blockProcessingCh:
 		case <-f.closeCh:
 			f.stop = true
@@ -253,6 +250,72 @@ func (f *FilterMaps) waitIdleReply() bool {
 	default:
 	}
 	return !f.blockProcessing && !f.targetMetadataChanged && !f.tailMaintenance && f.targetHeadIndexed()
+}
+
+// addMatcherSyncRequest queues a sync request for the indexer.
+func (f *FilterMaps) addMatcherSyncRequest(req *matcherSyncRequest) {
+	f.matcherSyncMu.Lock()
+	defer f.matcherSyncMu.Unlock()
+
+	if f.matcherSyncRequests == nil {
+		f.matcherSyncRequests = make(map[*FilterMapsMatcherBackend]map[*matcherSyncRequest]struct{})
+	}
+	pending := f.matcherSyncRequests[req.fm]
+	if pending == nil {
+		pending = make(map[*matcherSyncRequest]struct{})
+		f.matcherSyncRequests[req.fm] = pending
+	}
+	pending[req] = struct{}{}
+}
+
+// removeMatcherSyncRequest drops a canceled or abandoned sync request.
+func (f *FilterMaps) removeMatcherSyncRequest(req *matcherSyncRequest) {
+	f.matcherSyncMu.Lock()
+	defer f.matcherSyncMu.Unlock()
+
+	pending := f.matcherSyncRequests[req.fm]
+	if pending == nil {
+		return
+	}
+	delete(pending, req)
+	if len(pending) == 0 {
+		delete(f.matcherSyncRequests, req.fm)
+	}
+}
+
+// removeMatcherBackendSyncRequests drops all queued sync requests of a closed
+// matcher backend.
+func (f *FilterMaps) removeMatcherBackendSyncRequests(fm *FilterMapsMatcherBackend) {
+	f.matcherSyncMu.Lock()
+	defer f.matcherSyncMu.Unlock()
+
+	delete(f.matcherSyncRequests, fm)
+}
+
+// takeMatcherSyncRequests removes and returns all queued sync requests.
+func (f *FilterMaps) takeMatcherSyncRequests() []*matcherSyncRequest {
+	f.matcherSyncMu.Lock()
+	defer f.matcherSyncMu.Unlock()
+
+	if len(f.matcherSyncRequests) == 0 {
+		return nil
+	}
+	var pending []*matcherSyncRequest
+	for _, reqs := range f.matcherSyncRequests {
+		for req := range reqs {
+			pending = append(pending, req)
+		}
+	}
+	clear(f.matcherSyncRequests)
+	return pending
+}
+
+// clearMatcherSyncRequests releases all queued sync requests.
+func (f *FilterMaps) clearMatcherSyncRequests() {
+	f.matcherSyncMu.Lock()
+	defer f.matcherSyncMu.Unlock()
+
+	clear(f.matcherSyncRequests)
 }
 
 // setTarget updates the target chain view of the iterator.

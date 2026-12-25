@@ -109,8 +109,10 @@ type FilterMaps struct {
 	// read and written both by exported functions and the indexer.
 	// Note that if both indexLock and matchersLock needs to be locked then
 	// indexLock should be locked first.
-	matchersLock sync.Mutex
-	matchers     map[*FilterMapsMatcherBackend]struct{}
+	matchersLock        sync.Mutex
+	matchers            map[*FilterMapsMatcherBackend]struct{}
+	matcherSyncMu       sync.Mutex
+	matcherSyncRequests map[*FilterMapsMatcherBackend]map[*matcherSyncRequest]struct{}
 
 	// fields only accessed by the indexer (no mutex required).
 	renderSnapshots                                              *lru.Cache[uint64, *renderedMap]
@@ -122,7 +124,6 @@ type FilterMaps struct {
 	ptrTailUnindexMap                                            uint32
 
 	targetView            *ChainView
-	matcherSyncRequests   []*matcherSyncRequest
 	historyCutoff         uint64
 	finalBlock, lastFinal uint64
 	lastFinalEpoch        uint32

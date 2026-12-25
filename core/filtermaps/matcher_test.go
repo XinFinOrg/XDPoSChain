@@ -567,6 +567,277 @@ func TestMatcherCloseCancelsPendingSync(t *testing.T) {
 	}
 }
 
+func pendingMatcherSyncRequests(f *FilterMaps) []*matcherSyncRequest {
+	f.matcherSyncMu.Lock()
+	defer f.matcherSyncMu.Unlock()
+
+	var pending []*matcherSyncRequest
+	for _, reqs := range f.matcherSyncRequests {
+		for req := range reqs {
+			pending = append(pending, req)
+		}
+	}
+	return pending
+}
+
+// TestMatcherCloseDropsQueuedSync checks that closing a matcher drops its
+// admitted sync requests even while the sync gate is closed.
+func TestMatcherCloseDropsQueuedSync(t *testing.T) {
+	f := &FilterMaps{
+		closeCh:    make(chan struct{}),
+		disabledCh: make(chan struct{}),
+		matchers:   make(map[*FilterMapsMatcherBackend]struct{}),
+	}
+	mb := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
+	f.matchers[mb] = struct{}{}
+	req := &matcherSyncRequest{
+		fm:      mb,
+		ctx:     context.Background(),
+		replyCh: make(chan SyncRange),
+	}
+	f.addMatcherSyncRequest(req)
+	if pending := pendingMatcherSyncRequests(f); len(pending) != 1 {
+		t.Fatalf("pending sync requests = %d, want 1", len(pending))
+	}
+
+	mb.Close()
+	if pending := pendingMatcherSyncRequests(f); len(pending) != 0 {
+		t.Fatalf("closed matcher request remained queued: %d pending", len(pending))
+	}
+}
+
+// TestMatcherCloseAfterAdmissionDropsSync checks that Close drops a sync
+// request admitted after the initial closed check.
+func TestMatcherCloseAfterAdmissionDropsSync(t *testing.T) {
+	f := &FilterMaps{
+		closeCh:           make(chan struct{}),
+		disabledCh:        make(chan struct{}),
+		waitIdleCh:        make(chan chan bool),
+		targetCh:          make(chan targetUpdate, 1),
+		blockProcessingCh: make(chan bool, 1),
+		matcherSyncCh:     make(chan *matcherSyncRequest),
+		matchers:          make(map[*FilterMapsMatcherBackend]struct{}),
+	}
+	mb := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
+	f.matchers[mb] = struct{}{}
+	done := make(chan error, 1)
+	go func() {
+		_, err := mb.SyncLogIndex(context.Background())
+		done <- err
+	}()
+	<-f.matcherSyncCh
+	mb.Close()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errMatcherClosed) {
+			t.Fatalf("SyncLogIndex error = %v, want %v", err, errMatcherClosed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SyncLogIndex did not return after Close")
+	}
+	if pending := pendingMatcherSyncRequests(f); len(pending) != 0 {
+		t.Fatalf("closed matcher request remained queued: %d pending", len(pending))
+	}
+}
+
+// TestMatcherSyncReplyBeforeNotification checks that a ready indexer can take
+// a queued sync request and deliver its reply before receiving the notification.
+func TestMatcherSyncReplyBeforeNotification(t *testing.T) {
+	view := &ChainView{headNumber: 1, hashes: []common.Hash{{0x01}}}
+	f := &FilterMaps{
+		closeCh:       make(chan struct{}),
+		disabledCh:    make(chan struct{}),
+		matcherSyncCh: make(chan *matcherSyncRequest),
+		matchers:      make(map[*FilterMapsMatcherBackend]struct{}),
+		indexedView:   view,
+		targetView:    view,
+		indexedRange: filterMapsRange{
+			initialized: true,
+			headIndexed: true,
+			blocks:      common.NewRange(uint64(0), 2),
+		},
+	}
+	mb := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
+	f.matchers[mb] = struct{}{}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := mb.SyncLogIndex(context.Background())
+		done <- err
+	}()
+	deadline := time.After(time.Second)
+	for len(pendingMatcherSyncRequests(f)) == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("sync request was not queued")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	f.processSingleEvent(false)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("SyncLogIndex error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SyncLogIndex blocked waiting for notification")
+	}
+}
+
+type matcherSyncResult struct {
+	sr  SyncRange
+	err error
+}
+
+func newConcurrentSyncTestBackend() (*FilterMaps, *FilterMapsMatcherBackend, *ChainView) {
+	view := &ChainView{headNumber: 1, hashes: []common.Hash{{0x01}}}
+	f := &FilterMaps{
+		closeCh:       make(chan struct{}),
+		disabledCh:    make(chan struct{}),
+		matcherSyncCh: make(chan *matcherSyncRequest),
+		matchers:      make(map[*FilterMapsMatcherBackend]struct{}),
+		indexedView:   view,
+		targetView:    view,
+		indexedRange: filterMapsRange{
+			initialized: true,
+			headIndexed: true,
+			blocks:      common.NewRange(uint64(0), 2),
+		},
+	}
+	mb := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
+	f.matchers[mb] = struct{}{}
+	return f, mb, view
+}
+
+// TestMatcherSyncConcurrentRequests checks that two sync requests queued on
+// the same backend both complete with their own replies.
+func TestMatcherSyncConcurrentRequests(t *testing.T) {
+	f, mb, view := newConcurrentSyncTestBackend()
+	results := make(chan matcherSyncResult, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			sr, err := mb.SyncLogIndex(context.Background())
+			results <- matcherSyncResult{sr: sr, err: err}
+		}()
+	}
+	deadline := time.After(time.Second)
+	for len(pendingMatcherSyncRequests(f)) != 2 {
+		select {
+		case <-deadline:
+			t.Fatal("sync requests were not queued")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	f.processSingleEvent(false)
+	for i := 0; i < 2; i++ {
+		select {
+		case res := <-results:
+			if res.err != nil {
+				t.Fatalf("SyncLogIndex error: %v", res.err)
+			}
+			if res.sr.IndexedView != view {
+				t.Fatalf("IndexedView = %p, want %p", res.sr.IndexedView, view)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("SyncLogIndex did not complete")
+		}
+	}
+	if pending := pendingMatcherSyncRequests(f); len(pending) != 0 {
+		t.Fatalf("pending sync requests = %d, want 0", len(pending))
+	}
+}
+
+// TestMatcherSyncCancelQueuedKeepsReply checks that canceling one queued sync
+// request still delivers the reply to the other queued request.
+func TestMatcherSyncCancelQueuedKeepsReply(t *testing.T) {
+	f, mb, view := newConcurrentSyncTestBackend()
+	ctx, cancel := context.WithCancel(context.Background())
+	canceledDone := make(chan error, 1)
+	go func() {
+		_, err := mb.SyncLogIndex(ctx)
+		canceledDone <- err
+	}()
+	keptDone := make(chan matcherSyncResult, 1)
+	go func() {
+		sr, err := mb.SyncLogIndex(context.Background())
+		keptDone <- matcherSyncResult{sr: sr, err: err}
+	}()
+	deadline := time.After(time.Second)
+	for len(pendingMatcherSyncRequests(f)) != 2 {
+		select {
+		case <-deadline:
+			t.Fatal("sync requests were not queued")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	cancel()
+	select {
+	case err := <-canceledDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled SyncLogIndex error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled SyncLogIndex did not return")
+	}
+	if pending := pendingMatcherSyncRequests(f); len(pending) != 1 {
+		t.Fatalf("pending sync requests = %d, want 1", len(pending))
+	}
+	f.processSingleEvent(false)
+	select {
+	case res := <-keptDone:
+		if res.err != nil {
+			t.Fatalf("SyncLogIndex error: %v", res.err)
+		}
+		if res.sr.IndexedView != view {
+			t.Fatalf("IndexedView = %p, want %p", res.sr.IndexedView, view)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("queued SyncLogIndex did not receive its reply")
+	}
+	if pending := pendingMatcherSyncRequests(f); len(pending) != 0 {
+		t.Fatalf("pending sync requests = %d, want 0", len(pending))
+	}
+}
+
+// TestMatcherCancelDropsQueuedSync checks that canceling a deferred sync
+// request removes it from the queue while the sync gate stays closed.
+func TestMatcherCancelDropsQueuedSync(t *testing.T) {
+	f := &FilterMaps{
+		closeCh:           make(chan struct{}),
+		disabledCh:        make(chan struct{}),
+		waitIdleCh:        make(chan chan bool),
+		targetCh:          make(chan targetUpdate, 1),
+		blockProcessingCh: make(chan bool, 1),
+		matcherSyncCh:     make(chan *matcherSyncRequest),
+	}
+	mb := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	syncDone := make(chan error, 1)
+	go func() {
+		_, err := mb.SyncLogIndex(ctx)
+		syncDone <- err
+	}()
+	<-f.matcherSyncCh
+	if pending := pendingMatcherSyncRequests(f); len(pending) != 1 {
+		t.Fatalf("pending sync requests = %d, want 1", len(pending))
+	}
+	cancel()
+	select {
+	case err := <-syncDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("SyncLogIndex error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SyncLogIndex did not return after cancel")
+	}
+	if pending := pendingMatcherSyncRequests(f); len(pending) != 0 {
+		t.Fatalf("canceled matcher request remained queued: %d pending", len(pending))
+	}
+}
+
 // TestMatcherSyncIndexReturnsOnStop checks that Stop wakes a pending
 // SyncLogIndex call without relying on context cancellation.
 func TestMatcherSyncIndexReturnsOnStop(t *testing.T) {

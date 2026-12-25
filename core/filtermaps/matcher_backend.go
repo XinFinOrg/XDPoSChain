@@ -73,13 +73,23 @@ func (fm *FilterMapsMatcherBackend) GetParams() *Params {
 // any SyncLogIndex calls are cancelled.
 // Close implements MatcherBackend.
 func (fm *FilterMapsMatcherBackend) Close() {
-	if fm.closedCh != nil {
-		fm.closeOnce.Do(func() { close(fm.closedCh) })
-	}
+	fm.closeOnce.Do(func() {
+		close(fm.closedCh)
+		fm.f.removeMatcherBackendSyncRequests(fm)
+	})
 	fm.f.matchersLock.Lock()
 	defer fm.f.matchersLock.Unlock()
 
 	delete(fm.f.matchers, fm)
+}
+
+func (fm *FilterMapsMatcherBackend) isClosed() bool {
+	select {
+	case <-fm.closedCh:
+		return true
+	default:
+		return false
+	}
 }
 
 // GetFilterMapRows returns the given row of the given map. An empty row may be
@@ -228,10 +238,8 @@ func (req *matcherSyncRequest) synced() {
 
 	f.matchersLock.Lock()
 	defer f.matchersLock.Unlock()
-	select {
-	case <-fm.closedCh:
+	if fm.isClosed() {
 		return
-	default:
 	}
 	if _, ok := f.matchers[fm]; !ok {
 		return
@@ -283,7 +291,12 @@ func (fm *FilterMapsMatcherBackend) SyncLogIndex(ctx context.Context) (SyncRange
 		ctx:     ctx,
 		replyCh: make(chan SyncRange),
 	}
+	fm.f.addMatcherSyncRequest(req)
+	defer fm.f.removeMatcherSyncRequest(req)
+
 	select {
+	case vr := <-req.replyCh:
+		return vr, nil
 	case fm.f.matcherSyncCh <- req:
 	case <-ctx.Done():
 		return SyncRange{}, ctx.Err()

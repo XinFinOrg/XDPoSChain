@@ -62,11 +62,11 @@ func TestLastCanonicalMapBoundaryBeforeRetry(t *testing.T) {
 		rejectedMap = uint32(19)
 		acceptedMap = rejectedMap - 1
 	)
-	rejectedBlock, _, err := fm.getLastBlockOfMap(rejectedMap)
+	rejectedBlock, rejectedBlockId, err := fm.getLastBlockOfMap(rejectedMap)
 	if err != nil {
 		t.Fatalf("failed to retrieve last block of map %d: %v", rejectedMap, err)
 	}
-	acceptedBlock, _, err := fm.getLastBlockOfMap(acceptedMap)
+	acceptedBlock, acceptedBlockId, err := fm.getLastBlockOfMap(acceptedMap)
 	if err != nil {
 		t.Fatalf("failed to retrieve last block of map %d: %v", acceptedMap, err)
 	}
@@ -103,6 +103,31 @@ func TestLastCanonicalMapBoundaryBeforeRetry(t *testing.T) {
 	}
 	if _, _, _, err := fm.lastCanonicalMapBoundaryBefore(rejectedMap+2, func() bool { return true }); !errors.Is(err, errIndexerStopped) {
 		t.Fatalf("stopped boundary selection error = %v, want %v", err, errIndexerStopped)
+	}
+
+	head := rejectedBlock + 1
+	headHash := testBlockHash(0xf, head)
+	chain := &reorgTestChain{canonical: map[uint64]common.Hash{
+		head:          headHash,
+		rejectedBlock: testBlockHash(0xe, rejectedBlock),
+		acceptedBlock: acceptedBlockId,
+	}}
+	if chain.canonical[rejectedBlock] == rejectedBlockId {
+		t.Fatal("reorg test chain reused rejected boundary id")
+	}
+	reorgView := NewChainView(chain, head, headHash)
+	if reorgView == nil {
+		t.Fatal("failed to create reorg chain view")
+	}
+	fm.indexLock.Lock()
+	fm.targetView = reorgView
+	fm.indexLock.Unlock()
+	nextMap, startBlock, lvPtr, err = fm.lastCanonicalMapBoundaryBefore(rejectedMap+2, nil)
+	if err != nil {
+		t.Fatalf("lastCanonicalMapBoundaryBefore reorg error: %v", err)
+	}
+	if nextMap != rejectedMap || startBlock != acceptedBlock || lvPtr != wantLvPtr {
+		t.Fatalf("reorg retry = (%d, %d, %d), want (%d, %d, %d)", nextMap, startBlock, lvPtr, rejectedMap, acceptedBlock, wantLvPtr)
 	}
 }
 
