@@ -99,6 +99,10 @@ header verification reader now opens through the chain it wraps.
   = 1,024 addresses). Both snapshot paths enforce that same bound and fail
   loudly (`ErrTooManySubnetCandidates` / `ErrTooManySubnetPenalties`) instead of
   producing an unrelayable header, so subnets operate with at most 1,024
-  registered candidates.
+  registered candidates. The subnet validator contract does not enforce that
+  cap: its constructor takes any genesis candidate list, and `propose` is
+  limited to grand masters but not by count. Keeping the candidate set within
+  the cap is therefore an operating rule for the genesis and for grand masters.
+  A gap block above it stops the chain there with the error above.
 - The image starts a subnet node from the environment of the XDC-Subnet image,
   so the subnet generator can deploy this client as is.
