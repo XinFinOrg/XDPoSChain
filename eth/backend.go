@@ -494,16 +494,25 @@ type cachedSignerSet struct {
 	signers map[common.Address]struct{}
 }
 
+type cachedSignerPair struct {
+	latest *cachedSignerSet
+	prev   *cachedSignerSet
+}
+
 // signerCheckFor builds a head-scoped, error-aware signer check backed by
-// getSigners. Successful lookups are cached for the last header hash so
-// inspecting multiple accounts at the same head avoids repeated snapshot walks;
-// errors are never cached and are logged at Debug while syncing.
+// getSigners. Successful lookups are cached for the last two header hashes so
+// alternating pool-head and CurrentHeader queries avoid repeated snapshot
+// walks while the pool lags; errors are never cached and are logged at Debug
+// while syncing.
 func signerCheckFor(
 	syncing func() bool,
 	getSigners func(*types.Header) ([]common.Address, error),
 	currentHeader func() *types.Header,
 ) txpool.SignerCheckFunc {
-	var cache atomic.Pointer[cachedSignerSet]
+	var (
+		cache   atomic.Pointer[cachedSignerPair]
+		cacheMu sync.Mutex
+	)
 	return func(header *types.Header, addr common.Address) (bool, error) {
 		if header == nil && currentHeader != nil {
 			header = currentHeader()
@@ -512,9 +521,15 @@ func signerCheckFor(
 			return false, errors.New("chain header unavailable")
 		}
 		headerHash := header.Hash()
-		if cached := cache.Load(); cached != nil && cached.hash == headerHash {
-			_, ok := cached.signers[addr]
-			return ok, nil
+		if pair := cache.Load(); pair != nil {
+			if pair.latest != nil && pair.latest.hash == headerHash {
+				_, ok := pair.latest.signers[addr]
+				return ok, nil
+			}
+			if pair.prev != nil && pair.prev.hash == headerHash {
+				_, ok := pair.prev.signers[addr]
+				return ok, nil
+			}
 		}
 		signers, err := getSigners(header)
 		if err != nil {
@@ -529,7 +544,19 @@ func signerCheckFor(
 		for _, signer := range signers {
 			set[signer] = struct{}{}
 		}
-		cache.Store(&cachedSignerSet{hash: headerHash, signers: set})
+		entry := &cachedSignerSet{hash: headerHash, signers: set}
+		cacheMu.Lock()
+		cur := cache.Load()
+		var prev *cachedSignerSet
+		if cur != nil {
+			if cur.latest != nil && cur.latest.hash != headerHash {
+				prev = cur.latest
+			} else {
+				prev = cur.prev
+			}
+		}
+		cache.Store(&cachedSignerPair{latest: entry, prev: prev})
+		cacheMu.Unlock()
 		_, ok := set[addr]
 		return ok, nil
 	}

@@ -171,6 +171,7 @@ func TestSignerCheckForHeaderScopedAndCached(t *testing.T) {
 
 	hdr1 := &types.Header{Number: big.NewInt(10), Extra: []byte("h1")}
 	hdr2 := &types.Header{Number: big.NewInt(11), Extra: []byte("h2")}
+	hdr3 := &types.Header{Number: big.NewInt(12), Extra: []byte("h3")}
 
 	var (
 		calls       atomic.Int64
@@ -182,10 +183,14 @@ func TestSignerCheckForHeaderScopedAndCached(t *testing.T) {
 		func(h *types.Header) ([]common.Address, error) {
 			calls.Add(1)
 			lastQueried = h
-			if h.Hash() == hdr1.Hash() {
+			switch h.Hash() {
+			case hdr1.Hash():
 				return []common.Address{signerA}, nil
+			case hdr2.Hash():
+				return []common.Address{signerB}, nil
+			default:
+				return []common.Address{signerA, signerB}, nil
 			}
-			return []common.Address{signerB}, nil
 		},
 		func() *types.Header { return curHdr },
 	)
@@ -209,7 +214,7 @@ func TestSignerCheckForHeaderScopedAndCached(t *testing.T) {
 		t.Fatalf("cache miss on same header hash: calls = %d, want 1", calls.Load())
 	}
 
-	// Explicit new header invalidates the 1-entry cache and queries hdr2.
+	// Querying a second header populates the second cache slot without evicting hdr1.
 	if ok, err := check(hdr2, signerB); err != nil || !ok {
 		t.Fatalf("check(hdr2, signerB) = (%v, %v), want (true, nil)", ok, err)
 	}
@@ -220,13 +225,42 @@ func TestSignerCheckForHeaderScopedAndCached(t *testing.T) {
 		t.Fatalf("after hdr2 lookup: hash=%s calls=%d, want hdr2 and 2", lastQueried.Hash(), calls.Load())
 	}
 
+	// Alternating between hdr1 (lagging pool head) and hdr2 (CurrentHeader) hits both slots.
+	curHdr = hdr2
+	if ok, err := check(hdr1, signerA); err != nil || !ok {
+		t.Fatalf("cached check(hdr1, signerA) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := check(nil, signerB); err != nil || !ok {
+		t.Fatalf("cached check(nil->hdr2, signerB) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("2-entry cache thrashed while alternating hdr1/hdr2: calls = %d, want 2", calls.Load())
+	}
+
+	// A third header evicts hdr1 while keeping hdr2 cached.
+	if ok, err := check(hdr3, signerA); err != nil || !ok {
+		t.Fatalf("check(hdr3, signerA) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := check(hdr2, signerB); err != nil || !ok {
+		t.Fatalf("cached check(hdr2, signerB) after hdr3 = (%v, %v), want (true, nil)", ok, err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("after hdr3 + hdr2 lookup: calls = %d, want 3", calls.Load())
+	}
+	if ok, err := check(hdr1, signerA); err != nil || !ok {
+		t.Fatalf("evicted check(hdr1, signerA) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("expected hdr1 to be evicted after hdr3: calls = %d, want 4", calls.Load())
+	}
+
 	// Nil header with nil currentHeader() returns an error without calling getSigners.
 	curHdr = nil
 	if ok, err := check(nil, signerA); err == nil || ok {
 		t.Fatalf("check(nil, signerA) with nil head = (%v, %v), want (false, error)", ok, err)
 	}
-	if calls.Load() != 2 {
-		t.Fatalf("getSigners should not be called on nil head: calls = %d, want 2", calls.Load())
+	if calls.Load() != 4 {
+		t.Fatalf("getSigners should not be called on nil head: calls = %d, want 4", calls.Load())
 	}
 }
 
