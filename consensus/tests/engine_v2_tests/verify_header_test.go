@@ -14,6 +14,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/engines/engine_v2"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
@@ -936,92 +937,114 @@ func TestVerifyFastSyncEpochSwitch(t *testing.T) {
 	}
 }
 
-// TestVerifyFastSyncRegularEpochSwitch runs VerifyFastSyncEpochSwitch on block 1800, the
-// second epoch switch, with the consensus hooks attached. Block 901 takes its list straight
-// from the snapshot; this one goes through HookPenalty and the penalty comparison, as the
-// epoch switches of a running network do. The header gets the validators and penalties the
-// engine derives, or the same validators reversed.
+// regularEpochSwitch returns a chain with the consensus hooks attached and an honest header for
+// block 1800, its second epoch switch. Block 901 takes its list straight from the snapshot; this
+// one goes through HookPenalty and the penalty comparison, as the epoch switches of a running
+// network do. seal signs the header after a test changed it, under a new hash that keeps it out
+// of the engine's verified-header cache.
 //
 // The leader of an epoch switch is derived[round % Epoch % len], and at round 900 that is one
 // of the fixture's placeholder candidates, which has no key. An epoch switch only needs its
 // round to cross the epoch boundary, so the header moves to the round whose leader is the
-// first keyed masternode of the derived list, which then seals it: the derived order passes
-// the whole check, and the reversed list is rejected.
+// first keyed masternode of the derived list, which then seals it.
+func regularEpochSwitch(t *testing.T) (blockchain *core.BlockChain, header *types.Header, seal func()) {
+	t.Helper()
+	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
+	assert.Nil(t, err)
+	var config params.ChainConfig
+	assert.Nil(t, json.Unmarshal(b, &config))
+	config.TIPValidatorOrderBlock = big.NewInt(901)
+
+	blockchain, _, _, _, _, _ = PrepareXDCTestBlockChainForV2Engine(t, 1805, &config, nil)
+	adaptor := blockchain.Engine().(*XDPoS.XDPoS)
+	chainConfig := blockchain.Config()
+	hooks.AttachConsensusV2Hooks(adaptor, blockchain, chainConfig)
+
+	header = blockchain.GetBlockByNumber(1800).Header()
+	var extra types.ExtraFields_v2
+	assert.Nil(t, utils.DecodeBytesExtraFields(header.Extra, &extra))
+
+	// Derive the list the way the engine does: the gap snapshot's candidates, less
+	// the penalties, cut to the round's maximum.
+	snap, err := adaptor.EngineV2.GetSnapshot(blockchain, header)
+	assert.Nil(t, err)
+	penalties, err := adaptor.EngineV2.HookPenalty(blockchain, header.Number, header.ParentHash, snap.NextEpochCandidates)
+	assert.Nil(t, err)
+	if len(penalties) == 0 {
+		t.Fatal("the fixture must penalise a masternode at block 1800, or the penalty path goes untested")
+	}
+	masternodes := common.RemoveItemFromArray(snap.NextEpochCandidates, penalties)
+	if maxMasternodes := chainConfig.XDPoS.V2.Config(uint64(extra.Round)).MaxMasternodes; len(masternodes) > maxMasternodes {
+		masternodes = masternodes[:maxMasternodes]
+	}
+	if len(masternodes) < 2 {
+		t.Fatal("the derived list needs at least two masternodes to be reordered")
+	}
+
+	leaderIndex, leader, leaderSignFn := keyedMasternode(t, masternodes)
+	epochStart := uint64(extra.Round) - uint64(extra.Round)%chainConfig.XDPoS.Epoch
+	extra.Round = types.Round(epochStart + uint64(leaderIndex))
+	header.Extra, err = extra.EncodeToBytes()
+	assert.Nil(t, err)
+	isSwitch, _, err := adaptor.IsEpochSwitch(header)
+	assert.Nil(t, err)
+	if !isSwitch {
+		t.Fatalf("block 1800 at round %d must still be an epoch switch", extra.Round)
+	}
+	header.Validators = packAddresses(masternodes)
+	header.Penalties = packAddresses(penalties)
+	header.Coinbase = leader
+
+	seal = func() {
+		header.Time++
+		sealHeader(blockchain, header, leader, leaderSignFn)
+	}
+	seal()
+	return blockchain, header, seal
+}
+
 func TestVerifyFastSyncRegularEpochSwitch(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
-		name    string
-		reorder bool
-		want    error
-	}{
-		{name: "derived order", reorder: false, want: nil},
-		{name: "permuted order", reorder: true, want: utils.ErrValidatorsNotLegit},
+	blockchain, header, seal := regularEpochSwitch(t)
+
+	isSwitch, err := blockchain.VerifyFastSyncEpochSwitch(header)
+	assert.True(t, isSwitch)
+	assert.Nil(t, err)
+
+	validators := common.ExtractAddressFromBytes(header.Validators)
+	slices.Reverse(validators)
+	header.Validators = packAddresses(validators)
+	seal()
+	isSwitch, err = blockchain.VerifyFastSyncEpochSwitch(header)
+	assert.True(t, isSwitch)
+	assert.Equal(t, utils.ErrValidatorsNotLegit, err)
+	assert.False(t, core.IsLocalInsertError(err))
+}
+
+// TestVerifyFastSyncEpochSwitchOffCanonical checks an honest epoch switch while another branch
+// holds the canonical index at its gap block. The list has to come from the snapshot of the
+// header's own gap block, whether or not the other one has a snapshot.
+func TestVerifyFastSyncEpochSwitchOffCanonical(t *testing.T) {
+	t.Parallel()
+	blockchain, header, seal := regularEpochSwitch(t)
+	db := blockchain.ChainDb()
+
+	rival := types.CopyHeader(blockchain.GetHeaderByNumber(1350))
+	rival.Time++
+	rawdb.WriteHeader(db, rival)
+	rawdb.WriteCanonicalHash(db, rival.Hash(), 1350)
+	if have := blockchain.GetHeaderByNumber(1350); have.Hash() != rival.Hash() {
+		t.Fatalf("canonical block 1350 = %x, want the other branch's %x", have.Hash(), rival.Hash())
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			b, err := json.Marshal(params.TestXDPoSMockChainConfig)
-			assert.Nil(t, err)
-			var config params.ChainConfig
-			assert.Nil(t, json.Unmarshal(b, &config))
-			config.TIPValidatorOrderBlock = big.NewInt(901)
+	_, err := blockchain.VerifyFastSyncEpochSwitch(header)
+	assert.Nil(t, err, "no snapshot for the canonical gap block")
 
-			// Block 1800 is the epoch switch of round 900.
-			blockchain, _, _, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 1805, &config, nil)
-			adaptor := blockchain.Engine().(*XDPoS.XDPoS)
-			chainConfig := blockchain.Config()
-			hooks.AttachConsensusV2Hooks(adaptor, blockchain, chainConfig)
-
-			header := blockchain.GetBlockByNumber(1800).Header()
-			var extra types.ExtraFields_v2
-			assert.Nil(t, utils.DecodeBytesExtraFields(header.Extra, &extra))
-
-			// Derive the list the way the engine does: the gap snapshot's candidates, less
-			// the penalties, cut to the round's maximum.
-			snap, err := adaptor.EngineV2.GetSnapshot(blockchain, header)
-			assert.Nil(t, err)
-			penalties, err := adaptor.EngineV2.HookPenalty(blockchain, header.Number, header.ParentHash, snap.NextEpochCandidates)
-			assert.Nil(t, err)
-			if len(penalties) == 0 {
-				t.Fatal("the fixture must penalise a masternode at block 1800, or the penalty path goes untested")
-			}
-			masternodes := common.RemoveItemFromArray(snap.NextEpochCandidates, penalties)
-			if maxMasternodes := chainConfig.XDPoS.V2.Config(uint64(extra.Round)).MaxMasternodes; len(masternodes) > maxMasternodes {
-				masternodes = masternodes[:maxMasternodes]
-			}
-			if len(masternodes) < 2 {
-				t.Fatal("the derived list needs at least two masternodes to be reordered")
-			}
-
-			leaderIndex, leader, leaderSignFn := keyedMasternode(t, masternodes)
-			epochStart := uint64(extra.Round) - uint64(extra.Round)%chainConfig.XDPoS.Epoch
-			extra.Round = types.Round(epochStart + uint64(leaderIndex))
-			header.Extra, err = extra.EncodeToBytes()
-			assert.Nil(t, err)
-			isSwitch, _, err := adaptor.IsEpochSwitch(header)
-			assert.Nil(t, err)
-			if !isSwitch {
-				t.Fatalf("block 1800 at round %d must still be an epoch switch", extra.Round)
-			}
-
-			validators := masternodes
-			if test.reorder {
-				validators = slices.Clone(masternodes)
-				slices.Reverse(validators)
-			}
-			header.Validators = packAddresses(validators)
-			header.Penalties = packAddresses(penalties)
-			header.Coinbase = leader
-			// A new hash keeps the header out of the engine's verified-header cache.
-			header.Time++
-			sealHeader(blockchain, header, leader, leaderSignFn)
-
-			isSwitch, err = blockchain.VerifyFastSyncEpochSwitch(header)
-			assert.True(t, isSwitch)
-			assert.Equal(t, test.want, err)
-			assert.False(t, core.IsLocalInsertError(err))
-		})
-	}
+	reversed := common.ExtractAddressFromBytes(header.Validators)
+	slices.Reverse(reversed)
+	assert.Nil(t, engine_v2.StoreSnapshot(engine_v2.NewSnapshot(1350, rival.Hash(), reversed), db))
+	seal()
+	_, err = blockchain.VerifyFastSyncEpochSwitch(header)
+	assert.Nil(t, err, "other candidates in the snapshot of the canonical gap block")
 }
 
 // keyedMasternode returns the first masternode of the list whose key the fixture holds, with
@@ -1051,28 +1074,42 @@ func packAddresses(addrs []common.Address) []byte {
 
 // TestVerifyFastSyncEpochSwitchLocalConditions checks that VerifyFastSyncEpochSwitch reports
 // what says nothing about the header as a local condition, so fast sync keeps the peer that
-// served it: a timestamp ahead of this node's clock, which the full check tests and the
-// reduced one does not, and a missing body of a block the penalty hook would read.
+// served it.
 func TestVerifyFastSyncEpochSwitchLocalConditions(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name  string
-		setup func(t *testing.T, blockchain *core.BlockChain, header *types.Header)
+		setup func(blockchain *core.BlockChain, header *types.Header)
 		want  error
 	}{
 		{
+			// The full check tests the clock and the reduced one does not.
 			name: "timestamp ahead of the clock",
-			setup: func(t *testing.T, blockchain *core.BlockChain, header *types.Header) {
+			setup: func(blockchain *core.BlockChain, header *types.Header) {
 				header.Time = uint64(time.Now().Unix() + 10000)
 			},
 			want: core.ErrLocalInsertAheadOfClock,
 		},
 		{
+			// The penalty hook reads the signing transactions of block 1500.
 			name: "missing penalty body",
-			setup: func(t *testing.T, blockchain *core.BlockChain, header *types.Header) {
-				// Block 899 lies within the epoch of blocks the hook reads before block 901.
-				block := blockchain.GetBlockByNumber(899)
-				rawdb.DeleteBody(blockchain.ChainDb(), block.Hash(), 899)
+			setup: func(blockchain *core.BlockChain, header *types.Header) {
+				rawdb.DeleteBody(blockchain.ChainDb(), blockchain.GetHeaderByNumber(1500).Hash(), 1500)
+			},
+			want: core.ErrLocalInsertCondition,
+		},
+		{
+			// The penalty hook drops the failed lookup of a previous epoch's penalties, so the
+			// check itself ends in a verdict: ErrValidatorsNotLegit.
+			name: "missing ancestor behind the penalties",
+			setup: func(blockchain *core.BlockChain, header *types.Header) {
+				rawdb.DeleteHeader(blockchain.ChainDb(), blockchain.GetHeaderByNumber(800).Hash(), 800)
+				blockchain.Engine().(*XDPoS.XDPoS).EngineV2.HookPenalty = func(chain consensus.ChainReader, _ *big.Int, _ common.Hash, candidates []common.Address) ([]common.Address, error) {
+					if chain.GetHeaderByNumber(700) == nil {
+						return candidates[:1], nil
+					}
+					return nil, errors.New("header 700 must be out of reach")
+				}
 			},
 			want: core.ErrLocalInsertCondition,
 		},
@@ -1080,17 +1117,9 @@ func TestVerifyFastSyncEpochSwitchLocalConditions(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			b, err := json.Marshal(params.TestXDPoSMockChainConfig)
-			assert.Nil(t, err)
-			var config params.ChainConfig
-			assert.Nil(t, json.Unmarshal(b, &config))
-			config.TIPValidatorOrderBlock = big.NewInt(901)
-
-			blockchain, _, _, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 910, &config, nil)
-			header := blockchain.GetBlockByNumber(901).Header()
-			test.setup(t, blockchain, header)
-			leader, leaderSignFn := findSignerAndSignFn(blockchain, header, signer, signFn, &config)
-			sealHeader(blockchain, header, leader, leaderSignFn)
+			blockchain, header, seal := regularEpochSwitch(t)
+			test.setup(blockchain, header)
+			seal()
 
 			isSwitch, err := blockchain.VerifyFastSyncEpochSwitch(header)
 			assert.True(t, isSwitch)

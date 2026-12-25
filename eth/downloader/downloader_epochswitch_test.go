@@ -22,9 +22,13 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
+	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/event"
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
@@ -165,21 +169,20 @@ func TestFastSyncVerifiesBootstrapEpochSwitch(t *testing.T) {
 	}
 }
 
-// TestFastSyncSkipsFirstV2EpochAfterV1 covers a chain that switches from V1 to V2 at block 900.
-// Every header of its first V2 epoch reads gap block 450, a V1 block: fast sync derives that
-// snapshot from state, while full sync rebuilds it from the V2 switch header, so none of those
-// headers is checked.
-func TestFastSyncSkipsFirstV2EpochAfterV1(t *testing.T) {
+// TestFastSyncVerifiesFirstV2EpochAfterV1 covers a chain that switches from V1 to V2 at block
+// 900. Every header of its first V2 epoch reads the bootstrap snapshot, stored under gap block
+// 450, a V1 block. The walk stops above the switch block, which V2 verification does not cover.
+func TestFastSyncVerifiesFirstV2EpochAfterV1(t *testing.T) {
 	t.Parallel()
-	tester, _, recorder := newEpochSwitchTester(t, big.NewInt(901), nil, epochSwitchChainLen, nil)
+	tester, _, recorder := newEpochSwitchTester(t, big.NewInt(0), nil, epochSwitchChainLen, nil)
 	defer tester.terminate()
 
 	if err := tester.sync("peer", nil, FastSync); err != nil {
 		t.Fatalf("fast sync failed: %v", err)
 	}
 	assertOwnChain(t, tester, epochSwitchChainLen)
-	if have := recorder.numbers(); len(have) != 0 {
-		t.Fatalf("verified headers = %v, want none", have)
+	if have, want := recorder.numbers(), descending(epochSwitchPivot, 901); !slices.Equal(have, want) {
+		t.Fatalf("verified headers = %v, want %v", have, want)
 	}
 }
 
@@ -248,35 +251,192 @@ func TestFastSyncRejectsBadEpochSwitchBelowPivot(t *testing.T) {
 	}
 }
 
-// TestFastSyncRefusesPivotAboveRejectedEpochSwitch checks that a rejection outlives its cycle:
-// once epoch switch 901 is rejected, a later sync of the same chain from another peer is
-// refused before the pivot is committed, although the full check passes 901 on that sync,
-// as it would for a switch outside a later window.
-func TestFastSyncRefusesPivotAboveRejectedEpochSwitch(t *testing.T) {
+// TestFastSyncRefusesRejectedEpochSwitch checks that a rejection outlives its cycle, although the
+// full check passes 901 on a later sync, as it would for a switch outside a later window. Header
+// import refuses 901 when the later sync downloads it. When 901 is stored below the common
+// ancestor, so that no import sees it, the pivot that descends from it is refused.
+func TestFastSyncRefusesRejectedEpochSwitch(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		preStored  int
+		wantImport bool
+	}{
+		{name: "header import", preStored: 0, wantImport: true},
+		{name: "pivot above a stored rejected header", preStored: 950, wantImport: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			tester, chain, recorder := newEpochSwitchTester(t, big.NewInt(901), big.NewInt(0), epochSwitchChainLen, nil)
+			defer tester.terminate()
+
+			var (
+				headers  []*types.Header
+				blocks   types.Blocks
+				receipts []types.Receipts
+			)
+			for _, hash := range chain.chain[1 : test.preStored+1] {
+				headers = append(headers, chain.headerm[hash])
+				blocks = append(blocks, chain.blockm[hash])
+				receipts = append(receipts, chain.receiptm[hash])
+			}
+			if test.preStored > 0 {
+				if _, err := tester.InsertHeaderChain(headers, 0); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tester.InsertReceiptChain(blocks, receipts); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tester.RejectEpochSwitch(chain.headerm[chain.chain[901]]); err != nil {
+				t.Fatal(err)
+			}
+
+			head := chain.headBlock()
+			err := tester.downloader.Synchronise("peer", head.Hash(), chain.td(head.Hash()), FastSync)
+			if !errors.Is(err, errInvalidChain) {
+				t.Fatalf("fast sync error = %v, want %v", err, errInvalidChain)
+			}
+			if have := errors.Is(err, core.ErrDenylistedHash); have != test.wantImport {
+				t.Fatalf("refused by header import = %v (%v), want %v", have, err, test.wantImport)
+			}
+			if have := recorder.numbers(); len(have) != 0 {
+				t.Fatalf("fast sync checked %d headers, want the recorded rejection to refuse it first", len(have))
+			}
+			tester.lock.RLock()
+			_, kept := tester.peers["peer"]
+			_, committed := tester.ownBlocks[chain.chain[epochSwitchPivot]]
+			tester.lock.RUnlock()
+			if kept {
+				t.Fatal("the peer that served a rejected epoch switch must be dropped")
+			}
+			if committed {
+				t.Fatalf("pivot %d committed above a rejected epoch switch", epochSwitchPivot)
+			}
+			if have := tester.CurrentHeader().Number.Uint64(); have >= 901 {
+				t.Fatalf("head header after the refusal = %d, want below 901", have)
+			}
+		})
+	}
+}
+
+// TestFastSyncRollsBackAfterHeaderImport rejects epoch switch 901 while the header worker is still
+// importing the last headers. That import moves the head back up, and the worker then rolls back
+// at most fsHeaderSafetyNet headers, which does not reach 901. The rollback has to come after it.
+func TestFastSyncRollsBackAfterHeaderImport(t *testing.T) {
 	t.Parallel()
 	errOrder := errors.New("validators not legit")
 	tester, chain, recorder := newEpochSwitchTester(t, big.NewInt(901), big.NewInt(0), epochSwitchChainLen, map[uint64]error{901: errOrder})
 	defer tester.terminate()
 
 	head := chain.headBlock()
-	if err := tester.downloader.Synchronise("peer", head.Hash(), chain.td(head.Hash()), FastSync); !errors.Is(err, errOrder) {
-		t.Fatalf("first fast sync error = %v, want %v", err, errOrder)
+	if depth := head.NumberU64() - 901; depth <= uint64(fsHeaderSafetyNet) {
+		t.Fatalf("901 is %d below the head, within the %d headers the worker rolls back", depth, fsHeaderSafetyNet)
 	}
-	recorder.lock.Lock()
-	recorder.fail = nil
-	visited := len(recorder.visited)
-	recorder.lock.Unlock()
+	importing := make(chan struct{})
+	tester.insertHeaderChainHook = func(headers []*types.Header) error {
+		if headers[len(headers)-1].Number.Uint64() != head.NumberU64() {
+			return nil
+		}
+		tester.downloader.cancelLock.RLock()
+		cancelled := tester.downloader.cancelCh
+		tester.downloader.cancelLock.RUnlock()
+		close(importing)
+		for {
+			select {
+			case <-cancelled:
+				return nil
+			case <-time.After(time.Millisecond):
+				if tester.CurrentHeader().Number.Uint64() < 901 {
+					return nil
+				}
+			}
+		}
+	}
+	tester.verifyEpochSwitch = func(header *types.Header) (bool, error) {
+		select {
+		case <-importing:
+		case <-time.After(30 * time.Second):
+			t.Error("the last headers never reached the header import")
+		}
+		return recorder.verify(header)
+	}
+	err := tester.downloader.Synchronise("peer", head.Hash(), chain.td(head.Hash()), FastSync)
+	if !errors.Is(err, errOrder) {
+		t.Fatalf("fast sync error = %v, want %v", err, errOrder)
+	}
+	if have := tester.CurrentHeader().Number.Uint64(); have != 900 {
+		t.Fatalf("head header after the rollback = %d, want 900", have)
+	}
+	if have := tester.CurrentSnapBlock().Number.Uint64(); have != 900 {
+		t.Fatalf("head snap block after the rollback = %d, want 900", have)
+	}
+}
 
-	tester.newPeer("peer2", xdc166, chain)
-	err := tester.downloader.Synchronise("peer2", head.Hash(), chain.td(head.Hash()), FastSync)
-	if !errors.Is(err, errInvalidChain) {
-		t.Fatalf("second fast sync error = %v, want %v", err, errInvalidChain)
+// splitHeads is a chain whose header head and snap head can sit on different branches, which the
+// single hash list of downloadTester cannot hold.
+type splitHeads struct {
+	*downloadTester
+	header, snap *types.Header
+}
+
+func (c *splitHeads) CurrentHeader() *types.Header    { return c.header }
+func (c *splitHeads) CurrentSnapBlock() *types.Header { return c.snap }
+
+func (c *splitHeads) Rollback(hashes []common.Hash) {
+	for _, hash := range slices.Backward(hashes) {
+		for _, head := range []**types.Header{&c.header, &c.snap} {
+			if (*head).Hash() == hash {
+				*head = c.GetHeaderByHash((*head).ParentHash)
+			}
+		}
 	}
-	if have := len(recorder.numbers()); have != visited {
-		t.Fatalf("second fast sync checked %d more headers, want the recorded rejection to refuse it first", have-visited)
+}
+
+func TestRollbackRejectedEpochSwitch(t *testing.T) {
+	t.Parallel()
+	var (
+		fork     = uint64(len(testChainBase.chain))
+		rejected = fork + 2
+		parent   = rejected - 1
+	)
+	branch, other := testChainForkLightA, testChainForkLightB
+	at := func(chain *testChain, number uint64) *types.Header { return chain.headerm[chain.chain[number]] }
+	if at(branch, fork-1).Hash() != at(other, fork-1).Hash() || at(branch, fork).Hash() == at(other, fork).Hash() {
+		t.Fatalf("the test chains must fork at block %d", fork)
 	}
-	pivotHash := chain.headerm[chain.chain[epochSwitchPivot]].Hash()
-	if _, ok := tester.ownBlocks[pivotHash]; ok {
-		t.Fatalf("pivot %d committed above a rejected epoch switch", epochSwitchPivot)
+	tests := []struct {
+		name                               string
+		header, snap, wantHeader, wantSnap *types.Header
+	}{
+		{"both heads above", at(branch, fork+9), at(branch, fork+5), at(branch, parent), at(branch, parent)},
+		{"snap head above the header head", at(branch, fork+4), at(branch, fork+9), at(branch, parent), at(branch, parent)},
+		{"header head on another branch", at(other, fork+9), at(branch, fork+5), at(other, fork+9), at(branch, parent)},
+		{"snap head on another branch", at(branch, fork+9), at(other, fork+5), at(branch, parent), at(other, fork+5)},
+		{"both heads below", at(branch, parent), at(branch, fork-3), at(branch, parent), at(branch, fork-3)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tester := newTester()
+			defer tester.terminate()
+			for number := fork - 5; number < fork+10; number++ {
+				for _, header := range []*types.Header{at(branch, number), at(other, number)} {
+					tester.ownHeaders[header.Hash()] = header
+				}
+			}
+			chain := &splitHeads{downloadTester: tester, header: test.header, snap: test.snap}
+			d := New(tester.stateDb, new(event.TypeMux), chain, nil, nil, nil)
+			defer d.Terminate()
+
+			d.rollbackRejectedEpochSwitch(at(branch, rejected))
+			if chain.header.Hash() != test.wantHeader.Hash() {
+				t.Errorf("header head = %d (%x), want %d (%x)", chain.header.Number, chain.header.Hash(), test.wantHeader.Number, test.wantHeader.Hash())
+			}
+			if chain.snap.Hash() != test.wantSnap.Hash() {
+				t.Errorf("snap head = %d (%x), want %d (%x)", chain.snap.Number, chain.snap.Hash(), test.wantSnap.Number, test.wantSnap.Hash())
+			}
+		})
 	}
 }

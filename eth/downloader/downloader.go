@@ -687,12 +687,23 @@ func (d *Downloader) syncWithPeer(p *peerConnection, hash common.Hash, td *big.I
 		},
 		func() error { return d.processHeaders(origin+1, pivot, td) },
 	}
+	var rejected *rejectedEpochSwitchError
 	if mode == FastSync {
-		fetchers = append(fetchers, func() error { return d.processFastSyncContent(latest) })
+		fetchers = append(fetchers, func() error {
+			err := d.processFastSyncContent(latest)
+			errors.As(err, &rejected)
+			return err
+		})
 	} else if mode == FullSync {
 		fetchers = append(fetchers, func() error { return d.processFullSyncContent(height) })
 	}
-	return d.spawnSync(fetchers, cancelCh)
+	err = d.spawnSync(fetchers, cancelCh)
+	// spawnSync returns once every fetcher has stopped. A header worker still running would
+	// import headers on top of the rejected one and move the head back above it.
+	if rejected != nil {
+		d.rollbackRejectedEpochSwitch(rejected.header)
+	}
+	return err
 }
 
 // spawnSync runs d.process and all given fetcher functions to completion in
@@ -2547,11 +2558,10 @@ func (d *Downloader) generatePivotGapSnapshot(header *types.Header) error {
 // full verification rejects.
 //
 // Deriving the list reads the snapshot of the epoch switch's gap block. Fast sync syncs the
-// state behind the gap blocks gapPivotNumbers lists, and the engine rebuilds the bootstrap
-// snapshot of a chain whose V2 starts at genesis from its genesis header, so the check covers
-// the epoch switches from the start of that window (gapWindowBase) whose gap block is one of
-// those. That window always holds the epoch switch that leads the pivot's epoch, except in the
-// first V2 epoch of a chain that switches from V1: see the V1 gap blocks below.
+// state behind the gap blocks gapPivotNumbers lists, and the engine builds the bootstrap
+// snapshot from the V2 switch header, so the check covers the epoch switches from the start of
+// that window (gapWindowBase) whose gap block is one of those. That window always holds the
+// epoch switch that leads the pivot's epoch.
 //
 // Older epoch switches keep the trust fast sync places in history below its pivot: the
 // reduced check still verifies their proposer signatures and quorum certificates against
@@ -2560,7 +2570,8 @@ func (d *Downloader) generatePivotGapSnapshot(header *types.Header) error {
 // chain that starts below the window also supplies the gap block state inside it.
 //
 // A rejection is recorded, so header import refuses the rejected switch from then on, and a
-// later pivot that descends from it is refused here whatever window that cycle checks.
+// later pivot that descends from it is refused here whatever window that cycle checks. It is
+// returned as a rejectedEpochSwitchError, for syncWithPeer to roll the chain back.
 func (d *Downloader) verifyPivotEpochSwitches(pivot *types.Header) error {
 	chainCfg := d.blockchain.Config()
 	if chainCfg == nil || chainCfg.XDPoS == nil || chainCfg.TIPValidatorOrderBlock == nil {
@@ -2572,25 +2583,18 @@ func (d *Downloader) verifyPivotEpochSwitches(pivot *types.Header) error {
 	}
 	if rejected := d.blockchain.RejectedEpochSwitchAncestor(pivot); rejected != nil {
 		log.Warn("Fast sync pivot descends from an epoch switch rejected earlier", "number", rejected.Number, "hash", rejected.Hash(), "pivot", pivot.Number)
-		d.rollbackRejectedEpochSwitch(rejected)
-		return fmt.Errorf("%w: pivot %d descends from epoch switch %d rejected earlier", errInvalidChain, pivot.Number, rejected.Number)
+		return &rejectedEpochSwitchError{rejected, fmt.Errorf("%w: pivot %d descends from epoch switch %d rejected earlier", errInvalidChain, pivot.Number, rejected.Number)}
 	}
 	pivotNumber := pivot.Number.Uint64()
 	switchBlock := cfg.V2.SwitchBlock.Uint64()
 	synced := make(map[uint64]bool)
 	for _, gap := range d.gapPivotNumbers(pivotNumber) {
-		// Full sync derives a snapshot only at a V2 gap block; for the first V2 epoch of a
-		// chain that switches from V1 it rebuilds the bootstrap snapshot from the V2 switch
-		// header. The list derived here from the state of a V1 gap block need not be the one
-		// full verification uses, so such an epoch switch keeps the trust of older history.
-		if gap > switchBlock {
-			synced[gap] = true
-		}
+		synced[gap] = true
 	}
-	// A chain whose V2 starts at genesis reads the bootstrap snapshot of gap block 0, which
-	// gapPivotNumbers never lists. The engine rebuilds it from the genesis header, as on a
-	// full-syncing node, so it is as available as a synced one.
-	if bootstrap, ok := cfg.GapBlockNumber(switchBlock); ok && switchBlock == 0 {
+	// gapPivotNumbers never lists gap block 0, the bootstrap gap of a chain whose V2 starts at
+	// genesis. The engine checks a bootstrap snapshot against the V2 switch header and rebuilds
+	// it when they differ, so one derived from the state of a V1 gap block does no harm.
+	if bootstrap, ok := cfg.GapBlockNumber(switchBlock); ok {
 		synced[bootstrap] = true
 	}
 	if len(synced) == 0 {
@@ -2612,8 +2616,7 @@ func (d *Downloader) verifyPivotEpochSwitches(pivot *types.Header) error {
 				if rerr := d.blockchain.RejectEpochSwitch(header); rerr != nil {
 					log.Warn("Failed to record a rejected fast sync epoch switch", "number", number, "hash", hash, "err", rerr)
 				}
-				d.rollbackRejectedEpochSwitch(header)
-				return fmt.Errorf("%w: epoch switch %d below pivot %d: %w", errInvalidChain, number, pivot.Number, err)
+				return &rejectedEpochSwitchError{header, fmt.Errorf("%w: epoch switch %d below pivot %d: %w", errInvalidChain, number, pivot.Number, err)}
 			}
 			if isEpochSwitch {
 				log.Debug("Verified fast sync epoch switch below the pivot", "number", number, "hash", header.Hash(), "pivot", pivot.Number)
@@ -2635,28 +2638,42 @@ func (d *Downloader) verifyPivotEpochSwitches(pivot *types.Header) error {
 	return nil
 }
 
-// rollbackRejectedEpochSwitch rolls the head markers of the local chain back to the parent of
+type rejectedEpochSwitchError struct {
+	header *types.Header
+	err    error
+}
+
+func (e *rejectedEpochSwitchError) Error() string { return e.err.Error() }
+func (e *rejectedEpochSwitchError) Unwrap() error { return e.err }
+
+// rollbackRejectedEpochSwitch rolls the header head and the snap head back to the parent of
 // rejected, an epoch switch the full check rejected, so the next cycle starts below it and
-// downloads it again, where header import refuses it. The header worker disables its own
-// rollback once it has completed. Nothing is rolled back when the head does not descend from
-// rejected, or once the chain has stopped; the pivot check in verifyPivotEpochSwitches covers
-// a head left above it.
+// downloads it again, where header import refuses it. Each head is walked on its own: the snap
+// head can descend from rejected while the header head sits on a heavier branch. A head that
+// does not descend from rejected stays, and nothing moves once the chain has stopped; the
+// pivot check in verifyPivotEpochSwitches covers a head left above it.
 func (d *Downloader) rollbackRejectedEpochSwitch(rejected *types.Header) {
-	target := rejected.Number.Uint64()
-	var hashes []common.Hash
-	for header := d.lightchain.CurrentHeader(); header != nil && header.Number.Uint64() >= target; header = d.lightchain.GetHeaderByHash(header.ParentHash) {
-		hashes = append(hashes, header.Hash())
-		if header.Number.Uint64() == target {
-			if header.Hash() != rejected.Hash() {
-				return
-			}
-			// Rollback walks the markers back from the head, so it takes the oldest first.
-			slices.Reverse(hashes)
+	for _, current := range []func() *types.Header{d.lightchain.CurrentHeader, d.blockchain.CurrentSnapBlock} {
+		if hashes := d.branchFrom(rejected, current()); len(hashes) > 0 {
 			d.lightchain.Rollback(hashes)
-			log.Warn("Rolled back the chain below a rejected fast sync epoch switch", "number", target, "hash", rejected.Hash(), "count", len(hashes), "head", d.lightchain.CurrentHeader().Number)
-			return
+			log.Warn("Rolled back the chain below a rejected fast sync epoch switch", "number", rejected.Number, "hash", rejected.Hash(), "count", len(hashes),
+				"header", d.lightchain.CurrentHeader().Number, "snap", d.blockchain.CurrentSnapBlock().Number)
 		}
 	}
+}
+
+// branchFrom returns the hashes from base up to head, oldest first as Rollback takes them, or
+// nil when head does not descend from base.
+func (d *Downloader) branchFrom(base, head *types.Header) []common.Hash {
+	var hashes []common.Hash
+	for header := head; header != nil && header.Number.Cmp(base.Number) >= 0; header = d.lightchain.GetHeaderByHash(header.ParentHash) {
+		hashes = append(hashes, header.Hash())
+		if header.Hash() == base.Hash() {
+			slices.Reverse(hashes)
+			return hashes
+		}
+	}
+	return nil
 }
 
 // storeGapSnapshot opens the already-synced state trie at root and persists

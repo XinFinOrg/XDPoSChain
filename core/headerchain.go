@@ -330,7 +330,7 @@ func (hc *HeaderChain) ValidateHeaderChain(chain []*types.Header, checkFreq int)
 		if BadHashes[header.Hash()] {
 			return i, ErrDenylistedHash
 		}
-		if hc.isRejectedEpochSwitch(header.Hash()) {
+		if hc.isRejectedEpochSwitch(header) {
 			return i, fmt.Errorf("%w: epoch switch %d rejected by an earlier fast sync", ErrDenylistedHash, header.Number)
 		}
 		// Otherwise wait for headers checks and ensure they pass
@@ -464,9 +464,10 @@ func (hc *HeaderChain) InsertHeaderChain(chain []*types.Header, writeHeader WhCa
 }
 
 // RejectEpochSwitch records header, an epoch switch the full check rejected during fast sync.
-// ValidateHeaderChain refuses it from then on. The record is kept in memory first, so this
-// process refuses the header even when the returned error says the database did not store it;
-// only a stored record outlives a restart.
+// ValidateHeaderChain refuses it from then on, until SetHead rewinds below it or the config
+// moves TIPValidatorOrder above it. The record is kept in memory first, so this process
+// refuses the header even when the returned error says the database did not store it; only a
+// stored record outlives a restart.
 func (hc *HeaderChain) RejectEpochSwitch(header *types.Header) error {
 	number, hash := header.Number.Uint64(), header.Hash()
 	hc.rejectedLock.Lock()
@@ -475,11 +476,25 @@ func (hc *HeaderChain) RejectEpochSwitch(header *types.Header) error {
 	return rawdb.WriteRejectedEpochSwitch(hc.chainDb, number, hash)
 }
 
-func (hc *HeaderChain) isRejectedEpochSwitch(hash common.Hash) bool {
+func (hc *HeaderChain) isRejectedEpochSwitch(header *types.Header) bool {
+	if !hc.config.IsTIPValidatorOrder(header.Number) {
+		return false
+	}
 	hc.rejectedLock.RLock()
 	defer hc.rejectedLock.RUnlock()
-	_, ok := hc.rejectedEpochSwitches[hash]
+	_, ok := hc.rejectedEpochSwitches[header.Hash()]
 	return ok
+}
+
+func (hc *HeaderChain) forgetRejectedEpochSwitchesAbove(head uint64) {
+	hc.rejectedLock.Lock()
+	defer hc.rejectedLock.Unlock()
+	for hash, number := range hc.rejectedEpochSwitches {
+		if number > head {
+			rawdb.DeleteRejectedEpochSwitch(hc.chainDb, number, hash)
+			delete(hc.rejectedEpochSwitches, hash)
+		}
+	}
 }
 
 // RejectedEpochSwitchAncestor returns an epoch switch RejectEpochSwitch recorded that header
@@ -494,7 +509,7 @@ func (hc *HeaderChain) RejectedEpochSwitchAncestor(header *types.Header) *types.
 
 	number := header.Number.Uint64()
 	for hash, rejectedNumber := range rejected {
-		if rejectedNumber > number {
+		if rejectedNumber > number || !hc.config.IsTIPValidatorOrder(new(big.Int).SetUint64(rejectedNumber)) {
 			continue
 		}
 		maxNonCanonical := number - rejectedNumber
@@ -846,6 +861,7 @@ func (hc *HeaderChain) SetHead(head uint64, updateFn UpdateHeadBlocksCallback, d
 	// Clean up bad block records for blocks above the new head. Bad blocks at or
 	// below the new head are kept for debugging and operator review.
 	rawdb.DeleteBadBlocksAbove(hc.chainDb, head)
+	hc.forgetRejectedEpochSwitchesAbove(head)
 	// Clear out any stale content from the caches
 	hc.headerCache.Purge()
 	hc.tdCache.Purge()

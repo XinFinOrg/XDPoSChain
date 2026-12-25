@@ -115,6 +115,12 @@ func WriteRejectedEpochSwitch(db ethdb.KeyValueWriter, number uint64, hash commo
 	return db.Put(rejectedEpochSwitchKey(number, hash), []byte{1})
 }
 
+func DeleteRejectedEpochSwitch(db ethdb.KeyValueWriter, number uint64, hash common.Hash) {
+	if err := db.Delete(rejectedEpochSwitchKey(number, hash)); err != nil {
+		log.Crit("Failed to delete rejected epoch switch", "number", number, "hash", hash, "err", err)
+	}
+}
+
 // ReadRejectedEpochSwitches returns the number of each recorded epoch switch, by hash.
 func ReadRejectedEpochSwitches(db ethdb.Iteratee) (map[common.Hash]uint64, error) {
 	keyLen := len(rejectedEpochSwitchPrefix) + 8 + common.HashLength
