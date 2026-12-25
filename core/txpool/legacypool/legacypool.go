@@ -86,6 +86,8 @@ var (
 	// ErrFutureReplacePending is returned if a future transaction replaces a pending
 	// one. Future transactions should only be able to replace other future transactions.
 	ErrFutureReplacePending = errors.New("future transaction tries to replace pending")
+
+	errSignTxOrphaned = errors.New("sign transaction targets discarded block")
 )
 
 var (
@@ -2055,7 +2057,7 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) (bool, map[common.
 	errs := make([]error, len(reinject))
 	for i, tx := range reinject {
 		if len(discardedHashes) > 0 && tx.IsSigningTransaction() && hasHash(discardedHashes, core.SignedBlockHash(tx)) {
-			errs[i] = txpool.ErrSignTxNotNewer
+			errs[i] = errSignTxOrphaned
 			skippedOrphans = append(skippedOrphans, tx.Hash())
 			continue
 		}
