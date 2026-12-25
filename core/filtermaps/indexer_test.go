@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/ethash"
@@ -45,6 +46,177 @@ var testParams = Params{
 	baseRowGroupSize:   4,
 	baseRowLengthRatio: 2,
 	logLayerDiff:       2,
+}
+
+// TestWaitIdleReplyDuringTailMaintenance checks that WaitIdle does not report
+// idle while tail unindexing or indexing is running.
+func TestWaitIdleReplyDuringTailMaintenance(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(10, 1, 1, 1, false)
+	head := ts.chain.CurrentBlock().Number.Uint64()
+	view := NewChainView(ts.chain, head, ts.chain.GetCanonicalHash(head))
+	if view == nil {
+		t.Fatal("failed to create chain view")
+	}
+	f := &FilterMaps{
+		closeCh:     make(chan struct{}),
+		waitIdleCh:  make(chan chan bool),
+		targetView:  view,
+		indexedView: view,
+		indexedRange: filterMapsRange{
+			initialized: true,
+			headIndexed: true,
+			blocks:      common.NewRange(uint64(0), head+1),
+		},
+		tailMaintenance: true,
+	}
+	reply := make(chan bool, 1)
+	go func() { f.waitIdleCh <- reply }()
+	f.processSingleEvent(true)
+	if <-reply {
+		t.Fatal("WaitIdle reported idle during tail maintenance")
+	}
+
+	f.tailMaintenance = false
+	go func() { f.waitIdleCh <- reply }()
+	f.processSingleEvent(true)
+	if !<-reply {
+		t.Fatal("WaitIdle did not report idle after tail maintenance")
+	}
+}
+
+// TestWaitIdleDrainsPendingBlockProcessing checks that a WaitIdle request
+// drains a pending block-processing update before reporting idle.
+func TestWaitIdleDrainsPendingBlockProcessing(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(10, 1, 1, 1, false)
+	head := ts.chain.CurrentBlock().Number.Uint64()
+	view := NewChainView(ts.chain, head, ts.chain.GetCanonicalHash(head))
+	if view == nil {
+		t.Fatal("failed to create chain view")
+	}
+	f := &FilterMaps{
+		blockProcessingCh: make(chan bool, 1),
+		targetView:        view,
+		indexedView:       view,
+		indexedRange: filterMapsRange{
+			initialized: true,
+			headIndexed: true,
+			blocks:      common.NewRange(uint64(0), head+1),
+		},
+	}
+	f.blockProcessingCh <- true
+	if f.waitIdleReply() {
+		t.Fatal("WaitIdle reported idle with a pending block-processing update")
+	}
+	if !f.blockProcessing {
+		t.Fatal("pending block-processing update was not applied")
+	}
+}
+
+// TestWaitIdleReturnsOnStop checks that WaitIdle does not stay blocked after
+// the indexer shuts down while tail maintenance is still pending.
+func TestWaitIdleReturnsOnStop(t *testing.T) {
+	f := &FilterMaps{
+		closeCh:    make(chan struct{}),
+		disabledCh: make(chan struct{}),
+		waitIdleCh: make(chan chan bool),
+	}
+	go func() {
+		ch := <-f.waitIdleCh
+		ch <- false
+		close(f.closeCh)
+	}()
+	done := make(chan struct{})
+	go func() {
+		f.WaitIdle()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("WaitIdle remained blocked after Stop")
+	}
+}
+
+// TestSyncLogIndexWaitsForTargetAgreement checks that deferred sync requests
+// are not answered with the old indexed view while the target view differs.
+func TestSyncLogIndexWaitsForTargetAgreement(t *testing.T) {
+	oldView := &ChainView{headNumber: 1, hashes: []common.Hash{{0x01}}}
+	newView := &ChainView{headNumber: 1, hashes: []common.Hash{{0x02}}}
+	f := &FilterMaps{
+		closeCh:           make(chan struct{}),
+		disabledCh:        make(chan struct{}),
+		waitIdleCh:        make(chan chan bool),
+		targetCh:          make(chan targetUpdate, 1),
+		blockProcessingCh: make(chan bool, 1),
+		matcherSyncCh:     make(chan *matcherSyncRequest),
+		matchers:          make(map[*FilterMapsMatcherBackend]struct{}),
+		indexedView:       oldView,
+		targetView:        newView,
+		indexedRange: filterMapsRange{
+			initialized: true,
+			headIndexed: true,
+			blocks:      common.NewRange(uint64(0), 2),
+		},
+	}
+	mb := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
+	f.matchers[mb] = struct{}{}
+	replyCh := make(chan SyncRange, 1)
+	req := &matcherSyncRequest{fm: mb, ctx: context.Background(), replyCh: replyCh}
+	f.addMatcherSyncRequest(req)
+
+	f.processSingleEvent(false)
+	select {
+	case sr := <-replyCh:
+		t.Fatalf("SyncLogIndex answered before view agreement: %+v", sr)
+	default:
+	}
+	if pending := pendingMatcherSyncRequests(f); len(pending) != 1 {
+		t.Fatalf("pending sync requests = %d, want 1", len(pending))
+	}
+
+	f.targetView = oldView
+	f.processSingleEvent(false)
+	select {
+	case sr := <-replyCh:
+		if sr.IndexedView != oldView {
+			t.Fatalf("IndexedView = %p, want %p", sr.IndexedView, oldView)
+		}
+	default:
+		t.Fatal("SyncLogIndex was not answered after view agreement")
+	}
+	if pending := pendingMatcherSyncRequests(f); len(pending) != 0 {
+		t.Fatalf("pending sync requests = %d, want 0", len(pending))
+	}
+}
+
+// TestTargetHeadIndexedRequiresTargetHead checks that the indexed block range
+// must end at the target head.
+func TestTargetHeadIndexedRequiresTargetHead(t *testing.T) {
+	view := &ChainView{headNumber: 10, hashes: []common.Hash{{0x01}}}
+	f := &FilterMaps{
+		targetView:  view,
+		indexedView: view,
+		indexedRange: filterMapsRange{
+			initialized: true,
+			headIndexed: true,
+			blocks:      common.NewRange(uint64(0), 10),
+		},
+	}
+	if f.targetHeadIndexed() {
+		t.Fatal("indexed range ending before target head reported indexed")
+	}
+	f.indexedRange.blocks = common.NewRange(uint64(0), 11)
+	if !f.targetHeadIndexed() {
+		t.Fatal("full indexed range not reported indexed")
+	}
+	f.indexedRange.blocks = common.NewRange(uint64(0), 0)
+	if f.targetHeadIndexed() {
+		t.Fatal("empty indexed range reported indexed")
+	}
 }
 
 func TestIndexerRandomRange(t *testing.T) {
@@ -647,6 +819,16 @@ func (tc *testChain) setHead(headNum int) {
 	tc.setTargetHead()
 }
 
+// removeBlock deletes the block and its receipts, as a rewind that removes
+// block data does.
+func (tc *testChain) removeBlock(hash common.Hash) {
+	tc.lock.Lock()
+	defer tc.lock.Unlock()
+
+	delete(tc.blocks, hash)
+	delete(tc.receipts, hash)
+}
+
 func (tc *testChain) setTargetHead() {
 	head := tc.CurrentBlock()
 	if tc.ts.fm != nil {
@@ -673,4 +855,76 @@ func (tc *testChain) setCanonicalChain(cc []common.Hash) {
 	copy(tc.canonical, cc)
 	tc.lock.Unlock()
 	tc.setTargetHead()
+}
+
+func TestTryUnindexTailSetsMaintenanceFlag(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(400, 5, 2, 4, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	f := ts.fm
+	f.Stop()
+	ts.fm = nil
+
+	head := ts.chain.CurrentBlock().Number.Uint64()
+	f.historyCutoff = head + 1
+	var saw bool
+	f.testProcessEventsHook = func() {
+		if f.tailMaintenance {
+			saw = true
+		}
+	}
+	if _, err := f.tryUnindexTail(); err != nil {
+		t.Fatal(err)
+	}
+	if !saw {
+		t.Fatal("tail unindexing ran without tailMaintenance set")
+	}
+	if f.tailMaintenance {
+		t.Fatal("tailMaintenance was not restored after tail unindexing")
+	}
+}
+
+// TestSetTargetMetadataWakesIdleIndexer checks that a metadata-only SetTarget
+// update wakes an idle indexer at an unchanged head and completes maintenance
+// before WaitIdle returns.
+func TestSetTargetMetadataWakesIdleIndexer(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(400, 5, 2, 4, false)
+	ts.setHistory(0, false)
+	waitIdle := func(step string) {
+		done := make(chan struct{})
+		go func() {
+			ts.fm.WaitIdle()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("WaitIdle did not return after %s", step)
+		}
+	}
+	waitIdle("initial indexing")
+
+	head := ts.chain.CurrentBlock()
+	view := NewChainView(ts.chain, head.Number.Uint64(), head.Hash())
+	cutoff := head.Number.Uint64()
+	ts.historyCutoff.Store(cutoff)
+	ts.fm.SetTarget(view, cutoff, 0)
+	waitIdle("historyCutoff update")
+	if first := ts.fm.indexedRange.blocks.First(); first == 0 || first > cutoff {
+		t.Fatalf("tail unindexing did not complete: first indexed block %d, cutoff %d", first, cutoff)
+	}
+	if last := ts.fm.indexedRange.blocks.Last(); last != head.Number.Uint64() {
+		t.Fatalf("indexed head = %d, want %d", last, head.Number.Uint64())
+	}
+
+	finalBlock := cutoff - 1
+	ts.fm.SetTarget(view, cutoff, finalBlock)
+	waitIdle("finalBlock update")
+	if ts.fm.lastFinal != finalBlock {
+		t.Fatalf("finalBlock maintenance did not run: lastFinal = %d, want %d", ts.fm.lastFinal, finalBlock)
+	}
 }

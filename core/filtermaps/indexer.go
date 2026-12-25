@@ -33,7 +33,10 @@ const (
 // indexerLoop initializes and updates the log index structure according to the
 // current targetView.
 func (f *FilterMaps) indexerLoop() {
-	defer f.closeWg.Done()
+	defer func() {
+		f.clearMatcherSyncRequests()
+		f.closeWg.Done()
+	}()
 
 	if f.disabled {
 		f.reset()
@@ -52,6 +55,9 @@ func (f *FilterMaps) indexerLoop() {
 				continue
 			}
 			if err := f.init(); err != nil {
+				if errors.Is(err, errIndexerStopped) {
+					return
+				}
 				f.disableForError("initialization", err)
 				f.reset() // remove broken index from DB
 				return
@@ -59,6 +65,9 @@ func (f *FilterMaps) indexerLoop() {
 		}
 		if !f.targetHeadIndexed() {
 			if err := f.tryIndexHead(); err != nil && err != errChainUpdate {
+				if errors.Is(err, errIndexerStopped) {
+					return
+				}
 				f.disableForError("head rendering", err)
 				return
 			}
@@ -69,21 +78,31 @@ func (f *FilterMaps) indexerLoop() {
 				}
 				f.lastFinal = f.finalBlock
 			}
+			f.targetMetadataChanged = false
 			// always attempt unindexing before indexing the tail in order to
 			// ensure that a potentially dirty previously unindexed epoch is
 			// always cleaned up before any new maps are rendered.
+			f.tailMaintenance = true
 			if done, err := f.tryUnindexTail(); err != nil {
+				f.tailMaintenance = false
 				f.disableForError("tail unindexing", err)
 				return
 			} else if !done {
+				f.tailMaintenance = false
 				continue
 			}
 			if done, err := f.tryIndexTail(); err != nil {
+				f.tailMaintenance = false
+				if errors.Is(err, errIndexerStopped) {
+					return
+				}
 				f.disableForError("tail rendering", err)
 				return
 			} else if !done {
+				f.tailMaintenance = false
 				continue
 			}
+			f.tailMaintenance = false
 			// tail indexing/unindexing is done; if head is also indexed then
 			// wait here until there is a new head
 			f.waitForNewHead()
@@ -140,7 +159,7 @@ func (f *FilterMaps) SetBlockProcessing(blockProcessing bool) {
 }
 
 // WaitIdle blocks until the indexer is in an idle state while synced up to the
-// latest targetView.
+// latest targetView or has been stopped.
 func (f *FilterMaps) WaitIdle() {
 	for {
 		ch := make(chan bool)
@@ -152,6 +171,9 @@ func (f *FilterMaps) WaitIdle() {
 		case <-f.disabledCh:
 			f.closeWg.Wait()
 			return
+		case <-f.closeCh:
+			f.closeWg.Wait()
+			return
 		}
 	}
 }
@@ -159,7 +181,7 @@ func (f *FilterMaps) WaitIdle() {
 // waitForNewHead blocks until there is a new target head to index and block
 // processing has been finished.
 func (f *FilterMaps) waitForNewHead() {
-	for !f.stop && (f.blockProcessing || f.targetHeadIndexed()) {
+	for !f.stop && (f.blockProcessing || (f.targetHeadIndexed() && !f.targetMetadataChanged)) {
 		f.processSingleEvent(true)
 	}
 }
@@ -182,35 +204,31 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 	}
 	// Note: acquiring the indexLock read lock is unnecessary here,
 	// as this function is always called within the indexLoop.
-	if !f.hasTempRange {
-		for _, mb := range f.matcherSyncRequests {
-			mb.synced()
+	ready := !f.hasTempRange && equalViews(f.indexedView, f.targetView)
+	if ready {
+		for _, req := range f.takeMatcherSyncRequests() {
+			if req.ctx.Err() != nil || req.fm.isClosed() {
+				continue
+			}
+			req.synced()
 		}
-		f.matcherSyncRequests = nil
 	}
 	if blocking {
 		select {
 		case target := <-f.targetCh:
 			f.setTarget(target)
-		case mb := <-f.matcherSyncCh:
-			f.matcherSyncRequests = append(f.matcherSyncRequests, mb)
+		case <-f.matcherSyncCh:
 		case f.blockProcessing = <-f.blockProcessingCh:
 		case <-f.closeCh:
 			f.stop = true
 		case ch := <-f.waitIdleCh:
-			select {
-			case target := <-f.targetCh:
-				f.setTarget(target)
-			default:
-			}
-			ch <- !f.blockProcessing && f.targetHeadIndexed()
+			ch <- f.waitIdleReply()
 		}
 	} else {
 		select {
 		case target := <-f.targetCh:
 			f.setTarget(target)
-		case mb := <-f.matcherSyncCh:
-			f.matcherSyncRequests = append(f.matcherSyncRequests, mb)
+		case <-f.matcherSyncCh:
 		case f.blockProcessing = <-f.blockProcessingCh:
 		case <-f.closeCh:
 			f.stop = true
@@ -221,8 +239,90 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 	return true
 }
 
+func (f *FilterMaps) waitIdleReply() bool {
+	select {
+	case target := <-f.targetCh:
+		f.setTarget(target)
+	default:
+	}
+	select {
+	case f.blockProcessing = <-f.blockProcessingCh:
+	default:
+	}
+	return !f.blockProcessing && !f.targetMetadataChanged && !f.tailMaintenance && f.targetHeadIndexed()
+}
+
+// addMatcherSyncRequest queues a sync request for the indexer.
+func (f *FilterMaps) addMatcherSyncRequest(req *matcherSyncRequest) {
+	f.matcherSyncMu.Lock()
+	defer f.matcherSyncMu.Unlock()
+
+	if f.matcherSyncRequests == nil {
+		f.matcherSyncRequests = make(map[*FilterMapsMatcherBackend]map[*matcherSyncRequest]struct{})
+	}
+	pending := f.matcherSyncRequests[req.fm]
+	if pending == nil {
+		pending = make(map[*matcherSyncRequest]struct{})
+		f.matcherSyncRequests[req.fm] = pending
+	}
+	pending[req] = struct{}{}
+}
+
+// removeMatcherSyncRequest drops a canceled or abandoned sync request.
+func (f *FilterMaps) removeMatcherSyncRequest(req *matcherSyncRequest) {
+	f.matcherSyncMu.Lock()
+	defer f.matcherSyncMu.Unlock()
+
+	pending := f.matcherSyncRequests[req.fm]
+	if pending == nil {
+		return
+	}
+	delete(pending, req)
+	if len(pending) == 0 {
+		delete(f.matcherSyncRequests, req.fm)
+	}
+}
+
+// removeMatcherBackendSyncRequests drops all queued sync requests of a closed
+// matcher backend.
+func (f *FilterMaps) removeMatcherBackendSyncRequests(fm *FilterMapsMatcherBackend) {
+	f.matcherSyncMu.Lock()
+	defer f.matcherSyncMu.Unlock()
+
+	delete(f.matcherSyncRequests, fm)
+}
+
+// takeMatcherSyncRequests removes and returns all queued sync requests.
+func (f *FilterMaps) takeMatcherSyncRequests() []*matcherSyncRequest {
+	f.matcherSyncMu.Lock()
+	defer f.matcherSyncMu.Unlock()
+
+	if len(f.matcherSyncRequests) == 0 {
+		return nil
+	}
+	var pending []*matcherSyncRequest
+	for _, reqs := range f.matcherSyncRequests {
+		for req := range reqs {
+			pending = append(pending, req)
+		}
+	}
+	clear(f.matcherSyncRequests)
+	return pending
+}
+
+// clearMatcherSyncRequests releases all queued sync requests.
+func (f *FilterMaps) clearMatcherSyncRequests() {
+	f.matcherSyncMu.Lock()
+	defer f.matcherSyncMu.Unlock()
+
+	clear(f.matcherSyncRequests)
+}
+
 // setTarget updates the target chain view of the iterator.
 func (f *FilterMaps) setTarget(target targetUpdate) {
+	if f.historyCutoff != target.historyCutoff || f.finalBlock != target.finalBlock {
+		f.targetMetadataChanged = true
+	}
 	f.targetView = target.targetView
 	f.historyCutoff = target.historyCutoff
 	f.finalBlock = target.finalBlock
@@ -232,7 +332,7 @@ func (f *FilterMaps) setTarget(target targetUpdate) {
 // Should be called when targetHeadIndexed returns false. If this function
 // returns no error then either stop is true or head indexing is finished.
 func (f *FilterMaps) tryIndexHead() error {
-	headRenderer, err := f.renderMapsBefore(math.MaxUint32)
+	headRenderer, err := f.renderMapsBefore(math.MaxUint32, f.isShuttingDown)
 	if err != nil {
 		return err
 	}
@@ -297,7 +397,7 @@ func (f *FilterMaps) tryIndexTail() (bool, error) {
 		}
 		if tailRenderer == nil {
 			var err error
-			tailRenderer, err = f.renderMapsBefore(f.indexedRange.maps.First())
+			tailRenderer, err = f.renderMapsBefore(f.indexedRange.maps.First(), f.isShuttingDown)
 			if err != nil {
 				return false, err
 			}
@@ -359,6 +459,9 @@ func (f *FilterMaps) tryIndexTail() (bool, error) {
 // Note that unindexing is very quick as it only removes continuous ranges of
 // data from the database and is also called while running head indexing.
 func (f *FilterMaps) tryUnindexTail() (bool, error) {
+	wasTailMaintenance := f.tailMaintenance
+	f.tailMaintenance = true
+	defer func() { f.tailMaintenance = wasTailMaintenance }()
 	firstEpoch := f.mapEpoch(f.indexedRange.maps.First())
 	if f.indexedRange.tailPartialEpoch > 0 && firstEpoch > 0 {
 		firstEpoch--
@@ -454,5 +557,7 @@ func (f *FilterMaps) tailPartialBlocks() uint64 {
 // targetHeadIndexed returns true if the current log index is consistent with
 // targetView with its head block fully rendered.
 func (f *FilterMaps) targetHeadIndexed() bool {
-	return equalViews(f.targetView, f.indexedView) && f.indexedRange.headIndexed
+	return equalViews(f.targetView, f.indexedView) && f.indexedRange.headIndexed &&
+		!f.indexedRange.blocks.IsEmpty() &&
+		f.indexedRange.blocks.Last() == f.targetView.HeadNumber()
 }
