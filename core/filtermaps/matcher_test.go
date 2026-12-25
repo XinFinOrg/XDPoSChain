@@ -21,6 +21,8 @@ import (
 	crand "crypto/rand"
 	"errors"
 	"math/rand"
+	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -690,5 +692,344 @@ func TestMatcherRemovedBlockLookupNarrowsValidBlocks(t *testing.T) {
 	want := before.Intersection(common.NewRange(uint64(0), blockNumber))
 	if mb.validBlocks != want {
 		t.Fatalf("validBlocks = %v, want %v", mb.validBlocks, want)
+	}
+}
+
+type rangeMatcherBackend struct {
+	params       *Params
+	pointers     map[uint64]uint64
+	pointerCalls int
+	rowCalls     int
+	logCalls     int
+}
+
+func (b *rangeMatcherBackend) GetParams() *Params { return b.params }
+
+func (b *rangeMatcherBackend) GetBlockLvPointer(_ context.Context, blockNumber uint64) (uint64, error) {
+	b.pointerCalls++
+	return b.pointers[blockNumber], nil
+}
+
+func (b *rangeMatcherBackend) GetFilterMapRows(context.Context, []uint32, uint32, bool) ([]FilterRow, error) {
+	b.rowCalls++
+	return nil, nil
+}
+
+func (b *rangeMatcherBackend) GetLogByLvIndex(context.Context, uint64) (*types.Log, error) {
+	b.logCalls++
+	return nil, nil
+}
+
+func (b *rangeMatcherBackend) SyncLogIndex(context.Context) (SyncRange, error) {
+	return SyncRange{}, nil
+}
+
+func (b *rangeMatcherBackend) Close() {}
+
+// TestMatcherEmptyAndInvertedRanges checks that equal or inverted pointer
+// endpoints return no matches without map or log lookups, and that an inverted
+// block range is rejected.
+func TestMatcherEmptyAndInvertedRanges(t *testing.T) {
+	params := DefaultParams
+	if err := params.sanitize(); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name     string
+		first    uint64
+		last     uint64
+		pointers map[uint64]uint64
+	}{
+		{
+			name:     "equal zero pointers",
+			first:    0,
+			last:     5,
+			pointers: map[uint64]uint64{0: 0, 6: 0},
+		},
+		{
+			name:     "equal pointers",
+			first:    2,
+			last:     9,
+			pointers: map[uint64]uint64{2: 7, 10: 7},
+		},
+		{
+			name:     "inverted pointers",
+			first:    2,
+			last:     9,
+			pointers: map[uint64]uint64{2: 12, 10: 5},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			backend := &rangeMatcherBackend{params: &params, pointers: tt.pointers}
+			logs, err := GetPotentialMatches(context.Background(), backend, tt.first, tt.last, []common.Address{{1}}, nil)
+			if err != nil {
+				t.Fatalf("GetPotentialMatches error: %v", err)
+			}
+			if len(logs) != 0 {
+				t.Fatalf("GetPotentialMatches returned %d logs, want none", len(logs))
+			}
+			if backend.pointerCalls != 2 {
+				t.Fatalf("GetBlockLvPointer calls = %d, want 2", backend.pointerCalls)
+			}
+			if backend.rowCalls != 0 || backend.logCalls != 0 {
+				t.Fatalf("unexpected lookups: rows=%d logs=%d", backend.rowCalls, backend.logCalls)
+			}
+		})
+	}
+	backend := &rangeMatcherBackend{params: &params}
+	if _, err := GetPotentialMatches(context.Background(), backend, 5, 4, nil, nil); err == nil {
+		t.Fatal("GetPotentialMatches accepted an inverted block range")
+	}
+	if backend.pointerCalls != 0 {
+		t.Fatalf("inverted block range made %d pointer calls, want 0", backend.pointerCalls)
+	}
+}
+
+// pruningBackend serves an empty base row for one address and full base rows
+// for other values so that parent sequence pruning can be observed.
+type pruningBackend struct {
+	params         *Params
+	emptyRow       uint32
+	extensionCalls int
+}
+
+func (b *pruningBackend) GetParams() *Params { return b.params }
+
+func (b *pruningBackend) GetBlockLvPointer(context.Context, uint64) (uint64, error) {
+	return 0, nil
+}
+
+func (b *pruningBackend) GetFilterMapRows(_ context.Context, mapIndices []uint32, rowIndex uint32, baseLayerOnly bool) ([]FilterRow, error) {
+	rows := make([]FilterRow, len(mapIndices))
+	if !baseLayerOnly {
+		b.extensionCalls++
+		return rows, nil
+	}
+	if rowIndex != b.emptyRow {
+		for i := range rows {
+			rows[i] = make(FilterRow, b.params.maxRowLength(0))
+		}
+	}
+	return rows, nil
+}
+
+func (b *pruningBackend) GetLogByLvIndex(context.Context, uint64) (*types.Log, error) {
+	return nil, nil
+}
+
+func (b *pruningBackend) SyncLogIndex(context.Context) (SyncRange, error) {
+	return SyncRange{}, nil
+}
+
+func (b *pruningBackend) Close() {}
+
+func TestMatchAnyYieldsForParentPruning(t *testing.T) {
+	params := DefaultParams
+	if err := params.sanitize(); err != nil {
+		t.Fatal(err)
+	}
+	address := common.Address{1}
+	backend := &pruningBackend{
+		params:   &params,
+		emptyRow: params.rowIndex(0, 0, addressValue(address)),
+	}
+	matcher := newMatchSequence(&params, []matcher{
+		matchAny{&singleMatcher{backend: backend, value: addressValue(address)}},
+		matchAny{
+			&singleMatcher{backend: backend, value: topicValue(common.Hash{2})},
+			&singleMatcher{backend: backend, value: topicValue(common.Hash{3})},
+		},
+	})
+	instance := matcher.newInstance([]uint32{0})
+	results, err := instance.getMatchesForLayer(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backend.extensionCalls != 0 {
+		t.Fatalf("extension rows were read %d times before parent pruning", backend.extensionCalls)
+	}
+	if len(results) != 1 || results[0].mapIndex != 0 || len(results[0].matches) != 0 {
+		t.Fatalf("unexpected results: %+v", results)
+	}
+}
+
+type staticMatcher struct {
+	matches potentialMatches
+	calls   int
+}
+
+func (m *staticMatcher) newInstance(mapIndices []uint32) matcherInstance {
+	return &staticMatcherInstance{staticMatcher: m, mapIndices: slices.Clone(mapIndices)}
+}
+
+type staticMatcherInstance struct {
+	*staticMatcher
+	mapIndices []uint32
+}
+
+func (i *staticMatcherInstance) getMatchesForLayer(context.Context, uint32) ([]matcherResult, error) {
+	i.calls++
+	results := make([]matcherResult, 0, len(i.mapIndices))
+	for _, mapIndex := range i.mapIndices {
+		results = append(results, matcherResult{mapIndex: mapIndex, matches: i.matches})
+	}
+	i.mapIndices = nil
+	return results, nil
+}
+
+func (i *staticMatcherInstance) dropIndices(dropIndices []uint32) {
+	drop := make(map[uint32]struct{}, len(dropIndices))
+	for _, mapIndex := range dropIndices {
+		drop[mapIndex] = struct{}{}
+	}
+	j := 0
+	for _, mapIndex := range i.mapIndices {
+		if _, ok := drop[mapIndex]; !ok {
+			i.mapIndices[j] = mapIndex
+			j++
+		}
+	}
+	i.mapIndices = i.mapIndices[:j]
+}
+
+func TestMatchAnyUnionSemantics(t *testing.T) {
+	alts := matchAny{
+		&staticMatcher{matches: potentialMatches{3, 7}},
+		&staticMatcher{matches: potentialMatches{}},
+		&staticMatcher{matches: potentialMatches{1, 7}},
+		&staticMatcher{matches: potentialMatches{9}},
+		&staticMatcher{matches: potentialMatches{}},
+	}
+	instance := alts.newInstance([]uint32{0, 1})
+	var results []matcherResult
+	for range alts {
+		var err error
+		results, err = instance.getMatchesForLayer(context.Background(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := potentialMatches{1, 3, 7, 9}
+	if len(results) != 2 {
+		t.Fatalf("results = %d, want 2", len(results))
+	}
+	for _, result := range results {
+		if result.matches == nil || !slices.Equal(result.matches, want) {
+			t.Fatalf("map %d matches = %v, want %v", result.mapIndex, result.matches, want)
+		}
+	}
+}
+
+func TestMatchAnyAllEmptyIsNotWildcard(t *testing.T) {
+	alts := matchAny{
+		&staticMatcher{matches: potentialMatches{}},
+		&staticMatcher{matches: potentialMatches{}},
+	}
+	instance := alts.newInstance([]uint32{0})
+	var results []matcherResult
+	for range alts {
+		var err error
+		results, err = instance.getMatchesForLayer(context.Background(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(results) != 1 || results[0].matches == nil || len(results[0].matches) != 0 {
+		t.Fatalf("unexpected results: %+v", results)
+	}
+}
+
+func TestMatchAnyWildcardShortCircuits(t *testing.T) {
+	first := &staticMatcher{matches: nil}
+	second := &staticMatcher{matches: potentialMatches{1}}
+	instance := matchAny{first, second}.newInstance([]uint32{0})
+	results, err := instance.getMatchesForLayer(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || results[0].matches != nil {
+		t.Fatalf("unexpected results: %+v", results)
+	}
+	if first.calls != 1 || second.calls != 0 {
+		t.Fatalf("alternative calls = %d, %d, want 1, 0", first.calls, second.calls)
+	}
+}
+
+func TestMatchAnyDropDuringAccumulation(t *testing.T) {
+	instance := matchAny{
+		&staticMatcher{matches: potentialMatches{1}},
+		&staticMatcher{matches: potentialMatches{2}},
+	}.newInstance([]uint32{0, 1})
+	if _, err := instance.getMatchesForLayer(context.Background(), 0); err != nil {
+		t.Fatal(err)
+	}
+	instance.dropIndices([]uint32{1})
+	results, err := instance.getMatchesForLayer(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || results[0].mapIndex != 0 || !slices.Equal(results[0].matches, potentialMatches{1, 2}) {
+		t.Fatalf("unexpected results: %+v", results)
+	}
+}
+
+func TestMatchAnyUnionAllocationBound(t *testing.T) {
+	const alternatives = 2000
+	alts := make(matchAny, alternatives)
+	for i := range alts {
+		alts[i] = &staticMatcher{matches: potentialMatches{uint64(i)}}
+	}
+	instance := alts.newInstance([]uint32{0})
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	var results []matcherResult
+	for range alternatives {
+		var err error
+		if results, err = instance.getMatchesForLayer(context.Background(), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime.ReadMemStats(&after)
+
+	if len(results) != 1 || len(results[0].matches) != alternatives {
+		t.Fatalf("unexpected results: %d", len(results))
+	}
+	// The union must not be copied per alternative: the quadratic version
+	// allocates about alternatives*alternatives/2 slots here.
+	if used := after.TotalAlloc - before.TotalAlloc; used > 4<<20 {
+		t.Fatalf("union allocated %d bytes, want at most %d", used, 4<<20)
+	}
+}
+
+func TestMatchAnyEmptyAlternativesRetainSingleSentinel(t *testing.T) {
+	const alternatives = 1000
+	alts := make(matchAny, alternatives)
+	for i := range alts {
+		alts[i] = &staticMatcher{matches: potentialMatches{}}
+	}
+	instance := alts.newInstance([]uint32{0, 1}).(*matchAnyInstance)
+	for i := range alternatives {
+		results, err := instance.getMatchesForLayer(context.Background(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i < alternatives-1 {
+			for _, mapIndex := range []uint32{0, 1} {
+				if got := len(instance.results[mapIndex]); got != 1 {
+					t.Fatalf("map %d retained %d alternative results, want 1", mapIndex, got)
+				}
+			}
+			continue
+		}
+		if len(results) != 2 {
+			t.Fatalf("results = %d, want 2", len(results))
+		}
+		for _, result := range results {
+			if result.matches == nil || len(result.matches) != 0 {
+				t.Fatalf("map %d matches = %v, want non-nil empty", result.mapIndex, result.matches)
+			}
+		}
 	}
 }
