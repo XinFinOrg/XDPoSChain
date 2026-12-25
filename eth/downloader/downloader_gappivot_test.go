@@ -391,7 +391,62 @@ func TestFastSyncPivotOnV2GapBlockEmptyCandidatesAborts(t *testing.T) {
 	if _, ok := tester.ownBlocks[pivotHash]; ok {
 		t.Errorf("pivot block 450 committed despite ErrNoCandidates")
 	}
+	if len(tester.trustedPivots) != 0 {
+		t.Errorf("trusted pivots = %v, want none recorded before the gap snapshot", tester.trustedPivots)
+	}
 	if has, err := rawdb.HasXdposV2Snapshot(tester.downloader.stateDB, pivotHash); err != nil || has {
 		t.Fatalf("snapshot for pivot 450: has=%v err=%v, want not stored", has, err)
+	}
+}
+
+// TestFastSyncResumesWithStoredGapSnapshots interrupts a pinned fast sync between
+// deriving its gap snapshots and committing the pivot, by failing the write of
+// the anchor. The next cycle has to complete over the snapshots that are already
+// stored, in the same process and after a restart, which schedules the gap
+// pivots again.
+func TestFastSyncResumesWithStoredGapSnapshots(t *testing.T) {
+	t.Parallel()
+
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart %v", restart), func(t *testing.T) {
+			tester := newTester()
+			cfg := params.TestXDPoSMockChainConfig.Clone()
+			cfg.XDPoS.Epoch = 300
+			cfg.XDPoS.Gap = 150
+			cfg.XDPoS.V2.SwitchBlock = big.NewInt(0)
+			tester.configOverride = cfg
+			defer tester.terminate()
+
+			const chainLen, pivotNum = 515, 450 // gap blocks 150 and 450, the pivot itself
+			chain := testChainBase.shorten(chainLen)
+			tester.newPeer("peer", xdc166, chain)
+			pivot := chain.headerm[chain.chain[pivotNum]]
+			tester.downloader.SetPivotBlock(pivotNum, pivot.Hash(), pivot.Root)
+			assertSnapshots := func() {
+				t.Helper()
+				for _, number := range []uint64{150, 450} {
+					assertGapSnapshot(t, tester, number, chain.headerm[chain.chain[number]].Hash())
+				}
+			}
+
+			tester.trustPivotErr = errors.New("anchor write failed")
+			if err := tester.sync("peer", nil, FastSync); !errors.Is(err, tester.trustPivotErr) {
+				t.Fatalf("interrupted fast sync error = %v, want %v", err, tester.trustPivotErr)
+			}
+			if tester.HasFastBlock(pivot.Hash(), pivotNum) {
+				t.Fatal("pivot committed although its anchor was not recorded")
+			}
+			assertSnapshots()
+
+			tester.trustPivotErr = nil
+			if restart {
+				tester.downloader.SetPivotBlock(pivotNum, pivot.Hash(), pivot.Root)
+			}
+			if err := tester.sync("peer", nil, FastSync); err != nil {
+				t.Fatalf("resumed fast sync failed: %v", err)
+			}
+			assertOwnChain(t, tester, chainLen)
+			assertSnapshots()
+		})
 	}
 }

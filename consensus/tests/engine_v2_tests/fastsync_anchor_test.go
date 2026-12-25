@@ -2,11 +2,13 @@ package engine_v2_tests
 
 import (
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/params"
@@ -127,4 +129,49 @@ func TestTrustFastSyncPivotKeepsCoveringAnchor(t *testing.T) {
 
 	require.NoError(t, engine.TrustFastSyncPivot(header(925)))
 	assert.True(t, engine.HeaderOnFastSyncAnchor(header(925)), "a higher pivot did not raise the anchor")
+}
+
+// TestFastSyncAnchorConcurrentAccess records pivots while header verification
+// reads the anchor. Whatever the order of the calls, the highest pivot has to
+// remain: a lower one stored last would stop covering the blocks above it.
+func TestFastSyncAnchorConcurrentAccess(t *testing.T) {
+	t.Parallel()
+	blockchain, _, _, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 930, params.TestXDPoSMockChainConfig, nil)
+	const lowest, highest = uint64(905), uint64(925)
+
+	for round := 0; round < 20; round++ {
+		// A new engine on another database starts without an anchor.
+		db := rawdb.NewMemoryDatabase()
+		for n := lowest; n <= highest; n++ {
+			rawdb.WriteCanonicalHash(db, blockchain.GetCanonicalHash(n), n)
+		}
+		adaptor, err := XDPoS.New(blockchain.Config(), db)
+		require.NoError(t, err)
+		engine := adaptor.EngineV2
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for n := lowest; n <= highest; n++ {
+			header := blockchain.GetHeaderByNumber(n)
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				assert.NoError(t, engine.TrustFastSyncPivot(header))
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				engine.HeaderOnFastSyncAnchor(header)
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		assert.True(t, engine.HeaderOnFastSyncAnchor(blockchain.GetHeaderByNumber(highest)))
+		number, _, ok := rawdb.ReadFastSyncEpochAnchor(db)
+		assert.True(t, ok)
+		assert.Equal(t, highest, number, "stored anchor")
+		require.NoError(t, adaptor.Close())
+	}
 }

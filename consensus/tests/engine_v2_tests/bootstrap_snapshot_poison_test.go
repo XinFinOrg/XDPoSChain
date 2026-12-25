@@ -49,14 +49,7 @@ func TestReducedFirstV2SwitchIgnoresBootstrapSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	attacker := crypto.PubkeyToAddress(attackerKey.PublicKey)
 
-	// The forged S keeps the vanity and seal layout and names only the attacker.
-	forgedSwitch := types.CopyHeader(switchHeader)
-	extra := make([]byte, utils.ExtraVanity+common.AddressLength+utils.ExtraSeal)
-	copy(extra, switchHeader.Extra[:utils.ExtraVanity])
-	copy(extra[utils.ExtraVanity:], attacker[:])
-	forgedSwitch.Extra = extra
-	require.NotEqual(t, switchHeader.Hash(), forgedSwitch.Hash())
-	forgedBatch := XDPoS.NewVerifyHeadersChainReader(blockchain, []*types.Header{forgedSwitch}, nil)
+	forgedBatch := XDPoS.NewVerifyHeadersChainReader(blockchain, []*types.Header{forgeSwitchHeader(switchHeader, attacker)}, nil)
 
 	assertHonestFirstSwitchPasses := func(t *testing.T) {
 		t.Helper()
@@ -85,6 +78,21 @@ func TestReducedFirstV2SwitchIgnoresBootstrapSnapshot(t *testing.T) {
 		assertHonestFirstSwitchPasses(t)
 	})
 
+	t.Run("full verification and the re-execution guard replace a stored forged snapshot", func(t *testing.T) {
+		for name, check := range map[string]func() error{
+			"full verification":  func() error { return adaptor.VerifyHeader(blockchain, firstSwitch, true) },
+			"re-execution guard": func() error { return engine.CheckEpochSwitchMasternodes(blockchain, firstSwitch) },
+		} {
+			poisoned := engine_v2.NewSnapshot(gapNumber, gapHash, []common.Address{attacker})
+			require.NoError(t, engine_v2.StoreSnapshot(poisoned, db))
+			engine.PurgeCachesFaker()
+			assert.NoError(t, check(), name)
+			rebuilt, err := engine_v2.LoadSnapshot(db, gapHash)
+			require.NoError(t, err)
+			assert.Equal(t, honestCandidates, rebuilt.NextEpochCandidates, name)
+		}
+	})
+
 	t.Run("full verification still checks the first v2 switch", func(t *testing.T) {
 		rawdb.DeleteXdposSnapshot(db, gapHash)
 		engine.PurgeCachesFaker()
@@ -99,4 +107,41 @@ func TestReducedFirstV2SwitchIgnoresBootstrapSnapshot(t *testing.T) {
 		forgedFirst.Validators = append(forgedFirst.Validators, attacker[:]...)
 		assert.ErrorIs(t, adaptor.VerifyHeader(blockchain, forgedFirst, true), utils.ErrValidatorsNotLegit)
 	})
+}
+
+// forgeSwitchHeader returns the v2 switch header with only the attacker in its
+// masternode list. It keeps the vanity and seal layout.
+func forgeSwitchHeader(switchHeader *types.Header, attacker common.Address) *types.Header {
+	forged := types.CopyHeader(switchHeader)
+	extra := make([]byte, utils.ExtraVanity+common.AddressLength+utils.ExtraSeal)
+	copy(extra, switchHeader.Extra[:utils.ExtraVanity])
+	copy(extra[utils.ExtraVanity:], attacker[:])
+	forged.Extra = extra
+	return forged
+}
+
+// TestReducedSecondV2SwitchIgnoresBootstrapSnapshot covers a first v2 epoch that
+// skipped a round. The second v2 switch then sits below SwitchBlock+Epoch and
+// reads the bootstrap snapshot too. While a forged v2 switch header is still the
+// one the chain reader returns, the reduced check must not judge the honest
+// second switch by it.
+func TestReducedSecondV2SwitchIgnoresBootstrapSnapshot(t *testing.T) {
+	t.Parallel()
+	blockchain, _, parent, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 1798, params.TestXDPoSMockChainConfig, nil)
+	adaptor := blockchain.Engine().(*XDPoS.XDPoS)
+	config := blockchain.Config()
+	switchNumber := config.XDPoS.V2.SwitchBlock.Uint64()
+
+	// The parent has round 898. Skipping round 899 makes block 1799 the switch.
+	secondSwitch := CreateBlock(blockchain, config, parent, 1799, 900, signer.Hex(), signer, signFn, nil, nil, parent.Root().Hex()).Header()
+	isSwitch, _, err := adaptor.EngineV2.IsEpochSwitch(secondSwitch)
+	require.NoError(t, err)
+	require.True(t, isSwitch)
+	bootstrapGap, _ := config.XDPoS.GapBlockNumber(switchNumber)
+	gap, _ := config.XDPoS.GapBlockNumber(secondSwitch.Number.Uint64())
+	require.Equal(t, bootstrapGap, gap)
+
+	forged := forgeSwitchHeader(blockchain.GetHeaderByNumber(switchNumber), common.HexToAddress("0xbad"))
+	forgedStored := XDPoS.NewVerifyHeadersChainReader(blockchain, []*types.Header{forged}, nil)
+	assert.NoError(t, adaptor.VerifyHeader(forgedStored, secondSwitch, false))
 }

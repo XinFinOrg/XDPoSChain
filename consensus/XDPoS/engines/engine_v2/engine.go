@@ -163,6 +163,8 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		isInitilised: false,
 		switchPin:    chainConfig.PinnedV2SwitchBlock(),
 
+		fastSyncAnchor: loadEpochAnchor(db),
+
 		signatures: lru.NewCache[common.Hash, common.Address](utils.InMemorySnapshots),
 
 		verifiedHeaders: lru.NewCache[common.Hash, struct{}](utils.InMemorySnapshots),

@@ -3604,6 +3604,9 @@ func TestFastSyncPivotHashMismatch(t *testing.T) {
 	if len(tester.trustedPivots) != 0 {
 		t.Fatalf("trusted pivots = %v, want none after a hash mismatch", tester.trustedPivots)
 	}
+	if !tester.downloader.BackoffOnError(err) {
+		t.Fatal("a peer serving a block that contradicts the pin must be backed off")
+	}
 }
 
 // TestFastSyncConfiguredPivotHashMatch verifies that setting the correct pivot
@@ -3858,23 +3861,47 @@ func TestFastSyncBelowV2SwitchRequiresTrustedPivot(t *testing.T) {
 	}
 }
 
+// silentStatePeer never answers a node data request, so a state sync is still
+// running when the blocks are done.
+type silentStatePeer struct {
+	*downloadTesterPeer
+}
+
+func (silentStatePeer) RequestNodeData([]common.Hash, chan *eth.Response) (*eth.Request, error) {
+	return nil, eth.ErrLegacyRequest
+}
+
 // TestFastSyncShortChainNeedsNoPivot checks that a chain short enough for fast
 // sync to pick no pivot still syncs without one: every block is imported in full.
+// The state sync of the head is not needed then, so the sync must not fail when
+// the blocks are done first.
 func TestFastSyncShortChainNeedsNoPivot(t *testing.T) {
 	t.Parallel()
 
-	tester := newTester()
-	tester.configOverride = params.TestXDPoSMockChainConfig
-	defer tester.terminate()
+	for _, silent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("state withheld %v", silent), func(t *testing.T) {
+			tester := newTester()
+			tester.configOverride = params.TestXDPoSMockChainConfig
+			defer tester.terminate()
 
-	// A head at or below fsMinFullBlocks gives no pivot.
-	chain := testChainBase.shorten(fsMinFullBlocks / 2)
-	tester.newPeer("peer", xdc100, chain)
+			// A head at or below fsMinFullBlocks gives no pivot.
+			chain := testChainBase.shorten(fsMinFullBlocks / 2)
+			tester.newPeer("peer", xdc100, chain)
+			if silent {
+				if err := tester.downloader.UnregisterPeer("peer"); err != nil {
+					t.Fatal(err)
+				}
+				if err := tester.downloader.RegisterPeer("peer", xdc100, silentStatePeer{tester.peers["peer"]}); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	if err := tester.sync("peer", nil, FastSync); err != nil {
-		t.Fatalf("fast sync of a chain without a pivot failed: %v", err)
+			if err := tester.sync("peer", nil, FastSync); err != nil {
+				t.Fatalf("fast sync of a chain without a pivot failed: %v", err)
+			}
+			assertOwnChain(t, tester, chain.len())
+		})
 	}
-	assertOwnChain(t, tester, chain.len())
 }
 
 // storeSnapBlocks stores blocks 1..n of chain in tester as a fast sync commits
@@ -3926,9 +3953,9 @@ func TestFastSyncRefusalDropsStaleSnapState(t *testing.T) {
 }
 
 // TestRefuseUnanchoredFastSyncRewind checks the rewind rule shared by the
-// refusal before the download and the ones in processFastSyncContent: snap
-// data above an executed genesis head is dropped, a chain with an executed head
-// is left in place, and a trusted pivot changes nothing.
+// downloader's and the handler's refusal: snap data above an executed genesis
+// head is dropped, a chain with an executed head is left in place, and a trusted
+// pivot changes nothing.
 func TestRefuseUnanchoredFastSyncRewind(t *testing.T) {
 	t.Parallel()
 
@@ -4221,6 +4248,9 @@ func TestFastSyncResumeAtOrAbovePinnedPivot(t *testing.T) {
 				}
 				if len(tester.trustedPivots) != 0 {
 					t.Fatalf("trusted pivots = %v, want none after a mismatch", tester.trustedPivots)
+				}
+				if !tester.downloader.BackoffOnError(err) {
+					t.Fatal("a peer serving a block that contradicts the pin must be backed off")
 				}
 				if got := len(tester.ownHashes); got != tt.stored+1 {
 					t.Fatalf("local chain length = %d, want %d: nothing may be imported", got, tt.stored+1)

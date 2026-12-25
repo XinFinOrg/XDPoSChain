@@ -6,6 +6,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/ethdb"
 )
 
 // epochAnchor is a pivot header whose hash the operator pinned. Every
@@ -17,18 +18,28 @@ type epochAnchor struct {
 	number uint64
 }
 
-func (x *XDPoS_v2) anchor() epochAnchor {
-	x.fastSyncAnchorMu.Lock()
-	defer x.fastSyncAnchorMu.Unlock()
-	if x.fastSyncAnchor.hash != (common.Hash{}) {
-		return x.fastSyncAnchor
-	}
-	number, hash, ok := rawdb.ReadFastSyncEpochAnchor(x.db)
+func loadEpochAnchor(db ethdb.KeyValueReader) epochAnchor {
+	number, hash, ok := rawdb.ReadFastSyncEpochAnchor(db)
 	if !ok {
 		return epochAnchor{}
 	}
-	x.fastSyncAnchor = epochAnchor{hash: hash, number: number}
-	return x.fastSyncAnchor
+	return epochAnchor{hash: hash, number: number}
+}
+
+// covers reports whether header is the anchor or a canonical ancestor of it.
+//
+// The canonical hashes come from the database, not from a ChainReader: the
+// reader VerifyHeaders passes returns the batch's own headers by number, so a
+// side header in the batch would look canonical.
+func (a epochAnchor) covers(db ethdb.Reader, header *types.Header) bool {
+	if a.hash == (common.Hash{}) || header == nil || header.Number == nil {
+		return false
+	}
+	number := header.Number.Uint64()
+	if number > a.number || rawdb.ReadCanonicalHash(db, a.number) != a.hash {
+		return false
+	}
+	return rawdb.ReadCanonicalHash(db, number) == header.Hash()
 }
 
 // TrustFastSyncPivot records pivot as the hash-bound head of a fast sync. The
@@ -42,36 +53,26 @@ func (x *XDPoS_v2) TrustFastSyncPivot(header *types.Header) error {
 	if header == nil || header.Number == nil {
 		return errors.New("nil fast sync pivot")
 	}
-	if x.HeaderOnFastSyncAnchor(header) {
+	// Held across the write: a concurrent call could otherwise replace a higher
+	// anchor with a lower one.
+	x.fastSyncAnchorMu.Lock()
+	defer x.fastSyncAnchorMu.Unlock()
+	if x.fastSyncAnchor.covers(x.db, header) {
 		return nil
 	}
 	anchor := epochAnchor{hash: header.Hash(), number: header.Number.Uint64()}
 	if err := rawdb.WriteFastSyncEpochAnchor(x.db, anchor.number, anchor.hash); err != nil {
 		return err
 	}
-	x.fastSyncAnchorMu.Lock()
 	x.fastSyncAnchor = anchor
-	x.fastSyncAnchorMu.Unlock()
 	return nil
 }
 
 // HeaderOnFastSyncAnchor reports whether header is the pinned pivot or a
 // canonical ancestor of it. A side header at the same height is not.
-//
-// The canonical hashes come from the database, not from a ChainReader: the
-// reader VerifyHeaders passes returns the batch's own headers by number, so a
-// side header in the batch would look canonical.
 func (x *XDPoS_v2) HeaderOnFastSyncAnchor(header *types.Header) bool {
-	if header == nil || header.Number == nil {
-		return false
-	}
-	anchor := x.anchor()
-	number := header.Number.Uint64()
-	if anchor.hash == (common.Hash{}) || number > anchor.number {
-		return false
-	}
-	if rawdb.ReadCanonicalHash(x.db, anchor.number) != anchor.hash {
-		return false
-	}
-	return rawdb.ReadCanonicalHash(x.db, number) == header.Hash()
+	x.fastSyncAnchorMu.Lock()
+	anchor := x.fastSyncAnchor
+	x.fastSyncAnchorMu.Unlock()
+	return anchor.covers(x.db, header)
 }

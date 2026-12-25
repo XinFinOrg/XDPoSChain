@@ -269,13 +269,14 @@ func (x *XDPoS_v2) VerifyEpochSwitchMasternodes(chain consensus.ChainReader, hea
 // calcMasternodes would produce and validatorsMatch can apply the same order rule.
 // A missing snapshot is ErrGapSnapshotUnavailable or ErrMissingCanonicalGapHeader.
 //
-// The first v2 switch is reported as having no snapshot. Its gap snapshot is
-// built from the v2 switch header, which a reduced check has not verified
-// either: reduced v1 verification skips the checkpoint signer lists, and the
-// batch reader serves the batch's own switch header. initial() and the
-// bootstrap rebuild behind verifyQC can already have stored a snapshot from a
-// forged switch header under the honest gap hash, so comparing against it would
-// reject the honest first switch while authenticating nothing.
+// A switch that reads the bootstrap snapshot is reported as having no snapshot.
+// Switches are placed by round, so this can be the second one too: a skipped
+// round in the first v2 epoch puts it below SwitchBlock+Epoch, on the same gap
+// block. The bootstrap snapshot is built from the v2 switch header the chain
+// reader returns, which a reduced check has not verified either: reduced v1
+// verification skips the checkpoint signer lists. The comparison would
+// authenticate nothing, and it would reject an honest switch while a forged
+// switch header is still the stored canonical one.
 func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, header *types.Header, round types.Round) ([]common.Address, error) {
 	penalties := common.ExtractAddressFromBytes(header.Penalties)
 	// calcMasternodes assigns no penalties to the first v2 block, nor when no
@@ -284,8 +285,8 @@ func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, head
 	if (firstV2 || x.HookPenalty == nil) && len(penalties) != 0 {
 		return nil, utils.ErrPenaltiesNotLegit
 	}
-	if firstV2 {
-		return nil, fmt.Errorf("%w: first v2 epoch switch %d: its bootstrap snapshot comes from the unverified v2 switch header",
+	if gap, _ := x.config.GapBlockNumber(header.Number.Uint64()); gap == x.bootstrapGapNumber() {
+		return nil, fmt.Errorf("%w: epoch switch %d: its bootstrap snapshot comes from the unverified v2 switch header",
 			consensus.ErrGapSnapshotUnavailable, header.Number)
 	}
 	snap, err := x.getSnapshot(chain, header.Number.Uint64(), false)
