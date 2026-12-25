@@ -118,7 +118,14 @@ func (fm *FilterMapsMatcherBackend) GetBlockLvPointer(ctx context.Context, block
 		if fm.f.indexedRange.blocks.Count() > 0 {
 			// return index at the beginning of the last, partially indexed
 			// block (after the last fully indexed one)
-			blockNumber = fm.f.indexedRange.blocks.Last()
+			blockNumber = fm.f.indexedRange.blocks.AfterLast()
+			if _, err := fm.f.getBlockLvPointer(blockNumber); err != nil {
+				// The partially indexed block's pointer may not be committed
+				// yet while a temporary range is being written; fall back to
+				// the last fully indexed block, which is then not covered.
+				blockNumber = fm.f.indexedRange.blocks.Last()
+				fm.narrowValidBlocks(blockNumber)
+			}
 		}
 	}
 	return fm.f.getBlockLvPointer(blockNumber)
@@ -151,7 +158,58 @@ func (fm *FilterMapsMatcherBackend) GetLogByLvIndex(ctx context.Context, lvIndex
 	}
 	// Retrieving the receipts is expensive and does not access the log index.
 	// Do it without holding the lock so that it does not delay the indexer.
-	return fm.f.getLogInBlock(view, blockNumber, lvPointer, lvIndex)
+	log, err := fm.f.getLogInBlock(view, blockNumber, lvPointer, lvIndex)
+	if err == nil {
+		return log, nil
+	}
+	// A rewind between releasing the index lock and reading the receipts can
+	// remove the candidate block's header and receipts. Re-check whether the
+	// candidate is still valid under the current index state and available on
+	// the chain; if it is not, invalidate the affected range and report the log
+	// as unverified instead of returning a hard error.
+	unverified, checkErr := fm.logBlockUnverified(view, blockNumber, lvIndex)
+	if checkErr != nil {
+		return nil, checkErr
+	}
+	if unverified {
+		return nil, nil
+	}
+	return nil, err
+}
+
+// logBlockUnverified reports whether the candidate block is no longer valid
+// under the current index state or no longer available on the underlying
+// chain, narrowing validBlocks so the next SyncLogIndex excludes the affected
+// range. Index read errors are returned.
+func (fm *FilterMapsMatcherBackend) logBlockUnverified(view *ChainView, blockNumber, lvIndex uint64) (bool, error) {
+	f := fm.f
+	f.indexLock.RLock()
+	defer f.indexLock.RUnlock()
+
+	currentView := f.indexedView
+	currentBlock, _, ok, err := f.getLogBlock(lvIndex)
+	if err != nil {
+		return false, err
+	}
+	invalidated := !ok || currentBlock != blockNumber || currentView == nil || view == nil
+	if !invalidated {
+		if blockNumber > currentView.HeadNumber() || blockNumber > view.HeadNumber() {
+			invalidated = true
+		} else {
+			hash := view.BlockId(blockNumber)
+			invalidated = hash == (common.Hash{}) || currentView.BlockId(blockNumber) != hash
+			if !invalidated && view.chain.GetHeader(hash, blockNumber) == nil {
+				// A rewind can delete a block before the indexer replaces the
+				// views, while both views still resolve its cached hash.
+				invalidated = true
+			}
+		}
+	}
+	if !invalidated {
+		return false, nil
+	}
+	fm.narrowValidBlocks(blockNumber)
+	return true, nil
 }
 
 // synced delivers the sync response to the request's caller, or discards the
@@ -180,11 +238,15 @@ func (req *matcherSyncRequest) synced() {
 	}
 	indexedBlocks := f.indexedRange.blocks
 	if !f.indexedRange.headIndexed && !indexedBlocks.IsEmpty() {
-		indexedBlocks.SetAfterLast(indexedBlocks.Last()) // remove partially indexed last block
+		if _, err := f.getBlockLvPointer(indexedBlocks.AfterLast()); err != nil {
+			// The search clamp falls back to the last indexed block when the
+			// boundary pointer is missing, so that block is not covered.
+			indexedBlocks.SetAfterLast(indexedBlocks.Last())
+		}
 	}
 	syncRange := SyncRange{
 		IndexedView:   f.indexedView,
-		ValidBlocks:   fm.validBlocks,
+		ValidBlocks:   fm.validBlocks.Intersection(indexedBlocks),
 		IndexedBlocks: indexedBlocks,
 	}
 	select {
@@ -272,4 +334,13 @@ func (f *FilterMaps) updateMatchersValidRange() {
 		}
 		fm.validBlocks = fm.validBlocks.Intersection(f.indexedRange.blocks)
 	}
+}
+
+// narrowValidBlocks limits the valid block range to blocks before the given
+// block number.
+func (fm *FilterMapsMatcherBackend) narrowValidBlocks(before uint64) {
+	fm.f.matchersLock.Lock()
+	defer fm.f.matchersLock.Unlock()
+
+	fm.validBlocks = fm.validBlocks.Intersection(common.NewRange(uint64(0), before))
 }

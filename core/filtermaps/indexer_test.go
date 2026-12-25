@@ -647,6 +647,16 @@ func (tc *testChain) setHead(headNum int) {
 	tc.setTargetHead()
 }
 
+// removeBlock deletes the block and its receipts, as a rewind that removes
+// block data does.
+func (tc *testChain) removeBlock(hash common.Hash) {
+	tc.lock.Lock()
+	defer tc.lock.Unlock()
+
+	delete(tc.blocks, hash)
+	delete(tc.receipts, hash)
+}
+
 func (tc *testChain) setTargetHead() {
 	head := tc.CurrentBlock()
 	if tc.ts.fm != nil {

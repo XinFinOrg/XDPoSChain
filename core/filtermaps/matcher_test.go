@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 )
 
@@ -244,6 +245,187 @@ func TestMatcherCancelWhileWaitingForIndexLock(t *testing.T) {
 	}
 }
 
+// TestMatcherPartialHeadBoundary pins the partial-head endpoint used by the
+// matcher when the index is being rendered and the head is not complete. The
+// end pointer of a search must point at the first block after the last fully
+// indexed one, not at the last fully indexed block itself.
+func TestMatcherPartialHeadBoundary(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(100, 5, 2, 4, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	// Stop the indexer before mutating its private range so the white-box
+	// fixture does not race with the indexer loop.
+	fm := ts.fm
+	fm.Stop()
+	ts.fm = nil
+
+	const boundaryBlock = uint64(50)
+	boundaryPtr, err := fm.getBlockLvPointer(boundaryBlock)
+	if err != nil {
+		t.Fatalf("boundary block %d pointer was not committed: %v", boundaryBlock, err)
+	}
+	lastPtr, err := fm.getBlockLvPointer(boundaryBlock - 1)
+	if err != nil {
+		t.Fatalf("last block %d pointer was not committed: %v", boundaryBlock-1, err)
+	}
+	if boundaryPtr == lastPtr {
+		t.Fatalf("blocks %d and %d have identical pointers %d; clamp bug not observable", boundaryBlock-1, boundaryBlock, boundaryPtr)
+	}
+
+	fm.indexLock.Lock()
+	fm.indexedRange.blocks = common.NewRange(uint64(0), boundaryBlock)
+	fm.indexedRange.headIndexed = false
+	fm.indexedRange.headDelimiter = 0
+	if fm.indexedRange.maps.IsEmpty() {
+		t.Fatal("partial-head fixture has an empty map range")
+	}
+	fm.indexLock.Unlock()
+
+	mb := fm.NewMatcherBackend()
+	defer mb.Close()
+	got, err := mb.GetBlockLvPointer(context.Background(), boundaryBlock)
+	if err != nil {
+		t.Fatalf("GetBlockLvPointer(%d) error: %v", boundaryBlock, err)
+	}
+	if got != boundaryPtr {
+		t.Fatalf("GetBlockLvPointer(%d) returned %d, want pointer %d of blocks.AfterLast() (last pointer is %d)", boundaryBlock, got, boundaryPtr, lastPtr)
+	}
+
+	targetLog := ts.chain.receipts[ts.chain.canonical[boundaryBlock-1]][0].Logs[0]
+	logs, err := GetPotentialMatches(context.Background(), mb, boundaryBlock-1, boundaryBlock-1, []common.Address{targetLog.Address}, nil)
+	if err != nil {
+		t.Fatalf("search ending at block %d error: %v", boundaryBlock-1, err)
+	}
+	for _, log := range logs {
+		if log == targetLog {
+			return
+		}
+	}
+	t.Fatalf("search ending at block %d omitted its log %v (got %d logs)", boundaryBlock-1, targetLog, len(logs))
+}
+
+// TestMatcherPartialHeadBoundaryFallback checks that the partial-head clamp
+// falls back to the last fully indexed block when the partially indexed block's
+// pointer has not been committed yet.
+func TestMatcherPartialHeadBoundaryFallback(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(100, 5, 2, 4, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	fm := ts.fm
+	fm.Stop()
+	ts.fm = nil
+	// Keep closeCh open so synced can deliver in this stopped fixture.
+	fm.closeCh = make(chan struct{})
+
+	const boundaryBlock = uint64(50)
+	lastPtr, err := fm.getBlockLvPointer(boundaryBlock - 1)
+	if err != nil {
+		t.Fatalf("last block %d pointer was not committed: %v", boundaryBlock-1, err)
+	}
+	batch := fm.db.NewBatch()
+	rawdb.DeleteBlockLvPointer(batch, boundaryBlock)
+	if err := batch.Write(); err != nil {
+		t.Fatalf("failed to delete boundary pointer: %v", err)
+	}
+	fm.lvPointerCache.Remove(boundaryBlock)
+
+	fm.indexLock.Lock()
+	fm.indexedRange.blocks = common.NewRange(uint64(0), boundaryBlock)
+	fm.indexedRange.headIndexed = false
+	fm.indexedRange.headDelimiter = 0
+	fm.indexLock.Unlock()
+
+	mb := fm.NewMatcherBackend()
+	defer mb.Close()
+	got, err := mb.GetBlockLvPointer(context.Background(), boundaryBlock)
+	if err != nil {
+		t.Fatalf("GetBlockLvPointer(%d) error: %v", boundaryBlock, err)
+	}
+	if got != lastPtr {
+		t.Fatalf("GetBlockLvPointer(%d) returned %d, want fallback pointer %d", boundaryBlock, got, lastPtr)
+	}
+	// The fallback clamp treats the last indexed block as uncovered, so a sync
+	// response must exclude it from both the indexed and valid ranges.
+	req := &matcherSyncRequest{fm: mb, ctx: context.Background(), replyCh: make(chan SyncRange, 1)}
+	req.synced()
+	sr := <-req.replyCh
+	covered := common.NewRange(uint64(0), boundaryBlock-1)
+	if sr.IndexedBlocks != covered {
+		t.Fatalf("IndexedBlocks = %v, want %v", sr.IndexedBlocks, covered)
+	}
+	if sr.ValidBlocks != covered {
+		t.Fatalf("ValidBlocks = %v, want %v", sr.ValidBlocks, covered)
+	}
+}
+
+// TestMatcherPartialHeadBoundaryTransientFallback checks that a fallback caused
+// by a transient boundary-pointer read failure is recorded in the validity
+// baseline even if the pointer is readable again at sync time.
+func TestMatcherPartialHeadBoundaryTransientFallback(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+
+	ts.chain.addBlocks(100, 5, 2, 4, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	fm := ts.fm
+	fm.Stop()
+	ts.fm = nil
+	// Keep closeCh open so synced can deliver in this stopped fixture.
+	fm.closeCh = make(chan struct{})
+
+	const boundaryBlock = uint64(50)
+	boundaryPtr, err := fm.getBlockLvPointer(boundaryBlock)
+	if err != nil {
+		t.Fatalf("boundary block %d pointer missing: %v", boundaryBlock, err)
+	}
+	lastPtr, err := fm.getBlockLvPointer(boundaryBlock - 1)
+	if err != nil {
+		t.Fatalf("last block %d pointer missing: %v", boundaryBlock-1, err)
+	}
+	batch := fm.db.NewBatch()
+	rawdb.DeleteBlockLvPointer(batch, boundaryBlock)
+	if err := batch.Write(); err != nil {
+		t.Fatalf("failed to delete boundary pointer: %v", err)
+	}
+	fm.lvPointerCache.Remove(boundaryBlock)
+
+	fm.indexLock.Lock()
+	fm.indexedRange.blocks = common.NewRange(uint64(0), boundaryBlock)
+	fm.indexedRange.headIndexed = false
+	fm.indexedRange.headDelimiter = 0
+	fm.indexLock.Unlock()
+
+	mb := fm.NewMatcherBackend()
+	defer mb.Close()
+	got, err := mb.GetBlockLvPointer(context.Background(), boundaryBlock)
+	if err != nil {
+		t.Fatalf("GetBlockLvPointer(%d) error: %v", boundaryBlock, err)
+	}
+	if got != lastPtr {
+		t.Fatalf("GetBlockLvPointer(%d) returned %d, want fallback pointer %d", boundaryBlock, got, lastPtr)
+	}
+	// The transient read error is gone at sync time.
+	batch = fm.db.NewBatch()
+	fm.storeBlockLvPointer(batch, boundaryBlock, boundaryPtr)
+	if err := batch.Write(); err != nil {
+		t.Fatalf("failed to restore boundary pointer: %v", err)
+	}
+	req := &matcherSyncRequest{fm: mb, ctx: context.Background(), replyCh: make(chan SyncRange, 1)}
+	req.synced()
+	sr := <-req.replyCh
+	covered := common.NewRange(uint64(0), boundaryBlock-1)
+	if sr.ValidBlocks != covered {
+		t.Fatalf("ValidBlocks = %v, want %v", sr.ValidBlocks, covered)
+	}
+}
+
 // TestMatcherSyncReplyWaitsForReceiver checks that a sync reply waits for the
 // caller to receive it, that the valid baseline is only advanced on actual
 // delivery, and that an abandoned request is dropped without advancing it.
@@ -401,5 +583,112 @@ func TestMatcherSyncIndexReturnsOnStop(t *testing.T) {
 	defer cancel()
 	if _, err := mb.SyncLogIndex(ctx); err != nil {
 		t.Fatalf("SyncLogIndex after Stop error: %v", err)
+	}
+}
+
+// TestMatcherReceiptErrorPropagatesWhenBlockValid checks that a receipts lookup
+// error for a candidate block that is still valid under the index state is
+// returned rather than being treated as an unverified log.
+func TestMatcherReceiptErrorPropagatesWhenBlockValid(t *testing.T) {
+	ts, mb, _ := newMatcherTestSetup(t)
+	defer ts.close()
+	defer mb.Close()
+
+	ctx := context.Background()
+	lvIndex, err := mb.GetBlockLvPointer(ctx, 0)
+	if err != nil {
+		t.Fatalf("GetBlockLvPointer(0) error: %v", err)
+	}
+	ts.historyCutoff.Store(^uint64(0))
+	if _, err := mb.GetLogByLvIndex(ctx, lvIndex); err == nil {
+		t.Fatal("GetLogByLvIndex swallowed a receipts error for a still-valid block")
+	}
+}
+
+// TestMatcherInvalidatedLookupNarrowsValidBlocks checks that an invalidated log
+// candidate is reported as unverified and excludes the affected range from the
+// matcher's valid blocks.
+func TestMatcherInvalidatedLookupNarrowsValidBlocks(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(100, 2, 2, 2, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	fm := ts.fm
+	fm.Stop()
+	ts.fm = nil
+
+	mb := fm.NewMatcherBackend()
+	defer mb.Close()
+
+	oldView := fm.indexedView
+	const blockNumber = uint64(60)
+	lvIndex, err := fm.getBlockLvPointer(blockNumber)
+	if err != nil {
+		t.Fatalf("block %d pointer missing: %v", blockNumber, err)
+	}
+	gotBlock, _, ok, err := fm.getLogBlock(lvIndex)
+	if err != nil || !ok || gotBlock != blockNumber {
+		t.Fatalf("getLogBlock(%d) = (%d, %v, %v), want block %d", lvIndex, gotBlock, ok, err, blockNumber)
+	}
+	shortView := NewChainView(ts.chain, blockNumber-1, ts.chain.GetCanonicalHash(blockNumber-1))
+	if shortView == nil {
+		t.Fatal("failed to create shortened view")
+	}
+	fm.indexLock.Lock()
+	fm.indexedView = shortView
+	fm.indexLock.Unlock()
+
+	before := mb.validBlocks
+	unverified, err := mb.logBlockUnverified(oldView, blockNumber, lvIndex)
+	if err != nil {
+		t.Fatalf("logBlockUnverified error: %v", err)
+	}
+	if !unverified {
+		t.Fatal("logBlockUnverified accepted a candidate removed by the rewind")
+	}
+	want := before.Intersection(common.NewRange(uint64(0), blockNumber))
+	if mb.validBlocks != want {
+		t.Fatalf("validBlocks = %v, want %v", mb.validBlocks, want)
+	}
+}
+
+// TestMatcherRemovedBlockLookupNarrowsValidBlocks checks that a candidate block
+// deleted from the chain is reported as unverified even when both views still
+// resolve its hash.
+func TestMatcherRemovedBlockLookupNarrowsValidBlocks(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(100, 2, 2, 2, false)
+	ts.setHistory(0, false)
+	ts.fm.WaitIdle()
+	fm := ts.fm
+	fm.Stop()
+	ts.fm = nil
+
+	mb := fm.NewMatcherBackend()
+	defer mb.Close()
+
+	const blockNumber = uint64(60)
+	lvIndex, err := fm.getBlockLvPointer(blockNumber)
+	if err != nil {
+		t.Fatalf("block %d pointer missing: %v", blockNumber, err)
+	}
+	if gotBlock, _, ok, err := fm.getLogBlock(lvIndex); err != nil || !ok || gotBlock != blockNumber {
+		t.Fatalf("getLogBlock(%d) = (%d, %v, %v), want block %d", lvIndex, gotBlock, ok, err, blockNumber)
+	}
+	ts.chain.removeBlock(fm.indexedView.BlockId(blockNumber))
+
+	before := mb.validBlocks
+	log, err := mb.GetLogByLvIndex(context.Background(), lvIndex)
+	if err != nil {
+		t.Fatalf("GetLogByLvIndex returned error %v for a removed block", err)
+	}
+	if log != nil {
+		t.Fatalf("GetLogByLvIndex returned log %v for a removed block", log)
+	}
+	want := before.Intersection(common.NewRange(uint64(0), blockNumber))
+	if mb.validBlocks != want {
+		t.Fatalf("validBlocks = %v, want %v", mb.validBlocks, want)
 	}
 }
