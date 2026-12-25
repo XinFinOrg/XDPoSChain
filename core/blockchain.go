@@ -3368,11 +3368,14 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 					// on a stateless side block cannot make this node re-execute its
 					// ancestors. A parent without a total difficulty record is left there too:
 					// the verification reports the missing record the way every other read of
-					// it does. A non-canonical parent at or below the canonical committed block
-					// is skipped as well, since a fork below finality can never be adopted.
+					// it does. A parent below the canonical committed block is skipped as well,
+					// canonical or not, and so is a sibling of that block: a new child of either
+					// forks below finality and can never be adopted. The seal check does not
+					// cover an epoch switch here, because it is verified against the
+					// validators the header lists itself.
 					if parentNum := parent.Number.Uint64(); errors.Is(probeErr, consensus.ErrGapSnapshotUnavailable) && bc.GetTd(parent.Hash(), parentNum) != nil {
 						committed, ok := bc.canonicalCommittedNumber()
-						if !ok || parentNum > committed || bc.GetCanonicalHash(parentNum) == parent.Hash() {
+						if !ok || parentNum > committed || (parentNum == committed && bc.GetCanonicalHash(parentNum) == parent.Hash()) {
 							rebuiltEvents, rebuiltLogs, rebuildErr = bc.rebuildPrunedAncestors(parent)
 						}
 					}

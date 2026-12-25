@@ -28,6 +28,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/eth/hooks"
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
@@ -571,5 +572,92 @@ func TestV1VerifierRejectsSubnetHeader(t *testing.T) {
 	}
 	if err := engine.VerifyHeader(nil, hdr, false); !errors.Is(err, utils.ErrInvalidHeaderLayout) {
 		t.Fatalf("v1 VerifyHeader(subnet header) = %v, want %v", err, utils.ErrInvalidHeaderLayout)
+	}
+}
+
+// TestSubnetForgedEpochSwitchBelowFinalityDoesNotRebuildAncestors covers a node
+// whose old canonical blocks carry neither state nor a stored gap snapshot, as
+// after fast sync. A forged epoch-switch header on such a canonical parent below
+// the committed block reaches ErrGapSnapshotUnavailable through calcMasternodes
+// before its seal is checked at all, and its seal would pass anyway, since it
+// lists its own signer as the only validator. insertChain must not rebuild the
+// canonical history behind that parent: no child of a block below the committed
+// block can be adopted.
+func TestSubnetForgedEpochSwitchBelowFinalityDoesNotRebuildAncestors(t *testing.T) {
+	const (
+		switchNum = 2 * testEpoch       // 40
+		gapNum    = switchNum - testGap // 30
+		headNum   = switchNum + 160     // well past the 128 in-memory states
+		parentNum = uint64(switchNum - 1)
+	)
+	canon := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
+	// A transfer per block gives every block its own state root, so the old
+	// states are really gone once they leave memory.
+	sender := canon.nodes[4]
+	canon.extend(headNum, func(uint64) blockOpts {
+		return blockOpts{txs: func(*types.Header) []*types.Transaction {
+			tx := types.NewTransaction(canon.stateAtHead().GetNonce(sender.addr), sender.addr, big.NewInt(0), 21000, big.NewInt(0), nil)
+			signed, err := types.SignTx(tx, types.LatestSignerForChainID(canon.config.ChainID), sender.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return []*types.Transaction{signed}
+		}}
+	})
+	parent := canon.bc.GetHeaderByNumber(parentNum)
+	gap := canon.bc.GetHeaderByNumber(gapNum)
+	switchBlock := canon.bc.GetBlockByNumber(switchNum)
+
+	// Reopen the node on the same database so only the persisted states remain,
+	// and drop the stored snapshot of the old gap block.
+	canon.bc.Stop()
+	rawdb.DeleteXdposSnapshot(canon.db, gap.Hash())
+	node := &subnetHarness{
+		t: t, config: canon.config, db: canon.db, genesis: canon.genesis,
+		nodes: canon.nodes, byAddr: canon.byAddr, genesisMNs: canon.genesisMNs,
+		offline: canon.offline, round: canon.round,
+	}
+	node.start()
+	if node.head().NumberU64() != headNum {
+		t.Fatalf("head after restart = %d, want %d", node.head().NumberU64(), headNum)
+	}
+	if node.bc.HasState(parent.Root) || node.bc.HasState(gap.Root) {
+		t.Fatalf("expected no state for canonical blocks %d and %d after restart", parentNum, gapNum)
+	}
+	if has, _ := rawdb.HasXdposV2Snapshot(node.db, gap.Hash()); has {
+		t.Fatalf("expected no stored snapshot for gap block %d", gapNum)
+	}
+
+	// Commit a recent canonical block so the finality gate is armed.
+	qc := node.quorumCert(node.head())
+	if err := node.engine.EngineV2.SyncInfoHandler(node.bc, &types.SyncInfo{HighestQuorumCert: qc, HighestTimeoutCert: &types.TimeoutCert{}}); err != nil {
+		t.Fatalf("SyncInfoHandler: %v", err)
+	}
+	committed := node.engine.EngineV2.GetLatestCommittedBlockInfo()
+	if committed == nil || committed.Number.Uint64() <= parentNum || node.bc.GetCanonicalHash(committed.Number.Uint64()) != committed.Hash {
+		t.Fatalf("committed block = %+v, want a canonical block above %d", committed, parentNum)
+	}
+
+	// Forge the epoch switch: same parent, round and QC as the canonical one, but
+	// signed by an outsider that lists itself as the whole validator set.
+	attackerKey, _ := crypto.GenerateKey()
+	attacker := crypto.PubkeyToAddress(attackerKey.PublicKey)
+	forgedHeader := types.CopyHeader(switchBlock.Header())
+	forgedHeader.Validators = types.PackAddresses([]common.Address{attacker})
+	forgedHeader.Coinbase = attacker
+	node.seal(forgedHeader, attackerKey)
+	forged := types.NewBlockWithHeader(forgedHeader).WithBody(*switchBlock.Body())
+
+	if err := node.engine.VerifyHeader(node.bc, forgedHeader, true); !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+		t.Fatalf("VerifyHeader(forged epoch switch) = %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
+	}
+	if _, err := node.bc.InsertChain(types.Blocks{forged}); err == nil {
+		t.Fatal("InsertChain accepted a forged epoch-switch block")
+	}
+	if node.bc.HasState(parent.Root) || node.bc.HasState(gap.Root) {
+		t.Fatalf("forged epoch switch on canonical parent %d below committed block %d rebuilt its ancestors", parentNum, committed.Number.Uint64())
+	}
+	if node.head().NumberU64() != headNum {
+		t.Fatalf("head = %d, want unchanged %d", node.head().NumberU64(), headNum)
 	}
 }

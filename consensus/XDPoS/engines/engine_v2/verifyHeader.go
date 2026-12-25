@@ -232,8 +232,10 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 	}
 
 	// Check subnet fields after the seal and leader turn so a forged or
-	// off-turn header cannot return ErrGapSnapshotUnavailable and trigger
-	// pruned-ancestor rebuilds.
+	// off-turn block after a gap block cannot return ErrGapSnapshotUnavailable
+	// and trigger pruned-ancestor rebuilds. An epoch switch can still return it
+	// from calcMasternodes above, before its seal is checked against the
+	// validators it lists itself; insertChain bounds that with its finality gate.
 	if x.config.IsSubnet {
 		if err := x.verifySubnetHeader(chain, header, fullVerify); err != nil {
 			return err
