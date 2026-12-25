@@ -34,6 +34,10 @@ import (
 )
 
 var (
+	errIndexerStopped = errors.New("indexer stopped")
+)
+
+var (
 	mapCountGauge           = metrics.NewRegisteredGauge("filtermaps/maps/count", nil)          // actual number of rendered maps
 	mapLogValueMeter        = metrics.NewRegisteredMeter("filtermaps/maps/logvalues", nil)      // number of log values processed
 	mapBlockMeter           = metrics.NewRegisteredMeter("filtermaps/maps/blocks", nil)         // number of block delimiters processed
@@ -375,9 +379,6 @@ func (f *FilterMaps) init() error {
 		return err
 	}
 
-	f.indexLock.Lock()
-	defer f.indexLock.Unlock()
-
 	var bestIdx, bestLen int
 	for idx, checkpointList := range checkpoints {
 		// binary search for the last matching epoch head
@@ -385,11 +386,17 @@ func (f *FilterMaps) init() error {
 		for min < max {
 			mid := (min + max + 1) / 2
 			cp := checkpointList[mid-1]
-			if cp.BlockNumber <= f.targetView.HeadNumber() && f.targetView.BlockId(cp.BlockNumber) == cp.BlockId {
-				min = mid
-			} else {
-				max = mid - 1
+			if cp.BlockNumber <= f.targetView.HeadNumber() {
+				blockId, ok := f.targetView.blockHashWhile(cp.BlockNumber, f.isShuttingDown)
+				if !ok {
+					return errIndexerStopped
+				}
+				if blockId == cp.BlockId {
+					min = mid
+					continue
+				}
 			}
+			max = mid - 1
 		}
 		if max > bestLen {
 			bestIdx, bestLen = idx, max
@@ -402,6 +409,10 @@ func (f *FilterMaps) init() error {
 	if initBlockNumber < f.historyCutoff {
 		return errors.New("cannot start indexing before history cutoff point")
 	}
+
+	f.indexLock.Lock()
+	defer f.indexLock.Unlock()
+
 	batch := f.db.NewBatch()
 	for epoch := range bestLen {
 		cp := checkpoints[bestIdx][epoch]

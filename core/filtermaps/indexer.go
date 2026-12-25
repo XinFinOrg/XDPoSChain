@@ -55,6 +55,9 @@ func (f *FilterMaps) indexerLoop() {
 				continue
 			}
 			if err := f.init(); err != nil {
+				if errors.Is(err, errIndexerStopped) {
+					return
+				}
 				f.disableForError("initialization", err)
 				f.reset() // remove broken index from DB
 				return
@@ -62,6 +65,9 @@ func (f *FilterMaps) indexerLoop() {
 		}
 		if !f.targetHeadIndexed() {
 			if err := f.tryIndexHead(); err != nil && err != errChainUpdate {
+				if errors.Is(err, errIndexerStopped) {
+					return
+				}
 				f.disableForError("head rendering", err)
 				return
 			}
@@ -87,6 +93,9 @@ func (f *FilterMaps) indexerLoop() {
 			}
 			if done, err := f.tryIndexTail(); err != nil {
 				f.tailMaintenance = false
+				if errors.Is(err, errIndexerStopped) {
+					return
+				}
 				f.disableForError("tail rendering", err)
 				return
 			} else if !done {
@@ -260,7 +269,7 @@ func (f *FilterMaps) setTarget(target targetUpdate) {
 // Should be called when targetHeadIndexed returns false. If this function
 // returns no error then either stop is true or head indexing is finished.
 func (f *FilterMaps) tryIndexHead() error {
-	headRenderer, err := f.renderMapsBefore(math.MaxUint32)
+	headRenderer, err := f.renderMapsBefore(math.MaxUint32, f.isShuttingDown)
 	if err != nil {
 		return err
 	}
@@ -325,7 +334,7 @@ func (f *FilterMaps) tryIndexTail() (bool, error) {
 		}
 		if tailRenderer == nil {
 			var err error
-			tailRenderer, err = f.renderMapsBefore(f.indexedRange.maps.First())
+			tailRenderer, err = f.renderMapsBefore(f.indexedRange.maps.First(), f.isShuttingDown)
 			if err != nil {
 				return false, err
 			}
