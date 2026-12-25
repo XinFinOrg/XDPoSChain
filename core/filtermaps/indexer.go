@@ -33,7 +33,10 @@ const (
 // indexerLoop initializes and updates the log index structure according to the
 // current targetView.
 func (f *FilterMaps) indexerLoop() {
-	defer f.closeWg.Done()
+	defer func() {
+		f.matcherSyncRequests = nil
+		f.closeWg.Done()
+	}()
 
 	if f.disabled {
 		f.reset()
@@ -182,18 +185,25 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 	}
 	// Note: acquiring the indexLock read lock is unnecessary here,
 	// as this function is always called within the indexLoop.
-	if !f.hasTempRange {
-		for _, mb := range f.matcherSyncRequests {
-			mb.synced()
+	ready := !f.hasTempRange
+	var pending []*matcherSyncRequest
+	for _, req := range f.matcherSyncRequests {
+		if req.ctx.Err() != nil {
+			continue
 		}
-		f.matcherSyncRequests = nil
+		if ready {
+			req.synced()
+			continue
+		}
+		pending = append(pending, req)
 	}
+	f.matcherSyncRequests = pending
 	if blocking {
 		select {
 		case target := <-f.targetCh:
 			f.setTarget(target)
-		case mb := <-f.matcherSyncCh:
-			f.matcherSyncRequests = append(f.matcherSyncRequests, mb)
+		case req := <-f.matcherSyncCh:
+			f.matcherSyncRequests = append(f.matcherSyncRequests, req)
 		case f.blockProcessing = <-f.blockProcessingCh:
 		case <-f.closeCh:
 			f.stop = true
@@ -209,8 +219,8 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 		select {
 		case target := <-f.targetCh:
 			f.setTarget(target)
-		case mb := <-f.matcherSyncCh:
-			f.matcherSyncRequests = append(f.matcherSyncRequests, mb)
+		case req := <-f.matcherSyncCh:
+			f.matcherSyncRequests = append(f.matcherSyncRequests, req)
 		case f.blockProcessing = <-f.blockProcessingCh:
 		case <-f.closeCh:
 			f.stop = true
