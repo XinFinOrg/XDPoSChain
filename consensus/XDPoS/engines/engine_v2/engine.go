@@ -114,6 +114,12 @@ type XDPoS_v2 struct {
 	ForensicsProcessor *Forensics
 
 	votePoolCollectionTime time.Time
+
+	// fastSyncAnchor is the pivot of a fast sync whose hash the operator pinned.
+	// fastSyncAnchorMu guards it. Header verification reads it without holding
+	// x.lock, so it has its own mutex.
+	fastSyncAnchor   epochAnchor
+	fastSyncAnchorMu sync.Mutex
 }
 
 func New(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh chan int, newRoundCh chan types.Round) (*XDPoS_v2, error) {
@@ -156,6 +162,8 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 		db:           db,
 		isInitilised: false,
 		switchPin:    chainConfig.PinnedV2SwitchBlock(),
+
+		fastSyncAnchor: loadEpochAnchor(db),
 
 		signatures: lru.NewCache[common.Hash, common.Address](utils.InMemorySnapshots),
 

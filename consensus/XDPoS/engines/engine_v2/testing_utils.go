@@ -23,6 +23,14 @@ func (x *XDPoS_v2) SetNewRoundFaker(blockChainReader consensus.ChainReader, newR
 	x.relayRound.Store(uint64(newRound))
 }
 
+// PurgeCachesFaker drops the cached gap snapshots and verified headers, so the
+// next snapshot lookup reads the database and the next verification runs its
+// checks. For tests only.
+func (x *XDPoS_v2) PurgeCachesFaker() {
+	x.snapshots.Purge()
+	x.verifiedHeaders.Purge()
+}
+
 // for test only
 func (x *XDPoS_v2) ProcessQCFaker(chain consensus.ChainReader, qc *types.QuorumCert) error {
 	x.lock.Lock()
