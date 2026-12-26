@@ -455,7 +455,7 @@ func TestApplyMessageEIP2780Intrinsic(t *testing.T) {
 	amsterdam := params.TestChainConfig.Clone()
 	amsterdam.AmsterdamBlock = big.NewInt(0)
 
-	apply := func(t *testing.T, msg *Message, gasLimit uint64) (*ExecutionResult, *state.StateDB, error) {
+	apply := func(t *testing.T, msg *Message, gasLimit uint64, setup func(*state.StateDB)) (*ExecutionResult, *state.StateDB, error) {
 		t.Helper()
 
 		statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
@@ -463,6 +463,9 @@ func TestApplyMessageEIP2780Intrinsic(t *testing.T) {
 			t.Fatalf("failed to open state: %v", err)
 		}
 		statedb.SetBalance(msg.From, big.NewInt(1_000_000), 0)
+		if setup != nil {
+			setup(statedb)
+		}
 		header := &types.Header{
 			Number:     common.Big1,
 			Difficulty: new(big.Int),
@@ -480,11 +483,16 @@ func TestApplyMessageEIP2780Intrinsic(t *testing.T) {
 		name  string
 		to    *common.Address
 		value *big.Int
+		setup func(*state.StateDB)
 	}{
-		{"zero-value call", &testReceiver, new(big.Int)},
-		{"value transfer", &testReceiver, big.NewInt(1)},
-		{"self-transfer", &testSender, big.NewInt(1)},
-		{"contract creation", nil, new(big.Int)},
+		{"zero-value call", &testReceiver, new(big.Int), nil},
+		// The recipient exists, so the transaction-level account-creation
+		// charge does not apply and the intrinsic base stays the threshold.
+		{"value transfer", &testReceiver, big.NewInt(1), func(db *state.StateDB) {
+			db.SetNonce(testReceiver, 1, 0)
+		}},
+		{"self-transfer", &testSender, big.NewInt(1), nil},
+		{"contract creation", nil, new(big.Int), nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			msg := newTestMessage()
@@ -502,12 +510,12 @@ func TestApplyMessageEIP2780Intrinsic(t *testing.T) {
 			}
 			// At the intrinsic limit the message is valid. Account creation for
 			// contract deployment is part of the intrinsic state gas; a plain
-			// value transfer no longer charges it inside EVM.Call after T16-c.
+			// value transfer to an existing recipient adds nothing on top.
 			successGas := intrinsic.Sum()
-			if res, _, err := apply(t, msg, intrinsic.Sum()-1); res != nil || !errors.Is(err, ErrIntrinsicGas) {
+			if res, _, err := apply(t, msg, intrinsic.Sum()-1, tt.setup); res != nil || !errors.Is(err, ErrIntrinsicGas) {
 				t.Fatalf("below intrinsic: result=%v err=%v, want ErrIntrinsicGas", res, err)
 			}
-			res, statedb, err := apply(t, msg, successGas)
+			res, statedb, err := apply(t, msg, successGas, tt.setup)
 			if err != nil || res == nil {
 				t.Fatalf("at intrinsic: result=%v err=%v", res, err)
 			}

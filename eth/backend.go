@@ -52,6 +52,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/eth/gasprice"
 	"github.com/XinFinOrg/XDPoSChain/eth/hooks"
 	ethproto "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
+	"github.com/XinFinOrg/XDPoSChain/eth/protocols/webtx"
 	"github.com/XinFinOrg/XDPoSChain/eth/tracers"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/event"
@@ -749,7 +750,9 @@ func (e *Ethereum) BloomIndexer() *core.ChainIndexer   { return e.bloomIndexer }
 
 // Protocols returns all the currently configured
 func (e *Ethereum) Protocols() []p2p.Protocol {
-	return ethproto.MakeProtocols(ethHandler{e.handler})
+	protos := ethproto.MakeProtocols(ethHandler{e.handler})
+	protos = append(protos, webtx.NewProtocol(e.handler.txpool))
+	return protos
 }
 
 // Start implements node.Lifecycle, starting all internal goroutines needed by the

@@ -527,13 +527,32 @@ func opSload(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	return nil, nil
 }
 
+// meteredStateSetter is implemented by state wrappers that need to preserve
+// the invocation's storage original across gas-metered SSTORE writes.
+type meteredStateSetter interface {
+	SetStateMetered(common.Address, common.Hash, common.Hash) common.Hash
+}
+
+// meteredStateReader is implemented by state wrappers that need to keep the
+// storage original used to price an SSTORE separate from callback reads.
+type meteredStateReader interface {
+	GetStateAndCommittedStateMetered(common.Address, common.Hash) (common.Hash, common.Hash)
+}
+
 func opSstore(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if evm.readOnly {
 		return nil, ErrWriteProtection
 	}
 	loc := scope.Stack.pop()
 	val := scope.Stack.pop()
-	evm.StateDB.SetState(scope.Contract.Address(), loc.Bytes32(), val.Bytes32())
+	hash, value := loc.Bytes32(), val.Bytes32()
+	// Gas-metered SSTOREs preserve the runtime invocation's pinned originals;
+	// embedder writes through the exposed StateDB bypass this hook.
+	if setter, ok := evm.StateDB.(meteredStateSetter); ok {
+		setter.SetStateMetered(scope.Contract.Address(), hash, value)
+	} else {
+		evm.StateDB.SetState(scope.Contract.Address(), hash, value)
+	}
 	return nil, nil
 }
 

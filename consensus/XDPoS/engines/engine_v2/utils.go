@@ -473,12 +473,17 @@ func (x *XDPoS_v2) getBlockByEpochNumberInCache(chain consensus.ChainReader, est
 	return nil
 }
 
+// errNoEpochSwitchInSearch reports that binarySearchBlockByEpochNumber read every header it
+// needed and none of them is the epoch switch of the target epoch: all rounds of that epoch
+// were missed, so the epoch has no switch block. It is not missing data.
+var errNoEpochSwitchInSearch = errors.New("no epoch switch header in binary search (all rounds in this epoch are missed, which is very rare)")
+
 func (x *XDPoS_v2) binarySearchBlockByEpochNumber(chain consensus.ChainReader, targetEpochNum uint64, start, end uint64) (*types.BlockInfo, *types.Header, error) {
 	// `end` must be larger than the target and `start` could be the target
 	for start < end {
 		header := chain.GetHeaderByNumber((start + end) / 2)
 		if header == nil {
-			return nil, nil, errors.New("header nil in binary search")
+			return nil, nil, fmt.Errorf("%w: header %d nil in binary search", consensus.ErrMissingHistoryBlock, (start+end)/2)
 		}
 		isEpochSwitch, epochNum, err := x.IsEpochSwitch(header)
 		if err != nil {
@@ -520,7 +525,7 @@ func (x *XDPoS_v2) binarySearchBlockByEpochNumber(chain consensus.ChainReader, t
 			start = nextStart
 		}
 	}
-	return nil, nil, errors.New("no epoch switch header in binary search (all rounds in this epoch are missed, which is very rare)")
+	return nil, nil, errNoEpochSwitchInSearch
 }
 
 func (x *XDPoS_v2) GetBlockByEpochNumber(chain consensus.ChainReader, targetEpochNum uint64) (*types.BlockInfo, error) {
