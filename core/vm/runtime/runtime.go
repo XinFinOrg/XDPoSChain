@@ -130,8 +130,12 @@ func Execute(code, input []byte, cfg *Config) ([]byte, *state.StateDB, error) {
 	cfg.State.CreateAccount(address)
 	// set the receiver's (the executing contract) code for execution.
 	cfg.State.SetCode(address, code)
+	limit := cfg.GasLimit
+	if rules.IsAmsterdam {
+		limit = min(cfg.GasLimit, params.MaxTxGas)
+	}
 	// Call the code with the given configuration.
-	initialGas := vm.NewGasBudget(cfg.GasLimit, 0)
+	initialGas := vm.NewGasBudget(limit, cfg.GasLimit-limit)
 	ret, leftOverGas, err := vmenv.Call(
 		cfg.Origin,
 		common.BytesToAddress([]byte("contract")),
@@ -168,8 +172,12 @@ func Create(input []byte, cfg *Config) ([]byte, common.Address, uint64, error) {
 	// - reset transient storage(eip 1153)
 	cfg.State.Prepare(rules, cfg.Origin, cfg.Coinbase, nil, vm.ActivePrecompiles(rules), nil)
 
+	limit := cfg.GasLimit
+	if rules.IsAmsterdam {
+		limit = min(cfg.GasLimit, params.MaxTxGas)
+	}
 	// Call the code with the given configuration.
-	initialGas := vm.NewGasBudget(cfg.GasLimit, 0)
+	initialGas := vm.NewGasBudget(limit, cfg.GasLimit-limit)
 	code, address, leftOverGas, _, err := vmenv.Create(
 		cfg.Origin,
 		input,
@@ -203,8 +211,12 @@ func Call(address common.Address, input []byte, cfg *Config) ([]byte, uint64, er
 	// - reset transient storage(eip 1153)
 	statedb.Prepare(rules, cfg.Origin, cfg.Coinbase, &address, vm.ActivePrecompiles(rules), nil)
 
+	limit := cfg.GasLimit
+	if rules.IsAmsterdam {
+		limit = min(cfg.GasLimit, params.MaxTxGas)
+	}
 	// Call the code with the given configuration.
-	initialGas := vm.NewGasBudget(cfg.GasLimit, 0)
+	initialGas := vm.NewGasBudget(limit, cfg.GasLimit-limit)
 	ret, leftOverGas, err := vmenv.Call(
 		cfg.Origin,
 		address,
