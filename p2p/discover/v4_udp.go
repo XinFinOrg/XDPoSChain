@@ -542,7 +542,8 @@ func (t *UDPv4) readLoop(unhandled chan<- ReadPacket) {
 			t.log.Debug("Bad discv4 packet", "addr", from, "err", err)
 		} else if err != nil && unhandled != nil {
 			select {
-			case unhandled <- ReadPacket{buf[:nbytes], from}:
+			// buf is reused for the next read, so the receiver needs its own copy.
+			case unhandled <- ReadPacket{bytes.Clone(buf[:nbytes]), from}:
 			default:
 			}
 		}
