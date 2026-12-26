@@ -470,9 +470,11 @@ func (hc *HeaderChain) InsertHeaderChain(chain []*types.Header, writeHeader WhCa
 // stored record outlives a restart.
 func (hc *HeaderChain) RejectEpochSwitch(header *types.Header) error {
 	number, hash := header.Number.Uint64(), header.Hash()
+	// Held across the write: a rewind in between would find nothing to delete on disk and drop
+	// the hash from memory, which leaves a stored record that no later rewind clears.
 	hc.rejectedLock.Lock()
+	defer hc.rejectedLock.Unlock()
 	hc.rejectedEpochSwitches[hash] = number
-	hc.rejectedLock.Unlock()
 	return rawdb.WriteRejectedEpochSwitch(hc.chainDb, number, hash)
 }
 
@@ -691,6 +693,7 @@ func (hc *HeaderChain) SetHead(head uint64, updateFn UpdateHeadBlocksCallback, d
 	var (
 		parentHash common.Hash
 		batch      = hc.chainDb.NewBatch()
+		reached    = head // below head once a missing parent sends the rewind back to genesis
 
 		start    = time.Now()
 		reported = time.Now()
@@ -711,6 +714,7 @@ func (hc *HeaderChain) SetHead(head uint64, updateFn UpdateHeadBlocksCallback, d
 		parent := hc.GetHeader(hdr.ParentHash, num-1)
 		if parent == nil {
 			parent = hc.genesisHeader
+			reached = parent.Number.Uint64()
 		}
 		parentHash = hdr.ParentHash
 		// Notably, since geth has the possibility for setting the head to a low
@@ -861,7 +865,7 @@ func (hc *HeaderChain) SetHead(head uint64, updateFn UpdateHeadBlocksCallback, d
 	// Clean up bad block records for blocks above the new head. Bad blocks at or
 	// below the new head are kept for debugging and operator review.
 	rawdb.DeleteBadBlocksAbove(hc.chainDb, head)
-	hc.forgetRejectedEpochSwitchesAbove(head)
+	hc.forgetRejectedEpochSwitchesAbove(reached)
 	// Clear out any stale content from the caches
 	hc.headerCache.Purge()
 	hc.tdCache.Purge()

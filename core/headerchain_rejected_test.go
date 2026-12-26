@@ -20,7 +20,9 @@ import (
 	"errors"
 	"math/big"
 	"testing"
+	"time"
 
+	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/ethash"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
@@ -119,17 +121,42 @@ func TestRejectedEpochSwitchUnstored(t *testing.T) {
 func TestRejectedEpochSwitchRewind(t *testing.T) {
 	for _, test := range []struct {
 		name     string
+		prepare  func(blockchain *BlockChain, headers []*types.Header)
 		head     uint64
 		wantKept bool
 	}{
 		{name: "above the rejected header", head: 6, wantKept: true},
 		{name: "to the rejected header", head: 5, wantKept: true},
 		{name: "below the rejected header", head: 4, wantKept: false},
+		{
+			name: "above the rejected header, back to genesis over a missing parent",
+			prepare: func(blockchain *BlockChain, headers []*types.Header) {
+				rawdb.DeleteHeader(blockchain.ChainDb(), headers[8].Hash(), 9)
+				blockchain.hc.headerCache.Purge()
+			},
+			head:     6,
+			wantKept: false,
+		},
+		{
+			name: "above the rejected header, from a head already below it",
+			prepare: func(blockchain *BlockChain, headers []*types.Header) {
+				var hashes []common.Hash
+				for _, header := range headers[4:] {
+					hashes = append(hashes, header.Hash())
+				}
+				blockchain.Rollback(hashes)
+			},
+			head:     6,
+			wantKept: true,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			blockchain, headers := rejectedTestChain(t)
 			if err := blockchain.RejectEpochSwitch(headers[4]); err != nil {
 				t.Fatal(err)
+			}
+			if test.prepare != nil {
+				test.prepare(blockchain, headers)
 			}
 			if err := blockchain.SetHead(test.head); err != nil {
 				t.Fatal(err)
@@ -146,6 +173,42 @@ func TestRejectedEpochSwitchRewind(t *testing.T) {
 				t.Errorf("header refused = %v (%v), want %v", refused, err, test.wantKept)
 			}
 		})
+	}
+}
+
+type beforePutDB struct {
+	ethdb.Database
+	beforePut func()
+}
+
+func (db beforePutDB) Put(key, value []byte) error {
+	db.beforePut()
+	return db.Database.Put(key, value)
+}
+
+// TestRejectedEpochSwitchRewindDuringWrite rewinds below the rejected header while its record is
+// being written. The rewind has to clear that record too, whichever of the two finishes first.
+func TestRejectedEpochSwitchRewindDuringWrite(t *testing.T) {
+	blockchain, headers := rejectedTestChain(t)
+	rewound := make(chan struct{})
+	db := blockchain.hc.chainDb
+	blockchain.hc.chainDb = beforePutDB{db, func() {
+		go func() {
+			blockchain.hc.forgetRejectedEpochSwitchesAbove(4)
+			close(rewound)
+		}()
+		// Long enough for the rewind to finish when nothing holds it back.
+		select {
+		case <-rewound:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}}
+	if err := blockchain.RejectEpochSwitch(headers[4]); err != nil {
+		t.Fatal(err)
+	}
+	<-rewound
+	if stored, err := rawdb.ReadRejectedEpochSwitches(db); err != nil || len(stored) != 0 {
+		t.Fatalf("stored rejections after the rewind = (%v, %v), want none", stored, err)
 	}
 }
 
