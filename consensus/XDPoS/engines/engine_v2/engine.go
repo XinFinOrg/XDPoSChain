@@ -94,7 +94,23 @@ type XDPoS_v2 struct {
 	// lockQuorumCert in XDPoS Consensus 2.0, used in voting rule
 	lockQuorumCert     *types.QuorumCert
 	highestTimeoutCert *types.TimeoutCert
-	highestCommitBlock *types.BlockInfo
+	// highestCommitBlock is the committed block. Every write holds x.lock and commitMu, so a
+	// read under either lock sees a value that cannot change until the lock is released.
+	// GetLatestCommittedBlockInfo loads it without a lock.
+	highestCommitBlock atomic.Pointer[types.BlockInfo]
+	// commitMu serialises the publication of a new committed block with a chain reorg that
+	// checked the committed block and is still rewriting the canonical chain (see
+	// HoldCommittedBlock). It is a leaf lock: its holder takes no other lock. Writers take it
+	// while holding x.lock, so a holder of commitMu must never wait on x.lock.
+	commitMu sync.Mutex
+	// provenCommit and provenDescendants cache the ancestry proofs of
+	// conflictsWithCommittedBlock: blocks known to descend from the committed
+	// block provenCommit. Ancestry is linked by hash, so a proof never goes
+	// stale and no reorg touches it. The cache is dropped only when the commit
+	// moves, because a block that descends from the old commit may sit on a
+	// branch off the new one. Protected by lock.
+	provenCommit      common.Hash
+	provenDescendants *lru.Cache[common.Hash, struct{}]
 	// votedRoundErr is set when the highest voted round persisted by an
 	// earlier run cannot be read. The round is then unknown, and sendVote
 	// refuses to vote while it is set. Protected by lock.
@@ -180,18 +196,11 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 			Round:      types.Round(0),
 			Signatures: []types.Signature{},
 		},
-		highestQuorumCert: &types.QuorumCert{
-			ProposedBlockInfo: &types.BlockInfo{
-				Hash:   common.Hash{},
-				Round:  types.Round(0),
-				Number: big.NewInt(0),
-			},
-			Signatures: []types.Signature{},
-			GapNumber:  0,
-		},
+		highestQuorumCert:  blankQuorumCert(),
 		highestVotedRound:  types.Round(0),
-		highestCommitBlock: nil,
 		ForensicsProcessor: NewForensics(),
+
+		provenDescendants: lru.NewCache[common.Hash, struct{}](provenDescendantsLimit),
 	}
 	// Resume from the highest round this node voted in before a restart, so
 	// that it does not vote in that round again. A record that cannot be read
@@ -210,6 +219,19 @@ func newEngine(chainConfig *params.ChainConfig, db ethdb.Database, minePeriodCh 
 	config.V2.BuildConfigIndex()
 
 	return engine, nil
+}
+
+// blankQuorumCert certifies no block: initial reads its zero hash as not initialised.
+func blankQuorumCert() *types.QuorumCert {
+	return &types.QuorumCert{
+		ProposedBlockInfo: &types.BlockInfo{
+			Hash:   common.Hash{},
+			Round:  types.Round(0),
+			Number: big.NewInt(0),
+		},
+		Signatures: []types.Signature{},
+		GapNumber:  0,
+	}
 }
 
 // Close stops the periodic pool hygiene job and the countdown timer, and
@@ -321,9 +343,9 @@ func (x *XDPoS_v2) ResetHighestVotedRound() error {
 }
 
 // ensureInitialised runs initial once, for the paths that reach the engine before Initial did:
-// a node started below the v2 switch block meets its first v2 header in header verification or
-// in YourTurn. Both run concurrently with each other, so the flag is checked again under the
-// write lock that initial requires, and only one of them initialises.
+// a node started below the v2 switch block, or rewound to it or below, meets its first v2 header
+// in header verification or in YourTurn. Both run concurrently with each other, so the flag is
+// checked again under the write lock that initial requires, and only one of them initialises.
 // Must not be called with x.lock held: RWMutex is not reentrant.
 func (x *XDPoS_v2) ensureInitialised(chain consensus.ChainReader, header *types.Header) error {
 	x.lock.RLock()
@@ -375,9 +397,11 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 			Signatures:        nil,
 			GapNumber:         gapNumber,
 		}
-		// can not call processQC because round is equal to default
-		x.currentRound = 1
-		x.relayRound.Store(1)
+		// After a rewind the round is already higher and still live, so it is not lowered.
+		if x.currentRound < 1 {
+			x.currentRound = 1
+			x.relayRound.Store(1)
+		}
 		x.highestQuorumCert = quorumCert
 	} else {
 		log.Info("[initial] highest QC from current header")
@@ -407,7 +431,7 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 	// Only kick-off if it is V2 switch block
 	// Otherwise it is a lagging node, already kick-off in `processQC`
 	if header.Number.Cmp(x.config.V2.SwitchBlock) == 0 {
-		x.timeoutWorker.Reset(chain, 0, 0)
+		x.timeoutWorker.Reset(chain, x.currentRound, x.highestQuorumCert.ProposedBlockInfo.Round)
 	}
 	x.isInitilised = true
 
@@ -912,9 +936,12 @@ func (x *XDPoS_v2) SyncInfoHandler(chain consensus.ChainReader, syncInfo *types.
 		1. processQC
 		2. processTC
 	*/
-	err := x.processQC(chain, syncInfo.HighestQuorumCert)
-	if err != nil {
-		return err
+	// A QC that conflicts with the committed block is refused, but the TC is
+	// verified and processed on its own: it can still advance the round. The
+	// refusal is reported once the TC is handled.
+	qcErr := x.processQC(chain, syncInfo.HighestQuorumCert)
+	if qcErr != nil && !errors.Is(qcErr, utils.ErrQCConflictsWithCommit) {
+		return qcErr
 	}
 	// The head can move between VerifySyncInfoMessage and this call, so verify
 	// the certificate here, where processTC advances the round.
@@ -922,13 +949,16 @@ func (x *XDPoS_v2) SyncInfoHandler(chain consensus.ChainReader, syncInfo *types.
 		if err := x.verifyTC(chain, tc); err != nil {
 			if errors.Is(err, errGapNumberOutOfWindow) || isLocalTCFailure(err) {
 				log.Debug("[SyncInfoHandler] Skipped TC, gap number out of window or the gap block is unavailable to this node", "gapNum", tc.GapNumber, "round", tc.Round, "error", err)
-				return nil
+				return qcErr
 			}
 			// Report authenticity failures; the QC above stays processed
 			return err
 		}
 	}
-	return x.processTC(chain, syncInfo.HighestTimeoutCert)
+	if err := x.processTC(chain, syncInfo.HighestTimeoutCert); err != nil {
+		return err
+	}
+	return qcErr
 }
 
 /*
@@ -1260,8 +1290,25 @@ func (x *XDPoS_v2) processQC(blockChainReader consensus.ChainReader, incomingQuo
 		log.Error("[processQC] Block not found using the QC", "quorumCert.ProposedBlockInfo.Hash", incomingQuorumCert.ProposedBlockInfo.Hash, "incomingQuorumCert.ProposedBlockInfo.Number", incomingQuorumCert.ProposedBlockInfo.Number)
 		return fmt.Errorf("block not found, number: %v, hash: %v", incomingQuorumCert.ProposedBlockInfo.Number, incomingQuorumCert.ProposedBlockInfo.Hash)
 	}
-	// 1. Update HighestQC
-	if incomingQuorumCert.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round {
+	// 0. A QC above the committed round must certify a block on the committed
+	// chain. Refuse it before it moves highestQC, the lock or the commit, so
+	// this node neither builds on nor votes for a branch that conflicts with
+	// the committed block.
+	committed := x.highestCommitBlock.Load()
+	if x.conflictsWithCommittedBlock(blockChainReader, incomingQuorumCert, proposedBlockHeader) {
+		log.Error("[processQC] Refusing a QC that conflicts with the committed block", "qcNumber", incomingQuorumCert.ProposedBlockInfo.Number, "qcRound", incomingQuorumCert.ProposedBlockInfo.Round, "qcHash", incomingQuorumCert.ProposedBlockInfo.Hash, "committedNumber", committed.Number, "committedRound", committed.Round, "committedHash", committed.Hash)
+		return utils.ErrQCConflictsWithCommit
+	}
+	// A QC at or below the committed round cannot move the commit, and
+	// one for a branch off the commit must not move highestQC or the lock onto
+	// that branch. processQC and the restore in initial keep both above the
+	// commit.
+	if committed != nil && incomingQuorumCert.ProposedBlockInfo.Round <= committed.Round {
+		log.Debug("[processQC] Skipping a QC at or below the committed round", "qcNumber", incomingQuorumCert.ProposedBlockInfo.Number, "qcRound", incomingQuorumCert.ProposedBlockInfo.Round, "committedRound", committed.Round)
+		return nil
+	}
+	// 1. Update HighestQC. The switch block's QC has round 0, like the blank QC it replaces.
+	if x.highestQuorumCert.ProposedBlockInfo.Hash == (common.Hash{}) || incomingQuorumCert.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round {
 		log.Debug("[processQC] update x.highestQuorumCert", "blockNum", incomingQuorumCert.ProposedBlockInfo.Number, "round", incomingQuorumCert.ProposedBlockInfo.Round, "hash", incomingQuorumCert.ProposedBlockInfo.Hash)
 		x.highestQuorumCert = incomingQuorumCert
 	}
@@ -1272,7 +1319,10 @@ func (x *XDPoS_v2) processQC(blockChainReader consensus.ChainReader, incomingQuo
 		if err != nil {
 			return err
 		}
-		if x.lockQuorumCert == nil || proposedBlockQuorumCert.ProposedBlockInfo.Round > x.lockQuorumCert.ProposedBlockInfo.Round {
+		// verifyHeader does not tie a header's QC to its parent outside a batch, so the
+		// embedded QC is the lock only if it certifies the parent.
+		if proposedBlockQuorumCert.ProposedBlockInfo.Hash == proposedBlockHeader.ParentHash &&
+			(x.lockQuorumCert == nil || proposedBlockQuorumCert.ProposedBlockInfo.Round > x.lockQuorumCert.ProposedBlockInfo.Round) {
 			x.lockQuorumCert = proposedBlockQuorumCert
 		}
 
@@ -1371,24 +1421,109 @@ func (x *XDPoS_v2) commitBlocks(blockChainReader consensus.ChainReader, proposed
 		return false, nil
 	}
 
-	if x.highestCommitBlock != nil && (x.highestCommitBlock.Round >= round || x.highestCommitBlock.Number.Cmp(grandParentBlock.Number) == 1) {
+	if committed := x.highestCommitBlock.Load(); committed != nil && (committed.Round >= round || committed.Number.Cmp(grandParentBlock.Number) == 1) {
 		return false, nil
 	}
 
 	// Process Commit
-	x.highestCommitBlock = &types.BlockInfo{
+	committed := &types.BlockInfo{
 		Number: grandParentBlock.Number,
 		Hash:   grandParentBlock.Hash(),
 		Round:  round,
 	}
-	log.Info("Successfully commit and confirm block from continuous 3 blocks", "num", x.highestCommitBlock.Number, "round", x.highestCommitBlock.Round, "hash", x.highestCommitBlock.Hash)
+	x.publishCommittedBlock(committed)
+	log.Info("Successfully commit and confirm block from continuous 3 blocks", "num", committed.Number, "round", committed.Round, "hash", committed.Hash)
 	// Perform forensics related operation
 	headerQcToBeCommitted := []types.Header{*parentBlock, *proposedBlockHeader}
 	go x.ForensicsProcessor.ForensicsMonitoring(blockChainReader, x, headerQcToBeCommitted, *incomingQc)
 	return true, nil
 }
 
-// restoreCommittedBlock recovers highestCommitBlock at startup when processing the head's QC
+// provenDescendantsLimit bounds the blocks conflictsWithCommittedBlock keeps as
+// proven descendants of the committed block. QCs mostly arrive in order along
+// one chain, so the last proven block is the parent of the next one; the rest
+// of the room is for QCs that arrive out of order or on a short fork.
+const provenDescendantsLimit = 128
+
+// conflictsWithCommittedBlock reports whether qc, which certifies header, is a
+// certificate above the committed round for a block that does not descend from
+// the committed block. A QC at or below the committed round cannot move
+// highestQC, the lock or the commit, so only higher ones are checked.
+//
+// The walk stops at the first block already proven to descend from the
+// committed block, and the certified block is then recorded as proven. A
+// conflict is never cached: a missing ancestor can be stored later.
+func (x *XDPoS_v2) conflictsWithCommittedBlock(chain consensus.ChainReader, qc *types.QuorumCert, header *types.Header) bool {
+	committed := x.highestCommitBlock.Load()
+	if committed == nil || committed.Number == nil || qc.ProposedBlockInfo.Round <= committed.Round {
+		return false
+	}
+	if x.provenCommit != committed.Hash {
+		x.provenDescendants.Purge()
+		x.provenCommit = committed.Hash
+	}
+	target := committed.Number.Uint64()
+	certified := header.Hash()
+	// Walk parent links only. The canonical index is no shortcut: reorgLocked
+	// writes one marker per height and drops the stale ones above the new head
+	// only at the end, so mid-reorg the committed height and a higher block of
+	// the branch being left can both read as canonical.
+	for header.Number.Uint64() > target {
+		if x.provenDescendants.Contains(header.Hash()) {
+			x.provenDescendants.Add(certified, struct{}{})
+			return false
+		}
+		parent := chain.GetHeader(header.ParentHash, header.Number.Uint64()-1)
+		if parent == nil {
+			// A stored header always has its parent, so an ancestry that stops
+			// short of the committed height cannot be shown to extend it.
+			log.Warn("[conflictsWithCommittedBlock] Missing an ancestor of the certified block, treating its QC as conflicting", "number", header.Number.Uint64()-1, "hash", header.ParentHash, "qcNumber", qc.ProposedBlockInfo.Number, "qcHash", certified)
+			return true
+		}
+		header = parent
+	}
+	if header.Hash() != committed.Hash {
+		return true
+	}
+	x.provenDescendants.Add(certified, struct{}{})
+	return false
+}
+
+// RewindCommittedBlock drops a committed block above head, which would refuse every other branch
+// at its height, and recovers the commit, highestQuorumCert and the lock from head. The round and
+// the highest voted round are kept: they are still live for the rest of the network.
+//
+// The rewound blocks must already be deleted, or a QC for one of them can move the commit back.
+// The caller must not hold the committed block (see HoldCommittedBlock).
+func (x *XDPoS_v2) RewindCommittedBlock(chain consensus.ChainReader, head *types.Header) {
+	x.lock.Lock()
+	defer x.lock.Unlock()
+
+	dropped := x.highestCommitBlock.Load()
+	if dropped == nil || dropped.Number == nil || dropped.Number.Cmp(head.Number) <= 0 {
+		return
+	}
+	x.publishCommittedBlock(nil)
+	x.highestQuorumCert = blankQuorumCert()
+	x.lockQuorumCert = nil
+	x.isInitilised = false
+	// At or below the switch block, ensureInitialised runs initial at the next v2 header.
+	if head.Number.Cmp(x.config.V2.SwitchBlock) > 0 {
+		if err := x.initial(chain, head); err != nil {
+			log.Error("[RewindCommittedBlock] Failed to initialise from the new head, retrying at the next v2 header", "head", head.Number, "hash", head.Hash(), "err", err)
+		}
+		// initial arms the timer only when it raises the round.
+		x.timeoutWorker.Reset(chain, x.currentRound, x.highestQuorumCert.ProposedBlockInfo.Round)
+	}
+
+	ctx := []any{"droppedNumber", dropped.Number, "droppedRound", dropped.Round, "droppedHash", dropped.Hash, "head", head.Number, "headHash", head.Hash()}
+	if committed := x.highestCommitBlock.Load(); committed != nil {
+		ctx = append(ctx, "committedNumber", committed.Number, "committedRound", committed.Round, "committedHash", committed.Hash)
+	}
+	log.Warn("Chain rewound below the committed block, it is no longer enforced", ctx...)
+}
+
+// restoreCommittedBlock recovers highestCommitBlock in initial when processing the head's QC
 // did not set it. commitBlocks applies the 3-chain rule to that one QC only, so a timeout among
 // the three blocks below the head leaves the value nil. Every v2 header carries the QC of its
 // parent, so walking down from the head finds the most recent 3-chain on disk.
@@ -1404,7 +1539,7 @@ func (x *XDPoS_v2) commitBlocks(blockChainReader consensus.ChainReader, proposed
 // run the forensics monitor that commitBlocks starts, because no new QC is being processed.
 // The caller holds x.lock.
 func (x *XDPoS_v2) restoreCommittedBlock(chain consensus.ChainReader, head *types.Header) {
-	if x.highestCommitBlock != nil || head.Number.Sign() == 0 {
+	if x.highestCommitBlock.Load() != nil || head.Number.Sign() == 0 {
 		return
 	}
 	// commitBlocks skips a certified block at or below SwitchBlock+2; so does this walk.
@@ -1428,20 +1563,71 @@ func (x *XDPoS_v2) restoreCommittedBlock(chain consensus.ChainReader, head *type
 			if grand == nil {
 				return
 			}
-			_, r0, _, err0 := x.getExtraFields(certified)
+			certifiedQC, r0, _, err0 := x.getExtraFields(certified)
 			_, r1, _, err1 := x.getExtraFields(parent)
 			_, r2, _, err2 := x.getExtraFields(grand)
 			if err0 != nil || err1 != nil || err2 != nil {
 				return
 			}
 			if r0 >= 2 && r1 == r0-1 && r2 == r0-2 {
-				x.highestCommitBlock = &types.BlockInfo{Number: grand.Number, Hash: grand.Hash(), Round: r2}
+				x.publishCommittedBlock(&types.BlockInfo{Number: grand.Number, Hash: grand.Hash(), Round: r2})
 				log.Info("[initial] Restored committed block", "number", grand.Number, "round", r2, "hash", grand.Hash())
+				// certified's own QC is checked for the same reason child's is: it is the lock
+				// only if it names parent.
+				if certifiedQC == nil || certifiedQC.ProposedBlockInfo == nil || certifiedQC.ProposedBlockInfo.Hash != parent.Hash() {
+					certifiedQC = nil
+				}
+				x.raiseToRestoredCommit(chain, qc, certifiedQC)
 				return
 			}
 		}
 		child, certified = certified, parent
 	}
+}
+
+// raiseToRestoredCommit sets highestQuorumCert, the lock and the round from the 3-chain that
+// restoreCommittedBlock just committed from: qc certifies the 3-chain's top block and
+// certifiedQC, the QC that block carries, is its lock, or nil when that QC does not certify
+// the block below. A certificate on the committed branch is replaced only by a higher round;
+// one off the committed branch is replaced whatever its round, and a lock off it is cleared
+// when certifiedQC is nil. The round is never lowered. The caller holds x.lock.
+func (x *XDPoS_v2) raiseToRestoredCommit(chain consensus.ChainReader, qc, certifiedQC *types.QuorumCert) {
+	replacedHighestQC := false
+	if qc.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round || x.certifiesOffCommit(chain, x.highestQuorumCert) {
+		x.highestQuorumCert = qc
+		replacedHighestQC = true
+	}
+	// A lock off the commit can be above highestQuorumCert's round, and verifyVotingRule would
+	// then refuse the proposals built on highestQuorumCert.
+	if x.certifiesOffCommit(chain, x.lockQuorumCert) {
+		x.lockQuorumCert = nil
+	}
+	if certifiedQC != nil && certifiedQC.ProposedBlockInfo != nil &&
+		(x.lockQuorumCert == nil || certifiedQC.ProposedBlockInfo.Round > x.lockQuorumCert.ProposedBlockInfo.Round) {
+		x.lockQuorumCert = certifiedQC
+	}
+	if qc.ProposedBlockInfo.Round >= x.currentRound {
+		x.setNewRound(chain, qc.ProposedBlockInfo.Round+1)
+	} else if replacedHighestQC {
+		// The timeout backoff grows with currentRound - highestQC round, so re-arm it for the
+		// replacement QC while keeping the round.
+		x.timeoutWorker.Reset(chain, x.currentRound, x.highestQuorumCert.ProposedBlockInfo.Round)
+	}
+}
+
+// certifiesOffCommit reports whether qc certifies a block above the committed round that does
+// not descend from the committed block, as conflictsWithCommittedBlock judges it. A block this
+// node does not store cannot be shown to descend from the commit, so it counts as off it.
+// The caller holds x.lock.
+func (x *XDPoS_v2) certifiesOffCommit(chain consensus.ChainReader, qc *types.QuorumCert) bool {
+	if qc == nil || qc.ProposedBlockInfo == nil {
+		return false
+	}
+	header := chain.GetHeaderByHash(qc.ProposedBlockInfo.Hash)
+	if header == nil {
+		return true
+	}
+	return x.conflictsWithCommittedBlock(chain, qc, header)
 }
 
 // Get master nodes over extra data of epoch switch block.
@@ -1626,13 +1812,39 @@ func (x *XDPoS_v2) periodicJob() {
 	}()
 }
 
-// GetLatestCommittedBlockInfo returns the highest committed block. It reads under x.lock because
-// commitBlocks writes the value under it, and it is called from outside the engine only, so no
-// caller already holds the lock.
+// GetLatestCommittedBlockInfo returns the highest committed block. It takes no lock, so the
+// chain can call it while it holds its own locks, and a reader never waits on consensus work
+// or on a reorg. The value can change as soon as it is returned: a caller that must act on
+// the committed block before it moves uses HoldCommittedBlock instead.
 func (x *XDPoS_v2) GetLatestCommittedBlockInfo() *types.BlockInfo {
-	x.lock.RLock()
-	defer x.lock.RUnlock()
-	return x.highestCommitBlock
+	return x.highestCommitBlock.Load()
+}
+
+// HoldCommittedBlock returns the committed block and keeps a new one from being published
+// until release is called. The chain holds it from the reorg check that reads the committed
+// block until the new head is written, so the check never acts on a commit that has already
+// moved, and no block is published as committed while the reorg is dropping it from the
+// canonical chain. A commit chosen meanwhile waits and is then published as chosen: it may
+// be a block on the branch the reorg dropped.
+//
+// The engine publishes a commit while it holds x.lock, so the caller must not call anything
+// that takes x.lock before release, or the two wait on each other. release must be called
+// exactly once.
+func (x *XDPoS_v2) HoldCommittedBlock() (*types.BlockInfo, func()) {
+	x.commitMu.Lock()
+	return x.highestCommitBlock.Load(), x.commitMu.Unlock
+}
+
+// publishCommittedBlock makes info the committed block. The caller holds x.lock. Taking
+// commitMu waits out a reorg that holds the committed block (see HoldCommittedBlock).
+func (x *XDPoS_v2) publishCommittedBlock(info *types.BlockInfo) {
+	start := time.Now()
+	x.commitMu.Lock()
+	defer x.commitMu.Unlock()
+	if waited := time.Since(start); waited > time.Second {
+		log.Warn("[publishCommittedBlock] A reorg held up the commit, votes and timeouts were paused", "waited", waited)
+	}
+	x.highestCommitBlock.Store(info)
 }
 
 func (x *XDPoS_v2) saveRewardToFile(blockHash common.Hash, blockNumber uint64) {

@@ -16,7 +16,8 @@ type TimeoutDurationHelper interface {
 }
 
 type CountdownTimer struct {
-	lock           sync.RWMutex // Protects the Initilised and stopped fields
+	lock           sync.RWMutex // Protects the Initilised, stopped and lastReset fields
+	lastReset      ResetInfo
 	resetc         chan ResetInfo
 	quitc          chan struct{} // Closed by StopTimer to stop the running loop
 	donec          chan struct{} // Closed once the stopping timer is fully stopped
@@ -89,6 +90,7 @@ func (t *CountdownTimer) Reset(i interface{}, currentRound, highestRound types.R
 		t.lock.Unlock()
 		return
 	}
+	t.lastReset = ResetInfo{currentRound, highestRound}
 	if !t.initilised {
 		t.initilised = true
 		t.lock.Unlock()
@@ -102,6 +104,14 @@ func (t *CountdownTimer) Reset(i interface{}, currentRound, highestRound types.R
 	case t.resetc <- ResetInfo{currentRound, highestRound}:
 	case <-t.quitc:
 	}
+}
+
+// LastReset returns the rounds of the last Reset call, the ones the timeout duration is
+// computed from.
+func (t *CountdownTimer) LastReset() (currentRound, highestRound types.Round) {
+	t.lock.RLock()
+	defer t.lock.RUnlock()
+	return t.lastReset.currentRound, t.lastReset.highestRound
 }
 
 // A long running process that
