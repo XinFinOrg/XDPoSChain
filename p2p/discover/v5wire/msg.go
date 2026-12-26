@@ -73,6 +73,14 @@ type (
 		Node *enode.Node
 
 		sent mclock.AbsTime // for handshake GC.
+
+		// Encoded is packet raw data for sending out, but should not be include in the RLP encoding.
+		Encoded []byte `rlp:"-"`
+
+		// Fields used to produce Encoded, to detect edits before replaying it.
+		encodedNonce     Nonce
+		encodedIDNonce   [16]byte
+		encodedRecordSeq uint64
 	}
 
 	// PING is sent during liveness checks.

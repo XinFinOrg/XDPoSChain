@@ -49,8 +49,9 @@ type Config struct {
 	// All remaining settings are optional.
 
 	// Packet handling configuration:
-	NetRestrict *netutil.Netlist  // list of allowed IP networks
-	Unhandled   chan<- ReadPacket // unhandled packets are sent on this channel
+	NetRestrict   *netutil.Netlist  // list of allowed IP networks
+	Unhandled     chan<- ReadPacket // unhandled packets are sent on this channel
+	V5RespTimeout time.Duration     // timeout for v5 queries
 
 	// Node table configuration:
 	Bootnodes       []*enode.Node // list of bootstrap nodes
@@ -88,6 +89,12 @@ func (cfg Config) withDefaults() Config {
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = mclock.System{}
+	}
+	if cfg.V5RespTimeout <= 0 {
+		if cfg.V5RespTimeout < 0 {
+			cfg.Log.Warn("Negative v5 response timeout, using default", "timeout", cfg.V5RespTimeout, "default", 700*time.Millisecond)
+		}
+		cfg.V5RespTimeout = 700 * time.Millisecond
 	}
 	return cfg
 }

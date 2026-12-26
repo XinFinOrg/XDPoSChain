@@ -42,8 +42,6 @@ const (
 	lookupRequestLimit      = 3  // max requests against a single node during lookup
 	findnodeResultLimit     = 16 // applies in FINDNODE handler
 	totalNodesResponseLimit = 5  // applies in waitForNodes
-
-	respTimeoutV5 = 700 * time.Millisecond
 )
 
 // ErrNoSession is returned by TalkRequestToID when the request cannot be sent
@@ -57,7 +55,12 @@ var ErrNoSession = errors.New("no session for endpoint")
 // encoding/decoding and with the handshake; the UDPv5 object handles higher-level concerns.
 type codecV5 interface {
 	// Encode encodes a packet.
-	Encode(enode.ID, string, v5wire.Packet, *v5wire.Whoareyou) ([]byte, v5wire.Nonce, error)
+	//
+	// If the underlying type of 'p' is *v5wire.Whoareyou, a Whoareyou challenge packet is
+	// encoded. If the 'challenge' parameter is non-nil, the packet is encoded as a
+	// handshake message packet. Otherwise, the packet will be encoded as an ordinary
+	// message packet.
+	Encode(id enode.ID, addr string, p v5wire.Packet, challenge *v5wire.Whoareyou) ([]byte, v5wire.Nonce, error)
 
 	// EncodeWithSession encodes a packet using the given session.
 	EncodeWithSession(enode.ID, string, v5wire.Packet, *v5wire.Session) ([]byte, v5wire.Nonce, error)
@@ -79,7 +82,11 @@ type codecV5 interface {
 
 	// decode decodes a packet. It returns a *v5wire.Unknown packet if decryption fails.
 	// The *enode.Node return value is non-nil when the input contains a handshake response.
-	Decode([]byte, string) (enode.ID, *enode.Node, v5wire.Packet, error)
+	Decode(b []byte, addr string) (enode.ID, *enode.Node, v5wire.Packet, error)
+
+	// CurrentChallenge returns the most recent WHOAREYOU challenge that was encoded to given node.
+	// This will return a non-nil value if there is an active handshake attempt with the node, and nil otherwise.
+	CurrentChallenge(id enode.ID, addr string) *v5wire.Whoareyou
 }
 
 // UDPv5 is the implementation of protocol version 5.
@@ -94,6 +101,7 @@ type UDPv5 struct {
 	log          log.Logger
 	clock        mclock.Clock
 	validSchemes enr.IdentityScheme
+	respTimeout  time.Duration
 
 	// misc buffers used during message handling
 	logcontext []interface{}
@@ -183,6 +191,7 @@ func newUDPv5(conn UDPConn, ln *enode.LocalNode, cfg Config) (*UDPv5, error) {
 		log:          cfg.Log,
 		validSchemes: cfg.ValidSchemes,
 		clock:        cfg.Clock,
+		respTimeout:  cfg.V5RespTimeout,
 		// channels into dispatch
 		packetInCh:    make(chan ReadPacket, 1),
 		readNextCh:    make(chan struct{}, 1),
@@ -299,7 +308,12 @@ func (t *UDPv5) TalkRequest(n *enode.Node, protocol string, request []byte) ([]b
 //
 // When no session exists or the remote requests a handshake, the returned
 // error matches ErrNoSession; callers with a node record can retry with
-// TalkRequest.
+// TalkRequest. The remote repeats a pending WHOAREYOU challenge for up to a
+// second, and the repeat carries the nonce of the request that started the
+// handshake. Retries and calls already queued for the same node that start
+// within that window do not match the repeated challenge and fail with
+// ErrTimeout. Wait for the challenge to expire before issuing another call to
+// that node.
 func (t *UDPv5) TalkRequestToID(id enode.ID, addr *net.UDPAddr, protocol string, request []byte) ([]byte, error) {
 	if addr == nil || addr.IP.To16() == nil || addr.IP.IsUnspecified() || addr.IP.IsMulticast() || addr.IP.Equal(net.IPv4bcast) || addr.Port < 1 || addr.Port > 0xFFFF {
 		return nil, errors.New("invalid address")
@@ -713,7 +727,7 @@ func (t *UDPv5) startResponseTimeout(c *callV5) {
 		timer mclock.Timer
 		done  = make(chan struct{})
 	)
-	timer = t.clock.AfterFunc(respTimeoutV5, func() {
+	timer = t.clock.AfterFunc(t.respTimeout, func() {
 		<-done
 		select {
 		case t.respTimeoutCh <- &callTimeout{c, timer}:
@@ -806,6 +820,19 @@ func (t *UDPv5) send(toID enode.ID, toAddr *net.UDPAddr, packet v5wire.Packet, c
 		newSession *v5wire.Session
 		err        error
 	)
+	// Resend a cached WHOAREYOU challenge as-is. Passing it to the codec
+	// could re-encode it with the retired request nonce if the challenge
+	// expires before the codec checks the cache again.
+	if w, ok := packet.(*v5wire.Whoareyou); ok && c == nil && session == nil && len(w.Encoded) > 0 {
+		_, err = t.conn.WriteToUDP(w.Encoded, toAddr)
+		if err != nil {
+			t.logcontext = append(t.logcontext, "err", err)
+			t.log.Warn(">> "+packet.Name(), t.logcontext...)
+		} else {
+			t.log.Trace(">> "+packet.Name(), t.logcontext...)
+		}
+		return w.Nonce, err
+	}
 	if session != nil {
 		enc, nonce, err = t.codec.EncodeWithSession(toID, addr, packet, session)
 	} else if c != nil {
@@ -963,6 +990,19 @@ func (t *UDPv5) handle(p v5wire.Packet, fromID enode.ID, fromAddr *net.UDPAddr) 
 
 // handleUnknown initiates a handshake by responding with WHOAREYOU.
 func (t *UDPv5) handleUnknown(p *v5wire.Unknown, fromID enode.ID, fromAddr *net.UDPAddr) {
+	currentChallenge := t.codec.CurrentChallenge(fromID, endpointString(fromAddr))
+	if currentChallenge != nil {
+		// This case happens when the sender issues multiple concurrent requests.
+		// Since we only support one in-progress handshake at a time, we need to tell
+		// them which handshake attempt they need to complete. We tell them to use the
+		// existing handshake attempt since the response to that one might still be in
+		// transit.
+		t.log.Debug("Repeating discv5 handshake challenge", "id", fromID, "addr", fromAddr)
+		t.sendResponse(fromID, fromAddr, currentChallenge)
+		return
+	}
+
+	// Send a fresh challenge.
 	challenge := &v5wire.Whoareyou{Nonce: p.Nonce}
 	crand.Read(challenge.IDNonce[:])
 	if n := t.getNode(fromID); n != nil {

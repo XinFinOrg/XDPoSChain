@@ -58,3 +58,24 @@ func TestConfigWithDefaultsPingInterval(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigWithDefaultsV5RespTimeout(t *testing.T) {
+	const defaultTimeout = 700 * time.Millisecond
+	tests := []struct {
+		name    string
+		timeout time.Duration
+		want    time.Duration
+	}{
+		{"zero", 0, defaultTimeout},
+		{"negative", -time.Second, defaultTimeout},
+		{"custom", 5 * time.Second, 5 * time.Second},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := Config{V5RespTimeout: test.timeout}
+			if got := cfg.withDefaults().V5RespTimeout; got != test.want {
+				t.Fatalf("withDefaults V5RespTimeout = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
