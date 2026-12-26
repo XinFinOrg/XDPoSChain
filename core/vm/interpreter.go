@@ -166,7 +166,7 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 	for {
 		if debug {
 			// Capture pre-execution values for tracing.
-			logged, pcCopy, gasCopy = false, pc, contract.Gas.RegularGas
+			logged, pcCopy, gasCopy = false, pc, contract.Gas.ExecutionGas
 			gasBefore = contract.Gas.AsTracing()
 		}
 
@@ -182,7 +182,7 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 			return nil, &ErrStackOverflow{stackLen: sLen, limit: operation.maxStack}
 		}
 		// for tracing: this gas consumption event is emitted below in the debug section.
-		if !contract.Gas.chargeRegularOnly(cost) {
+		if !contract.Gas.chargeExecutionOnly(cost) {
 			return nil, ErrOutOfGas
 		}
 
@@ -208,7 +208,7 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 			// cost is explicitly set so that the capture state defer method can get the proper cost
 			var dynamicCost GasCosts
 			dynamicCost, err = operation.dynamicGas(evm, contract, stack, mem, memorySize)
-			cost += dynamicCost.RegularGas // for tracing
+			cost += dynamicCost.ExecutionGas // for tracing
 			if err != nil {
 				// Write protection from the CREATE guards is part of the static
 				// call result. Other dynamic gas functions already returned
@@ -220,12 +220,8 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 				return nil, fmt.Errorf("%w: %v", ErrOutOfGas, err)
 			}
 			// for tracing: this gas consumption event is emitted below in the debug section.
-			if dynamicCost.StateGas == 0 {
-				if !contract.Gas.chargeRegularOnly(dynamicCost.RegularGas) {
-					return nil, ErrOutOfGas
-				}
-			} else if !contract.Gas.charge(dynamicCost) {
-				return nil, ErrOutOfGas
+			if err = contract.chargeDynamicGas(dynamicCost); err != nil {
+				return nil, err
 			}
 		}
 
@@ -233,9 +229,9 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 		if debug {
 			if evm.Config.Tracer.HasGasHook() {
 				// Report the budget before the opcode against the one after it,
-				// rather than reconstructing the result from the regular cost:
+				// rather than reconstructing the result from the execution cost:
 				// a state-gas charge also moves the reservoir, and its overflow
-				// comes out of the regular dimension.
+				// comes out of the execution dimension.
 				evm.Config.Tracer.EmitGasChange(
 					gasBefore,
 					contract.Gas.AsTracing(),

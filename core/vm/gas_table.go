@@ -83,7 +83,7 @@ func memoryCopierGas(stackpos int) gasFunc {
 		if gas, overflow = math.SafeAdd(gas, words); overflow {
 			return GasCosts{}, ErrGasUintOverflow
 		}
-		return GasCosts{RegularGas: gas}, nil
+		return GasCosts{ExecutionGas: gas}, nil
 	}
 }
 
@@ -121,12 +121,12 @@ func gasSStore(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySi
 		// 3. From a non-zero to a non-zero                         (CHANGE)
 		switch {
 		case current == (common.Hash{}) && y.Sign() != 0: // 0 => non 0
-			return GasCosts{RegularGas: params.SstoreSetGas}, nil
+			return GasCosts{ExecutionGas: params.SstoreSetGas}, nil
 		case current != (common.Hash{}) && y.Sign() == 0: // non 0 => 0
 			evm.StateDB.AddRefund(params.SstoreRefundGas)
-			return GasCosts{RegularGas: params.SstoreClearGas}, nil
+			return GasCosts{ExecutionGas: params.SstoreClearGas}, nil
 		default: // non 0 => non 0 (or 0 => 0)
-			return GasCosts{RegularGas: params.SstoreResetGas}, nil
+			return GasCosts{ExecutionGas: params.SstoreResetGas}, nil
 		}
 	}
 	// The new gas metering is based on net gas costs (EIP-1283):
@@ -145,16 +145,16 @@ func gasSStore(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySi
 	// 	     2.2.2.2. Otherwise, add 4800 gas to refund counter.
 	value := common.Hash(y.Bytes32())
 	if current == value { // noop (1)
-		return GasCosts{RegularGas: params.NetSstoreNoopGas}, nil
+		return GasCosts{ExecutionGas: params.NetSstoreNoopGas}, nil
 	}
 	if original == current {
 		if original == (common.Hash{}) { // create slot (2.1.1)
-			return GasCosts{RegularGas: params.NetSstoreInitGas}, nil
+			return GasCosts{ExecutionGas: params.NetSstoreInitGas}, nil
 		}
 		if value == (common.Hash{}) { // delete slot (2.1.2b)
 			evm.StateDB.AddRefund(params.NetSstoreClearRefund)
 		}
-		return GasCosts{RegularGas: params.NetSstoreCleanGas}, nil // write existing slot (2.1.2)
+		return GasCosts{ExecutionGas: params.NetSstoreCleanGas}, nil // write existing slot (2.1.2)
 	}
 	if original != (common.Hash{}) {
 		if current == (common.Hash{}) { // recreate slot (2.2.1.1)
@@ -170,7 +170,7 @@ func gasSStore(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySi
 			evm.StateDB.AddRefund(params.NetSstoreResetRefund)
 		}
 	}
-	return GasCosts{RegularGas: params.NetSstoreDirtyGas}, nil
+	return GasCosts{ExecutionGas: params.NetSstoreDirtyGas}, nil
 }
 
 //  0. If *gasleft* is less than or equal to 2300, fail the current call.
@@ -191,7 +191,7 @@ func gasSStoreEIP2200(evm *EVM, contract *Contract, stack *Stack, mem *Memory, m
 		return GasCosts{}, ErrWriteProtection
 	}
 	// If we fail the minimum gas availability invariant, fail (0)
-	if contract.Gas.RegularGas <= params.SstoreSentryGasEIP2200 {
+	if contract.Gas.ExecutionGas <= params.SstoreSentryGasEIP2200 {
 		return GasCosts{}, errors.New("not enough gas for reentrancy sentry")
 	}
 	// Gas sentry honoured, do the actual gas calculation based on the stored value
@@ -202,16 +202,16 @@ func gasSStoreEIP2200(evm *EVM, contract *Contract, stack *Stack, mem *Memory, m
 	value := common.Hash(y.Bytes32())
 
 	if current == value { // noop (1)
-		return GasCosts{RegularGas: params.SloadGasEIP2200}, nil
+		return GasCosts{ExecutionGas: params.SloadGasEIP2200}, nil
 	}
 	if original == current {
 		if original == (common.Hash{}) { // create slot (2.1.1)
-			return GasCosts{RegularGas: params.SstoreSetGasEIP2200}, nil
+			return GasCosts{ExecutionGas: params.SstoreSetGasEIP2200}, nil
 		}
 		if value == (common.Hash{}) { // delete slot (2.1.2b)
 			evm.StateDB.AddRefund(params.SstoreClearsScheduleRefundEIP2200)
 		}
-		return GasCosts{RegularGas: params.SstoreResetGasEIP2200}, nil // write existing slot (2.1.2)
+		return GasCosts{ExecutionGas: params.SstoreResetGasEIP2200}, nil // write existing slot (2.1.2)
 	}
 	if original != (common.Hash{}) {
 		if current == (common.Hash{}) { // recreate slot (2.2.1.1)
@@ -227,7 +227,7 @@ func gasSStoreEIP2200(evm *EVM, contract *Contract, stack *Stack, mem *Memory, m
 			evm.StateDB.AddRefund(params.SstoreResetGasEIP2200 - params.SloadGasEIP2200)
 		}
 	}
-	return GasCosts{RegularGas: params.SloadGasEIP2200}, nil // dirty update (2.2)
+	return GasCosts{ExecutionGas: params.SloadGasEIP2200}, nil // dirty update (2.2)
 }
 
 func makeGasLog(n uint64) gasFunc {
@@ -256,7 +256,7 @@ func makeGasLog(n uint64) gasFunc {
 		if gas, overflow = math.SafeAdd(gas, memorySizeGas); overflow {
 			return GasCosts{}, ErrGasUintOverflow
 		}
-		return GasCosts{RegularGas: gas}, nil
+		return GasCosts{ExecutionGas: gas}, nil
 	}
 }
 
@@ -275,7 +275,7 @@ func gasKeccak256(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memor
 	if gas, overflow = math.SafeAdd(gas, wordGas); overflow {
 		return GasCosts{}, ErrGasUintOverflow
 	}
-	return GasCosts{RegularGas: gas}, nil
+	return GasCosts{ExecutionGas: gas}, nil
 }
 
 // pureMemoryGascost is used by several operations, which aside from their
@@ -286,7 +286,7 @@ func pureMemoryGascost(evm *EVM, contract *Contract, stack *Stack, mem *Memory, 
 	if err != nil {
 		return GasCosts{}, err
 	}
-	return GasCosts{RegularGas: gas}, nil
+	return GasCosts{ExecutionGas: gas}, nil
 }
 
 var (
@@ -322,7 +322,7 @@ func gasCreate2(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memoryS
 	if gas, overflow = math.SafeAdd(gas, wordGas); overflow {
 		return GasCosts{}, ErrGasUintOverflow
 	}
-	return GasCosts{RegularGas: gas}, nil
+	return GasCosts{ExecutionGas: gas}, nil
 }
 
 func gasCreateEip3860(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
@@ -350,7 +350,7 @@ func gasCreateEip3860(evm *EVM, contract *Contract, stack *Stack, mem *Memory, m
 	if gas, overflow = math.SafeAdd(gas, moreGas); overflow {
 		return GasCosts{}, ErrGasUintOverflow
 	}
-	return GasCosts{RegularGas: gas}, nil
+	return GasCosts{ExecutionGas: gas}, nil
 }
 
 func gasCreate2Eip3860(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
@@ -378,7 +378,7 @@ func gasCreate2Eip3860(evm *EVM, contract *Contract, stack *Stack, mem *Memory, 
 	if gas, overflow = math.SafeAdd(gas, moreGas); overflow {
 		return GasCosts{}, ErrGasUintOverflow
 	}
-	return GasCosts{RegularGas: gas}, nil
+	return GasCosts{ExecutionGas: gas}, nil
 }
 
 func gasExpFrontier(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
@@ -391,7 +391,7 @@ func gasExpFrontier(evm *EVM, contract *Contract, stack *Stack, mem *Memory, mem
 	if gas, overflow = math.SafeAdd(gas, params.ExpGas); overflow {
 		return GasCosts{}, ErrGasUintOverflow
 	}
-	return GasCosts{RegularGas: gas}, nil
+	return GasCosts{ExecutionGas: gas}, nil
 }
 
 func gasExpEIP158(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
@@ -404,7 +404,7 @@ func gasExpEIP158(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memor
 	if gas, overflow = math.SafeAdd(gas, params.ExpGas); overflow {
 		return GasCosts{}, ErrGasUintOverflow
 	}
-	return GasCosts{RegularGas: gas}, nil
+	return GasCosts{ExecutionGas: gas}, nil
 }
 
 var (
@@ -420,7 +420,7 @@ func makeCallVariantGasCost(intrinsicFunc intrinsicGasFunc) gasFunc {
 		if err != nil {
 			return GasCosts{}, err
 		}
-		evm.callGasTemp, err = callGas(evm.chainRules.IsEIP150, contract.Gas.RegularGas, intrinsic, stack.Back(0))
+		evm.callGasTemp, err = callGas(evm.chainRules.IsEIP150, contract.Gas.ExecutionGas, intrinsic, stack.Back(0))
 		if err != nil {
 			return GasCosts{}, err
 		}
@@ -428,7 +428,7 @@ func makeCallVariantGasCost(intrinsicFunc intrinsicGasFunc) gasFunc {
 		if overflow {
 			return GasCosts{}, ErrGasUintOverflow
 		}
-		return GasCosts{RegularGas: gas}, nil
+		return GasCosts{ExecutionGas: gas}, nil
 	}
 }
 
@@ -454,7 +454,7 @@ func gasCallIntrinsic(evm *EVM, contract *Contract, stack *Stack, mem *Memory, m
 		return 0, ErrGasUintOverflow
 	}
 	// Stop before the state read below if the stateless half is not covered
-	if contract.Gas.RegularGas < gas {
+	if contract.Gas.ExecutionGas < gas {
 		return 0, ErrOutOfGas
 	}
 	var stateGas uint64
@@ -529,7 +529,7 @@ func gasSelfdestruct(evm *EVM, contract *Contract, stack *Stack, mem *Memory, me
 	if !evm.StateDB.HasSelfDestructed(contract.Address()) {
 		evm.StateDB.AddRefund(params.SelfdestructRefundGas)
 	}
-	return GasCosts{RegularGas: gas}, nil
+	return GasCosts{ExecutionGas: gas}, nil
 }
 
 func gasCreateEip8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
@@ -554,8 +554,8 @@ func gasCreateEip8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory, m
 	// Unconditionally pre-charge the account creation and refunds if the creation
 	// doesn't happen after the create-frame.
 	return GasCosts{
-		RegularGas: gas + wordGas,
-		StateGas:   params.AccountCreationSize * evm.Context.CostPerStateByte,
+		ExecutionGas: gas + wordGas,
+		StateGas:     params.AccountCreationSize * evm.Context.CostPerStateByte,
 	}, nil
 }
 
@@ -584,15 +584,15 @@ func gasCreate2Eip8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory, 
 	// Unconditionally pre-charge the account creation and refunds if the creation
 	// doesn't happen after the create-frame.
 	return GasCosts{
-		RegularGas: gas + wordGas,
-		StateGas:   params.AccountCreationSize * evm.Context.CostPerStateByte,
+		ExecutionGas: gas + wordGas,
+		StateGas:     params.AccountCreationSize * evm.Context.CostPerStateByte,
 	}, nil
 }
 
-// regularGasCall8037 is the intrinsic gas calculator for CALL in Amsterdam.
+// executionGasCall8037 is the intrinsic gas calculator for CALL in Amsterdam.
 // It computes memory expansion + value transfer gas but excludes new account
 // creation, which is handled as state gas by the wrapper.
-func regularGasCall8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (uint64, error) {
+func executionGasCall8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (uint64, error) {
 	var (
 		gas            uint64
 		transfersValue = !stack.Back(2).IsZero()
@@ -617,7 +617,7 @@ func regularGasCall8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory,
 
 // stateGasCall8037 is the stateful gas calculator for CALL in Amsterdam (EIP-8037).
 // It only returns the state-dependent gas (account creation as state gas).
-// Memory gas, transfer gas, and callGas are handled by regularGasCall8037 and
+// Memory gas, transfer gas, and callGas are handled by executionGasCall8037 and
 // makeCallVariantGasCallEIP8037.
 func stateGasCall8037(evm *EVM, contract *Contract, stack *Stack) (uint64, error) {
 	var (
@@ -648,10 +648,10 @@ func gasSelfdestruct8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory
 	if !evm.StateDB.AddressInAccessList(address) {
 		// If the caller cannot afford the cost, this change will be rolled back
 		evm.StateDB.AddAddressToAccessList(address)
-		gas.RegularGas = params.ColdAccountAccessCostEIP2929
+		gas.ExecutionGas = params.ColdAccountAccessCostEIP2929
 	}
-	// Check we have enough regular gas before we add the address to the BAL
-	if contract.Gas.RegularGas < gas.RegularGas {
+	// Check we have enough execution gas before we add the address to the BAL
+	if contract.Gas.ExecutionGas < gas.ExecutionGas {
 		return gas, ErrOutOfGas
 	}
 	// Important: use StateDB.Empty instead of !StateDB.Exist. An account may exist
@@ -666,12 +666,14 @@ func gasSelfdestruct8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory
 	return gas, nil
 }
 
+// gasSStore8037 implements the SSTORE gas charging under EIP-8037. State-gas
+// refills are returned for the interpreter to apply.
 func gasSStore8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
 	if evm.readOnly {
 		return GasCosts{}, ErrWriteProtection
 	}
 	// If we fail the minimum gas availability invariant, fail (0)
-	if contract.Gas.RegularGas <= params.SstoreSentryGasEIP2200 {
+	if contract.Gas.ExecutionGas <= params.SstoreSentryGasEIP2200 {
 		return GasCosts{}, errors.New("not enough gas for reentrancy sentry")
 	}
 	// Gas sentry honoured, do the actual gas calculation based on the stored value
@@ -683,7 +685,7 @@ func gasSStore8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memo
 	)
 	// Check slot presence in the access list
 	if _, slotPresent := evm.StateDB.SlotInAccessList(contract.Address(), slot); !slotPresent {
-		cost = GasCosts{RegularGas: params.ColdSloadCostEIP2929}
+		cost = GasCosts{ExecutionGas: params.ColdSloadCostEIP2929}
 		// If the caller cannot afford the cost, this change will be rolled back
 		evm.StateDB.AddSlotToAccessList(contract.Address(), slot)
 	}
@@ -692,13 +694,13 @@ func gasSStore8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memo
 	if current == value { // noop (1)
 		// EIP 2200 original clause:
 		//		return params.SloadGasEIP2200, nil
-		return GasCosts{RegularGas: cost.RegularGas + params.WarmStorageReadCostEIP2929}, nil // SLOAD_GAS
+		return GasCosts{ExecutionGas: cost.ExecutionGas + params.WarmStorageReadCostEIP2929}, nil // SLOAD_GAS
 	}
 	if original == current {
 		if original == (common.Hash{}) { // create slot (2.1.1)
 			return GasCosts{
-				RegularGas: cost.RegularGas + params.SstoreResetGasEIP2200 - params.ColdSloadCostEIP2929,
-				StateGas:   params.StorageCreationSize * evm.Context.CostPerStateByte,
+				ExecutionGas: cost.ExecutionGas + params.SstoreResetGasEIP2200 - params.ColdSloadCostEIP2929,
+				StateGas:     params.StorageCreationSize * evm.Context.CostPerStateByte,
 			}, nil
 		}
 		if value == (common.Hash{}) { // delete slot (2.1.2b)
@@ -706,7 +708,7 @@ func gasSStore8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memo
 		}
 		// EIP-2200 original clause:
 		//		return params.SstoreResetGasEIP2200, nil // write existing slot (2.1.2)
-		return GasCosts{RegularGas: cost.RegularGas + params.SstoreResetGasEIP2200 - params.ColdSloadCostEIP2929}, nil // write existing slot (2.1.2)
+		return GasCosts{ExecutionGas: cost.ExecutionGas + params.SstoreResetGasEIP2200 - params.ColdSloadCostEIP2929}, nil // write existing slot (2.1.2)
 	}
 	if original != (common.Hash{}) {
 		if current == (common.Hash{}) { // recreate slot (2.2.1.1)
@@ -715,14 +717,15 @@ func gasSStore8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memo
 			evm.StateDB.AddRefund(params.SstoreClearsScheduleRefundEIP3529)
 		}
 	}
+	var stateRefill uint64
 	if original == value {
 		if original == (common.Hash{}) { // reset to original inexistent slot (2.2.2.1)
 			// EIP-8037 point (2): refund state gas directly to the reservoir
 			// at the SSTORE restoration point (0→x→0 in same tx); not to the
 			// refund counter, which is capped at gas_used/5.
-			contract.Gas.RefundState(params.StorageCreationSize * evm.Context.CostPerStateByte)
+			stateRefill = params.StorageCreationSize * evm.Context.CostPerStateByte
 
-			// Regular portion of the refund still goes through the refund counter.
+			// Execution portion of the refund still goes through the refund counter.
 			evm.StateDB.AddRefund(params.SstoreResetGasEIP2200 - params.ColdSloadCostEIP2929 - params.WarmStorageReadCostEIP2929)
 		} else { // reset to original existing slot (2.2.2.2)
 			// EIP 2200 Original clause:
@@ -735,5 +738,5 @@ func gasSStore8037(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memo
 	}
 	// EIP-2200 original clause:
 	//return params.SloadGasEIP2200, nil // dirty update (2.2)
-	return GasCosts{RegularGas: cost.RegularGas + params.WarmStorageReadCostEIP2929}, nil // dirty update (2.2)
+	return GasCosts{ExecutionGas: cost.ExecutionGas + params.WarmStorageReadCostEIP2929, StateGasRefill: stateRefill}, nil // dirty update (2.2)
 }

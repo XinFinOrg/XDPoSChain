@@ -35,13 +35,13 @@ type CallRecipientFacts struct {
 }
 
 // CallRecipientCharge records the recipient cost applied before the top frame
-// and how its state-gas part split between the reservoir and spilled regular
+// and how its state-gas part split between the reservoir and spilled execution
 // gas, so a failed call can undo exactly those debits.
 type CallRecipientCharge struct {
-	Creation   bool
-	StateGas   uint64
-	Spilled    uint64
-	RegularGas uint64
+	Creation     bool
+	StateGas     uint64
+	Spilled      uint64
+	ExecutionGas uint64
 }
 
 // ChargeCallRecipient applies the EIP-2780 transaction top-level gas costs for
@@ -52,7 +52,7 @@ type CallRecipientCharge struct {
 //
 //   - if the recipient is an EIP-7702 delegated account, resolving the
 //     delegation loads the target's code, charged an additional account access
-//     in regular gas at the warm rate when the target is already in the access
+//     in execution gas at the warm rate when the target is already in the access
 //     list. EIP-7702 is only resolved from Prague on, and a precompile recipient
 //     runs instead of its code, so neither case loads the target.
 //
@@ -75,7 +75,7 @@ func ChargeCallRecipient(rules params.Rules, tracer *tracing.Hooks, gas *GasBudg
 		if facts.WarmTarget {
 			access = params.WarmAccountAccessAmsterdam
 		}
-		cost.RegularGas += access
+		cost.ExecutionGas += access
 	}
 	if cost == (GasCosts{}) {
 		return charge, true
@@ -84,7 +84,7 @@ func ChargeCallRecipient(rules params.Rules, tracer *tracing.Hooks, gas *GasBudg
 	if !covered {
 		return CallRecipientCharge{}, false
 	}
-	charge.RegularGas = cost.RegularGas
+	charge.ExecutionGas = cost.ExecutionGas
 	if cost.StateGas > 0 {
 		charge.StateGas = min(cost.StateGas, prior.StateGas)
 		charge.Spilled = cost.StateGas - charge.StateGas
@@ -105,7 +105,7 @@ func HaltTopFrame(evm *EVM, gas *GasBudget, typ OpCode, from, to common.Address,
 
 // SettleTopFrameCall applies the EIP-2780 top-frame settlement after dispatch:
 // a failed call that leaves the recipient empty refunds the account-creation
-// state charge, and an exceptional halt burns the remaining regular gas. A
+// state charge, and an exceptional halt burns the remaining execution gas. A
 // pre-execution ErrInsufficientBalance keeps its budget.
 func SettleTopFrameCall(rules params.Rules, tracer *tracing.Hooks, gas *GasBudget, charge CallRecipientCharge, db StateDB, recipient common.Address, err error) {
 	if !rules.IsAmsterdam {
@@ -119,16 +119,16 @@ func SettleTopFrameCall(rules params.Rules, tracer *tracing.Hooks, gas *GasBudge
 		}
 	}
 	if err == ErrInsufficientBalance {
-		if charge.RegularGas > 0 {
+		if charge.ExecutionGas > 0 {
 			prior := *gas
-			gas.RefundRegularExact(charge.RegularGas)
+			gas.RefundExecutionExact(charge.ExecutionGas)
 			if tracer.HasGasHook() {
 				tracer.EmitGasChange(prior.AsTracing(), gas.AsTracing(), tracing.GasChangeTxRecipientRefund)
 			}
 		}
 	} else if err != nil && err != ErrExecutionReverted {
 		prior := *gas
-		gas.DrainRegular()
+		gas.DrainExecution()
 		if tracer.HasGasHook() && prior.AsTracing() != gas.AsTracing() {
 			tracer.EmitGasChange(prior.AsTracing(), gas.AsTracing(), tracing.GasChangeCallFailedExecution)
 		}

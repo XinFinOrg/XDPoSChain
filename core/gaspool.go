@@ -33,11 +33,11 @@ type GasPool struct {
 	// its whole gas limit up front and returns the unused part afterwards.
 	remaining uint64
 
-	// After Amsterdam (EIP-8037) the pool has two dimensions, regular and
+	// After Amsterdam (EIP-8037) the pool has two dimensions, execution and
 	// state, each charged once the transaction ran. The block gas used is
 	// the larger of the two.
-	cumulativeRegular uint64
-	cumulativeState   uint64
+	cumulativeExecution uint64
+	cumulativeState     uint64
 }
 
 // NewGasPool initializes the gasPool with the given amount.
@@ -59,10 +59,10 @@ func (gp *GasPool) CheckGasLegacy(amount uint64) error {
 }
 
 // CheckGasAmsterdam performs the EIP-8037 per-tx 2D block-inclusion check:
-// the worst-case regular contribution must fit in the regular dimension and
+// the worst-case execution contribution must fit in the execution dimension and
 // the worst-case state contribution must fit in the state dimension
-func (gp *GasPool) CheckGasAmsterdam(regularReservation, stateReservation uint64) error {
-	if gp.initial-gp.cumulativeRegular < regularReservation {
+func (gp *GasPool) CheckGasAmsterdam(executionReservation, stateReservation uint64) error {
+	if gp.initial-gp.cumulativeExecution < executionReservation {
 		return ErrGasLimitReached
 	}
 	if gp.initial-gp.cumulativeState < stateReservation {
@@ -96,29 +96,29 @@ func (gp *GasPool) ChargeGasLegacy(returned uint64, gasUsed uint64) error {
 // execution of a message. Previously we subtracted and re-added gas to the
 // gaspool. After Amsterdam we only check if we can include the transaction
 // and charge the gaspool at the end.
-func (gp *GasPool) ChargeGasAmsterdam(txRegular, txState, receiptGasUsed uint64) error {
-	cumulativeRegular := gp.cumulativeRegular + txRegular
+func (gp *GasPool) ChargeGasAmsterdam(txExecution, txState, receiptGasUsed uint64) error {
+	cumulativeExecution := gp.cumulativeExecution + txExecution
 	cumulativeState := gp.cumulativeState + txState
-	blockUsed := max(cumulativeRegular, cumulativeState)
+	blockUsed := max(cumulativeExecution, cumulativeState)
 	if gp.initial < blockUsed {
-		return fmt.Errorf("%w: block gas overflow: initial %d, used %d (regular: %d, state: %d)",
-			ErrGasLimitReached, gp.initial, blockUsed, cumulativeRegular, cumulativeState)
+		return fmt.Errorf("%w: block gas overflow: initial %d, used %d (execution: %d, state: %d)",
+			ErrGasLimitReached, gp.initial, blockUsed, cumulativeExecution, cumulativeState)
 	}
-	gp.cumulativeRegular = cumulativeRegular
+	gp.cumulativeExecution = cumulativeExecution
 	gp.cumulativeState = cumulativeState
 	gp.cumulativeUsed += receiptGasUsed
 	return nil
 }
 
 // Available returns the largest gas limit a further transaction can reserve.
-// After Amsterdam (EIP-8037) the regular reservation is capped at MaxTxGas
-// while the state reservation is the full limit, so the regular dimension
+// After Amsterdam (EIP-8037) the execution reservation is capped at MaxTxGas
+// while the state reservation is the full limit, so the execution dimension
 // stops binding once it holds a full cap.
 func (gp *GasPool) Available(amsterdam bool) uint64 {
 	if !amsterdam {
 		return gp.remaining
 	}
-	exec := gp.initial - gp.cumulativeRegular
+	exec := gp.initial - gp.cumulativeExecution
 	state := gp.initial - gp.cumulativeState
 	if exec >= params.MaxTxGas {
 		return state
@@ -138,9 +138,9 @@ func (gp *GasPool) CumulativeUsed() uint64 {
 
 // Used returns the amount of consumed gas.
 func (gp *GasPool) Used() uint64 {
-	// After 8037, return max(sum_regular, sum_state)
-	if gp.cumulativeRegular > 0 || gp.cumulativeState > 0 {
-		return max(gp.cumulativeRegular, gp.cumulativeState)
+	// After 8037, return max(sum_execution, sum_state)
+	if gp.cumulativeExecution > 0 || gp.cumulativeState > 0 {
+		return max(gp.cumulativeExecution, gp.cumulativeState)
 	}
 	// Before 8037, return initial-remaining
 	if gp.initial < gp.remaining {
@@ -152,11 +152,11 @@ func (gp *GasPool) Used() uint64 {
 // Snapshot returns the deep-copied object as the snapshot.
 func (gp *GasPool) Snapshot() *GasPool {
 	return &GasPool{
-		initial:           gp.initial,
-		remaining:         gp.remaining,
-		cumulativeUsed:    gp.cumulativeUsed,
-		cumulativeRegular: gp.cumulativeRegular,
-		cumulativeState:   gp.cumulativeState,
+		initial:             gp.initial,
+		remaining:           gp.remaining,
+		cumulativeUsed:      gp.cumulativeUsed,
+		cumulativeExecution: gp.cumulativeExecution,
+		cumulativeState:     gp.cumulativeState,
 	}
 }
 
@@ -165,14 +165,14 @@ func (gp *GasPool) Set(other *GasPool) {
 	gp.initial = other.initial
 	gp.remaining = other.remaining
 	gp.cumulativeUsed = other.cumulativeUsed
-	gp.cumulativeRegular = other.cumulativeRegular
+	gp.cumulativeExecution = other.cumulativeExecution
 	gp.cumulativeState = other.cumulativeState
 }
 
 func (gp *GasPool) String() string {
-	if gp.cumulativeRegular > 0 || gp.cumulativeState > 0 {
-		return fmt.Sprintf("initial: %d, regular: %d, state: %d, cumulative used: %d",
-			gp.initial, gp.cumulativeRegular, gp.cumulativeState, gp.cumulativeUsed)
+	if gp.cumulativeExecution > 0 || gp.cumulativeState > 0 {
+		return fmt.Sprintf("initial: %d, execution: %d, state: %d, cumulative used: %d",
+			gp.initial, gp.cumulativeExecution, gp.cumulativeState, gp.cumulativeUsed)
 	}
 	return fmt.Sprintf("initial: %d, remaining: %d, cumulative used: %d", gp.initial, gp.remaining, gp.cumulativeUsed)
 }

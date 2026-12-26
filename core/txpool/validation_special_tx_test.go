@@ -97,7 +97,7 @@ func TestValidateSpecialTx(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: failed to compute intrinsic gas: %v", tt.name, err)
 		}
-		if intr.Sum() != tt.intr {
+		if intr.ExecutionGas+intr.StateGas != tt.intr {
 			t.Fatalf("%s intrinsic gas = %d, want %d", tt.name, intr, tt.intr)
 		}
 		if !tt.rules.IsPrague {

@@ -98,22 +98,22 @@ func run8037WithConfig(t *testing.T, config Config, code []byte, gas GasBudget, 
 // assertBudgetSane verifies the GasBudget conservation identities that must hold
 // for any frame exit (success, revert or halt), validating the whole vector.
 //
-//	regular: RegularGas + UsedRegularGas + Spilled == initial.RegularGas
+//	execution: ExecutionGas + UsedExecutionGas + Spilled == initial.ExecutionGas
 //	state:   StateGas + UsedStateGas               == initial.StateGas + Spilled
-//	scalar:  Used(initial)                         == UsedRegularGas + UsedStateGas
+//	scalar:  Used(initial)                         == UsedExecutionGas + UsedStateGas
 func assertBudgetSane(t *testing.T, initial, got GasBudget) {
 	t.Helper()
-	if got.RegularGas+got.UsedRegularGas+got.Spilled != initial.RegularGas {
-		t.Fatalf("regular not conserved: R=%d usedR=%d spilled=%d, want sum %d",
-			got.RegularGas, got.UsedRegularGas, got.Spilled, initial.RegularGas)
+	if got.ExecutionGas+got.UsedExecutionGas+got.Spilled != initial.ExecutionGas {
+		t.Fatalf("execution not conserved: R=%d usedR=%d spilled=%d, want sum %d",
+			got.ExecutionGas, got.UsedExecutionGas, got.Spilled, initial.ExecutionGas)
 	}
 	if int64(got.StateGas)+got.UsedStateGas != int64(initial.StateGas)+int64(got.Spilled) {
 		t.Fatalf("state not conserved: S=%d usedS=%d spilled=%d, want %d+spilled",
 			got.StateGas, got.UsedStateGas, got.Spilled, initial.StateGas)
 	}
-	if int64(got.Used(initial)) != int64(got.UsedRegularGas)+got.UsedStateGas {
+	if int64(got.Used(initial)) != int64(got.UsedExecutionGas)+got.UsedStateGas {
 		t.Fatalf("scalar mismatch: used=%d, usedR=%d usedS=%d",
-			got.Used(initial), got.UsedRegularGas, got.UsedStateGas)
+			got.Used(initial), got.UsedExecutionGas, got.UsedStateGas)
 	}
 }
 
@@ -155,6 +155,90 @@ func TestSStoreClearZeroAtStart(t *testing.T) {
 	}
 }
 
+func TestSStoreRefillCost(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		original byte
+		current  byte
+		value    byte
+		execGas  uint64
+		spilled  uint64
+		refill   uint64
+		wantErr  bool
+	}{
+		{name: "reservoir", current: 1, execGas: 3000, refill: uint64(stateGasNewSlot)},
+		{name: "spill", current: 1, execGas: 3000, spilled: uint64(stateGasNewSlot), refill: uint64(stateGasNewSlot)},
+		{name: "partial spill", current: 1, execGas: 3000, spilled: uint64(stateGasNewSlot) / 2, refill: uint64(stateGasNewSlot)},
+		{name: "preexisting slot", original: 1, current: 2, value: 1, execGas: 3000},
+		{name: "dirty update", current: 1, value: 2, execGas: 3000},
+		{name: "noop", execGas: 3000},
+		{name: "sentry before refill", current: 1, execGas: params.SstoreSentryGasEIP2200, spilled: uint64(stateGasNewSlot), refill: uint64(stateGasNewSlot), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			self := common.BytesToAddress([]byte("self"))
+			statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			statedb.CreateAccount(self)
+			statedb.SetCode(self, []byte{byte(STOP)})
+			statedb.SetState(self, common.Hash{}, common.BytesToHash([]byte{tc.original}))
+			statedb.Finalise(true)
+			statedb.SetState(self, common.Hash{}, common.BytesToHash([]byte{tc.current}))
+			statedb.AddSlotToAccessList(self, common.Hash{})
+
+			evm := amsterdam8037EVM(statedb)
+			gas := NewGasBudget(tc.execGas, 0)
+			gas.UsedStateGas = int64(tc.refill)
+			gas.Spilled = tc.spilled
+			contract := NewContract(common.Address{}, self, new(uint256.Int), gas, nil)
+
+			stack := newstack()
+			defer returnStack(stack)
+			stack.push(uint256.NewInt(uint64(tc.value))) // value
+			stack.push(new(uint256.Int))                 // slot
+
+			mem := NewMemory()
+			defer mem.Free()
+
+			cost, err := gasSStore8037(evm, contract, stack, mem, 0)
+			wantCost := GasCosts{
+				ExecutionGas:   params.WarmStorageReadCostEIP2929,
+				StateGasRefill: tc.refill,
+			}
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cost != wantCost {
+					t.Errorf("calculated cost = %v, want %v", cost, wantCost)
+				}
+			} else if err == nil {
+				t.Fatal("expected gas calculation to fail before refilling")
+			}
+			if contract.Gas != gas {
+				t.Fatalf("calculator changed budget: have %v, want %v", contract.Gas, gas)
+			}
+			if tc.wantErr {
+				return
+			}
+			// The metering layer applies the returned refill exactly once,
+			// after the execution-gas charge succeeds.
+			if err := contract.chargeDynamicGas(cost); err != nil {
+				t.Fatal(err)
+			}
+			if cost != wantCost {
+				t.Errorf("metered cost = %v, want %v", cost, wantCost)
+			}
+			want := gas
+			if !want.chargeExecutionOnly(cost.ExecutionGas) {
+				t.Fatal("insufficient execution gas in test")
+			}
+			want.RefundState(tc.refill)
+			if contract.Gas != want {
+				t.Errorf("metered budget = %v, want %v", contract.Gas, want)
+			}
+		})
+	}
+}
+
 // x -> x -> 0: clearing a slot non-zero at tx start makes no state adjustment.
 func TestSStoreClearOriginalNonzero(t *testing.T) {
 	_, res, err := run8037(t, sstore(0, 0), hugeBudget(), new(uint256.Int), setSlot(0, 1))
@@ -190,7 +274,7 @@ func TestSStoreOtherWrite(t *testing.T) {
 }
 
 // New-slot charge is metered at the opcode: with a reservoir smaller than the
-// charge it spills into regular gas exactly at the SSTORE.
+// charge it spills into execution gas exactly at the SSTORE.
 func TestSStoreChargedAtOpcodeEnd(t *testing.T) {
 	_, res, err := run8037(t, sstore(0, 1), NewGasBudget(1_000_000, 100), new(uint256.Int), nil)
 	if err != nil {
@@ -204,11 +288,11 @@ func TestSStoreChargedAtOpcodeEnd(t *testing.T) {
 // The SSTORE reentrancy sentry checks gas_left only; the reservoir is excluded.
 // Uses a noop write (1->1->1) so the sentry is the sole gate.
 func TestSStoreStipendExcludesReservoir(t *testing.T) {
-	// regular at the sentry, huge reservoir: must still fail.
+	// execution at the sentry, huge reservoir: must still fail.
 	if _, _, err := run8037(t, sstore(0, 1), NewGasBudget(2306, math.MaxUint64/2), new(uint256.Int), setSlot(0, 1)); err == nil {
-		t.Fatal("expected sentry failure with regular gas at the limit")
+		t.Fatal("expected sentry failure with execution gas at the limit")
 	}
-	// one more regular gas clears the sentry.
+	// one more execution gas clears the sentry.
 	if _, _, err := run8037(t, sstore(0, 1), NewGasBudget(2307, math.MaxUint64/2), new(uint256.Int), setSlot(0, 1)); err != nil {
 		t.Fatalf("unexpected failure above sentry: %v", err)
 	}
@@ -296,7 +380,7 @@ func TestCallValueToNewAccount(t *testing.T) {
 	}
 }
 
-// A stipend-only CALL to a new account is funded from the caller's regular
+// A stipend-only CALL to a new account is funded from the caller's execution
 // gas: the child receives just the 2,300 stipend, which cannot cover the
 // account-creation precharge. CALL must still succeed and deliver the value.
 func TestCallStipendOnlyToNewAccount(t *testing.T) {
@@ -594,7 +678,7 @@ func TestSelfdestructPreexistingNoRefill(t *testing.T) {
 // ===================== Reservoir / gas_left mechanics =====================
 
 // State-gas is drawn from the reservoir first: a charge within reservoir size
-// does not spill into regular gas.
+// does not spill into execution gas.
 func TestReservoirDrawnFirst(t *testing.T) {
 	_, res, err := run8037(t, sstore(0, 1), NewGasBudget(1_000_000, 200_000), new(uint256.Int), nil)
 	if err != nil {
@@ -620,7 +704,7 @@ func TestGasOpcodeExcludesReservoir(t *testing.T) {
 	}
 }
 
-// Refills are LIFO: borrowed regular gas is repaid before the reservoir. With a
+// Refills are LIFO: borrowed execution gas is repaid before the reservoir. With a
 // zero reservoir, a 0->x->0 SSTORE repays the spill and leaves the reservoir at 0.
 func TestLIFORefillOrder(t *testing.T) {
 	code := append(sstore(0, 1), sstore(0, 0)...)
@@ -661,7 +745,7 @@ func TestStateGasMeteredAtFrameBoundary(t *testing.T) {
 }
 
 // A state refund routed through a successful child repays the caller's borrowed
-// regular gas before it tops up the reservoir, exactly like an inline refund.
+// execution gas before it tops up the reservoir, exactly like an inline refund.
 func TestDelegateCallStateRefundRepaysSpill(t *testing.T) {
 	code := append(sstore(0, 1), delegateCallCode(childAddr, stop)...)
 	setup := func(db *state.StateDB, _ common.Address) {
@@ -750,30 +834,30 @@ func TestExtraEIP8037RequiresAmsterdam(t *testing.T) {
 
 // ===================== LIFO refill vector invariant =========================
 
-// Charge A then B (both spilling into regular because the reservoir is too
-// small), then refill only A. The refill must repay the borrowed regular gas
+// Charge A then B (both spilling into execution because the reservoir is too
+// small), then refill only A. The refill must repay the borrowed execution gas
 // first (Spilled -> 0) before crediting the reservoir, leaving B outstanding.
-func TestLIFORefillRepaysRegularBeforeReservoir(t *testing.T) {
+func TestLIFORefillRepaysExecutionBeforeReservoir(t *testing.T) {
 	initial := NewGasBudget(1000, 100) // reservoir covers only 100 of state gas
 	b := initial
 
-	b.ChargeState(150) // A: 100 from reservoir, 50 spills into regular
+	b.ChargeState(150) // A: 100 from reservoir, 50 spills into execution
 	b.ChargeState(30)  // B: reservoir empty, all 30 spills
 	if b.Spilled != 80 || b.StateGas != 0 {
 		t.Fatalf("after A+B: spilled=%d reservoir=%d, want 80/0", b.Spilled, b.StateGas)
 	}
 
-	b.RefundState(150) // refill A: repay 80 to regular first, 70 tops reservoir
+	b.RefundState(150) // refill A: repay 80 to execution first, 70 tops reservoir
 	if b.Spilled != 0 {
-		t.Fatalf("spilled=%d, want 0 (regular repaid before reservoir)", b.Spilled)
+		t.Fatalf("spilled=%d, want 0 (execution repaid before reservoir)", b.Spilled)
 	}
 	if b.StateGas != 70 {
-		t.Fatalf("reservoir=%d, want 70 (remainder after repaying regular)", b.StateGas)
+		t.Fatalf("reservoir=%d, want 70 (remainder after repaying execution)", b.StateGas)
 	}
 	assertBudgetSane(t, initial, b)
 }
 
-// Fuzz arbitrary sequences of state/regular charges and LIFO refills around the
+// Fuzz arbitrary sequences of state/execution charges and LIFO refills around the
 // reservoir/spill boundary: the GasBudget vector must stay self-consistent after
 // every op and across all three frame-exit forms, and refilling every charge
 // must restore the state side exactly (reservoir to initial, nothing borrowed).
@@ -785,14 +869,14 @@ func TestLIFOVectorInvariantUnderRandomOps(t *testing.T) {
 		outstanding := int64(0) // state-gas charged but not yet refilled
 		for step := 0; step < 40; step++ {
 			switch rng.Intn(3) {
-			case 0: // state charge (may spill into regular)
+			case 0: // state charge (may spill into execution)
 				if s := uint64(rng.Intn(400)); b.CanAfford(GasCosts{StateGas: s}) {
 					b.ChargeState(s)
 					outstanding += int64(s)
 				}
-			case 1: // regular charge
-				if r := uint64(rng.Intn(400)); b.CanAfford(GasCosts{RegularGas: r}) {
-					b.ChargeRegular(r)
+			case 1: // execution charge
+				if r := uint64(rng.Intn(400)); b.CanAfford(GasCosts{ExecutionGas: r}) {
+					b.ChargeExecution(r)
 				}
 			case 2: // LIFO refill of part of the outstanding state gas
 				if outstanding > 0 {
@@ -827,12 +911,12 @@ func concat(parts ...[]byte) []byte {
 }
 
 // assertHalted checks the predictable terminal budget of an exceptionally
-// halted frame: regular gas fully consumed, state restored to the frame's
+// halted frame: execution gas fully consumed, state restored to the frame's
 // initial reservoir, and no net state-gas used.
 func assertHalted(t *testing.T, initial, got GasBudget) {
 	t.Helper()
-	if got.RegularGas != 0 {
-		t.Fatalf("RegularGas = %d, want 0 (gas_left consumed on halt)", got.RegularGas)
+	if got.ExecutionGas != 0 {
+		t.Fatalf("ExecutionGas = %d, want 0 (gas_left consumed on halt)", got.ExecutionGas)
 	}
 	if got.StateGas != initial.StateGas {
 		t.Fatalf("StateGas = %d, want %d (reservoir restored)", got.StateGas, initial.StateGas)

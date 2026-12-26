@@ -59,7 +59,7 @@ func runGasEvents(t *testing.T, code map[common.Address][]byte, target common.Ad
 	if v2Only {
 		hooks.OnGasChangeV2 = func(old, new tracing.Gas, reason tracing.GasChangeReason) {
 			events = append(events, gasEvent{
-				old: old.Regular, new: new.Regular,
+				old: old.Execution, new: new.Execution,
 				oldState: old.State, newState: new.State,
 				reason: reason,
 			})
@@ -160,7 +160,7 @@ func runGasSite(t *testing.T, v2Only bool, fn func(evm *EVM, statedb StateDB)) [
 	if v2Only {
 		hooks.OnGasChangeV2 = func(old, new tracing.Gas, reason tracing.GasChangeReason) {
 			events = append(events, gasEvent{
-				old: old.Regular, new: new.Regular,
+				old: old.Execution, new: new.Execution,
 				oldState: old.State, newState: new.State,
 				reason: reason,
 			})
@@ -280,7 +280,7 @@ func zeroState(events []gasEvent) []gasEvent {
 func TestGasTracingV2CarriesStateDimension(t *testing.T) {
 	caller := common.HexToAddress("0xaaaa")
 	callee := common.HexToAddress("0xcccc")
-	budget := GasBudget{RegularGas: 100_000, StateGas: 7}
+	budget := GasBudget{ExecutionGas: 100_000, StateGas: 7}
 	initcode := []byte{byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(RETURN)}
 	failing := []gasEvent{
 		evs(0, 100_000, 0, 7, tracing.GasChangeCallInitialBalance),
@@ -358,14 +358,14 @@ func TestGasTracingV2CarriesStateDimension(t *testing.T) {
 // TestGasTracingV2OpcodeStateCharge pins that an opcode paying state gas
 // reports the reservoir movement. The old side is the budget before the
 // charge, so the event exposes the debit; reconstructing the result from the
-// regular cost would repeat the post-charge reservoir on both sides and hide
+// execution cost would repeat the post-charge reservoir on both sides and hide
 // it.
 func TestGasTracingV2OpcodeStateCharge(t *testing.T) {
 	var events []gasEvent
 	hooks := &tracing.Hooks{
 		OnGasChangeV2: func(old, new tracing.Gas, reason tracing.GasChangeReason) {
 			events = append(events, gasEvent{
-				old: old.Regular, new: new.Regular,
+				old: old.Execution, new: new.Execution,
 				oldState: old.State, newState: new.State,
 				reason: reason,
 			})
@@ -407,7 +407,7 @@ func TestGasTracingV2OpcodeStateCharge(t *testing.T) {
 		t.Errorf("reason mismatch: have %v, want %v", sstore.reason, tracing.GasChangeCallOpCode)
 	}
 	if sstore.new >= sstore.old {
-		t.Errorf("regular dimension did not move: %d -> %d", sstore.old, sstore.new)
+		t.Errorf("execution dimension did not move: %d -> %d", sstore.old, sstore.new)
 	}
 }
 
@@ -427,7 +427,7 @@ func TestCaptureTopFrameHaltSkipsUnchangedTracingBalances(t *testing.T) {
 		OnExit:  func(int, []byte, uint64, error, bool) { exits++ },
 		OnGasChangeV2: func(old, next tracing.Gas, reason tracing.GasChangeReason) {
 			events = append(events, gasEvent{
-				old: old.Regular, new: next.Regular,
+				old: old.Execution, new: next.Execution,
 				oldState: old.State, newState: next.State,
 				reason: reason,
 			})
@@ -435,7 +435,7 @@ func TestCaptureTopFrameHaltSkipsUnchangedTracingBalances(t *testing.T) {
 	}
 	entry := NewGasBudget(100_000, 7)
 	exit := entry
-	exit.UsedRegularGas = 5
+	exit.UsedExecutionGas = 5
 	exit.UsedStateGas = 3
 	evm.CaptureTopFrameHalt(CALL, common.Address{}, common.HexToAddress("0xdead"), nil, entry, exit, new(big.Int), ErrOutOfGas)
 
@@ -450,7 +450,7 @@ func TestCaptureTopFrameHaltSkipsUnchangedTracingBalances(t *testing.T) {
 }
 
 // TestCaptureTopFrameHaltSplitsStateRollback pins that a halt reports the state
-// reservoir rollback separately from the regular gas it burns: the
+// reservoir rollback separately from the execution gas it burns: the
 // failed-execution event never moves the state dimension, in either direction.
 func TestCaptureTopFrameHaltSplitsStateRollback(t *testing.T) {
 	tests := []struct {
@@ -489,7 +489,7 @@ func TestCaptureTopFrameHaltSplitsStateRollback(t *testing.T) {
 			evm.Config.Tracer = &tracing.Hooks{
 				OnGasChangeV2: func(old, next tracing.Gas, reason tracing.GasChangeReason) {
 					events = append(events, gasEvent{
-						old: old.Regular, new: next.Regular,
+						old: old.Execution, new: next.Execution,
 						oldState: old.State, newState: next.State,
 						reason: reason,
 					})

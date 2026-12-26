@@ -118,7 +118,7 @@ type (
 	// FaultHook is invoked when an error occurs during the execution of an opcode.
 	FaultHook = func(pc uint64, op byte, gas, cost uint64, scope OpContext, depth int, err error)
 
-	// GasChangeHook reports regular gas changes. If GasChangeHookV2 is set,
+	// GasChangeHook reports execution gas changes. If GasChangeHookV2 is set,
 	// only V2 is invoked.
 	GasChangeHook = func(old, new uint64, reason GasChangeReason)
 
@@ -241,7 +241,7 @@ func (h *Hooks) HasGasHook() bool {
 }
 
 // EmitGasChange dispatches a gas change, preferring the V2 hook and falling
-// back to the V1 hook with the regular dimension only. Only one is invoked.
+// back to the V1 hook with the execution dimension only. Only one is invoked.
 func (h *Hooks) EmitGasChange(old, new Gas, reason GasChangeReason) {
 	if h == nil || reason == GasChangeIgnored {
 		return
@@ -251,7 +251,7 @@ func (h *Hooks) EmitGasChange(old, new Gas, reason GasChangeReason) {
 		return
 	}
 	if h.OnGasChange != nil {
-		h.OnGasChange(old.Regular, new.Regular, reason)
+		h.OnGasChange(old.Execution, new.Execution, reason)
 	}
 }
 
@@ -321,8 +321,8 @@ const (
 // Gas is the multi-dimensional gas vector introduced by EIP-8037. State is
 // always zero before Amsterdam.
 type Gas struct {
-	Regular uint64
-	State   uint64
+	Execution uint64
+	State     uint64
 }
 
 // GasChangeReason is used to indicate the reason for a gas change, useful
