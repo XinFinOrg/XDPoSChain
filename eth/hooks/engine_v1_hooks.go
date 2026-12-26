@@ -310,7 +310,8 @@ func AttachConsensusV1Hooks(adaptor *XDPoS.XDPoS, bc *core.BlockChain, chainConf
 
 			log.Debug("Time Get Signers", "block", header.Number.Uint64(), "time", common.PrettyDuration(time.Since(start)))
 			if err != nil {
-				log.Crit("Fail to get signers for reward checkpoint", "error", err)
+				log.Error("Fail to get signers for reward checkpoint", "error", err)
+				return nil, err
 			}
 			rewards["signers"] = signers
 			rewardSigners, err := contracts.CalculateRewardForSigner(chainReward, signers, *totalSigner)

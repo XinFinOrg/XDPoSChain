@@ -271,3 +271,18 @@ func TestGetParentBlock(t *testing.T) {
 	assert.Equal(t, block.Number(), block900.Number())
 	assert.Equal(t, block.Hash(), block900.Hash())
 }
+
+// TestGetPreviousPenaltyByHashReportsUnknownEpoch pins that an epoch switch the node
+// cannot resolve is reported as an error. An empty list would read as "no one was
+// penalised" and let the penalty hook release nodes that should stay penalised.
+func TestGetPreviousPenaltyByHashReportsUnknownEpoch(t *testing.T) {
+	t.Parallel()
+	blockchain, _, _, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 1, params.TestXDPoSMockChainConfig, nil)
+	adaptor := blockchain.Engine().(*XDPoS.XDPoS)
+	unknown := common.HexToHash("0xdeadbeef")
+	for _, limit := range []int{0, 1} {
+		pens, err := adaptor.EngineV2.GetPreviousPenaltyByHash(blockchain, unknown, limit)
+		assert.Error(t, err, "limit %d", limit)
+		assert.Nil(t, pens, "limit %d", limit)
+	}
+}

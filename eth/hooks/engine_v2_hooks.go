@@ -143,7 +143,11 @@ func AttachConsensusV2Hooks(adaptor *XDPoS.XDPoS, bc *core.BlockChain, chainConf
 			comebackHeight := uint64(limitPenaltyEpoch+1)*chain.Config().XDPoS.Epoch + chain.Config().XDPoS.V2.SwitchBlock.Uint64()
 			penComebacks := []common.Address{}
 			if number.Uint64() > comebackHeight {
-				pens := adaptor.EngineV2.GetPreviousPenaltyByHash(chain, currentHash, limitPenaltyEpoch)
+				pens, err := adaptor.EngineV2.GetPreviousPenaltyByHash(chain, currentHash, limitPenaltyEpoch)
+				if err != nil {
+					log.Error("[HookPenalty] fail to get previous penalty", "limit", limitPenaltyEpoch, "err", err)
+					return nil, err
+				}
 				for _, p := range pens {
 					for _, addr := range candidates {
 						if p == addr {
@@ -216,7 +220,11 @@ func AttachConsensusV2Hooks(adaptor *XDPoS.XDPoS, bc *core.BlockChain, chainConf
 				// lastPenalty record the last epoch penalties
 				lastPenalty := []common.Address{}
 				for i := 0; i < limitPenaltyEpoch; i++ {
-					pens := adaptor.EngineV2.GetPreviousPenaltyByHash(chain, currentHash, i)
+					pens, err := adaptor.EngineV2.GetPreviousPenaltyByHash(chain, currentHash, i)
+					if err != nil {
+						log.Error("[HookPenalty] fail to get previous penalty", "limit", i, "err", err)
+						return nil, err
+					}
 					for _, p := range pens {
 						penParoleeMap[p]++
 					}
@@ -527,7 +535,7 @@ func GetSigningTxCount(c *XDPoS.XDPoS, chain consensus.ChainReader, header *type
 		h = chain.GetHeader(parentHash, i)
 		if h == nil {
 			log.Error("[GetSigningTxCount] fail to get header", "number", i, "hash", parentHash)
-			return nil, signSlots, burnedInOneEpoch, fmt.Errorf("fail to get header in GetSigningTxCount at number: %v, hash: %v", i, parentHash)
+			return nil, signSlots, burnedInOneEpoch, fmt.Errorf("%w: fail to get header in GetSigningTxCount at number: %v, hash: %v", consensus.ErrMissingHistoryBlock, i, parentHash)
 		}
 		if epochCount == 0 && h.BaseFee != nil {
 			// add burned for the first epoch during loop
@@ -576,11 +584,14 @@ func GetSigningTxCount(c *XDPoS.XDPoS, chain consensus.ChainReader, header *type
 		signingTxs, ok := c.GetCachedSigningTxs(h.Hash())
 		if !ok {
 			log.Debug("Failed get from cached", "hash", h.Hash(), "number", i)
+			// A block missing here would drop its signing txs from the count and pay
+			// its signers less, so it fails the reward rather than skipping the block.
 			block := chain.GetBlock(h.Hash(), i)
-			if block != nil {
-				txs := block.Transactions()
-				signingTxs = c.CacheSigningTxs(h.Hash(), txs)
+			if block == nil {
+				log.Error("[GetSigningTxCount] fail to get block", "number", i, "hash", h.Hash())
+				return nil, signSlots, burnedInOneEpoch, fmt.Errorf("%w: fail to get block in GetSigningTxCount at number: %v, hash: %v", consensus.ErrMissingHistoryBlock, i, h.Hash())
 			}
+			signingTxs = c.CacheSigningTxs(h.Hash(), block.Transactions())
 		}
 		for _, tx := range signingTxs {
 			blkHash := common.BytesToHash(tx.Data()[len(tx.Data())-32:])
