@@ -104,6 +104,9 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 	if round <= quorumCert.ProposedBlockInfo.Round {
 		return utils.ErrRoundInvalid
 	}
+	if quorumCert.ProposedBlockInfo.Hash != header.ParentHash {
+		return utils.ErrInvalidQC
+	}
 
 	err = x.verifyQC(chain, quorumCert, parents)
 	if err != nil {

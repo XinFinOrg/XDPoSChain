@@ -869,3 +869,64 @@ func TestVerifyHeaderValidatorOrderFork(t *testing.T) {
 		})
 	}
 }
+
+// TestShouldRejectQCNotNamingParent tests that a v2 header whose QC certifies
+// an ancestor other than its parent is rejected, both on the single-header path
+// and as the first header of a batch.
+func TestShouldRejectQCNotNamingParent(t *testing.T) {
+	t.Parallel()
+	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
+	assert.Nil(t, err)
+	var config params.ChainConfig
+	err = json.Unmarshal(b, &config)
+	assert.Nil(t, err)
+	// Block 901 is the first v2 block with round of 1
+	blockchain, _, _, signer, signFn, _ := PrepareXDCTestBlockChainForV2Engine(t, 910, &config, nil)
+	adaptor := blockchain.Engine().(*XDPoS.XDPoS)
+
+	// A valid QC for block 901, the grandparent of block 903
+	block901 := blockchain.GetBlockByNumber(901)
+	proposedBlockInfo := &types.BlockInfo{
+		Hash:   block901.Hash(),
+		Round:  types.Round(1),
+		Number: block901.Number(),
+	}
+	voteForSign := &types.VoteForSign{
+		ProposedBlockInfo: proposedBlockInfo,
+		GapNumber:         450,
+	}
+	signedHash, err := signFn(accounts.Account{Address: signer}, types.VoteSigHash(voteForSign).Bytes())
+	assert.Nil(t, err)
+	signatures := []types.Signature{
+		signedHash,
+		SignHashByPK(acc1Key, types.VoteSigHash(voteForSign).Bytes()),
+		SignHashByPK(acc2Key, types.VoteSigHash(voteForSign).Bytes()),
+		SignHashByPK(acc3Key, types.VoteSigHash(voteForSign).Bytes()),
+	}
+	extra := types.ExtraFields_v2{
+		Round: types.Round(3),
+		QuorumCert: &types.QuorumCert{
+			ProposedBlockInfo: proposedBlockInfo,
+			Signatures:        signatures,
+			GapNumber:         450,
+		},
+	}
+	extraInBytes, err := extra.EncodeToBytes()
+	assert.Nil(t, err)
+
+	header := blockchain.GetBlockByNumber(903).Header()
+	header.Extra = extraInBytes
+
+	// Single-header path
+	err = adaptor.VerifyHeader(blockchain, header, true)
+	assert.Equal(t, utils.ErrInvalidQC, err)
+
+	// First header of a batch
+	_, results := adaptor.VerifyHeaders(blockchain, []*types.Header{header}, []bool{true})
+	select {
+	case err = <-results:
+		assert.Equal(t, utils.ErrInvalidQC, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out verifying headers")
+	}
+}
