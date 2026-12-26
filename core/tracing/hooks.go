@@ -118,11 +118,12 @@ type (
 	// FaultHook is invoked when an error occurs during the execution of an opcode.
 	FaultHook = func(pc uint64, op byte, gas, cost uint64, scope OpContext, depth int, err error)
 
-	// GasChangeHook is invoked when the gas changes.
+	// GasChangeHook reports regular gas changes. If GasChangeHookV2 is set,
+	// only V2 is invoked.
 	GasChangeHook = func(old, new uint64, reason GasChangeReason)
 
-	// GasChangeHookV2 is invoked when any gas dimension changes, including the
-	// EIP-8037 state dimension.
+	// GasChangeHookV2 reports changes to both gas dimensions; State is always
+	// zero before Amsterdam. If both hooks are set, only V2 is invoked.
 	GasChangeHookV2 = func(old, new Gas, reason GasChangeReason)
 
 	/*

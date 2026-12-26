@@ -197,6 +197,49 @@ func TestCallRecipientCharges(t *testing.T) {
 	}
 }
 
+// TestPrechargeOOGEmitsTopFrame pins that a pre-frame halt still reports one
+// balanced depth-zero frame.
+func TestPrechargeOOGEmitsTopFrame(t *testing.T) {
+	type frame struct {
+		depth int
+		typ   byte
+		err   error
+	}
+	var (
+		enters   []frame
+		exits    []frame
+		reverted []bool
+	)
+	hooks := &tracing.Hooks{
+		OnEnter: func(depth int, typ byte, from, to common.Address, input []byte, gas uint64, value *big.Int) {
+			enters = append(enters, frame{depth: depth, typ: typ})
+		},
+		OnExit: func(depth int, output []byte, gasUsed uint64, err error, revert bool) {
+			exits = append(exits, frame{depth: depth, err: err})
+			reverted = append(reverted, revert)
+		},
+	}
+	recipient := common.HexToAddress("0xc0ffee")
+	msg := newTestMessage()
+	msg.To = &recipient
+	msg.Value = big.NewInt(1)
+	// Passes intrinsic validation but not the pre-frame creation charge.
+	msg.GasLimit = 60_000
+	res, _, _ := applyEIP2780Message(t, nil, msg, hooks)
+	if !res.Failed() || !errors.Is(res.Err, vm.ErrOutOfGas) {
+		t.Fatalf("err = %v, want out of gas before the top frame", res.Err)
+	}
+	if len(enters) != 1 || len(exits) != 1 {
+		t.Fatalf("got %d enter / %d exit events, want exactly one of each", len(enters), len(exits))
+	}
+	if enters[0].depth != 0 || enters[0].typ != byte(vm.CALL) {
+		t.Fatalf("enter = depth %d type %#x, want depth 0 type %#x", enters[0].depth, enters[0].typ, byte(vm.CALL))
+	}
+	if exits[0].depth != 0 || !errors.Is(exits[0].err, vm.ErrOutOfGas) || !reverted[0] {
+		t.Fatalf("exit = depth %d err %v reverted %v, want depth 0 out of gas reverted", exits[0].depth, exits[0].err, reverted[0])
+	}
+}
+
 // TestCallRecipientOOGRejectsAuthorizations pins that a failed runtime charge
 // rolls back the whole pre-execution phase: the delegations installed before
 // the charge are gone, their state gas is not charged to the block, all
