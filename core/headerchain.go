@@ -23,6 +23,7 @@ import (
 	"math"
 	"math/big"
 	mrand "math/rand"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -94,6 +95,10 @@ type HeaderChain struct {
 
 	procInterrupt func() bool
 
+	// Loaded from the database in NewHeaderChain, so a rejection outlives a restart.
+	rejectedEpochSwitches map[common.Hash]uint64
+	rejectedLock          sync.RWMutex
+
 	rand   *mrand.Rand
 	engine consensus.Engine
 }
@@ -121,6 +126,9 @@ func NewHeaderChain(chainDb ethdb.Database, config *params.ChainConfig, engine c
 	hc.genesisHeader = hc.GetHeaderByNumber(0)
 	if hc.genesisHeader == nil {
 		return nil, ErrNoGenesis
+	}
+	if hc.rejectedEpochSwitches, err = rawdb.ReadRejectedEpochSwitches(chainDb); err != nil {
+		return nil, fmt.Errorf("failed to read the rejected epoch switches: %w", err)
 	}
 
 	hc.currentHeader.Store(hc.genesisHeader)
@@ -322,6 +330,9 @@ func (hc *HeaderChain) ValidateHeaderChain(chain []*types.Header, checkFreq int)
 		if BadHashes[header.Hash()] {
 			return i, ErrDenylistedHash
 		}
+		if hc.isRejectedEpochSwitch(header) {
+			return i, fmt.Errorf("%w: epoch switch %d rejected by an earlier fast sync", ErrDenylistedHash, header.Number)
+		}
 		// Otherwise wait for headers checks and ensure they pass
 		if err := <-results; err != nil {
 			return i, err
@@ -450,6 +461,65 @@ func (hc *HeaderChain) InsertHeaderChain(chain []*types.Header, writeHeader WhCa
 	log.Info("Imported new block headers", context...)
 
 	return 0, nil
+}
+
+// RejectEpochSwitch records header, an epoch switch the full check rejected during fast sync.
+// ValidateHeaderChain refuses it from then on, until SetHead rewinds below it or the config
+// moves TIPValidatorOrder above it. The record is kept in memory first, so this process
+// refuses the header even when the returned error says the database did not store it; only a
+// stored record outlives a restart.
+func (hc *HeaderChain) RejectEpochSwitch(header *types.Header) error {
+	number, hash := header.Number.Uint64(), header.Hash()
+	// Held across the write: a rewind in between would find nothing to delete on disk and drop
+	// the hash from memory, which leaves a stored record that no later rewind clears.
+	hc.rejectedLock.Lock()
+	defer hc.rejectedLock.Unlock()
+	hc.rejectedEpochSwitches[hash] = number
+	return rawdb.WriteRejectedEpochSwitch(hc.chainDb, number, hash)
+}
+
+func (hc *HeaderChain) isRejectedEpochSwitch(header *types.Header) bool {
+	if !hc.config.IsTIPValidatorOrder(header.Number) {
+		return false
+	}
+	hc.rejectedLock.RLock()
+	defer hc.rejectedLock.RUnlock()
+	_, ok := hc.rejectedEpochSwitches[header.Hash()]
+	return ok
+}
+
+func (hc *HeaderChain) forgetRejectedEpochSwitchesAbove(head uint64) {
+	hc.rejectedLock.Lock()
+	defer hc.rejectedLock.Unlock()
+	for hash, number := range hc.rejectedEpochSwitches {
+		if number > head {
+			rawdb.DeleteRejectedEpochSwitch(hc.chainDb, number, hash)
+			delete(hc.rejectedEpochSwitches, hash)
+		}
+	}
+}
+
+// RejectedEpochSwitchAncestor returns an epoch switch RejectEpochSwitch recorded that header
+// is or descends from, or nil if there is none.
+func (hc *HeaderChain) RejectedEpochSwitchAncestor(header *types.Header) *types.Header {
+	hc.rejectedLock.RLock()
+	rejected := make(map[common.Hash]uint64, len(hc.rejectedEpochSwitches))
+	for hash, number := range hc.rejectedEpochSwitches {
+		rejected[hash] = number
+	}
+	hc.rejectedLock.RUnlock()
+
+	number := header.Number.Uint64()
+	for hash, rejectedNumber := range rejected {
+		if rejectedNumber > number || !hc.config.IsTIPValidatorOrder(new(big.Int).SetUint64(rejectedNumber)) {
+			continue
+		}
+		maxNonCanonical := number - rejectedNumber
+		if ancestor, _ := hc.GetAncestor(header.Hash(), number, number-rejectedNumber, &maxNonCanonical); ancestor == hash {
+			return hc.GetHeader(hash, rejectedNumber)
+		}
+	}
+	return nil
 }
 
 // GetAncestor retrieves the Nth ancestor of a given block. It assumes that
@@ -623,6 +693,7 @@ func (hc *HeaderChain) SetHead(head uint64, updateFn UpdateHeadBlocksCallback, d
 	var (
 		parentHash common.Hash
 		batch      = hc.chainDb.NewBatch()
+		reached    = head // below head once a missing parent sends the rewind back to genesis
 
 		start    = time.Now()
 		reported = time.Now()
@@ -643,6 +714,7 @@ func (hc *HeaderChain) SetHead(head uint64, updateFn UpdateHeadBlocksCallback, d
 		parent := hc.GetHeader(hdr.ParentHash, num-1)
 		if parent == nil {
 			parent = hc.genesisHeader
+			reached = parent.Number.Uint64()
 		}
 		parentHash = hdr.ParentHash
 		// Notably, since geth has the possibility for setting the head to a low
@@ -793,6 +865,7 @@ func (hc *HeaderChain) SetHead(head uint64, updateFn UpdateHeadBlocksCallback, d
 	// Clean up bad block records for blocks above the new head. Bad blocks at or
 	// below the new head are kept for debugging and operator review.
 	rawdb.DeleteBadBlocksAbove(hc.chainDb, head)
+	hc.forgetRejectedEpochSwitchesAbove(reached)
 	// Clear out any stale content from the caches
 	hc.headerCache.Purge()
 	hc.tdCache.Purge()

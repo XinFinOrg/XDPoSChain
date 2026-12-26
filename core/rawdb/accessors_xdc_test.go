@@ -21,6 +21,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 )
 
@@ -88,5 +89,32 @@ func TestReadXdposV2HighestVotedRoundFailsClosed(t *testing.T) {
 		if c.wantErr != nil && !errors.Is(err, c.wantErr) {
 			t.Errorf("%s: have error %v, want it to wrap %v", c.name, err, c.wantErr)
 		}
+	}
+}
+
+// TestRejectedEpochSwitches checks that every recorded epoch switch reads back with its
+// number, and that a snapshot under the XDPoS- prefix is not mistaken for one.
+func TestRejectedEpochSwitches(t *testing.T) {
+	db := NewMemoryDatabase()
+	if got, err := ReadRejectedEpochSwitches(db); err != nil || len(got) != 0 {
+		t.Fatalf("empty database: have (%v, %v), want (empty, nil)", got, err)
+	}
+	a, b := common.HexToHash("0x0a"), common.HexToHash("0x0b")
+	if err := WriteRejectedEpochSwitch(db, 901, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteRejectedEpochSwitch(db, 1800, b); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteXdposV2Snapshot(db, a, []byte("snapshot")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadRejectedEpochSwitches(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[common.Hash]uint64{a: 901, b: 1800}
+	if len(got) != len(want) || got[a] != want[a] || got[b] != want[b] {
+		t.Fatalf("have %v, want %v", got, want)
 	}
 }

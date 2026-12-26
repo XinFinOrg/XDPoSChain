@@ -1253,6 +1253,105 @@ func (bc *BlockChain) FastSyncCommitHead(hash common.Hash) error {
 	return nil
 }
 
+// VerifyFastSyncEpochSwitch runs the full consensus check on header when it is an XDPoS
+// epoch switch, and reports whether it was one. Fast sync imports the headers below its
+// pivot without that check, which is the one that compares an epoch-switch header's
+// validator list with the list this node derives, so the downloader asks for it on the
+// epoch switches whose gap snapshot it has before it commits the pivot. Headers of
+// other engines, and headers that are not epoch switches, are left alone.
+//
+// Only a verdict on the header blames the peer that served it: the header already passed the
+// reduced check on import, so what the full check adds is the derived list and what is
+// compared against it (fastSyncEpochSwitchVerdicts). Every other failure - the header's own
+// ancestry or epoch lookup, a snapshot or penalty input this node cannot read, a timestamp
+// ahead of this node's clock - is reported as a local condition, see IsLocalInsertError.
+func (bc *BlockChain) VerifyFastSyncEpochSwitch(header *types.Header) (bool, error) {
+	engine, ok := bc.engine.(*XDPoS.XDPoS)
+	if !ok {
+		return false, nil
+	}
+	isEpochSwitch, _, err := engine.IsEpochSwitch(header)
+	if err != nil {
+		return false, wrapLocalCondition(err)
+	}
+	if !isEpochSwitch {
+		return false, nil
+	}
+	if err := bc.checkFastSyncPenaltyBodies(header); err != nil {
+		return true, err
+	}
+	reader := newAncestryReader(bc, header)
+	if err := engine.VerifyHeader(reader, header, true); err != nil {
+		// The penalty hook drops a failed ancestor lookup and derives other penalties, so the
+		// error can read as a verdict on the header.
+		if number, missing := reader.missingAncestor(); missing {
+			return true, localConditionf("ancestor %d of fast sync epoch switch %d not found: %w", number, header.Number, err)
+		}
+		return true, classifyFastSyncEpochSwitchErr(err)
+	}
+	return true, nil
+}
+
+// RejectEpochSwitch: see HeaderChain.RejectEpochSwitch.
+func (bc *BlockChain) RejectEpochSwitch(header *types.Header) error {
+	return bc.hc.RejectEpochSwitch(header)
+}
+
+// RejectedEpochSwitchAncestor: see HeaderChain.RejectedEpochSwitchAncestor.
+func (bc *BlockChain) RejectedEpochSwitchAncestor(header *types.Header) *types.Header {
+	return bc.hc.RejectedEpochSwitchAncestor(header)
+}
+
+var fastSyncEpochSwitchVerdicts = []error{
+	utils.ErrValidatorsNotLegit,
+	utils.ErrPenaltiesNotLegit,
+	utils.ErrValidatorNotWithinMasternodes,
+	utils.ErrNotItsTurn,
+	utils.ErrCoinbaseAndValidatorMismatch,
+}
+
+func classifyFastSyncEpochSwitchErr(err error) error {
+	for _, verdict := range fastSyncEpochSwitchVerdicts {
+		if errors.Is(err, verdict) {
+			return err
+		}
+	}
+	if errors.Is(err, consensus.ErrFutureBlock) {
+		// The wall-clock check means nothing for a header below the pivot: the clock of
+		// this node is behind, and a later cycle can succeed.
+		return fmt.Errorf("%w: %w", ErrLocalInsertAheadOfClock, err)
+	}
+	if IsLocalInsertError(err) {
+		return err
+	}
+	return wrapLocalCondition(err)
+}
+
+// checkFastSyncPenaltyBodies reports, as a local condition, a block body that the penalty hook
+// will read for header and that this node does not store. The hook counts the signing
+// transactions of up to an epoch of blocks before an epoch switch and treats a missing body as
+// a block with none, which would change the derived penalty list and reject an honest header.
+// Fast sync stores the bodies below its pivot before it checks the epoch switches there, so
+// this fails only if that ordering breaks.
+func (bc *BlockChain) checkFastSyncPenaltyBodies(header *types.Header) error {
+	if bc.chainConfig.XDPoS == nil {
+		return nil
+	}
+	ancestor := header
+	for i := uint64(0); i < bc.chainConfig.XDPoS.Epoch && ancestor.Number.Sign() > 0; i++ {
+		number := ancestor.Number.Uint64() - 1
+		parent := bc.GetHeader(ancestor.ParentHash, number)
+		if parent == nil {
+			return localConditionf("header %d below fast sync epoch switch %d not found", number, header.Number)
+		}
+		if !rawdb.HasBody(bc.db, parent.Hash(), number) {
+			return localConditionf("body of block %d, read by the penalty check of epoch switch %d, not stored", number, header.Number)
+		}
+		ancestor = parent
+	}
+	return nil
+}
+
 // OrderStateAt returns a new mutable state based on a particular point in time.
 func (bc *BlockChain) OrderStateAt(block *types.Block) (*tradingstate.TradingStateDB, error) {
 	engine, ok := bc.Engine().(*XDPoS.XDPoS)
