@@ -20,15 +20,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/netip"
 	"os"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -43,7 +40,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/p2p/quic"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
 	quicgo "github.com/quic-go/quic-go"
-	"github.com/quic-go/webtransport-go"
 )
 
 func newTestQUICListener(t *testing.T) *quicListener {
@@ -53,7 +49,8 @@ func newTestQUICListener(t *testing.T) *quicListener {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := newQUICListener("127.0.0.1:0", quic.NewTLSConfig(rot), 64, 0)
+	limits := quicListenerLimits{maxPeers: 100, maxPending: 50, maxPerIP: 8}
+	ln, err := newQUICListener("127.0.0.1:0", quic.NewTLSConfig(rot), limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,37 +59,12 @@ func newTestQUICListener(t *testing.T) *quicListener {
 
 // dialQUICBrowser opens a WebTransport session like a browser, announcing the
 // capabilities in the CONNECT request.
-func dialQUICBrowser(ctx context.Context, ln *quicListener, caps ...string) (*quic.Conn, *http.Response, error) {
-	rot, err := quic.NewCertRotator(log.Root())
+func dialQUICBrowser(ctx context.Context, ln *quicListener, caps ...string) (*quic.Conn, error) {
+	conn, err := quic.DialWebTransport(ctx, ln.Addr().String(), caps)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	var qconn *quicgo.Conn
-	wd := &webtransport.Dialer{
-		TLSClientConfig: quic.NewTLSConfig(rot),
-		QUICConfig:      quicConfig,
-		DialAddr: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quicgo.Config) (*quicgo.Conn, error) {
-			var err error
-			qconn, err = quicgo.DialAddrEarly(ctx, addr, tlsCfg, cfg)
-			return qconn, err
-		},
-	}
-	var protos []string
-	for _, c := range caps {
-		protos = append(protos, strconv.Quote(c))
-	}
-	hdr := http.Header{}
-	hdr.Set("WT-Available-Protocols", strings.Join(protos, ", "))
-	rsp, sess, err := wd.Dial(ctx, "https://"+ln.Addr().String()+quicWTPath, hdr)
-	if err != nil {
-		return nil, rsp, err
-	}
-	str, err := sess.AcceptStream(ctx)
-	if err != nil {
-		sess.CloseWithError(0, "")
-		return nil, rsp, err
-	}
-	return quic.NewConn(qconn, sess, str, nil), rsp, nil
+	return conn, conn.WaitSession()
 }
 
 // acceptQUIC waits for ln.Accept while observing the dial error and test
@@ -136,7 +108,7 @@ func TestQUICListenerAccept(t *testing.T) {
 	// The server opens the stream and writes first; the dialer reads.
 	readCh := make(chan string, 1)
 	go func() {
-		conn, _, err := dialQUICBrowser(ctx, ln)
+		conn, err := dialQUICBrowser(ctx, ln)
 		if err != nil {
 			t.Error(err)
 			ln.Close()
@@ -161,6 +133,9 @@ func TestQUICListenerAccept(t *testing.T) {
 	if _, ok := conn.RemoteAddr().(*net.UDPAddr); !ok {
 		t.Fatalf("remote addr is %T, want *net.UDPAddr", conn.RemoteAddr())
 	}
+	if err := conn.(*quic.Conn).WaitSession(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := conn.Write([]byte("hello")); err != nil {
 		t.Fatal(err)
 	}
@@ -172,6 +147,22 @@ func TestQUICListenerAccept(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("timeout waiting for dialer to read")
+	}
+}
+
+func TestQUICListenerWaitSessionIdempotent(t *testing.T) {
+	srvConn, _ := newQUICConnPair(t)
+	done := make(chan error, 1)
+	go func() {
+		done <- srvConn.WaitSession()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("second WaitSession: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second WaitSession blocked after the session was consumed")
 	}
 }
 
@@ -196,7 +187,10 @@ func TestQUICListenerCloseReleasesSlot(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ln, err := newQUICListenerWithTimeout("127.0.0.1:0", quic.NewTLSConfig(rot), 1, 0, time.Second)
+			ln, err := newQUICListener("127.0.0.1:0", quic.NewTLSConfig(rot), quicListenerLimits{
+				maxPeers: 1,
+				maxPerIP: 1,
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -207,7 +201,7 @@ func TestQUICListenerCloseReleasesSlot(t *testing.T) {
 			dialed := make(chan *quic.Conn, 1)
 			dialErr := make(chan error, 1)
 			go func() {
-				conn, _, err := dialQUICBrowser(ctx, ln)
+				conn, err := dialQUICBrowser(ctx, ln)
 				if err != nil {
 					dialErr <- err
 					return
@@ -215,6 +209,9 @@ func TestQUICListenerCloseReleasesSlot(t *testing.T) {
 				dialed <- conn
 			}()
 			srvConn := acceptQUIC(t, ln, ctx, dialErr)
+			if err := srvConn.(*quic.Conn).WaitSession(); err != nil {
+				t.Fatal(err)
+			}
 			// The server opens the stream first; writing unblocks the client's AcceptStream.
 			if _, err := srvConn.Write([]byte{0}); err != nil {
 				t.Fatal(err)
@@ -240,7 +237,7 @@ func TestQUICListenerCloseReleasesSlot(t *testing.T) {
 			defer cancel2()
 			secondDial := make(chan error, 1)
 			go func() {
-				conn, _, err := dialQUICBrowser(ctx2, ln)
+				conn, err := dialQUICBrowser(ctx2, ln)
 				if err != nil {
 					secondDial <- err
 					return
@@ -260,7 +257,13 @@ func TestQUICListenerCloseReleasesSlot(t *testing.T) {
 			}()
 			select {
 			case conn := <-acceptCh:
+				if err := conn.(*quic.Conn).WaitSession(); err != nil {
+					t.Fatal(err)
+				}
 				if _, err := conn.Write([]byte{0}); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-secondDial; err != nil {
 					t.Fatal(err)
 				}
 				conn.Close()
@@ -268,14 +271,6 @@ func TestQUICListenerCloseReleasesSlot(t *testing.T) {
 				t.Fatal(err)
 			case <-ctx2.Done():
 				t.Fatal("listener slot not released after closing the QUIC connection")
-			}
-			select {
-			case err := <-secondDial:
-				if err != nil {
-					t.Fatal(err)
-				}
-			case <-ctx2.Done():
-				t.Fatal("second connection was not admitted after slot release")
 			}
 		})
 	}
@@ -285,88 +280,151 @@ func TestQUICListenerOversizedCapsRejected(t *testing.T) {
 	ln := newTestQUICListener(t)
 	defer ln.Close()
 
-	caps := make([]string, maxQUICProtocols+1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// A valid connection must complete a session, otherwise a dial timeout
+	// would also satisfy the rejection assertion below.
+	validCh := make(chan *quic.Conn, 1)
+	validErr := make(chan error, 1)
+	go func() {
+		conn, err := dialQUICBrowser(ctx, ln)
+		if err != nil {
+			validErr <- err
+			return
+		}
+		validCh <- conn
+	}()
+	srvConn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srvConn.(*quic.Conn).WaitSession(); err != nil {
+		srvConn.Close()
+		t.Fatal(err)
+	}
+	if _, err := srvConn.Write([]byte{0}); err != nil {
+		srvConn.Close()
+		t.Fatal(err)
+	}
+	select {
+	case err := <-validErr:
+		srvConn.Close()
+		t.Fatal(err)
+	case conn := <-validCh:
+		conn.Close()
+		srvConn.Close()
+	case <-ctx.Done():
+		srvConn.Close()
+		t.Fatal("timeout waiting for valid WebTransport session")
+	}
+
+	caps := make([]string, 33)
 	for i := range caps {
 		caps[i] = fmt.Sprintf("proto%d/1", i)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, rsp, err := dialQUICBrowser(ctx, ln, caps...)
-	if err == nil {
-		conn.Close()
+	dialErr := make(chan error, 1)
+	go func() {
+		conn, err := dialQUICBrowser(ctx, ln, caps...)
+		if err == nil {
+			conn.Close()
+		}
+		dialErr <- err
+	}()
+	srvConn, err = ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvConn.Close()
+	if err := srvConn.(*quic.Conn).WaitSession(); err == nil {
 		t.Fatal("oversized WT-Available-Protocols header was accepted")
 	}
-	if ctx.Err() != nil {
-		t.Fatalf("oversized WT-Available-Protocols header: dial did not finish before timeout: %v", ctx.Err())
-	}
-	if rsp == nil || rsp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("oversized WT-Available-Protocols header: response = %v, want HTTP 400", rsp)
+	select {
+	case err := <-dialErr:
+		if err == nil {
+			t.Fatal("oversized WT-Available-Protocols header was accepted")
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("oversized WT-Available-Protocols test timed out")
+		}
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for oversized capabilities rejection")
 	}
 }
 
-func TestQUICListenerPendingPerIPLimit(t *testing.T) {
+func TestQUICListenerPerIPLimit(t *testing.T) {
 	rot, err := quic.NewCertRotator(log.Root())
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := newQUICListenerWithTimeout("127.0.0.1:0", quic.NewTLSConfig(rot), 4, 1, time.Minute)
+	ln, err := newQUICListener("127.0.0.1:0", quic.NewTLSConfig(rot), quicListenerLimits{
+		maxPeers:   1,
+		maxPending: 0,
+		maxPerIP:   1,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
 
-	waitState := func(slots, pending int) {
-		t.Helper()
-		pendingCount := func() int {
-			ln.mu.Lock()
-			defer ln.mu.Unlock()
-			return len(ln.pendingIP)
-		}
-		deadline := time.Now().Add(2 * time.Second)
-		for len(ln.sem) != slots || pendingCount() != pending {
-			if time.Now().After(deadline) {
-				t.Fatalf("listener slots = %d, pending = %d, want %d/%d", len(ln.sem), pendingCount(), slots, pending)
-			}
-			time.Sleep(time.Millisecond)
-		}
+	ip := netip.MustParseAddr("203.0.113.7")
+	if !ln.addIP(ip, 1) {
+		t.Fatal("first connection from IP was rejected")
 	}
-	dialRaw := func() *quicgo.Conn {
+	if ln.addIP(ip, 1) {
+		t.Fatal("connection over the per-IP limit was accepted")
+	}
+	ln.removeIP(ip)
+	if !ln.addIP(ip, 1) {
+		t.Fatal("connection from IP was rejected after release")
+	}
+	ln.removeIP(ip)
+
+	dialRaw := func() (*quicgo.Conn, error) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, err := quicgo.DialAddr(ctx, ln.Addr().String(), quic.NewTLSConfig(rot), quicConfig)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return conn
+		cfg := quic.BaseConfig()
+		return quicgo.DialAddr(ctx, ln.Addr().String(), quic.NewTLSConfig(rot), &cfg)
 	}
 
-	first := dialRaw()
+	first, err := dialRaw()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer first.CloseWithError(0, "")
-	// One slot is held by acceptLoop waiting for the next connection.
-	waitState(2, 1)
-
-	for i := 0; i < 2; i++ {
-		extra := dialRaw()
-		select {
-		case <-extra.Context().Done():
-		case <-time.After(2 * time.Second):
-			extra.CloseWithError(0, "")
-			t.Fatal("pre-session connection over the per-IP limit was not closed")
-		}
+	srvConn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
 	}
-	waitState(2, 1)
+	defer srvConn.Close()
 
 	first.CloseWithError(0, "")
-	waitState(1, 0)
+	srvConn.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	var released *quicgo.Conn
+	for {
+		released, err = dialRaw()
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("connection rejected after the connection slot was released: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	defer released.CloseWithError(0, "")
 
-	second := dialRaw()
-	defer second.CloseWithError(0, "")
-	waitState(2, 1)
-	select {
-	case <-second.Context().Done():
-		t.Fatal("connection rejected after the pending slot was released")
-	case <-time.After(100 * time.Millisecond):
+	second, err := dialRaw()
+	if err == nil {
+		select {
+		case <-second.Context().Done():
+			second.CloseWithError(0, "")
+			t.Fatal("connection over the total limit was accepted")
+		case <-time.After(2 * time.Second):
+			second.CloseWithError(0, "")
+			t.Fatal("connection over the total limit was not rejected")
+		}
 	}
 }
 
@@ -420,7 +478,7 @@ func TestQUICBrowserPeerRejectedByAllowlist(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, _, err := dialQUICBrowser(ctx, srv.quicListener, "browserproto/1")
+	conn, err := dialQUICBrowser(ctx, srv.quicListener, "browserproto/1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -494,12 +552,15 @@ func TestSetupLocalNodeSkipsBrowserOnlyCaps(t *testing.T) {
 	}
 }
 
-func TestQUICListenerPreSessionTimeout(t *testing.T) {
+func TestQUICListenerConnectTimeout(t *testing.T) {
 	rot, err := quic.NewCertRotator(log.Root())
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := newQUICListenerWithTimeout("127.0.0.1:0", quic.NewTLSConfig(rot), 1, 0, 100*time.Millisecond)
+	ln, err := newQUICListener("127.0.0.1:0", quic.NewTLSConfig(rot), quicListenerLimits{
+		maxPeers:   4,
+		maxPending: 0,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -507,20 +568,35 @@ func TestQUICListenerPreSessionTimeout(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	raw, err := quicgo.DialAddr(ctx, ln.Addr().String(), quic.NewTLSConfig(rot), quicConfig)
+	cfg := quic.BaseConfig()
+	raw, err := quicgo.DialAddr(ctx, ln.Addr().String(), quic.NewTLSConfig(rot), &cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer raw.CloseWithError(0, "")
-
-	// Wait until the pre-CONNECT connection occupies the only listener slot.
-	deadline := time.Now().Add(time.Second)
-	for len(ln.sem) != 1 {
-		if time.Now().After(deadline) {
-			t.Fatal("pre-session connection did not occupy the listener slot")
-		}
-		time.Sleep(time.Millisecond)
+	srvRaw, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer srvRaw.Close()
+
+	select {
+	case <-raw.Context().Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("connection without CONNECT was not closed after the deadline")
+	}
+
+	type dialResult struct {
+		conn *quic.Conn
+		err  error
+	}
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	dialed := make(chan dialResult, 1)
+	go func() {
+		conn, err := dialQUICBrowser(dialCtx, ln, "browserproto/1")
+		dialed <- dialResult{conn, err}
+	}()
 	accepted := make(chan net.Conn, 1)
 	acceptErr := make(chan error, 1)
 	go func() {
@@ -532,27 +608,11 @@ func TestQUICListenerPreSessionTimeout(t *testing.T) {
 		accepted <- conn
 	}()
 
-	type dialResult struct {
-		conn *quic.Conn
-		err  error
-	}
-	dialCtx, dialCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer dialCancel()
-	dialed := make(chan dialResult, 1)
-	go func() {
-		conn, _, err := dialQUICBrowser(dialCtx, ln, "browserproto/1")
-		dialed <- dialResult{conn, err}
-	}()
-
-	select {
-	case <-raw.Context().Done():
-	case <-time.After(time.Second):
-		t.Fatal("pre-session connection was not closed after the deadline")
-	}
 	select {
 	case conn := <-accepted:
-		// Opening the WebTransport stream only reaches the dialer when the
-		// server writes to it, so unblock the browser-side AcceptStream.
+		if err := conn.(*quic.Conn).WaitSession(); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := conn.Write([]byte{0}); err != nil {
 			t.Fatal(err)
 		}
@@ -563,20 +623,18 @@ func TestQUICListenerPreSessionTimeout(t *testing.T) {
 		defer res.conn.Close()
 		defer conn.Close()
 
-		// Consume the byte used to unblock AcceptStream, then check the
-		// admitted connection stays open beyond the pre-session deadline.
 		buf := make([]byte, 1)
 		res.conn.SetReadDeadline(time.Now().Add(time.Second))
 		if _, err := io.ReadFull(res.conn, buf); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(2 * ln.preSessionTimeout)
+		time.Sleep(2500 * time.Millisecond)
 		if _, err := conn.Write([]byte{1}); err != nil {
-			t.Fatalf("admitted connection closed after deadline: %v", err)
+			t.Fatalf("admitted connection closed after CONNECT timeout: %v", err)
 		}
 		res.conn.SetReadDeadline(time.Now().Add(time.Second))
 		if _, err := io.ReadFull(res.conn, buf); err != nil {
-			t.Fatalf("admitted connection closed after deadline: %v", err)
+			t.Fatalf("admitted connection closed after CONNECT timeout: %v", err)
 		}
 	case err := <-acceptErr:
 		t.Fatal(err)
@@ -1121,7 +1179,7 @@ func TestQUICTransport(t *testing.T) {
 
 	// The dialer acts as a browser, announcing both protocols. Only the browser
 	// protocol may be chosen by the server.
-	conn, _, err := dialQUICBrowser(ctx, srv.quicListener, "browserproto/1", "nodeproto/1")
+	conn, err := dialQUICBrowser(ctx, srv.quicListener, "browserproto/1", "nodeproto/1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1302,6 +1360,23 @@ func TestClassifyReadError(t *testing.T) {
 	}
 }
 
+func TestCheckInboundConnRecording(t *testing.T) {
+	srv := &Server{Config: Config{clock: mclock.System{}}}
+	ip := netip.MustParseAddr("95.33.21.2")
+	if err := srv.checkInboundConnNoRecord(ip, true); err != nil {
+		t.Fatalf("non-recording check failed: %v", err)
+	}
+	if srv.inboundHistory.contains(ip.String()) {
+		t.Fatal("non-recording check recorded the attempt")
+	}
+	if err := srv.checkInboundConn(ip, true); err != nil {
+		t.Fatalf("recording check failed: %v", err)
+	}
+	if !srv.inboundHistory.contains(ip.String()) {
+		t.Fatal("recording check did not record the attempt")
+	}
+}
+
 func TestBrowserPenaltyScopedToQUIC(t *testing.T) {
 	srv := &Server{Config: Config{PrivateKey: newkey(), clock: mclock.System{}}}
 	ip := netip.MustParseAddr("95.33.21.2")
@@ -1331,7 +1406,7 @@ func TestQUICTransportPathChange(t *testing.T) {
 	dialDone := make(chan struct{})
 	go func() {
 		defer close(dialDone)
-		if _, _, err := dialQUICBrowser(ctx, ln); err != nil {
+		if _, err := dialQUICBrowser(ctx, ln); err != nil {
 			dialErr <- err
 		}
 	}()
@@ -1379,7 +1454,7 @@ func newQUICConnPair(t *testing.T) (*quic.Conn, *quic.Conn) {
 	dialed := make(chan *quic.Conn, 1)
 	dialErr := make(chan error, 1)
 	go func() {
-		conn, _, err := dialQUICBrowser(ctx, ln)
+		conn, err := dialQUICBrowser(ctx, ln)
 		if err != nil {
 			dialErr <- err
 			return
@@ -1387,33 +1462,38 @@ func newQUICConnPair(t *testing.T) (*quic.Conn, *quic.Conn) {
 		dialed <- conn
 	}()
 	srvConn := acceptQUIC(t, ln, ctx, dialErr)
+	serverConn := srvConn.(*quic.Conn)
+	if err := serverConn.WaitSession(); err != nil {
+		serverConn.CloseWithError(0, "")
+		ln.Close()
+		t.Fatal(err)
+	}
 	// The client's AcceptStream is unblocked once the server writes.
-	if _, err := srvConn.Write([]byte{0}); err != nil {
+	if _, err := serverConn.Write([]byte{0}); err != nil {
+		serverConn.CloseWithError(0, "")
 		ln.Close()
 		t.Fatal(err)
 	}
 	select {
 	case client := <-dialed:
 		if _, err := io.ReadFull(client, make([]byte, 1)); err != nil {
-			srvConn.Close()
-			client.Close()
+			serverConn.CloseWithError(0, "")
+			client.CloseWithError(0, "")
 			ln.Close()
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
 			client.CloseWithError(0, "")
-			if c, ok := srvConn.(*quic.Conn); ok {
-				c.CloseWithError(0, "")
-			}
+			serverConn.CloseWithError(0, "")
 			ln.Close()
 		})
-		return srvConn.(*quic.Conn), client
+		return serverConn, client
 	case err := <-dialErr:
-		srvConn.Close()
+		serverConn.CloseWithError(0, "")
 		ln.Close()
 		t.Fatal(err)
 	case <-ctx.Done():
-		srvConn.Close()
+		serverConn.CloseWithError(0, "")
 		ln.Close()
 		t.Fatal("timeout waiting for dialer")
 	}
@@ -1504,7 +1584,7 @@ func TestServerStartDiscoveryV5FailureUnwindsDiscovery(t *testing.T) {
 	srv.Stop()
 }
 
-func TestServerStartClampsNegativeBrowserPeers(t *testing.T) {
+func TestServerStartWithNegativeBrowserPeers(t *testing.T) {
 	srv := &Server{Config: Config{
 		PrivateKey:      newkey(),
 		MaxPeers:        0,

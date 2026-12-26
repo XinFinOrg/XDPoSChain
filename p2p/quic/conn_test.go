@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"io"
 	"testing"
+
+	"github.com/quic-go/webtransport-go"
 )
 
 type requestTrackingReader struct {
@@ -54,5 +56,14 @@ func TestReadFramePayloadChunked(t *testing.T) {
 	}
 	if _, err := readFramePayload(r, 1); err == nil {
 		t.Fatal("short payload read succeeded")
+	}
+}
+
+func TestWaitSessionAlreadyAttached(t *testing.T) {
+	session := &webtransport.Session{}
+	str := &webtransport.Stream{}
+	conn := NewConn(nil, session, str, nil)
+	if err := conn.WaitSession(); err != nil {
+		t.Fatalf("WaitSession on attached connection: %v", err)
 	}
 }
