@@ -5542,3 +5542,317 @@ func TestSpecialTxEventDeliveredInSingleReorg(t *testing.T) {
 		t.Fatalf("special tx announced by more than one reorg run: %v", err)
 	}
 }
+
+type reorgBlockChain struct {
+	*testBlockChain
+	head   *types.Header
+	blocks map[common.Hash]*types.Block
+}
+
+func (bc *reorgBlockChain) CurrentBlock() *types.Header {
+	return bc.head
+}
+
+func (bc *reorgBlockChain) GetBlock(hash common.Hash, number uint64) *types.Block {
+	block := bc.blocks[hash]
+	if block != nil && block.NumberU64() == number {
+		return block
+	}
+	return nil
+}
+
+// TestReorgReinjectRejectsOverCapSpecialTx verifies that reorg reinjection via
+// Reset enforces common.SpecialTxGasLimit on EVM-routed special transactions,
+// rejecting over-cap special transactions from unwound fork blocks while still
+// reinjecting valid special transactions within the cap.
+func TestReorgReinjectRejectsOverCapSpecialTx(t *testing.T) {
+	t.Parallel()
+
+	const blockGasLimit = 10_000_000
+
+	for _, tc := range []struct {
+		name           string
+		includeControl bool
+	}{
+		{name: "only over-cap special tx leaves pending empty", includeControl: false},
+		{name: "over-cap special tx rejected while at-cap control reinjected", includeControl: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := cloneLegacyPoolTestChainConfig(params.TestChainConfig)
+			cfg.TIPSigningBlock = big.NewInt(0)
+			signer := types.LatestSigner(cfg)
+
+			overCapKey, err := crypto.GenerateKey()
+			if err != nil {
+				t.Fatalf("failed to generate over-cap key: %v", err)
+			}
+			validKey, err := crypto.GenerateKey()
+			if err != nil {
+				t.Fatalf("failed to generate control key: %v", err)
+			}
+
+			overCapTx, err := types.SignTx(
+				types.NewTransaction(0, common.RandomizeSMCBinary, common.Big0, 8_000_000, common.Big0, nil),
+				signer,
+				overCapKey,
+			)
+			if err != nil {
+				t.Fatalf("failed to sign over-cap special tx: %v", err)
+			}
+			validTx, err := types.SignTx(
+				types.NewTransaction(0, common.RandomizeSMCBinary, common.Big0, common.SpecialTxGasLimit, common.Big0, nil),
+				signer,
+				validKey,
+			)
+			if err != nil {
+				t.Fatalf("failed to sign valid special tx: %v", err)
+			}
+
+			genesis := types.NewBlock(&types.Header{
+				Root:       types.EmptyRootHash,
+				Number:     big.NewInt(0),
+				Difficulty: common.Big0,
+				GasLimit:   blockGasLimit,
+			}, nil, nil, trie.NewStackTrie(nil))
+
+			forkTxs := []*types.Transaction{overCapTx}
+			if tc.includeControl {
+				forkTxs = append(forkTxs, validTx)
+			}
+			forkBlock := types.NewBlock(&types.Header{
+				ParentHash: genesis.Hash(),
+				Root:       types.EmptyRootHash,
+				Number:     big.NewInt(1),
+				Difficulty: common.Big0,
+				GasLimit:   blockGasLimit,
+				Extra:      []byte("fork"),
+			}, &types.Body{Transactions: forkTxs}, nil, trie.NewStackTrie(nil))
+
+			canonBlock := types.NewBlock(&types.Header{
+				ParentHash: genesis.Hash(),
+				Root:       types.EmptyRootHash,
+				Number:     big.NewInt(1),
+				Difficulty: common.Big0,
+				GasLimit:   blockGasLimit,
+				Extra:      []byte("canon"),
+			}, nil, nil, trie.NewStackTrie(nil))
+
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+			if err != nil {
+				t.Fatalf("failed to create state db: %v", err)
+			}
+			chain := &reorgBlockChain{
+				testBlockChain: newTestBlockChain(cfg, blockGasLimit, statedb, new(event.Feed)),
+				head:           forkBlock.Header(),
+				blocks: map[common.Hash]*types.Block{
+					genesis.Hash():    genesis,
+					forkBlock.Hash():  forkBlock,
+					canonBlock.Hash(): canonBlock,
+				},
+			}
+
+			pool, _ := setupPoolWithChain(chain)
+			defer pool.Close()
+			pool.SetSigner(func(common.Address) bool { return true })
+
+			pool.Reset(forkBlock.Header(), canonBlock.Header())
+
+			overCapAddr := crypto.PubkeyToAddress(overCapKey.PublicKey)
+			validAddr := crypto.PubkeyToAddress(validKey.PublicKey)
+
+			if pool.Has(overCapTx.Hash()) {
+				t.Fatal("over-cap special tx was reinjected during reorg")
+			}
+			if status := pool.Status(overCapTx.Hash()); status != txpool.TxStatusUnknown {
+				t.Fatalf("over-cap special tx status after reorg = %v, want %v", status, txpool.TxStatusUnknown)
+			}
+
+			pending, queued := pool.Stats()
+			pendingMap := pool.Pending(txpool.PendingFilter{})
+			if queued != 0 {
+				t.Fatalf("queued count after reorg = %d, want 0", queued)
+			}
+			if len(pendingMap[overCapAddr]) != 0 {
+				t.Fatalf("over-cap sender has %d pending txs after reorg, want 0", len(pendingMap[overCapAddr]))
+			}
+
+			if tc.includeControl {
+				if !pool.Has(validTx.Hash()) {
+					t.Fatal("valid at-cap special tx was not reinjected during reorg")
+				}
+				if status := pool.Status(validTx.Hash()); status != txpool.TxStatusPending {
+					t.Fatalf("valid special tx status after reorg = %v, want %v", status, txpool.TxStatusPending)
+				}
+				if pending != 1 {
+					t.Fatalf("pending count after reorg = %d, want 1", pending)
+				}
+				if len(pendingMap) != 1 || len(pendingMap[validAddr]) != 1 || pendingMap[validAddr][0].Hash != validTx.Hash() {
+					t.Fatalf("pending map after reorg did not contain only the valid control tx: %v", pendingMap)
+				}
+			} else {
+				if pending != 0 {
+					t.Fatalf("pending count after reorg = %d, want 0", pending)
+				}
+				if len(pendingMap) != 0 {
+					t.Fatalf("pending map after reorg = %d accounts, want 0", len(pendingMap))
+				}
+			}
+			if err := validatePoolInternals(pool); err != nil {
+				t.Fatalf("pool internal state corrupted: %v", err)
+			}
+		})
+	}
+}
+
+// TestTIPSigningRollbackSweepsOverCapSignTx verifies that rewinding the head
+// across TIPSigningBlock (from pending block 10 on the sign route to pending
+// block 9 on the EVM route) sweeps pooled over-cap BlockSignersBinary
+// transactions while keeping at-cap BlockSignersBinary and regular transactions,
+// and that locked admission rejects over-cap BlockSignersBinary transactions on
+// the pre-fork head even without re-running ValidateTxBasics.
+func TestTIPSigningRollbackSweepsOverCapSignTx(t *testing.T) {
+	t.Parallel()
+
+	cfg := cloneLegacyPoolTestChainConfig(params.TestChainConfig)
+	cfg.TIPSigningBlock = big.NewInt(10)
+	signer := types.LatestSigner(cfg)
+
+	pool, overCapKey := setupPoolWithConfig(cfg)
+	defer pool.Close()
+	pool.SetSigner(func(common.Address) bool { return true })
+
+	head9 := newTestHeader(9)
+	pool.Reset(nil, head9)
+
+	atCapKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate at-cap key: %v", err)
+	}
+	regularKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate regular key: %v", err)
+	}
+	toctouKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate toctou key: %v", err)
+	}
+	directKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate direct key: %v", err)
+	}
+	postRollbackAtCapKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate post-rollback at-cap key: %v", err)
+	}
+
+	regularAddr := crypto.PubkeyToAddress(regularKey.PublicKey)
+	testAddBalance(pool, regularAddr, big.NewInt(1_000_000_000_000_000_000))
+
+	signTx := func(key *ecdsa.PrivateKey, to common.Address, gas uint64, gasPrice *big.Int) *types.Transaction {
+		t.Helper()
+		tx, err := types.SignTx(types.NewTransaction(0, to, common.Big0, gas, gasPrice, nil), signer, key)
+		if err != nil {
+			t.Fatalf("failed to sign tx: %v", err)
+		}
+		return tx
+	}
+
+	regularRecipient := common.HexToAddress("0x0000000000000000000000000000000000001234")
+	overCapSignTx := signTx(overCapKey, common.BlockSignersBinary, 2*common.SpecialTxGasLimit, common.Big0)
+	atCapSignTx := signTx(atCapKey, common.BlockSignersBinary, common.SpecialTxGasLimit, common.Big0)
+	regularTx := signTx(regularKey, regularRecipient, 2*common.SpecialTxGasLimit, big.NewInt(300_000_000))
+	toctouSignTx := signTx(toctouKey, common.BlockSignersBinary, 2*common.SpecialTxGasLimit, common.Big0)
+	directOverCapSignTx := signTx(directKey, common.BlockSignersBinary, 2*common.SpecialTxGasLimit, common.Big0)
+	postRollbackAtCapTx := signTx(postRollbackAtCapKey, common.BlockSignersBinary, common.SpecialTxGasLimit, common.Big0)
+
+	// At head = 9 (pending block 10 == TIPSigningBlock), BlockSignersBinary uses
+	// the sign route, so the over-cap sign tx is accepted into pending alongside
+	// the at-cap and regular controls.
+	for i, err := range pool.Add([]*types.Transaction{overCapSignTx, atCapSignTx, regularTx}, true) {
+		if err != nil {
+			t.Fatalf("failed to add tx %d at head 9: %v", i, err)
+		}
+	}
+	for name, tx := range map[string]*types.Transaction{
+		"over-cap sign tx": overCapSignTx,
+		"at-cap sign tx":   atCapSignTx,
+		"regular tx":       regularTx,
+	} {
+		if !pool.Has(tx.Hash()) {
+			t.Fatalf("%s missing from pool before rollback", name)
+		}
+		if status := pool.Status(tx.Hash()); status != txpool.TxStatusPending {
+			t.Fatalf("%s status before rollback = %v, want %v", name, status, txpool.TxStatusPending)
+		}
+	}
+	if pending, queued := pool.Stats(); pending != 3 || queued != 0 {
+		t.Fatalf("pool stats before rollback = (%d pending, %d queued), want (3, 0)", pending, queued)
+	}
+
+	// Phase 1 of Add runs unlocked ValidateTxBasics at head = 9 and passes for an
+	// over-cap BlockSignersBinary tx before the rollback lands.
+	if err := pool.ValidateTxBasics(toctouSignTx); err != nil {
+		t.Fatalf("ValidateTxBasics at head 9 unexpectedly rejected over-cap sign tx: %v", err)
+	}
+
+	// Rewind to head = 8 (pending block 9 < TIPSigningBlock): BlockSignersBinary
+	// returns to the EVM route and the over-cap sign tx must be swept out.
+	head8 := newTestHeader(8)
+	pool.Reset(head9, head8)
+
+	overCapAddr := crypto.PubkeyToAddress(overCapKey.PublicKey)
+	if pool.Has(overCapSignTx.Hash()) {
+		t.Fatal("over-cap BlockSignersBinary tx survived TIPSigning rollback")
+	}
+	if status := pool.Status(overCapSignTx.Hash()); status != txpool.TxStatusUnknown {
+		t.Fatalf("over-cap BlockSignersBinary tx status after rollback = %v, want %v", status, txpool.TxStatusUnknown)
+	}
+	if nonce := pool.Nonce(overCapAddr); nonce != 0 {
+		t.Fatalf("over-cap sender pending nonce after rollback = %d, want 0", nonce)
+	}
+	if !pool.Has(atCapSignTx.Hash()) || pool.Status(atCapSignTx.Hash()) != txpool.TxStatusPending {
+		t.Fatalf("at-cap BlockSignersBinary tx was unexpectedly dropped on rollback (has=%v, status=%v)", pool.Has(atCapSignTx.Hash()), pool.Status(atCapSignTx.Hash()))
+	}
+	if !pool.Has(regularTx.Hash()) || pool.Status(regularTx.Hash()) != txpool.TxStatusPending {
+		t.Fatalf("regular tx above SpecialTxGasLimit was unexpectedly dropped on rollback (has=%v, status=%v)", pool.Has(regularTx.Hash()), pool.Status(regularTx.Hash()))
+	}
+	if pending, queued := pool.Stats(); pending != 2 || queued != 0 {
+		t.Fatalf("pool stats after rollback = (%d pending, %d queued), want (2, 0)", pending, queued)
+	}
+
+	// Locked add TOCTOU: both a tx that passed ValidateTxBasics before the
+	// rollback and a fresh over-cap tx submitted directly to locked add without
+	// ValidateTxBasics must be rejected with ErrSpecialTxGasLimit on head = 8.
+	for name, tx := range map[string]*types.Transaction{
+		"toctou over-cap sign tx": toctouSignTx,
+		"direct over-cap sign tx": directOverCapSignTx,
+	} {
+		pool.mu.Lock()
+		_, err = pool.add(tx)
+		pool.mu.Unlock()
+		if !errors.Is(err, txpool.ErrSpecialTxGasLimit) {
+			t.Fatalf("locked add of %s on pre-fork head: have %v, want %v", name, err, txpool.ErrSpecialTxGasLimit)
+		}
+		if pool.Has(tx.Hash()) {
+			t.Fatalf("%s entered pool via locked add on pre-fork head", name)
+		}
+	}
+
+	// Positive control: locked add still admits an at-cap BlockSignersBinary tx
+	// on the pre-fork head.
+	pool.mu.Lock()
+	_, err = pool.add(postRollbackAtCapTx)
+	pool.mu.Unlock()
+	if err != nil {
+		t.Fatalf("locked add of at-cap BlockSignersBinary tx on pre-fork head: %v", err)
+	}
+	if !pool.Has(postRollbackAtCapTx.Hash()) {
+		t.Fatal("at-cap BlockSignersBinary tx missing from pool after locked add")
+	}
+
+	if err := validatePoolInternals(pool); err != nil {
+		t.Fatalf("pool internal state corrupted: %v", err)
+	}
+}
