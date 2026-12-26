@@ -1262,7 +1262,7 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 		}
 		// Drop a transaction that cannot be reserved within the remaining
 		// gas. Under Amsterdam the reservation is two-dimensional, so a
-		// transaction may fail the state dimension even when the regular
+		// transaction may fail the state dimension even when the execution
 		// dimension still has room. The nonce matches here, so the account's
 		// later transactions cannot be included without this one either; pop
 		// the account and keep scanning, because another sender's XDC native

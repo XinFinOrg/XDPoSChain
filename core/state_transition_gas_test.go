@@ -167,7 +167,7 @@ func TestTxGasChangeStream(t *testing.T) {
 					hooks := &tracing.Hooks{}
 					if v2Only {
 						hooks.OnGasChangeV2 = func(old, new tracing.Gas, reason tracing.GasChangeReason) {
-							events = append(events, txGasEvent{old.Regular, new.Regular, old.State, new.State, reason})
+							events = append(events, txGasEvent{old.Execution, new.Execution, old.State, new.State, reason})
 						}
 					} else {
 						hooks.OnGasChange = func(old, new uint64, reason tracing.GasChangeReason) {
@@ -215,10 +215,10 @@ func TestTxGasChangeStream(t *testing.T) {
 }
 
 // TestTxGasChangeStreamStateLeftover pins that settlement reports the scalar
-// leftover total in the regular slot for both V1 and V2, including when it
+// leftover total in the execution slot for both V1 and V2, including when it
 // comes entirely from state gas. A wrong-chain-ID authorization refunds its
 // state-gas prepayment into the reservoir, and the top-level halt burns only
-// regular gas, so the leftover returned to the sender is state gas.
+// execution gas, so the leftover returned to the sender is state gas.
 func TestTxGasChangeStreamStateLeftover(t *testing.T) {
 	config := eip8037CreateConfig()
 	authKey, err := crypto.GenerateKey()
@@ -247,7 +247,7 @@ func TestTxGasChangeStreamStateLeftover(t *testing.T) {
 			hooks.OnGasChangeV2 = func(old, new tracing.Gas, reason tracing.GasChangeReason) {
 				switch reason {
 				case tracing.GasChangeTxRefunds, tracing.GasChangeTxDataFloor, tracing.GasChangeTxLeftOverReturned:
-					events = append(events, txGasEvent{old.Regular, new.Regular, old.State, new.State, reason})
+					events = append(events, txGasEvent{old.Execution, new.Execution, old.State, new.State, reason})
 				}
 			}
 		} else {

@@ -49,7 +49,7 @@ func TestGasPoolChargeLegacy(t *testing.T) {
 
 func TestGasPoolChargeAmsterdam(t *testing.T) {
 	gp := NewGasPool(100)
-	// The regular and state reservations are checked independently.
+	// The execution and state reservations are checked independently.
 	if err := gp.CheckGasAmsterdam(40, 60); err != nil {
 		t.Fatalf("CheckGasAmsterdam failed: %v", err)
 	}
@@ -57,7 +57,7 @@ func TestGasPoolChargeAmsterdam(t *testing.T) {
 		t.Fatalf("CheckGasAmsterdam failed: %v", err)
 	}
 	if err := gp.CheckGasAmsterdam(101, 0); !errors.Is(err, ErrGasLimitReached) {
-		t.Fatalf("regular over-reservation not rejected: %v", err)
+		t.Fatalf("execution over-reservation not rejected: %v", err)
 	}
 	if err := gp.CheckGasAmsterdam(0, 101); !errors.Is(err, ErrGasLimitReached) {
 		t.Fatalf("state over-reservation not rejected: %v", err)
@@ -127,7 +127,7 @@ func TestGasPoolSnapshotSet(t *testing.T) {
 
 // TestGasPoolAvailable checks the headroom a further transaction can reserve:
 // before Amsterdam it is the single remaining pool, after Amsterdam both the
-// regular and the state dimension have to fit.
+// execution and the state dimension have to fit.
 func TestGasPoolAvailable(t *testing.T) {
 	t.Parallel()
 
@@ -135,7 +135,7 @@ func TestGasPoolAvailable(t *testing.T) {
 	if got, want := gp.Available(false), gp.Gas(); got != want {
 		t.Fatalf("pre-Amsterdam available = %d, want %d", got, want)
 	}
-	// Regular headroom 29M is above MaxTxGas, so the state headroom binds.
+	// Execution headroom 29M is above MaxTxGas, so the state headroom binds.
 	if err := gp.ChargeGasAmsterdam(1_000_000, 20_000_000, 0); err != nil {
 		t.Fatalf("ChargeGasAmsterdam failed: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestGasPoolAvailable(t *testing.T) {
 		t.Fatalf("Amsterdam String() = %q, want the two-dimension form", s)
 	}
 
-	// Regular headroom below MaxTxGas is the smaller dimension.
+	// Execution headroom below MaxTxGas is the smaller dimension.
 	gp = NewGasPool(30_000_000)
 	if err := gp.ChargeGasAmsterdam(20_000_000, 2_000_000, 0); err != nil {
 		t.Fatalf("ChargeGasAmsterdam failed: %v", err)

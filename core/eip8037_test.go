@@ -134,7 +134,7 @@ func TestCreateTxSuccessChargesAccountCreation(t *testing.T) {
 }
 
 // An address collision burns the forwarded gas left while refilling the
-// account charge. The regular gas consumed is exactly tx.gas - the refilled
+// account charge. The execution gas consumed is exactly tx.gas - the refilled
 // account-creation charge.
 func TestCreateTxCollisionConsumesGasLeft(t *testing.T) {
 	const gas = 1_000_000
@@ -149,14 +149,14 @@ func TestCreateTxCollisionConsumesGasLeft(t *testing.T) {
 		t.Fatalf("state gas = %d, want 0 (refilled)", gp.cumulativeState)
 	}
 	newAccountState := uint64(params.AccountCreationSize * params.CostPerStateByte)
-	if want := uint64(gas) - newAccountState; gp.cumulativeRegular != want {
-		t.Fatalf("regular gas = %d, want %d", gp.cumulativeRegular, want)
+	if want := uint64(gas) - newAccountState; gp.cumulativeExecution != want {
+		t.Fatalf("execution gas = %d, want %d", gp.cumulativeExecution, want)
 	}
 }
 
 // TestAuthRefundCreditsReservoir pins that the per-auth account-creation refund
-// is credited to the state reservoir and not to the regular balance. With a gas
-// limit below MaxTxGas the authorization prepayment spills into regular gas;
+// is credited to the state reservoir and not to the execution balance. With a gas
+// limit below MaxTxGas the authorization prepayment spills into execution gas;
 // repaying that spill would hand the top frame 183,600 extra execution gas.
 func TestAuthRefundCreditsReservoir(t *testing.T) {
 	config := eip8037CreateConfig()
@@ -217,14 +217,14 @@ func TestAuthRefundCreditsReservoir(t *testing.T) {
 		t.Fatalf("execution failed: %v", res.Err)
 	}
 	var (
-		intrinsicRegular = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxAuthTupleRegularGas
-		authPrepay       = uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
-		want             = gasLimit - intrinsicRegular - authPrepay - vm.GasQuickStep
+		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxAuthTupleRegularGas
+		authPrepay         = uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
+		want               = gasLimit - intrinsicExecution - authPrepay - vm.GasQuickStep
 	)
 	if have := new(big.Int).SetBytes(res.ReturnData).Uint64(); have != want {
 		t.Fatalf("top-frame GAS = %d, want %d", have, want)
 	}
-	// The GAS opcode reads only the regular dimension, so it cannot see the
+	// The GAS opcode reads only the execution dimension, so it cannot see the
 	// refund. The frame entry pins that the authorization refund reached the
 	// state reservoir the frame can spend.
 	if len(frameEntry) != 1 {

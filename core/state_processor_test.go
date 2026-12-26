@@ -190,7 +190,7 @@ func TestStateProcessorErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tooBigInitCodeRequiredGas := tooBigInitCodeIntrinsicGas.Sum()
+		tooBigInitCodeRequiredGas := tooBigInitCodeIntrinsicGas.ExecutionGas + tooBigInitCodeIntrinsicGas.StateGas
 		if rules.IsPrague {
 			tooBigInitCodeFloorGas, err := FloorDataGas(rules, common.Address{}, nil, nil, tooBigInitCode, nil)
 			if err != nil {

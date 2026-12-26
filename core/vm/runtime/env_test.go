@@ -216,8 +216,8 @@ func TestInvocationStateDBSstoreKeepsPricedBaseline(t *testing.T) {
 			if !hooked {
 				t.Fatal("callback write did not run")
 			}
-			if left.RegularGas+left.StateGas > gasLimit {
-				t.Fatalf("gas left = %d, exceeds entry budget %d (phantom state-gas refund)", left.RegularGas+left.StateGas, gasLimit)
+			if left.ExecutionGas+left.StateGas > gasLimit {
+				t.Fatalf("gas left = %d, exceeds entry budget %d (phantom state-gas refund)", left.ExecutionGas+left.StateGas, gasLimit)
 			}
 			if value := statedb.GetState(contract, slot); value != (common.Hash{}) {
 				t.Errorf("slot = %x, want cleared", value)
@@ -286,8 +286,8 @@ func TestInvocationStateDBRefundIgnoresWrapperWrite(t *testing.T) {
 	if !wrote {
 		t.Fatal("callback write did not run")
 	}
-	if left.RegularGas+left.StateGas > gasLimit {
-		t.Fatalf("gas left = %d, exceeds entry budget %d", left.RegularGas+left.StateGas, gasLimit)
+	if left.ExecutionGas+left.StateGas > gasLimit {
+		t.Fatalf("gas left = %d, exceeds entry budget %d", left.ExecutionGas+left.StateGas, gasLimit)
 	}
 	if value := statedb.GetState(contract, slot); value != (common.Hash{}) {
 		t.Errorf("slot = %x, want cleared", value)

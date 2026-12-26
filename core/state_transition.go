@@ -71,22 +71,22 @@ func IntrinsicGas(data []byte, accessList types.AccessList, authList []types.Set
 	// Set the starting gas for the raw transaction
 	var gas vm.GasCosts
 	if rules.IsAmsterdam {
-		gas.RegularGas = intrinsicBaseGasEIP2780(from, to, value)
+		gas.ExecutionGas = intrinsicBaseGasEIP2780(from, to, value)
 		if isContractCreation {
 			gas.StateGas = params.AccountCreationSize * costPerStateByte
 		}
 	} else if isContractCreation && rules.IsHomestead {
-		gas.RegularGas = params.TxGasContractCreation
+		gas.ExecutionGas = params.TxGasContractCreation
 	} else {
-		gas.RegularGas = params.TxGas
+		gas.ExecutionGas = params.TxGas
 	}
 	// Add gas for authorizations
 	if authList != nil {
 		if rules.IsAmsterdam {
-			gas.RegularGas += uint64(len(authList)) * params.TxAuthTupleRegularGas
+			gas.ExecutionGas += uint64(len(authList)) * params.TxAuthTupleRegularGas
 			gas.StateGas += uint64(len(authList)) * (params.AuthorizationCreationSize + params.AccountCreationSize) * costPerStateByte
 		} else {
-			gas.RegularGas += uint64(len(authList)) * params.CallNewAccountGas
+			gas.ExecutionGas += uint64(len(authList)) * params.CallNewAccountGas
 		}
 	}
 	dataLen := uint64(len(data))
@@ -101,36 +101,36 @@ func IntrinsicGas(data []byte, accessList types.AccessList, authList []types.Set
 		}
 
 		// Make sure we don't exceed uint64 for all data combinations
-		if (math.MaxUint64-gas.RegularGas)/nonZeroGas < nz {
+		if (math.MaxUint64-gas.ExecutionGas)/nonZeroGas < nz {
 			return vm.GasCosts{}, ErrGasUintOverflow
 		}
-		gas.RegularGas += nz * nonZeroGas
+		gas.ExecutionGas += nz * nonZeroGas
 
-		if (math.MaxUint64-gas.RegularGas)/params.TxDataZeroGas < z {
+		if (math.MaxUint64-gas.ExecutionGas)/params.TxDataZeroGas < z {
 			return vm.GasCosts{}, ErrGasUintOverflow
 		}
-		gas.RegularGas += z * params.TxDataZeroGas
+		gas.ExecutionGas += z * params.TxDataZeroGas
 
 		if isContractCreation && rules.IsEIP1559 {
 			lenWords := toWordSize(dataLen)
-			if (math.MaxUint64-gas.RegularGas)/params.InitCodeWordGas < lenWords {
+			if (math.MaxUint64-gas.ExecutionGas)/params.InitCodeWordGas < lenWords {
 				return vm.GasCosts{}, ErrGasUintOverflow
 			}
-			gas.RegularGas += lenWords * params.InitCodeWordGas
+			gas.ExecutionGas += lenWords * params.InitCodeWordGas
 		}
 	}
 	if accessList != nil {
 		addresses := uint64(len(accessList))
 		storageKeys := uint64(accessList.StorageKeys())
 
-		if (math.MaxUint64-gas.RegularGas)/params.TxAccessListAddressGas < addresses {
+		if (math.MaxUint64-gas.ExecutionGas)/params.TxAccessListAddressGas < addresses {
 			return vm.GasCosts{}, ErrGasUintOverflow
 		}
-		gas.RegularGas += addresses * params.TxAccessListAddressGas
-		if (math.MaxUint64-gas.RegularGas)/params.TxAccessListStorageKeyGas < storageKeys {
+		gas.ExecutionGas += addresses * params.TxAccessListAddressGas
+		if (math.MaxUint64-gas.ExecutionGas)/params.TxAccessListStorageKeyGas < storageKeys {
 			return vm.GasCosts{}, ErrGasUintOverflow
 		}
-		gas.RegularGas += storageKeys * params.TxAccessListStorageKeyGas
+		gas.ExecutionGas += storageKeys * params.TxAccessListStorageKeyGas
 
 		// EIP-7981: access list data is charged in addition to the base charge.
 		if rules.IsAmsterdam {
@@ -138,14 +138,14 @@ func IntrinsicGas(data []byte, accessList types.AccessList, authList []types.Set
 				addressCost    = common.AddressLength * params.TxCostFloorPerToken7976 * params.TxTokenPerNonZeroByte
 				storageKeyCost = common.HashLength * params.TxCostFloorPerToken7976 * params.TxTokenPerNonZeroByte
 			)
-			if (math.MaxUint64-gas.RegularGas)/addressCost < addresses {
+			if (math.MaxUint64-gas.ExecutionGas)/addressCost < addresses {
 				return vm.GasCosts{}, ErrGasUintOverflow
 			}
-			gas.RegularGas += addresses * addressCost
-			if (math.MaxUint64-gas.RegularGas)/storageKeyCost < storageKeys {
+			gas.ExecutionGas += addresses * addressCost
+			if (math.MaxUint64-gas.ExecutionGas)/storageKeyCost < storageKeys {
 				return vm.GasCosts{}, ErrGasUintOverflow
 			}
-			gas.RegularGas += storageKeys * storageKeyCost
+			gas.ExecutionGas += storageKeys * storageKeyCost
 		}
 	}
 	return gas, nil
@@ -447,7 +447,7 @@ func (st *stateTransition) buyGas() error {
 		return err
 	}
 
-	// After Amsterdam we limit the regular gas to 16M, the data gas to the transaction limit.
+	// After Amsterdam we limit the execution gas to 16M, the data gas to the transaction limit.
 	st.gasRemaining = vm.NewTxGasBudget(st.msg.GasLimit, isAmsterdam)
 
 	if st.evm.Config.Tracer.HasGasHook() {
@@ -565,7 +565,7 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 
 	// Charge intrinsic gas (with overflow detection inside IntrinsicGas).
 	// Under Amsterdam the cost is two-dimensional and Charge debits both
-	// regular and state in one step.
+	// execution and state in one step.
 	var (
 		msg              = st.msg
 		contractCreation = msg.To == nil
@@ -583,7 +583,7 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 	}
 	prior, sufficient := st.gasRemaining.Charge(cost)
 	if !sufficient {
-		return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.gasRemaining.RegularGas, cost.Sum())
+		return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.gasRemaining.ExecutionGas, cost.ExecutionGas+cost.StateGas)
 	}
 	if st.evm.Config.Tracer.HasGasHook() {
 		st.evm.Config.Tracer.EmitGasChange(prior.AsTracing(), st.gasRemaining.AsTracing(), tracing.GasChangeTxIntrinsicGas)
@@ -603,8 +603,8 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 		}
 		// In Amsterdam, the transaction gas limit is allowed to exceed
 		// params.MaxTxGas, but the calldata floor cost is capped by it.
-		if rules.IsAmsterdam && max(cost.RegularGas, floorDataGas) > params.MaxTxGas {
-			return nil, fmt.Errorf("%w: regular intrinsic cost %v, floor: %v", ErrFloorDataGas, cost.RegularGas, floorDataGas)
+		if rules.IsAmsterdam && max(cost.ExecutionGas, floorDataGas) > params.MaxTxGas {
+			return nil, fmt.Errorf("%w: execution intrinsic cost %v, floor: %v", ErrFloorDataGas, cost.ExecutionGas, floorDataGas)
 		}
 	}
 
@@ -949,12 +949,12 @@ func (st *stateTransition) applyAuthorizations(rules params.Rules, auths []types
 
 // settleGas finalizes the per-tx gas accounting after EVM execution:
 //
-//   - Snapshots the EIP-8037 block-level 2D figures (tx_regular_gas,
+//   - Snapshots the EIP-8037 block-level 2D figures (tx_execution_gas,
 //     tx_state_gas) before any refund or floor:
 //
 //     tx_gas_used_before_refund = tx.gas - gas_left - state_gas_reservoir
 //     tx_state_gas              = state_gas_used
-//     tx_regular_gas            = max(tx_gas_used_before_refund - tx_state_gas, calldata_floor)
+//     tx_execution_gas          = max(tx_gas_used_before_refund - tx_state_gas, calldata_floor)
 //
 //   - Computes the receipt scalar tx_gas_used by applying the EIP-3529
 //     refund (capped at tx_gas_used_before_refund/5) and the EIP-7623
@@ -974,19 +974,19 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 	// EIP-8037:
 	// tx_gas_used_before_refund = tx.gas - tx_output.gas_left - tx_output.state_gas_reservoir
 	// tx_state_gas = intrinsic_state_gas + tx_output.execution_state_gas_used
-	// tx_regular_gas = tx_gas_used_before_refund - tx_state_gas
-	gasLeft := st.gasRemaining.RegularGas + st.gasRemaining.StateGas
+	// tx_execution_gas = tx_gas_used_before_refund - tx_state_gas
+	gasLeft := st.gasRemaining.ExecutionGas + st.gasRemaining.StateGas
 	gasUsedBeforeRefund := st.msg.GasLimit - gasLeft
 
 	if gasUsedBeforeRefund < txStateGas {
-		return 0, 0, fmt.Errorf("negative topmost frame regular gas usage, total: %d, state: %d", gasUsedBeforeRefund, txStateGas)
+		return 0, 0, fmt.Errorf("negative topmost frame execution gas usage, total: %d, state: %d", gasUsedBeforeRefund, txStateGas)
 	}
-	txRegularGas := max(gasUsedBeforeRefund-txStateGas, floorDataGas)
+	txExecutionGas := max(gasUsedBeforeRefund-txStateGas, floorDataGas)
 
 	// EIP-3529: tx_gas_refund = min(tx_gas_used_before_refund/5, refund_counter).
 	refund := st.calcRefund(gasUsedBeforeRefund)
 	if st.evm.Config.Tracer.HasGasHook() {
-		st.evm.Config.Tracer.EmitGasChange(tracing.Gas{Regular: gasLeft}, tracing.Gas{Regular: gasLeft + refund}, tracing.GasChangeTxRefunds)
+		st.evm.Config.Tracer.EmitGasChange(tracing.Gas{Execution: gasLeft}, tracing.Gas{Execution: gasLeft + refund}, tracing.GasChangeTxRefunds)
 	}
 	gasLeft += refund
 	gasUsed = gasUsedBeforeRefund - refund
@@ -996,7 +996,7 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 	if rules.IsPrague && gasUsed < floorDataGas {
 		diff := floorDataGas - gasUsed
 		if st.evm.Config.Tracer.HasGasHook() {
-			st.evm.Config.Tracer.EmitGasChange(tracing.Gas{Regular: gasLeft}, tracing.Gas{Regular: gasLeft - diff}, tracing.GasChangeTxDataFloor)
+			st.evm.Config.Tracer.EmitGasChange(tracing.Gas{Execution: gasLeft}, tracing.Gas{Execution: gasLeft - diff}, tracing.GasChangeTxDataFloor)
 		}
 		gasLeft -= diff
 		gasUsed = floorDataGas
@@ -1004,7 +1004,7 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 	}
 
 	if rules.IsAmsterdam {
-		if err = st.gp.ChargeGasAmsterdam(txRegularGas, txStateGas, gasUsed); err != nil {
+		if err = st.gp.ChargeGasAmsterdam(txExecutionGas, txStateGas, gasUsed); err != nil {
 			return 0, 0, err
 		}
 	} else {
@@ -1020,7 +1020,7 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 			st.state.AddBalance(st.from(), refund, tracing.BalanceIncreaseGasReturn)
 		}
 		if st.evm.Config.Tracer.HasGasHook() {
-			st.evm.Config.Tracer.EmitGasChange(tracing.Gas{Regular: gasLeft}, tracing.Gas{}, tracing.GasChangeTxLeftOverReturned)
+			st.evm.Config.Tracer.EmitGasChange(tracing.Gas{Execution: gasLeft}, tracing.Gas{}, tracing.GasChangeTxLeftOverReturned)
 		}
 	}
 	return gasUsed, peakUsed, nil

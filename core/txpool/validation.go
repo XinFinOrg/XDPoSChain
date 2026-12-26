@@ -174,8 +174,8 @@ func validateIntrinsicAndFloor(tx *types.Transaction, from common.Address, value
 	if err != nil {
 		return err
 	}
-	if tx.Gas() < intrGas.Sum() {
-		return fmt.Errorf("%w: gas %v, minimum needed %v", core.ErrIntrinsicGas, tx.Gas(), intrGas.Sum())
+	if need := intrGas.ExecutionGas + intrGas.StateGas; tx.Gas() < need {
+		return fmt.Errorf("%w: gas %v, minimum needed %v", core.ErrIntrinsicGas, tx.Gas(), need)
 	}
 	if rules.IsPrague {
 		floorDataGas, err := core.FloorDataGas(rules, from, tx.To(), value, tx.Data(), tx.AccessList())
@@ -187,8 +187,8 @@ func validateIntrinsicAndFloor(tx *types.Transaction, from common.Address, value
 		}
 		// In Amsterdam, the transaction gas limit is allowed to exceed
 		// params.MaxTxGas, but the calldata floor cost is capped by it.
-		if rules.IsAmsterdam && max(intrGas.RegularGas, floorDataGas) > params.MaxTxGas {
-			return fmt.Errorf("%w: regular intrinsic cost %v, floor: %v", core.ErrFloorDataGas, intrGas.RegularGas, floorDataGas)
+		if rules.IsAmsterdam && max(intrGas.ExecutionGas, floorDataGas) > params.MaxTxGas {
+			return fmt.Errorf("%w: execution intrinsic cost %v, floor: %v", core.ErrFloorDataGas, intrGas.ExecutionGas, floorDataGas)
 		}
 	}
 	return nil
