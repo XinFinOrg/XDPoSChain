@@ -2,6 +2,7 @@ package engine_v2_tests
 
 import (
 	"testing"
+	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/accounts"
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -115,6 +116,7 @@ func TestSetHeadBelowV2SwitchReinitialises(t *testing.T) {
 	for _, target := range []uint64{900, 899} {
 		blockchain, engine, signer, signFn := committedChain(t)
 		switchBlock := blockchain.GetBlockByNumber(900)
+		roundBefore := engine.GetCurrentRoundFaker()
 
 		require.NoError(t, blockchain.SetHead(target))
 		_, lock, highestQC, _, _, committed := engine.GetPropertiesFaker()
@@ -128,12 +130,80 @@ func TestSetHeadBelowV2SwitchReinitialises(t *testing.T) {
 		// A masternode asks for its turn on the switch block and needs its QC to propose 901.
 		_, err := engine.YourTurn(blockchain, switchBlock.Header(), signer)
 		require.NoError(t, err)
-		_, _, highestQC, _, _, _ = engine.GetPropertiesFaker()
+		round, _, highestQC, _, _, _ := engine.GetPropertiesFaker()
 		assert.Equal(t, switchBlock.Hash(), highestQC.ProposedBlockInfo.Hash, "rewind to %d", target)
+		assert.Equal(t, roundBefore, round, "rewind to %d", target)
+		timerRound, timerHighestRound := engine.TimeoutRoundsFaker()
+		assert.Equal(t, round, timerRound, "rewind to %d", target)
+		assert.Equal(t, types.Round(0), timerHighestRound, "rewind to %d", target)
 
 		// 901'..904': the QC of 904' certifies 903' and commits 901'.
 		fork := extendWithFork(t, blockchain, engine, switchBlock, []int64{9, 10, 11, 12}, signer, signFn)
 		assert.Equal(t, fork[0].Hash(), engine.GetLatestCommittedBlockInfo().Hash, "rewind to %d", target)
+	}
+}
+
+// Block 901 carries the switch block's QC, whose round 0 does not exceed the blank QC's.
+func TestSwitchBlockQCReplacesBlankQC(t *testing.T) {
+	t.Parallel()
+	for name, setup := range map[string]func(t *testing.T) (*core.BlockChain, *engine_v2.XDPoS_v2){
+		"rewind to 901": func(t *testing.T) (*core.BlockChain, *engine_v2.XDPoS_v2) {
+			blockchain, engine, _, _ := committedChain(t)
+			require.NoError(t, blockchain.SetHead(901))
+			return blockchain, engine
+		},
+		"rewind to 900, import 901": func(t *testing.T) (*core.BlockChain, *engine_v2.XDPoS_v2) {
+			blockchain, engine, signer, signFn := committedChain(t)
+			require.NoError(t, blockchain.SetHead(900))
+			block := CreateBlock(blockchain, params.TestXDPoSMockChainConfig, blockchain.GetBlockByNumber(900), 901, 9, "0x222000000000000000000000000000000123", signer, signFn, nil, nil, "")
+			require.NoError(t, blockchain.InsertBlock(block))
+			_, err := engine.YourTurn(blockchain, block.Header(), signer)
+			require.NoError(t, err)
+			return blockchain, engine
+		},
+		"restart at 901": func(t *testing.T) (*core.BlockChain, *engine_v2.XDPoS_v2) {
+			blockchain, _, _, _, _, _ := PrepareXDCTestBlockChainForV2Engine(t, 901, params.TestXDPoSMockChainConfig, nil)
+			return blockchain, restartEngine(t, blockchain)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			blockchain, engine := setup(t)
+			_, _, highestQC, _, _, _ := engine.GetPropertiesFaker()
+			switchHash := blockchain.GetHeaderByNumber(900).Hash()
+			assert.Equal(t, switchHash, highestQC.ProposedBlockInfo.Hash)
+			parent := engine.FindParentBlockToAssign(blockchain)
+			require.NotNil(t, parent)
+			assert.Equal(t, switchHash, parent.Hash())
+		})
+	}
+}
+
+func TestTimeoutIsSilentUntilReinitialised(t *testing.T) {
+	t.Parallel()
+	blockchain, engine, signer, signFn := committedChain(t)
+	engine.Authorize(signer, signFn)
+	switchHeader := blockchain.GetHeaderByNumber(900)
+	require.NoError(t, blockchain.SetHead(900))
+
+	for i := 0; i < engine.GetCurrentConfigFaker().TimeoutSyncThreshold; i++ {
+		require.NoError(t, engine.OnCountdownTimeout(time.Now(), blockchain))
+	}
+	select {
+	case msg := <-engine.BroadcastCh:
+		t.Fatalf("broadcast %T before the engine is initialised again", msg)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	_, err := engine.YourTurn(blockchain, switchHeader, signer)
+	require.NoError(t, err)
+	require.NoError(t, engine.OnCountdownTimeout(time.Now(), blockchain))
+	select {
+	case msg := <-engine.BroadcastCh:
+		timeout, ok := msg.(*types.Timeout)
+		require.True(t, ok, "broadcast %T, want a timeout", msg)
+		assert.Equal(t, engine.GetCurrentRoundFaker(), timeout.Round)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no timeout is sent after the engine is initialised again")
 	}
 }
 

@@ -397,9 +397,11 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 			Signatures:        nil,
 			GapNumber:         gapNumber,
 		}
-		// can not call processQC because round is equal to default
-		x.currentRound = 1
-		x.relayRound.Store(1)
+		// After a rewind the round is already higher and still live, so it is not lowered.
+		if x.currentRound < 1 {
+			x.currentRound = 1
+			x.relayRound.Store(1)
+		}
 		x.highestQuorumCert = quorumCert
 	} else {
 		log.Info("[initial] highest QC from current header")
@@ -429,7 +431,7 @@ func (x *XDPoS_v2) initial(chain consensus.ChainReader, header *types.Header) er
 	// Only kick-off if it is V2 switch block
 	// Otherwise it is a lagging node, already kick-off in `processQC`
 	if header.Number.Cmp(x.config.V2.SwitchBlock) == 0 {
-		x.timeoutWorker.Reset(chain, 0, 0)
+		x.timeoutWorker.Reset(chain, x.currentRound, x.highestQuorumCert.ProposedBlockInfo.Round)
 	}
 	x.isInitilised = true
 
@@ -1305,8 +1307,8 @@ func (x *XDPoS_v2) processQC(blockChainReader consensus.ChainReader, incomingQuo
 		log.Debug("[processQC] Skipping a QC at or below the committed round", "qcNumber", incomingQuorumCert.ProposedBlockInfo.Number, "qcRound", incomingQuorumCert.ProposedBlockInfo.Round, "committedRound", committed.Round)
 		return nil
 	}
-	// 1. Update HighestQC
-	if incomingQuorumCert.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round {
+	// 1. Update HighestQC. The switch block's QC has round 0, like the blank QC it replaces.
+	if x.highestQuorumCert.ProposedBlockInfo.Hash == (common.Hash{}) || incomingQuorumCert.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round {
 		log.Debug("[processQC] update x.highestQuorumCert", "blockNum", incomingQuorumCert.ProposedBlockInfo.Number, "round", incomingQuorumCert.ProposedBlockInfo.Round, "hash", incomingQuorumCert.ProposedBlockInfo.Hash)
 		x.highestQuorumCert = incomingQuorumCert
 	}
