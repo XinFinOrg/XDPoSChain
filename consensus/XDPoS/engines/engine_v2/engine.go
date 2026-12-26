@@ -1823,7 +1823,8 @@ func (x *XDPoS_v2) GetLatestCommittedBlockInfo() *types.BlockInfo {
 // block until the new head is written, so the check never acts on a commit that has already
 // moved, and no block is published as committed while the reorg is dropping it from the
 // canonical chain. A commit chosen meanwhile waits and is then published as chosen: it may
-// be a block on the branch the reorg dropped.
+// be a block on the branch the reorg dropped, and the chain's fork choice moves the head back
+// onto that branch with its next block (see core.BlockChain.forkChoiceBeatsHead).
 //
 // The engine publishes a commit while it holds x.lock, so the caller must not call anything
 // that takes x.lock before release, or the two wait on each other. release must be called
