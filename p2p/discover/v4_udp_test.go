@@ -673,6 +673,93 @@ func startLocalhostV4(t *testing.T, cfg Config) *UDPv4 {
 	return udp
 }
 
+// scriptedConn returns the given packets from ReadFromUDP, one per call, and
+// then hangs until the pipe is closed.
+type scriptedConn struct {
+	*dgramPipe
+	from    *net.UDPAddr
+	packets [][]byte
+}
+
+func (c *scriptedConn) ReadFromUDP(b []byte) (n int, addr *net.UDPAddr, err error) {
+	if len(c.packets) == 0 {
+		return c.dgramPipe.ReadFromUDP(b)
+	}
+	n = copy(b, c.packets[0])
+	c.packets = c.packets[1:]
+	return n, c.from, nil
+}
+
+// listenUnhandled starts a UDPv4 that reads the given packets and forwards them
+// to the returned channel, which has room for all of them.
+func listenUnhandled(t *testing.T, packets [][]byte) (*UDPv4, <-chan ReadPacket) {
+	t.Helper()
+
+	conn := &scriptedConn{
+		dgramPipe: newpipe(),
+		from:      &net.UDPAddr{IP: net.IP{10, 0, 1, 99}, Port: 30303},
+		packets:   slices.Clone(packets),
+	}
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+
+	key := newkey()
+	unhandled := make(chan ReadPacket, len(packets))
+	udp, err := ListenV4(conn, enode.NewLocalNode(db, key), Config{
+		PrivateKey: key,
+		Log:        testlog.Logger(t, log.LvlTrace),
+		Unhandled:  unhandled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(udp.Close)
+	return udp, unhandled
+}
+
+// This test checks that packets waiting on the Unhandled channel keep their
+// content when readLoop reads the next packet into its buffer.
+func TestUDPv4_unhandledPacketCopy(t *testing.T) {
+	t.Parallel()
+
+	packets := [][]byte{[]byte("first unhandled packet"), []byte("SECOND UNHANDLED PACKET")}
+	udp, unhandled := listenUnhandled(t, packets)
+
+	// Let both packets queue up before looking at the first one.
+	for len(unhandled) < len(packets) {
+		time.Sleep(time.Millisecond)
+	}
+	udp.Close()
+
+	for i, want := range packets {
+		if got := <-unhandled; !bytes.Equal(got.Data, want) {
+			t.Errorf("packet %d: got %q, want %q", i, got.Data, want)
+		}
+	}
+}
+
+// This test reads forwarded packets while readLoop goes on reading new ones. The
+// two sides share nothing but the channel, so the race detector reports a payload
+// that still aliases the read buffer.
+func TestUDPv4_unhandledPacketConcurrentRead(t *testing.T) {
+	t.Parallel()
+
+	packets := make([][]byte, 1000)
+	for i := range packets {
+		packets[i] = bytes.Repeat([]byte{byte(i)}, 1000)
+	}
+	_, unhandled := listenUnhandled(t, packets)
+
+	for i, want := range packets {
+		if got := <-unhandled; !bytes.Equal(got.Data, want) {
+			t.Fatalf("packet %d: got %x..., want %x...", i, got.Data[:4], want[:4])
+		}
+	}
+}
+
 // dgramPipe is a fake UDP socket. It queues all sent datagrams.
 type dgramPipe struct {
 	mu      *sync.Mutex
