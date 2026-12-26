@@ -690,12 +690,11 @@ func (c *scriptedConn) ReadFromUDP(b []byte) (n int, addr *net.UDPAddr, err erro
 	return n, c.from, nil
 }
 
-// This test checks that packets waiting on the Unhandled channel keep their
-// content when readLoop reads the next packet into its buffer.
-func TestUDPv4_unhandledPacketCopy(t *testing.T) {
-	t.Parallel()
+// listenUnhandled starts a UDPv4 that reads the given packets and forwards them
+// to the returned channel, which has room for all of them.
+func listenUnhandled(t *testing.T, packets [][]byte) (*UDPv4, <-chan ReadPacket) {
+	t.Helper()
 
-	packets := [][]byte{[]byte("first unhandled packet"), []byte("SECOND UNHANDLED PACKET")}
 	conn := &scriptedConn{
 		dgramPipe: newpipe(),
 		from:      &net.UDPAddr{IP: net.IP{10, 0, 1, 99}, Port: 30303},
@@ -705,7 +704,7 @@ func TestUDPv4_unhandledPacketCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(db.Close)
 
 	key := newkey()
 	unhandled := make(chan ReadPacket, len(packets))
@@ -717,6 +716,18 @@ func TestUDPv4_unhandledPacketCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(udp.Close)
+	return udp, unhandled
+}
+
+// This test checks that packets waiting on the Unhandled channel keep their
+// content when readLoop reads the next packet into its buffer.
+func TestUDPv4_unhandledPacketCopy(t *testing.T) {
+	t.Parallel()
+
+	packets := [][]byte{[]byte("first unhandled packet"), []byte("SECOND UNHANDLED PACKET")}
+	udp, unhandled := listenUnhandled(t, packets)
+
 	// Let both packets queue up before looking at the first one.
 	for len(unhandled) < len(packets) {
 		time.Sleep(time.Millisecond)
@@ -726,6 +737,25 @@ func TestUDPv4_unhandledPacketCopy(t *testing.T) {
 	for i, want := range packets {
 		if got := <-unhandled; !bytes.Equal(got.Data, want) {
 			t.Errorf("packet %d: got %q, want %q", i, got.Data, want)
+		}
+	}
+}
+
+// This test reads forwarded packets while readLoop goes on reading new ones. The
+// two sides share nothing but the channel, so the race detector reports a payload
+// that still aliases the read buffer.
+func TestUDPv4_unhandledPacketConcurrentRead(t *testing.T) {
+	t.Parallel()
+
+	packets := make([][]byte, 1000)
+	for i := range packets {
+		packets[i] = bytes.Repeat([]byte{byte(i)}, 1000)
+	}
+	_, unhandled := listenUnhandled(t, packets)
+
+	for i, want := range packets {
+		if got := <-unhandled; !bytes.Equal(got.Data, want) {
+			t.Fatalf("packet %d: got %x..., want %x...", i, got.Data[:4], want[:4])
 		}
 	}
 }
