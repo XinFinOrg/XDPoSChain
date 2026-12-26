@@ -195,34 +195,109 @@ func (n *Node) TCP() int {
 	return int(n.tcp)
 }
 
-// UDPEndpoint returns the announced UDP endpoint.
+// UDPEndpoint returns the announced UDP endpoint. A family-specific port entry
+// is paired with the address of its own family; a legacy "udp" entry is paired
+// with the preferred address.
 func (n *Node) UDPEndpoint() (netip.AddrPort, bool) {
-	if !n.ip.IsValid() || n.ip.IsUnspecified() || n.udp == 0 {
+	var ip6 netip.Addr
+	n.Load((*enr.IPv6Addr)(&ip6))
+
+	var udp4, udp6 uint16
+	hasUDP4 := n.Load((*enr.UDP)(&udp4)) == nil
+	hasUDP6 := n.Load((*enr.UDP6)(&udp6)) == nil
+	if n.ip.Is6() && !n.ip.Is4In6() {
+		if hasUDP6 && validEndpoint(n.ip, udp6) {
+			return netip.AddrPortFrom(n.ip, udp6), true
+		}
+		if !hasUDP6 && hasUDP4 && validEndpoint(n.ip, udp4) {
+			return netip.AddrPortFrom(n.ip, udp4), true
+		}
 		return netip.AddrPort{}, false
 	}
-	return netip.AddrPortFrom(n.ip, n.udp), true
+	if n.ip.Is4() || n.ip.Is4In6() {
+		if hasUDP4 && validEndpoint(n.ip, udp4) {
+			return netip.AddrPortFrom(n.ip, udp4), true
+		}
+		if hasUDP6 && validEndpoint(ip6, udp6) {
+			return netip.AddrPortFrom(ip6, udp6), true
+		}
+	}
+	return netip.AddrPort{}, false
 }
 
-// TCPEndpoint returns the announced TCP endpoint.
+// TCPEndpoint returns the announced TCP endpoint. A family-specific port entry
+// is paired with the address of its own family; a legacy "tcp" entry is paired
+// with the preferred address.
 func (n *Node) TCPEndpoint() (netip.AddrPort, bool) {
-	if !n.ip.IsValid() || n.ip.IsUnspecified() || n.tcp == 0 {
+	var ip6 netip.Addr
+	n.Load((*enr.IPv6Addr)(&ip6))
+
+	var tcp4, tcp6 uint16
+	hasTCP4 := n.Load((*enr.TCP)(&tcp4)) == nil
+	hasTCP6 := n.Load((*enr.TCP6)(&tcp6)) == nil
+	if n.ip.Is6() && !n.ip.Is4In6() {
+		if hasTCP6 && validEndpoint(n.ip, tcp6) {
+			return netip.AddrPortFrom(n.ip, tcp6), true
+		}
+		if !hasTCP6 && hasTCP4 && validEndpoint(n.ip, tcp4) {
+			return netip.AddrPortFrom(n.ip, tcp4), true
+		}
 		return netip.AddrPort{}, false
 	}
-	return netip.AddrPortFrom(n.ip, n.tcp), true
+	if n.ip.Is4() || n.ip.Is4In6() {
+		if hasTCP4 && validEndpoint(n.ip, tcp4) {
+			return netip.AddrPortFrom(n.ip, tcp4), true
+		}
+		if hasTCP6 && validEndpoint(ip6, tcp6) {
+			return netip.AddrPortFrom(ip6, tcp6), true
+		}
+	}
+	return netip.AddrPort{}, false
 }
 
 // QUICEndpoint returns the announced QUIC endpoint.
 func (n *Node) QUICEndpoint() (netip.AddrPort, bool) {
+	var ip4, ip6 netip.Addr
+	n.Load((*enr.IPv4Addr)(&ip4))
+	n.Load((*enr.IPv6Addr)(&ip6))
+
 	var quic uint16
-	if n.ip.Is4() || n.ip.Is4In6() {
-		n.Load((*enr.QUIC)(&quic))
-	} else if n.ip.Is6() {
-		n.Load((*enr.QUIC6)(&quic))
-	}
-	if !n.ip.IsValid() || n.ip.IsUnspecified() || quic == 0 {
+	if n.ip.Is6() && !n.ip.Is4In6() {
+		if n.Load((*enr.QUIC6)(&quic)) == nil && validEndpoint(n.ip, quic) {
+			return netip.AddrPortFrom(n.ip, quic), true
+		}
+		if n.Load((*enr.QUIC)(&quic)) == nil && validEndpoint(ip4, quic) {
+			return netip.AddrPortFrom(ip4, quic), true
+		}
 		return netip.AddrPort{}, false
 	}
-	return netip.AddrPortFrom(n.ip, quic), true
+	if n.ip.Is4() || n.ip.Is4In6() {
+		if n.Load((*enr.QUIC)(&quic)) == nil && validEndpoint(n.ip, quic) {
+			return netip.AddrPortFrom(n.ip, quic), true
+		}
+		if n.Load((*enr.QUIC6)(&quic)) == nil && validEndpoint(ip6, quic) {
+			return netip.AddrPortFrom(ip6, quic), true
+		}
+	}
+	return netip.AddrPort{}, false
+}
+
+func validEndpoint(ip netip.Addr, port uint16) bool {
+	return ip.IsValid() && !ip.IsUnspecified() && !ip.IsMulticast() && port != 0
+}
+
+func (n *Node) udpPortForIP(ip net.IP) int {
+	var port uint16
+	if ip.To4() != nil {
+		if n.Load((*enr.UDP)(&port)) != nil {
+			n.Load((*enr.UDP6)(&port))
+		}
+	} else {
+		if n.Load((*enr.UDP6)(&port)) != nil {
+			n.Load((*enr.UDP)(&port))
+		}
+	}
+	return int(port)
 }
 
 // Pubkey returns the secp256k1 public key of the node, if present.

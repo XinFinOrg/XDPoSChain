@@ -18,12 +18,12 @@
 package p2p
 
 import (
-	"bytes"
 	"cmp"
 	"crypto/ecdsa"
-	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"sort"
 	"sync"
@@ -40,6 +40,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 	"github.com/XinFinOrg/XDPoSChain/p2p/nat"
 	"github.com/XinFinOrg/XDPoSChain/p2p/netutil"
+	"github.com/XinFinOrg/XDPoSChain/p2p/quic"
 )
 
 const (
@@ -57,6 +58,10 @@ const (
 	// This time limits inbound connection attempts per source IP.
 	inboundThrottleTime = 30 * time.Second
 
+	// This is the reconnection cooldown applied to a browser peer's source IP
+	// after it disconnects due to an invalid message.
+	browserInvalidThrottleTime = 5 * time.Minute
+
 	// Maximum time allowed for reading a complete message.
 	// This is effectively the amount of time a connection can be idle.
 	frameReadTimeout = 30 * time.Second
@@ -66,10 +71,14 @@ const (
 )
 
 var (
-	errServerStopped       = errors.New("server stopped")
-	errEncHandshakeError   = errors.New("rlpx enc error")
-	errProtoHandshakeError = errors.New("rlpx proto error")
+	errServerStopped     = errors.New("server stopped")
+	errEncHandshakeError = errors.New("rlpx enc error")
 )
+
+type protoHandshakeError struct{ err error }
+
+func (e *protoHandshakeError) Error() string { return fmt.Sprintf("rlpx proto error: %v", e.err) }
+func (e *protoHandshakeError) Unwrap() error { return e.err }
 
 // Config holds Server options.
 type Config struct {
@@ -145,7 +154,17 @@ type Config struct {
 	// If the port is zero, the operating system will pick a port. The
 	// ListenAddr field will be updated with the actual address when
 	// the server is started.
-	ListenAddr string
+	ListenAddr     string
+	ListenQUICAddr string
+
+	// MaxBrowserPeers is the maximum number of browser peers, connected over
+	// QUIC. They are budgeted separately from MaxPeers. Zero disables them.
+	MaxBrowserPeers int
+
+	// MaxBrowserPeersPerIP limits how many browser peers a single remote IP may
+	// hold, so one source cannot fill the browser budget. Zero means no limit.
+	// LAN and loopback addresses are exempt.
+	MaxBrowserPeersPerIP int
 
 	// If DiscAddr is set to a non-nil value, the server will use ListenAddr
 	// for TCP and DiscAddr for the UDP discovery protocol.
@@ -208,7 +227,9 @@ type Server struct {
 	running bool
 
 	listener     net.Listener
-	ourHandshake *protoHandshake
+	quicListener *quicListener
+	quicRotator  *quic.CertRotator
+	ourHandshake *devp2pProtocolHandshake
 	loopWG       sync.WaitGroup // loop, listenLoop
 	peerFeed     event.Feed
 	log          log.Logger
@@ -234,7 +255,9 @@ type Server struct {
 	checkpointAddPeer       chan *conn
 
 	// State of run loop and listenLoop.
-	inboundHistory expHeap
+	inboundLock    sync.Mutex
+	inboundHistory expHeap // 30s attempt throttle, shared by all listeners
+	browserHistory expHeap // longer cooldown for penalized browser peers
 }
 
 type peerOpFunc func(map[enode.ID]*Peer)
@@ -264,12 +287,24 @@ type conn struct {
 	cont  chan error // The run loop uses cont to signal errors to SetupConn.
 	caps  []Cap      // valid after the protocol handshake
 	name  string     // valid after the protocol handshake
+
+	// admittedIP is the remote IP the server authorized for this connection.
+	// QUIC peers can move to a new path later; quicTransport terminates them
+	// when they do, so all IP-keyed accounting uses this value.
+	admittedIP netip.Addr
+}
+
+// transportHello is the information returned by devp2p handshake.
+type transportHello struct {
+	NodeID enode.ID
+	Name   string
+	Caps   []Cap
 }
 
 type transport interface {
 	// The two handshakes.
-	doEncHandshake(prv *ecdsa.PrivateKey) (*ecdsa.PublicKey, error)
-	doProtoHandshake(our *protoHandshake) (*protoHandshake, error)
+	doEncHandshake(prv *ecdsa.PrivateKey) (*enode.Node, error)
+	doProtoHandshake(our *devp2pProtocolHandshake) (transportHello, error)
 	// The MsgReadWriter can only be used after the encryption
 	// handshake has completed. The code uses conn.id to track this
 	// by setting it to a non-nil value after the encryption handshake.
@@ -450,25 +485,66 @@ func (srv *Server) Stop() {
 		srv.lock.Unlock()
 		return
 	}
+	srv.stopLocked()
+	srv.lock.Unlock()
+	srv.loopWG.Wait()
+}
+
+// stopLocked closes the listeners and signals the server loops to quit. It
+// must be called with srv.lock held and must not wait for the loops: a
+// connection goroutine started by listenLoop needs srv.lock to exit.
+func (srv *Server) stopLocked() {
 	srv.running = false
 	if srv.listener != nil {
 		// this unblocks listener Accept
 		srv.listener.Close()
 	}
-	close(srv.quit)
-	srv.lock.Unlock()
-	srv.loopWG.Wait()
+	if srv.quicListener != nil {
+		srv.quicListener.Close()
+	}
+	if srv.quicRotator != nil {
+		srv.quicRotator.Stop()
+	}
+	if srv.quit != nil {
+		close(srv.quit)
+	}
 }
 
 // Start starts running the server.
 // Servers can not be re-used after stopping.
 func (srv *Server) Start() (err error) {
 	srv.lock.Lock()
-	defer srv.lock.Unlock()
 	if srv.running {
+		srv.lock.Unlock()
 		return errors.New("server already running")
 	}
 	srv.running = true
+	// A failure below can leave a bound listener, a running NAT loop and an
+	// open node database behind, and there is no run loop to clean them up.
+	// Unwind here so a failed Start leaves nothing running and Stop stays a
+	// no-op afterwards. Signal shutdown under the lock, then release it before
+	// waiting for workers because connection setup needs the lock to exit.
+	defer func() {
+		if err == nil {
+			srv.lock.Unlock()
+			return
+		}
+		srv.stopLocked()
+		srv.lock.Unlock()
+		if srv.discv4 != nil {
+			srv.discv4.Close()
+		}
+		if srv.discv5 != nil {
+			srv.discv5.Close()
+		}
+		srv.loopWG.Wait()
+		if srv.discmix != nil {
+			srv.discmix.Close()
+		}
+		if srv.nodedb != nil {
+			srv.nodedb.Close()
+		}
+	}()
 	srv.log = srv.Logger
 	if srv.log == nil {
 		srv.log = log.Root()
@@ -476,7 +552,7 @@ func (srv *Server) Start() (err error) {
 	if srv.clock == nil {
 		srv.clock = mclock.System{}
 	}
-	if srv.NoDial && srv.ListenAddr == "" {
+	if srv.NoDial && srv.ListenAddr == "" && srv.ListenQUICAddr == "" {
 		srv.log.Warn("P2P server will be useless, neither dialing nor listening")
 	}
 
@@ -504,10 +580,8 @@ func (srv *Server) Start() (err error) {
 	}
 	srv.setupPortMapping()
 
-	if srv.ListenAddr != "" {
-		if err := srv.setupListening(); err != nil {
-			return err
-		}
+	if err := srv.setupListening(); err != nil {
+		return err
 	}
 	if err := srv.setupDiscovery(); err != nil {
 		return err
@@ -522,8 +596,11 @@ func (srv *Server) Start() (err error) {
 func (srv *Server) setupLocalNode() error {
 	// Create the devp2p handshake.
 	pubkey := crypto.FromECDSAPub(&srv.PrivateKey.PublicKey)
-	srv.ourHandshake = &protoHandshake{Version: baseProtocolVersion, Name: srv.Name, ID: pubkey[1:]}
+	srv.ourHandshake = &devp2pProtocolHandshake{Version: baseProtocolVersion, Name: srv.Name, ID: pubkey[1:]}
 	for _, p := range srv.Protocols {
+		if p.BrowserOnly {
+			continue
+		}
 		srv.ourHandshake.Caps = append(srv.ourHandshake.Caps, p.cap())
 	}
 	sort.Sort(capsByNameAndVersion(srv.ourHandshake.Caps))
@@ -585,6 +662,7 @@ func (srv *Server) setupDiscovery() error {
 		srv.portMappingRegister <- &portMapping{
 			protocol: "UDP",
 			name:     "ethereum peer discovery",
+			kind:     portMappingDiscovery,
 			port:     laddr.Port,
 		}
 	}
@@ -606,6 +684,7 @@ func (srv *Server) setupDiscovery() error {
 		}
 		ntab, err := discover.ListenV4(conn, srv.localnode, cfg)
 		if err != nil {
+			conn.Close()
 			return err
 		}
 		srv.discv4 = ntab
@@ -676,6 +755,20 @@ func (srv *Server) maxDialedConns() (limit int) {
 }
 
 func (srv *Server) setupListening() error {
+	if srv.ListenAddr != "" {
+		if err := srv.setupTCP(); err != nil {
+			return err
+		}
+	}
+	if srv.ListenQUICAddr != "" {
+		if err := srv.setupQUIC(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (srv *Server) setupTCP() error {
 	// Launch the listener.
 	listener, err := srv.listenFunc("tcp", srv.ListenAddr)
 	if err != nil {
@@ -688,18 +781,165 @@ func (srv *Server) setupListening() error {
 	tcp, isTCP := listener.Addr().(*net.TCPAddr)
 	if isTCP {
 		srv.localnode.Set(enr.TCP(tcp.Port))
+		if tcp.IP.To4() == nil {
+			srv.localnode.Set(enr.TCP6(tcp.Port))
+		}
 		if !tcp.IP.IsLoopback() {
 			srv.portMappingRegister <- &portMapping{
 				protocol: "TCP",
 				name:     "ethereum p2p",
+				kind:     portMappingTCP,
 				port:     tcp.Port,
 			}
 		}
 	}
 
 	srv.loopWG.Add(1)
-	go srv.listenLoop()
+	go srv.listenLoop("tcp", listener)
 	return nil
+}
+
+func (srv *Server) setupQUIC() error {
+	rot, err := quic.NewCertRotator(srv.log)
+	if err != nil {
+		return err
+	}
+
+	// Bound concurrently served connections to the peers we could accept plus
+	// pending handshake headroom, so a flood cannot exhaust resources before the
+	// peer checks run.
+	pending := srv.MaxPendingPeers
+	if pending <= 0 {
+		pending = defaultMaxPendingPeers
+	}
+	maxConns := max(srv.MaxBrowserPeers, 0) + srv.maxInboundConns() + pending
+	maxConns = max(maxConns, 1)
+	listener, err := newQUICListener(srv.ListenQUICAddr, quic.NewTLSConfig(rot), maxConns, srv.MaxBrowserPeersPerIP)
+	if err != nil {
+		return err
+	}
+	srv.quicListener = listener
+	srv.ListenQUICAddr = listener.Addr().String()
+	srv.log.Info("QUIC/WebTransport listener enabled", "addr", srv.ListenQUICAddr)
+
+	if udp, ok := listener.Addr().(*net.UDPAddr); ok {
+		if err := srv.setupQUICAddr(udp); err != nil {
+			return err
+		}
+	}
+
+	// Enable certificate updates. This is done after setting up the listener
+	// so the ENR is not modified when the listener fails.
+	rot.Start(srv.localnode)
+	srv.quicRotator = rot
+	srv.localnode.Set(rot.QHEntry())
+
+	srv.loopWG.Add(1)
+	go srv.listenLoop("quic", listener)
+	return nil
+}
+
+// setupQUICAddr publishes the QUIC port for each address family the listener
+// serves and queues an IPv4 NAT mapping when the listener can accept IPv4.
+func (srv *Server) setupQUICAddr(udp *net.UDPAddr) error {
+	if udp.IP.To4() != nil && !udp.IP.IsUnspecified() {
+		conflict, loopback := false, false
+		if srv.listener != nil {
+			if tcp, ok := srv.listener.Addr().(*net.TCPAddr); ok && !servesIPv4(tcp.IP, udp.IP) {
+				conflict = true
+				loopback = tcp.IP.IsLoopback()
+			}
+		}
+		if !srv.NoDiscovery {
+			discAddr := srv.ListenAddr
+			if srv.DiscAddr != "" {
+				discAddr = srv.DiscAddr
+			}
+			if discAddr != "" {
+				if addr, err := net.ResolveUDPAddr("udp", discAddr); err == nil && !servesIPv4(addr.IP, udp.IP) {
+					conflict = true
+					loopback = loopback || addr.IP.IsLoopback()
+				}
+			}
+		}
+		if conflict {
+			if srv.NAT == nil || loopback || udp.IP.IsLoopback() {
+				return fmt.Errorf("QUIC listener address %s conflicts with TCP or discovery listener address", udp.IP)
+			}
+			// Configured NAT may publish one external IP for both listeners, so
+			// keep the TCP/discovery fallback until it does.
+		} else {
+			// A concrete IPv4 binding is a better fallback than 127.0.0.1; NAT
+			// addresses still take precedence over the fallback.
+			srv.localnode.SetFallbackIP(udp.IP)
+		}
+	}
+	if udp.IP.To4() != nil || udp.IP.IsUnspecified() {
+		srv.localnode.Set(enr.QUIC(udp.Port))
+	}
+	if udp.IP.To4() == nil {
+		if !udp.IP.IsUnspecified() {
+			if srv.listener != nil {
+				if tcp, ok := srv.listener.Addr().(*net.TCPAddr); ok && !servesIPv6(tcp.IP, udp.IP) {
+					return fmt.Errorf("QUIC listener address %s conflicts with TCP listener address %s", udp.IP, tcp.IP)
+				}
+			}
+			if !srv.NoDiscovery {
+				discAddr := srv.ListenAddr
+				if srv.DiscAddr != "" {
+					discAddr = srv.DiscAddr
+				}
+				if discAddr != "" {
+					if addr, err := net.ResolveUDPAddr("udp", discAddr); err == nil && !servesIPv6(addr.IP, udp.IP) {
+						return fmt.Errorf("QUIC listener address %s conflicts with discovery listener address %s", udp.IP, addr.IP)
+					}
+				}
+			}
+		}
+		var advertised net.IP
+		hasAdvertised := srv.localnode.Node().Load((*enr.IPv6)(&advertised)) == nil && !advertised.IsUnspecified()
+		if hasAdvertised {
+			if !udp.IP.IsUnspecified() && !udp.IP.Equal(advertised) {
+				return fmt.Errorf("QUIC listener address %s conflicts with configured IPv6 address %s", udp.IP, advertised)
+			}
+		} else if !udp.IP.IsUnspecified() {
+			srv.localnode.SetStaticIP(udp.IP)
+		}
+		srv.localnode.Set(enr.QUIC6(udp.Port))
+	}
+	// NAT mappings are IPv4-only, so do not queue one for an IPv6-only listener.
+	if (udp.IP.To4() != nil || udp.IP.IsUnspecified()) && !udp.IP.IsLoopback() {
+		srv.portMappingRegister <- &portMapping{
+			protocol: "UDP",
+			name:     "ethereum quic",
+			kind:     portMappingQUIC,
+			port:     udp.Port,
+		}
+	}
+	return nil
+}
+
+// servesIPv4 reports whether a listener bound to bindIP can accept traffic on
+// the given IPv4 address.
+func servesIPv4(bindIP, ip net.IP) bool {
+	if len(bindIP) == 0 {
+		return true // empty host is a wildcard bind
+	}
+	if bindIP.To4() == nil {
+		return bindIP.IsUnspecified() // "::" wildcard may be dual-stack
+	}
+	return bindIP.IsUnspecified() || bindIP.Equal(ip)
+}
+
+// servesIPv6 reports whether a listener bound to bindIP can accept traffic on ip.
+func servesIPv6(bindIP, ip net.IP) bool {
+	if bindIP.To4() != nil {
+		return false // IPv4 binding never serves the QUIC IPv6 address
+	}
+	if len(bindIP) == 0 || bindIP.IsUnspecified() {
+		return true // wildcard or empty host covers every local IPv6 address
+	}
+	return bindIP.Equal(ip)
 }
 
 // doPeerOp runs fn on the main loop.
@@ -722,6 +962,8 @@ func (srv *Server) run() {
 	var (
 		peers        = make(map[enode.ID]*Peer)
 		inboundCount = 0
+		browserCount = 0
+		browserIPs   = make(map[netip.Addr]int)
 		trusted      = make(map[enode.ID]bool, len(srv.TrustedNodes))
 		tick         = time.NewTicker(30 * time.Second)
 	)
@@ -774,12 +1016,12 @@ running:
 				c.flags |= trustedConn
 			}
 			// TODO: track in-progress inbound node IDs (pre-Peer) to avoid dialing them.
-			c.cont <- srv.postHandshakeChecks(peers, inboundCount, c)
+			c.cont <- srv.postHandshakeChecks(peers, inboundCount, browserCount, browserIPs, c)
 
 		case c := <-srv.checkpointAddPeer:
 			// At this point the connection is past the protocol handshake.
 			// Its capabilities are known and the remote identity is verified.
-			err := srv.addPeerChecks(peers, inboundCount, c)
+			err := srv.addPeerChecks(peers, inboundCount, browserCount, browserIPs, c)
 			if err == nil {
 				// The handshakes are done and it passed all checks.
 				p := srv.launchPeer(c)
@@ -787,7 +1029,14 @@ running:
 				srv.log.Debug("Adding p2p peer", "peercount", len(peers), "id", p.ID(), "conn", c.flags, "addr", p.RemoteAddr(), "name", p.Name())
 				srv.dialsched.peerAdded(c)
 				if p.Inbound() {
-					inboundCount++
+					if c.isBrowser() {
+						browserCount++
+						if ip := connIP(c); !netutil.AddrIsLAN(ip) {
+							browserIPs[ip]++
+						}
+					} else {
+						inboundCount++
+					}
 					serveSuccessMeter.Mark(1)
 					activeInboundPeerGauge.Inc(1)
 				} else {
@@ -805,7 +1054,16 @@ running:
 			srv.log.Debug("Removing p2p peer", "peercount", len(peers), "id", pd.ID(), "duration", d, "req", pd.requested, "err", pd.err)
 			srv.dialsched.peerRemoved(pd.rw)
 			if pd.Inbound() {
-				inboundCount--
+				if pd.rw.isBrowser() {
+					browserCount--
+					if ip := connIP(pd.rw); !netutil.AddrIsLAN(ip) {
+						if browserIPs[ip]--; browserIPs[ip] <= 0 {
+							delete(browserIPs, ip)
+						}
+					}
+				} else {
+					inboundCount--
+				}
 				activeInboundPeerGauge.Dec(1)
 			} else {
 				activeOutboundPeerGauge.Dec(1)
@@ -843,11 +1101,22 @@ running:
 	}
 }
 
-func (srv *Server) postHandshakeChecks(peers map[enode.ID]*Peer, inboundCount int, c *conn) error {
+// connIP returns the remote IP admitted for a connection.
+func connIP(c *conn) netip.Addr {
+	return c.admittedIP
+}
+
+func (srv *Server) postHandshakeChecks(peers map[enode.ID]*Peer, inboundCount, browserCount int, browserIPs map[netip.Addr]int, c *conn) error {
+	// Browsers are limited by a separate MaxBrowserPeers budget and do not count
+	// against MaxPeers or MaxInboundConns.
 	switch {
-	case !c.is(trustedConn) && len(peers) >= srv.MaxPeers:
+	case c.isBrowser() && browserCount >= srv.MaxBrowserPeers:
 		return DiscTooManyPeers
-	case !c.is(trustedConn) && c.is(inboundConn) && inboundCount >= srv.maxInboundConns():
+	case c.isBrowser() && srv.MaxBrowserPeersPerIP > 0 && perIPBrowserExceeded(c, browserIPs, srv.MaxBrowserPeersPerIP):
+		return DiscTooManyPeers
+	case !c.isBrowser() && !c.is(trustedConn) && len(peers)-browserCount >= srv.MaxPeers:
+		return DiscTooManyPeers
+	case !c.isBrowser() && !c.is(trustedConn) && c.is(inboundConn) && inboundCount >= srv.maxInboundConns():
 		return DiscTooManyPeers
 	case peers[c.node.ID()] != nil:
 		return DiscAlreadyConnected
@@ -858,20 +1127,32 @@ func (srv *Server) postHandshakeChecks(peers map[enode.ID]*Peer, inboundCount in
 	}
 }
 
-func (srv *Server) addPeerChecks(peers map[enode.ID]*Peer, inboundCount int, c *conn) error {
+// perIPBrowserExceeded reports whether the connection's IP already holds the
+// maximum number of browser peers. LAN and loopback addresses are exempt.
+func perIPBrowserExceeded(c *conn, browserIPs map[netip.Addr]int, limit int) bool {
+	ip := connIP(c)
+	return !netutil.AddrIsLAN(ip) && browserIPs[ip] >= limit
+}
+
+func (srv *Server) addPeerChecks(peers map[enode.ID]*Peer, inboundCount, browserCount int, browserIPs map[netip.Addr]int, c *conn) error {
 	// Drop connections with no matching protocols.
-	if len(srv.Protocols) > 0 && countMatchingProtocols(srv.Protocols, c.caps) == 0 {
+	if len(srv.Protocols) > 0 && countMatchingProtocols(srv.protocolsFor(c), c.caps) == 0 {
 		return DiscUselessPeer
 	}
 	// Repeat the post-handshake checks because the
 	// peer set might have changed since those checks were performed.
-	return srv.postHandshakeChecks(peers, inboundCount, c)
+	return srv.postHandshakeChecks(peers, inboundCount, browserCount, browserIPs, c)
+}
+
+// protocolsFor returns the subprotocols a connection may run.
+func (srv *Server) protocolsFor(c *conn) []Protocol {
+	return filterProtocols(srv.Protocols, c.isBrowser())
 }
 
 // listenLoop runs in its own goroutine and accepts
 // inbound connections.
-func (srv *Server) listenLoop() {
-	srv.log.Debug("TCP listener up", "addr", srv.listener.Addr())
+func (srv *Server) listenLoop(protocol string, ln net.Listener) {
+	srv.log.Debug("Listener up", "protocol", protocol, "addr", ln.Addr())
 
 	// The slots channel limits accepts of new connections.
 	tokens := defaultMaxPendingPeers
@@ -902,7 +1183,7 @@ func (srv *Server) listenLoop() {
 			lastLog time.Time
 		)
 		for {
-			fd, err = srv.listener.Accept()
+			fd, err = ln.Accept()
 			if netutil.IsTemporaryError(err) {
 				if time.Since(lastLog) > 1*time.Second {
 					srv.log.Debug("Temporary read error", "err", err)
@@ -911,60 +1192,148 @@ func (srv *Server) listenLoop() {
 				time.Sleep(time.Millisecond * 200)
 				continue
 			} else if err != nil {
-				srv.log.Debug("Read error", "err", err)
+				if !errors.Is(err, net.ErrClosed) {
+					srv.log.Debug("Read error", "err", err)
+				}
 				slots <- struct{}{}
 				return
 			}
 			break
 		}
 
-		remoteIP := netutil.AddrIP(fd.RemoteAddr())
-		if err := srv.checkInboundConn(remoteIP); err != nil {
+		remoteIP := netutil.AddrAddr(fd.RemoteAddr())
+		if err := srv.checkInboundConn(remoteIP, protocol == "quic"); err != nil {
 			srv.log.Debug("Rejected inbound connection", "addr", fd.RemoteAddr(), "err", err)
-			fd.Close()
+			if qc, ok := fd.(*quic.Conn); ok {
+				qc.CloseWithError(0, "rejected")
+			} else {
+				fd.Close()
+			}
 			slots <- struct{}{}
 			continue
 		}
-
-		if remoteIP != nil {
-			fd = newMeteredConn(fd)
+		if remoteIP.IsValid() {
+			// QUIC connections are not metered yet
+			if _, isQUIC := fd.(*quic.Conn); !isQUIC {
+				fd = newMeteredConn(fd)
+			}
 			serveMeter.Mark(1)
+			srv.log.Trace("Accepted connection", "addr", fd.RemoteAddr())
 		}
-		srv.log.Trace("Accepted connection", "addr", fd.RemoteAddr())
 		go func() {
-			srv.SetupConn(fd, inboundConn, nil)
+			srv.setupConnWithIP(fd, inboundConn, nil, remoteIP)
 			slots <- struct{}{}
 		}()
 	}
 }
 
-func (srv *Server) checkInboundConn(remoteIP net.IP) error {
-	if remoteIP == nil {
+// checkNetRestrict reports whether ip may be used by a connection.
+func (srv *Server) checkNetRestrict(ip netip.Addr) error {
+	if srv.NetRestrict != nil && !srv.NetRestrict.ContainsAddr(ip) {
+		return errors.New("not in netrestrict list")
+	}
+	return nil
+}
+
+// checkInboundConn authorizes the address of a new inbound connection. For QUIC
+// this is the only authorization: quicTransport pins the address and terminates
+// the connection if the peer later moves to another IP.
+func (srv *Server) checkInboundConn(remoteIP netip.Addr, browser bool) error {
+	if !remoteIP.IsValid() {
+		// This case happens for internal test connections without remote address.
 		return nil
 	}
 	// Reject connections that do not match NetRestrict.
-	if srv.NetRestrict != nil && !srv.NetRestrict.Contains(remoteIP) {
-		return errors.New("not in netrestrict list")
+	if err := srv.checkNetRestrict(remoteIP); err != nil {
+		return err
 	}
 	// Reject Internet peers that try too often.
+	srv.inboundLock.Lock()
+	defer srv.inboundLock.Unlock()
 	now := srv.clock.Now()
 	srv.inboundHistory.expire(now, nil)
-	if !netutil.IsLAN(remoteIP) && srv.inboundHistory.contains(remoteIP.String()) {
-		return errors.New("too many attempts")
+	srv.browserHistory.expire(now, nil)
+	if !netutil.AddrIsLAN(remoteIP) {
+		if srv.inboundHistory.contains(remoteIP.String()) {
+			return errors.New("too many attempts")
+		}
+		// A browser peer's own violation must not affect TCP admission for
+		// other peers behind the same address.
+		if browser && srv.browserHistory.contains(remoteIP.String()) {
+			return errors.New("browser peer penalized")
+		}
 	}
 	srv.inboundHistory.add(remoteIP.String(), now.Add(inboundThrottleTime))
 	return nil
+}
+
+// penalizeBrowser reports whether a browser peer's disconnect requires a longer
+// reconnection cooldown. A reason supplied by the peer is never a locally
+// established violation. Ordinary frame read timeouts only end the idle
+// connection and are not penalized; an explicitly selected local
+// DiscReadTimeout is still a violation. DiscSubprotocolError can also stand for
+// generic protocol, transport or internal failures, so it is penalized only
+// when the error explicitly carries that input-violation classification.
+// Exempting ordinary timeouts is intentional: the per-IP pending cap and read
+// timeouts bound how long a stalling source can occupy resources.
+func penalizeBrowser(remoteRequested bool, reason DiscReason, err error) bool {
+	if remoteRequested {
+		return false
+	}
+	switch reason {
+	case DiscProtocolError:
+		return true
+	case DiscReadTimeout:
+		return !isTimeoutError(err)
+	case DiscSubprotocolError:
+		var explicit DiscReason
+		return errors.As(err, &explicit) && explicit == DiscSubprotocolError
+	default:
+		return false
+	}
+}
+
+// penalizeBrowserIP records a longer reconnection cooldown for a browser peer's
+// source IP. Only the QUIC listener consults it. LAN and loopback addresses are
+// exempt.
+func (srv *Server) penalizeBrowserIP(c *conn) {
+	ip := connIP(c) // admitted IP, not the current path
+	if !ip.IsValid() || netutil.AddrIsLAN(ip) {
+		return
+	}
+	srv.inboundLock.Lock()
+	defer srv.inboundLock.Unlock()
+	srv.browserHistory.add(ip.String(), srv.clock.Now().Add(browserInvalidThrottleTime))
 }
 
 // SetupConn runs the handshakes and attempts to add the connection
 // as a peer. It returns when the connection has been added as a peer
 // or the handshakes have failed.
 func (srv *Server) SetupConn(fd net.Conn, flags connFlag, dialDest *enode.Node) error {
-	c := &conn{fd: fd, flags: flags, cont: make(chan error)}
-	if dialDest == nil {
-		c.transport = srv.newTransport(fd, nil)
+	return srv.setupConnWithIP(fd, flags, dialDest, netutil.AddrAddr(fd.RemoteAddr()))
+}
+
+func (srv *Server) setupConnWithIP(fd net.Conn, flags connFlag, dialDest *enode.Node, admittedIP netip.Addr) error {
+	c := &conn{
+		fd:         fd,
+		flags:      flags,
+		cont:       make(chan error),
+		admittedIP: admittedIP,
+	}
+	var dialPub *ecdsa.PublicKey
+	if dialDest != nil {
+		dialPub = dialDest.Pubkey()
+	}
+	if qc, ok := fd.(*quic.Conn); ok {
+		// Keep the address authorized at accept time for the lifetime of the
+		// connection and verify it against NetRestrict.
+		if err := srv.checkNetRestrict(c.admittedIP); err != nil {
+			qc.CloseWithError(0, "rejected")
+			return err
+		}
+		c.transport = newQUICTransport(qc, filterProtocols(srv.Protocols, true), c.admittedIP)
 	} else {
-		c.transport = srv.newTransport(fd, dialDest.Pubkey())
+		c.transport = srv.newTransport(fd, dialPub)
 	}
 
 	err := srv.setupConn(c, dialDest)
@@ -997,7 +1366,7 @@ func (srv *Server) setupConn(c *conn, dialDest *enode.Node) error {
 	}
 
 	// Run the RLPx handshake.
-	remotePubkey, err := c.doEncHandshake(srv.PrivateKey)
+	remoteNode, err := c.doEncHandshake(srv.PrivateKey)
 	if err != nil {
 		srv.log.Trace("Failed RLPx handshake", "addr", c.fd.RemoteAddr(), "conn", c.flags, "err", err)
 		return err
@@ -1005,7 +1374,7 @@ func (srv *Server) setupConn(c *conn, dialDest *enode.Node) error {
 	if dialDest != nil {
 		c.node = dialDest
 	} else {
-		c.node = nodeFromConn(remotePubkey, c.fd)
+		c.node = remoteNode
 	}
 	clog := srv.log.New("id", c.node.ID(), "addr", c.fd.RemoteAddr(), "conn", c.flags)
 	// Enforce the peer allowlist/denylist. Outbound dials are already
@@ -1025,16 +1394,16 @@ func (srv *Server) setupConn(c *conn, dialDest *enode.Node) error {
 	}
 
 	// Run the capability negotiation handshake.
-	phs, err := c.doProtoHandshake(srv.ourHandshake)
+	theirHello, err := c.doProtoHandshake(srv.ourHandshake)
 	if err != nil {
 		clog.Trace("Failed p2p handshake", "err", err)
-		return err
+		return &protoHandshakeError{err: err}
 	}
-	if id := c.node.ID(); !bytes.Equal(crypto.Keccak256(phs.ID), id[:]) {
-		clog.Trace("Wrong devp2p handshake identity", "phsid", hex.EncodeToString(phs.ID))
+	if theirHello.NodeID != c.node.ID() {
+		clog.Error("Wrong devp2p handshake identity", "phsid", theirHello.NodeID)
 		return DiscUnexpectedIdentity
 	}
-	c.caps, c.name = phs.Caps, phs.Name
+	c.caps, c.name = theirHello.Caps, theirHello.Name
 	err = srv.checkpoint(c, srv.checkpointAddPeer)
 	if err != nil {
 		clog.Trace("Rejected peer", "err", err)
@@ -1042,16 +1411,6 @@ func (srv *Server) setupConn(c *conn, dialDest *enode.Node) error {
 	}
 
 	return nil
-}
-
-func nodeFromConn(pubkey *ecdsa.PublicKey, conn net.Conn) *enode.Node {
-	var ip net.IP
-	var port int
-	if tcp, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
-		ip = tcp.IP
-		port = tcp.Port
-	}
-	return enode.NewV4(pubkey, ip, port, port)
 }
 
 // checkpoint sends the conn to run, which performs the
@@ -1066,7 +1425,7 @@ func (srv *Server) checkpoint(c *conn, stage chan<- *conn) error {
 }
 
 func (srv *Server) launchPeer(c *conn) *Peer {
-	p := newPeer(srv.log, c, srv.Protocols)
+	p := newPeer(srv.log, c, srv.protocolsFor(c))
 	if srv.EnableMsgEvents {
 		// If message events are enabled, pass the peerFeed
 		// to the peer.
@@ -1089,7 +1448,13 @@ func (srv *Server) runPeer(p *Peer) {
 	})
 
 	// Run the per-peer main loop.
-	remoteRequested, err := p.run()
+	remoteRequested, err, reason := p.run()
+
+	// A browser that disconnects due to an invalid message gets a longer
+	// reconnection cooldown on its source IP, applied to QUIC admissions only.
+	if p.rw.isBrowser() && penalizeBrowser(remoteRequested, reason, err) {
+		srv.penalizeBrowserIP(p.rw)
+	}
 
 	// Announce disconnect on the main loop to update the peer set.
 	// The main loop waits for existing peers to be sent on srv.delpeer
@@ -1132,7 +1497,7 @@ func (srv *Server) NodeInfo() *NodeInfo {
 		Name:       srv.Name,
 		Enode:      node.URLv4(),
 		ID:         node.ID().String(),
-		IP:         node.IP().String(),
+		IP:         node.IPAddr().String(),
 		ListenAddr: srv.ListenAddr,
 		Protocols:  make(map[string]interface{}),
 	}

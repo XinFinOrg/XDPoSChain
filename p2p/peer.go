@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/metrics"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
+	p2pquic "github.com/XinFinOrg/XDPoSChain/p2p/quic"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
 )
 
@@ -55,18 +57,6 @@ const (
 	pingMsg      = 0x02
 	pongMsg      = 0x03
 )
-
-// protoHandshake is the RLP structure of the protocol handshake.
-type protoHandshake struct {
-	Version    uint64
-	Name       string
-	Caps       []Cap
-	ListenPort uint64
-	ID         []byte // secp256k1 public key
-
-	// Ignore additional fields (for forward compatibility).
-	Rest []rlp.RawValue `rlp:"tail"`
-}
 
 // PeerEventType is the type of peer events emitted by a p2p.Server
 type PeerEventType string
@@ -213,6 +203,12 @@ func (p *Peer) Inbound() bool {
 	return p.rw.is(inboundConn)
 }
 
+// IsBrowser returns true if the peer is an unverified inbound peer connected
+// over QUIC, budgeted separately from other peers.
+func (p *Peer) IsBrowser() bool {
+	return p.rw.isBrowser()
+}
+
 func newPeer(log log.Logger, conn *conn, protocols []Protocol) *Peer {
 	protomap := matchProtocols(protocols, conn.caps, conn)
 	p := &Peer{
@@ -232,15 +228,17 @@ func (p *Peer) Log() log.Logger {
 	return p.log
 }
 
-func (p *Peer) run() (remoteRequested bool, err error) {
+func (p *Peer) run() (remoteRequested bool, err error, selectedReason DiscReason) {
 	var (
 		writeStart = make(chan struct{}, 1)
 		writeErr   = make(chan error, 1)
 		readErr    = make(chan error, 1)
-		reason     DiscReason // sent to the peer
 	)
 	p.wg.Go(func() { p.readLoop(readErr) })
-	p.wg.Go(p.pingLoop)
+	// Browser peers do not support ping/pong.
+	if !p.rw.isBrowser() {
+		p.wg.Go(p.pingLoop)
+	}
 
 	// Start all protocol handlers.
 	writeStart <- struct{}{}
@@ -254,30 +252,58 @@ loop:
 			// A write finished. Allow the next write to start if
 			// there was no error.
 			if err != nil {
-				reason = DiscNetworkError
+				selectedReason = DiscNetworkError
 				break loop
 			}
 			writeStart <- struct{}{}
 		case err = <-readErr:
-			if r, ok := err.(DiscReason); ok {
-				remoteRequested = true
-				reason = r
-			} else {
-				reason = DiscNetworkError
-			}
+			selectedReason, remoteRequested = classifyReadError(err, p.rw.isBrowser())
 			break loop
 		case err = <-p.protoErr:
-			reason = discReasonForError(err)
+			selectedReason = discReasonForError(err)
 			break loop
 		case err = <-p.disc:
-			reason = discReasonForError(err)
+			selectedReason = discReasonForError(err)
 			break loop
 		}
 	}
 	close(p.closed)
-	p.rw.close(reason)
+	p.rw.close(selectedReason)
 	p.wg.Wait()
-	return remoteRequested, err
+	return remoteRequested, err, selectedReason
+}
+
+// isTimeoutError reports whether err is an ordinary deadline or network
+// timeout.
+func isTimeoutError(err error) bool {
+	var netErr net.Error
+	return errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
+}
+
+// classifyReadError determines how a read-side error is classified for peer
+// disconnect handling. Browser peers use the finer classification, including
+// treating a malformed disconnect payload as a local protocol error; other
+// peers keep the original network-error classification.
+func classifyReadError(err error, browser bool) (reason DiscReason, remoteRequested bool) {
+	if r, ok := err.(DiscReason); ok {
+		if browser && r == DiscInvalid {
+			return DiscProtocolError, false
+		}
+		return r, true
+	}
+	if !browser {
+		return DiscNetworkError, false
+	}
+	if _, ok := err.(*peerError); ok {
+		return discReasonForError(err), false
+	}
+	if errors.Is(err, p2pquic.ErrInvalidMessage) {
+		return DiscProtocolError, false
+	}
+	if isTimeoutError(err) {
+		return DiscReadTimeout, false
+	}
+	return DiscNetworkError, false
 }
 
 func (p *Peer) pingLoop() {
@@ -318,8 +344,16 @@ func (p *Peer) readLoop(errc chan<- error) {
 }
 
 func (p *Peer) handle(msg Msg) error {
+	if p.rw.isBrowser() && msg.Code < baseProtocolLength && msg.Size > baseProtocolMaxMsgSize {
+		return newPeerError(errInvalidMsg, "base protocol message too large")
+	}
 	switch {
 	case msg.Code == pingMsg:
+		if p.rw.isBrowser() {
+			// browser connections ignore base protocol messages,
+			// including pingMsg.
+			return msg.Discard()
+		}
 		msg.Discard()
 		select {
 		case p.pingRecv <- struct{}{}:
@@ -336,7 +370,7 @@ func (p *Peer) handle(msg Msg) error {
 		// it's a subprotocol message
 		proto, err := p.getProto(msg.Code)
 		if err != nil {
-			return fmt.Errorf("msg code out of range: %v", msg.Code)
+			return newPeerError(errInvalidMsgCode, "%d", msg.Code)
 		}
 		if metrics.Enabled() {
 			m := fmt.Sprintf("%s/%s/%d/%#02x", ingressMeterName, proto.Name, proto.Version, msg.Code-proto.offset)

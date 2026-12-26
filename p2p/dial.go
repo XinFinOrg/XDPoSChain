@@ -69,6 +69,9 @@ func (t tcpDialer) Dial(ctx context.Context, dest *enode.Node) (net.Conn, error)
 }
 
 func nodeAddr(n *enode.Node) net.Addr {
+	if ep, ok := n.TCPEndpoint(); ok {
+		return &net.TCPAddr{IP: ep.Addr().AsSlice(), Port: int(ep.Port())}
+	}
 	return &net.TCPAddr{IP: n.IP(), Port: n.TCP()}
 }
 
@@ -382,7 +385,8 @@ func (d *dialScheduler) checkDial(n *enode.Node) error {
 	if n.ID() == d.self {
 		return errSelf
 	}
-	if n.IP() != nil && n.TCP() == 0 {
+	ep, hasEndpoint := n.TCPEndpoint()
+	if n.IP() != nil && !hasEndpoint {
 		// This check can trigger if a non-TCP node is found
 		// by discovery. If there is no IP, the node is a static
 		// node and the actual endpoint will be resolved later in dialTask.
@@ -394,8 +398,14 @@ func (d *dialScheduler) checkDial(n *enode.Node) error {
 	if _, ok := d.peers[n.ID()]; ok {
 		return errAlreadyConnected
 	}
-	if d.netRestrict != nil && !d.netRestrict.Contains(n.IP()) {
-		return errNetRestrict
+	if d.netRestrict != nil {
+		ip := n.IP()
+		if hasEndpoint {
+			ip = ep.Addr().AsSlice()
+		}
+		if !d.netRestrict.Contains(ip) {
+			return errNetRestrict
+		}
 	}
 	if err := checkPeerID(d.allowPeers, d.denyPeers, n.ID()); err != nil {
 		return err
@@ -534,7 +544,7 @@ func (t *dialTask) resolve(d *dialScheduler) bool {
 	// The node was found.
 	t.resolveDelay = initialResolveDelay
 	t.destPtr.Store(resolved)
-	d.log.Debug("Resolved node", "id", resolved.ID(), "addr", &net.TCPAddr{IP: resolved.IP(), Port: resolved.TCP()})
+	d.log.Debug("Resolved node", "id", resolved.ID(), "addr", nodeAddr(resolved))
 	return true
 }
 
