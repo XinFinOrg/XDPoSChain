@@ -157,7 +157,7 @@ func (tr *tableRevalidation) handleResponse(tab *Table, resp revalidationRespons
 		// Capture the predicate and record while holding Table lock, then release
 		// the lock before writing to the database.
 		var update *enode.Node
-		if n.isValidatedLive && n.livenessChecks > 5 {
+		if n.isValidatedLive && n.livenessChecks > 5 && !isDNSRoutingCopy(n.Node) {
 			update = n.Node
 		}
 		tab.mutex.Unlock()

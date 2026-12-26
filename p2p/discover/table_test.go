@@ -21,10 +21,13 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"net"
+	"net/netip"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/quick"
 	"time"
@@ -37,6 +40,18 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 	"github.com/XinFinOrg/XDPoSChain/p2p/netutil"
 )
+
+type tableLogRecorder struct {
+	records []slog.Record
+}
+
+func (h *tableLogRecorder) Enabled(context.Context, slog.Level) bool { return true }
+func (h *tableLogRecorder) Handle(_ context.Context, r slog.Record) error {
+	h.records = append(h.records, r)
+	return nil
+}
+func (h *tableLogRecorder) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *tableLogRecorder) WithGroup(string) slog.Handler      { return h }
 
 func TestTable_pingReplace(t *testing.T) {
 	run := func(newNodeResponding, lastInBucketResponding bool) {
@@ -481,8 +496,8 @@ func TestTable_seedNodesNursery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := tab.seedNodes()
-	second := tab.seedNodes()
+	first := tab.seedNodes(false)
+	second := tab.seedNodes(false)
 	if len(first) != 1 || len(second) != 1 {
 		t.Fatalf("wrong seed count: got %d and %d, want 1 and 1", len(first), len(second))
 	}
@@ -812,4 +827,889 @@ func newkey() *ecdsa.PrivateKey {
 		panic("couldn't generate key: " + err.Error())
 	}
 	return key
+}
+
+// This test checks that a stale revalidation result cannot remove or alter
+// accounting for an entry whose endpoint changed during the ping.
+func TestTableHostnameStaleRevalidation(t *testing.T) {
+	for _, didRespond := range []bool{false, true} {
+		name := "timeout"
+		if didRespond {
+			name = "success"
+		}
+		t.Run(name, func(t *testing.T) {
+			bootnode := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+			db, err := enode.OpenDB("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+
+			tab, err := newTable(newPingRecorder(), db, Config{
+				Bootnodes: []*enode.Node{bootnode},
+			})
+			if err != nil {
+				t.Fatalf("newTable failed: %v", err)
+			}
+			defer tab.cancel()
+
+			answer := netip.MustParseAddr("8.8.8.1")
+			tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+				return []netip.Addr{answer}, nil
+			}
+			tab.loadSeedNodes(true)
+			tab.mutex.Lock()
+			entry := tab.bucket(bootnode.ID()).entries[0]
+			entry.livenessChecks = 1
+			checked := entry.Node
+			tab.mutex.Unlock()
+
+			// Change the DNS answer while the old endpoint is being pinged.
+			answer = netip.MustParseAddr("8.8.4.1")
+			tab.loadSeedNodes(true)
+			tab.revalidation.handleResponse(tab, revalidationResponse{n: entry, node: checked, didRespond: didRespond})
+
+			tab.mutex.Lock()
+			b := tab.bucket(bootnode.ID())
+			if len(b.entries) != 1 || b.entries[0].ID() != bootnode.ID() {
+				tab.mutex.Unlock()
+				t.Fatal("stale revalidation result removed or replaced the refreshed entry")
+			}
+			if got := b.entries[0].IP(); !got.Equal(answer.AsSlice()) {
+				tab.mutex.Unlock()
+				t.Fatalf("refreshed entry IP: have %v, want %v", got, answer)
+			}
+			if b.entries[0].livenessChecks != 0 {
+				tab.mutex.Unlock()
+				t.Fatalf("stale revalidation changed livenessChecks to %d", b.entries[0].livenessChecks)
+			}
+			newIP := net.IP(answer.AsSlice())
+			oldIP := net.IP{8, 8, 8, 1}
+			if !tab.ips.Contains(newIP) || !b.ips.Contains(newIP) {
+				t.Error("refreshed IP is not counted in table accounting")
+			}
+			if tab.ips.Contains(oldIP) || b.ips.Contains(oldIP) {
+				t.Error("old IP is still counted in table accounting")
+			}
+			tab.mutex.Unlock()
+			checkIPLimitInvariant(t, tab)
+		})
+	}
+}
+
+// This test checks that hostname-derived null-scheme records are not returned
+// in discovery responses while ordinary records remain publishable.
+func TestTableAppendLiveNodesSkipsHostnameRecords(t *testing.T) {
+	bootnode := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tab, err := newTable(newPingRecorder(), db, Config{
+		Bootnodes: []*enode.Node{bootnode},
+	})
+	if err != nil {
+		t.Fatalf("newTable failed: %v", err)
+	}
+	defer tab.cancel()
+	tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("8.8.8.1")}, nil
+	}
+	tab.loadSeedNodes(true)
+	tab.mutex.Lock()
+	entry := tab.bucket(bootnode.ID()).entries[0]
+	entry.livenessChecks = 1
+	entry.isValidatedLive = true
+	tab.mutex.Unlock()
+
+	ordinary := nodeAtDistance(tab.self().ID(), 250, net.IP{10, 0, 2, 1})
+	ordinary.livenessChecks = 1
+	ordinary.isValidatedLive = true
+	tab.handleAddNode(addNodeOp{node: ordinary})
+	var haveBootnode, haveOrdinary bool
+	for dist := uint(0); dist <= 256; dist++ {
+		for _, n := range tab.appendLiveNodes(dist, nil) {
+			if n.ID() == bootnode.ID() {
+				haveBootnode = true
+			}
+			if n.ID() == ordinary.ID() {
+				haveOrdinary = true
+			}
+		}
+	}
+	if haveBootnode {
+		t.Error("appendLiveNodes returned a hostname-derived null-scheme record")
+	}
+	if !haveOrdinary {
+		t.Error("appendLiveNodes filtered out an ordinary record")
+	}
+}
+
+func TestTableHostnameStaleLookupCompletion(t *testing.T) {
+	bootnode := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tab, err := newTable(newPingRecorder(), db, Config{
+		Bootnodes: []*enode.Node{bootnode},
+	})
+	if err != nil {
+		t.Fatalf("newTable failed: %v", err)
+	}
+	defer tab.cancel()
+
+	answer := netip.MustParseAddr("8.8.8.1")
+	tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		return []netip.Addr{answer}, nil
+	}
+	tab.loadSeedNodes(true)
+
+	// Fill the bootnode bucket to the threshold that enables lookup eviction.
+	ld := enode.LogDist(tab.self().ID(), bootnode.ID())
+	for i := 0; i < bucketSize/2-1; i++ {
+		tab.handleAddNode(addNodeOp{node: nodeAtDistance(tab.self().ID(), ld, net.IP{9, 9, byte(i + 1), 1})})
+	}
+	if got := len(tab.bucket(bootnode.ID()).entries); got != bucketSize/2 {
+		t.Fatalf("bootnode bucket length: have %d, want %d", got, bucketSize/2)
+	}
+
+	tab.mutex.Lock()
+	var oldEntry *node
+	oldIP := net.IP{}
+	for _, entry := range tab.bucket(bootnode.ID()).entries {
+		if entry.ID() == bootnode.ID() {
+			oldEntry = entry
+			oldIP = entry.IP()
+			break
+		}
+	}
+	tab.mutex.Unlock()
+	if oldEntry == nil {
+		t.Fatal("resolved bootnode missing from bucket")
+	}
+	if err := db.UpdateFindFails(bootnode.ID(), oldIP, maxFindnodeFailures-1); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	it := &lookup{tab: tab, queryfunc: func(*node) ([]*node, error) {
+		close(started)
+		<-release
+		return nil, errTimeout
+	}}
+	reply := make(chan []*node, 1)
+	go it.query(oldEntry, reply)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("lookup query did not start")
+	}
+
+	// Move the bootnode while the lookup query against the old address is in flight.
+	answer = netip.MustParseAddr("8.8.4.1")
+	tab.loadSeedNodes(true)
+	handled := make(chan struct{})
+	go func() {
+		op := <-tab.trackRequestCh
+		tab.handleTrackRequest(op)
+		close(handled)
+	}()
+	close(release)
+	select {
+	case <-reply:
+	case <-time.After(time.Second):
+		t.Fatal("lookup query did not finish")
+	}
+	<-handled
+
+	tab.mutex.Lock()
+	b := tab.bucket(bootnode.ID())
+	var entry *node
+	for _, e := range b.entries {
+		if e.ID() == bootnode.ID() {
+			entry = e
+			break
+		}
+	}
+	if entry == nil {
+		tab.mutex.Unlock()
+		t.Fatal("stale lookup completion removed the refreshed entry")
+	}
+	if got := entry.IP(); !got.Equal(answer.AsSlice()) {
+		tab.mutex.Unlock()
+		t.Fatalf("refreshed entry IP: have %v, want %v", got, answer)
+	}
+	newIP := net.IP(answer.AsSlice())
+	if !tab.ips.Contains(newIP) || !b.ips.Contains(newIP) {
+		t.Error("refreshed IP is not counted in table accounting")
+	}
+	if tab.ips.Contains(oldIP) || b.ips.Contains(oldIP) {
+		t.Error("old IP is still counted in table accounting")
+	}
+	tab.mutex.Unlock()
+	checkIPLimitInvariant(t, tab)
+}
+
+func TestTableRevalidationSkipsPersistingHostnameRecords(t *testing.T) {
+	bootnode := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tab, err := newTable(newPingRecorder(), db, Config{
+		Bootnodes: []*enode.Node{bootnode},
+	})
+	if err != nil {
+		t.Fatalf("newTable failed: %v", err)
+	}
+	defer tab.cancel()
+	tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("8.8.8.1")}, nil
+	}
+	tab.loadSeedNodes(true)
+	ordinary := nodeAtDistance(tab.self().ID(), 250, net.IP{9, 9, 9, 1})
+	tab.handleAddNode(addNodeOp{node: ordinary})
+
+	var bootEntry *node
+	tab.mutex.Lock()
+	for _, b := range &tab.buckets {
+		for _, entry := range b.entries {
+			entry.livenessChecks = 6
+			entry.isValidatedLive = true
+			if entry.ID() == bootnode.ID() {
+				bootEntry = entry
+			}
+		}
+	}
+	tab.mutex.Unlock()
+	if bootEntry == nil {
+		t.Fatal("resolved bootnode missing from bucket")
+	}
+	tab.revalidation.handleResponse(tab, revalidationResponse{n: bootEntry, node: bootEntry.Node, didRespond: true})
+	tab.revalidation.handleResponse(tab, revalidationResponse{n: ordinary, node: ordinary.Node, didRespond: true})
+
+	if stored := db.Node(bootnode.ID()); stored != nil {
+		t.Errorf("hostname-derived record was written to the node database: %v", stored)
+	}
+	if stored := db.Node(ordinary.ID()); stored == nil {
+		t.Error("ordinary live node was not written to the node database")
+	}
+}
+
+// This test checks that hostname bootnodes are accepted without DNS during
+// table creation and resolved when the table refreshes.
+func TestTableBootnodeHostname(t *testing.T) {
+	bootnode := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	answer := netip.MustParseAddr("10.1.2.3")
+	var lookupCalls int
+	tab, err := newTable(newPingRecorder(), db, Config{
+		Bootnodes: []*enode.Node{bootnode},
+	})
+	if err != nil {
+		t.Fatalf("newTable failed: %v", err)
+	}
+	defer tab.cancel()
+	if len(tab.nursery) != 1 || tab.nursery[0].Hostname() != "bootnode.example" {
+		t.Fatalf("wrong nursery: have %d nodes", len(tab.nursery))
+	}
+
+	tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		lookupCalls++
+		if network != "ip" || name != "bootnode.example" {
+			t.Errorf("unexpected lookup: %s %s", network, name)
+		}
+		return []netip.Addr{answer}, nil
+	}
+	findEntry := func() *node {
+		tab.mutex.Lock()
+		defer tab.mutex.Unlock()
+		for _, b := range &tab.buckets {
+			for _, entry := range b.entries {
+				if entry.ID() == bootnode.ID() {
+					return entry
+				}
+			}
+		}
+		return nil
+	}
+	tab.loadSeedNodes(true)
+	if lookupCalls != 1 {
+		t.Fatalf("DNS lookup calls: have %d, want 1", lookupCalls)
+	}
+	entry := findEntry()
+	if entry == nil {
+		t.Fatal("resolved hostname bootnode was not added to the table")
+	}
+	if entry.Hostname() != "bootnode.example" || entry.IP().String() != "10.1.2.3" {
+		t.Errorf("resolved bootnode has hostname %q and IP %v", entry.Hostname(), entry.IP())
+	}
+
+	// Refreshing with a different DNS answer must update the existing entry
+	// in place and reset its liveness state until the new endpoint is verified.
+	oldAdded := time.Now().Add(-time.Hour)
+	tab.mutex.Lock()
+	entry.livenessChecks = 5
+	entry.addedToTable = oldAdded
+	entry.addedToBucket = oldAdded
+	tab.mutex.Unlock()
+	answer = netip.MustParseAddr("10.1.2.4")
+	tab.loadSeedNodes(true)
+	if lookupCalls != 2 {
+		t.Fatalf("DNS lookup calls: have %d, want 2", lookupCalls)
+	}
+	entry = findEntry()
+	if entry == nil {
+		t.Fatal("refreshed hostname bootnode disappeared from the table")
+	}
+	if entry.IP().String() != "10.1.2.4" || entry.Hostname() != "bootnode.example" {
+		t.Errorf("refreshed bootnode has hostname %q and IP %v", entry.Hostname(), entry.IP())
+	}
+	if entry.livenessChecks != 0 || !entry.addedToTable.Equal(oldAdded) || !entry.addedToBucket.Equal(oldAdded) {
+		t.Errorf("refreshed bootnode kept old liveness state: checks %d, addedToTable %v, addedToBucket %v", entry.livenessChecks, entry.addedToTable, entry.addedToBucket)
+	}
+
+	// Refreshing with the same DNS answer must keep the entry unchanged.
+	tab.mutex.Lock()
+	entry.livenessChecks = 2
+	tab.mutex.Unlock()
+	tab.loadSeedNodes(true)
+	if lookupCalls != 3 {
+		t.Fatalf("DNS lookup calls: have %d, want 3", lookupCalls)
+	}
+	entry = findEntry()
+	if entry == nil {
+		t.Fatal("hostname bootnode disappeared after unchanged DNS answer")
+	}
+	if entry.livenessChecks != 2 || !entry.addedToTable.Equal(oldAdded) {
+		t.Errorf("unchanged DNS answer reset liveness state: checks %d, addedToTable %v", entry.livenessChecks, entry.addedToTable)
+	}
+	checkIPLimitInvariant(t, tab)
+}
+
+func signedV4BootnodeRecord(t *testing.T, key *ecdsa.PrivateKey, ip net.IP) *enode.Node {
+	t.Helper()
+	var rec enr.Record
+	rec.Set(enr.IP(ip))
+	rec.Set(enr.UDP(30303))
+	rec.Set(enr.TCP(30303))
+	rec.SetSeq(1)
+	if err := enode.SignV4(&rec, key); err != nil {
+		t.Fatal(err)
+	}
+	n, err := enode.New(enode.ValidSchemes, &rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// This test checks that a resolved hostname bootnode replaces its stale signed
+// database seed after the old endpoint was evicted.
+func TestTableBootnodeHostnameRefreshDropsStaleDBSeed(t *testing.T) {
+	key := hexEncPrivkey("dd3757a8075e88d0f2b1431e7d3c5b1562e1c0aab9643707e8cbfcc8dae5cfe3")
+	bootnode := enode.NewV4(&key.PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tab, err := newTable(newPingRecorder(), db, Config{
+		Bootnodes: []*enode.Node{bootnode},
+	})
+	if err != nil {
+		t.Fatalf("newTable failed: %v", err)
+	}
+	defer tab.cancel()
+	answer := netip.MustParseAddr("8.8.8.1")
+	tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		return []netip.Addr{answer}, nil
+	}
+	tab.loadSeedNodes(true)
+
+	stale := signedV4BootnodeRecord(t, key, net.IP{8, 8, 8, 1})
+	if err := db.UpdateNode(stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastPongReceived(stale.ID(), stale.IP(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	tab.mutex.Lock()
+	tab.deleteInBucket(tab.bucket(bootnode.ID()), bootnode.ID())
+	tab.mutex.Unlock()
+
+	newIP := netip.MustParseAddr("8.8.4.1")
+	answer = newIP
+	var bootnodeSeeds int
+	for _, seed := range tab.seedNodes(true) {
+		if seed.ID() != bootnode.ID() {
+			continue
+		}
+		bootnodeSeeds++
+		if seed.Hostname() != "bootnode.example" || seed.IPAddr() != newIP {
+			t.Fatalf("bootnode seed: hostname %q ip %v, want %q %v", seed.Hostname(), seed.IPAddr(), "bootnode.example", newIP)
+		}
+	}
+	if bootnodeSeeds != 1 {
+		t.Fatalf("bootnode seeds: have %d, want 1", bootnodeSeeds)
+	}
+
+	tab.loadSeedNodes(true)
+	tab.mutex.Lock()
+	defer tab.mutex.Unlock()
+	for _, b := range &tab.buckets {
+		for _, entry := range b.entries {
+			if entry.ID() == bootnode.ID() {
+				if entry.Hostname() != "bootnode.example" || entry.IPAddr() != newIP {
+					t.Fatalf("refreshed entry: hostname %q ip %v, want %q %v", entry.Hostname(), entry.IPAddr(), "bootnode.example", newIP)
+				}
+				return
+			}
+		}
+	}
+	t.Fatal("resolved hostname bootnode was not added to the table")
+}
+
+// This test checks that a hostname bootnode resolution can replace an unvalidated
+// signed seed loaded from the node database at startup.
+func TestTableBootnodeHostnameRefreshReplacesStartupDBSeed(t *testing.T) {
+	key := hexEncPrivkey("dd3757a8075e88d0f2b1431e7d3c5b1562e1c0aab9643707e8cbfcc8dae5cfe3")
+	bootnode := enode.NewV4(&key.PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	stale := signedV4BootnodeRecord(t, key, net.IP{8, 8, 8, 1})
+	if err := db.UpdateNode(stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateLastPongReceived(stale.ID(), stale.IP(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	tab, err := newTable(newPingRecorder(), db, Config{
+		Bootnodes: []*enode.Node{bootnode},
+	})
+	if err != nil {
+		t.Fatalf("newTable failed: %v", err)
+	}
+	defer tab.cancel()
+
+	tab.mutex.Lock()
+	entries := tab.bucket(bootnode.ID()).entries
+	if len(entries) != 1 {
+		tab.mutex.Unlock()
+		t.Fatalf("startup seed entries: have %d, want 1", len(entries))
+	}
+	entry := entries[0]
+	if entry.IPAddr() != netip.MustParseAddr("8.8.8.1") || entry.isValidatedLive || entry.livenessChecks != 0 {
+		tab.mutex.Unlock()
+		t.Fatalf("startup seed entry: ip %v validated %t checks %d", entry.IPAddr(), entry.isValidatedLive, entry.livenessChecks)
+	}
+	tab.mutex.Unlock()
+
+	newIP := netip.MustParseAddr("8.8.4.1")
+	tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		return []netip.Addr{newIP}, nil
+	}
+	tab.loadSeedNodes(true)
+	tab.mutex.Lock()
+	defer tab.mutex.Unlock()
+	entries = tab.bucket(bootnode.ID()).entries
+	if len(entries) != 1 {
+		t.Fatalf("refreshed entries: have %d, want 1", len(entries))
+	}
+	entry = entries[0]
+	if entry.Hostname() != "bootnode.example" || entry.IPAddr() != newIP {
+		t.Fatalf("refreshed entry: hostname %q ip %v, want %q %v", entry.Hostname(), entry.IPAddr(), "bootnode.example", newIP)
+	}
+}
+
+// This test checks that a DNS refresh does not replace a validated table entry
+// with a routing copy, so a sequence-zero DNS copy cannot overwrite it.
+func TestTableBootnodeHostnameRefreshKeepsValidatedRecord(t *testing.T) {
+	bootnode := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tab, err := newTable(newPingRecorder(), db, Config{
+		Bootnodes: []*enode.Node{bootnode},
+	})
+	if err != nil {
+		t.Fatalf("newTable failed: %v", err)
+	}
+	defer tab.cancel()
+	answer := netip.MustParseAddr("8.8.8.1")
+	tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		return []netip.Addr{answer}, nil
+	}
+	tab.loadSeedNodes(true)
+
+	var rec enr.Record
+	rec.Set(enr.IP(net.IP{8, 8, 4, 4}))
+	rec.Set(enr.UDP(30303))
+	rec.Set(enr.TCP(30303))
+	rec.SetSeq(1)
+	replacement := enode.SignNull(&rec, bootnode.ID())
+	tab.handleAddNode(addNodeOp{node: wrapNode(replacement)})
+	tab.mutex.Lock()
+	entry := tab.bucket(bootnode.ID()).entries[0]
+	if entry.Hostname() != "" || entry.IP().String() != "8.8.4.4" || entry.Seq() != 1 {
+		tab.mutex.Unlock()
+		t.Fatalf("hostname-less record did not replace entry: hostname %q ip %v seq %d", entry.Hostname(), entry.IP(), entry.Seq())
+	}
+	entry.livenessChecks = 3
+	tab.mutex.Unlock()
+
+	answer = netip.MustParseAddr("8.8.4.1")
+	tab.loadSeedNodes(true)
+	tab.mutex.Lock()
+	defer tab.mutex.Unlock()
+	entry = tab.bucket(bootnode.ID()).entries[0]
+	if entry.Hostname() != "" || entry.IP().String() != "8.8.4.4" || entry.Seq() != 1 {
+		t.Errorf("refreshed record replaced validated entry: hostname %q ip %v seq %d", entry.Hostname(), entry.IP(), entry.Seq())
+	}
+	if entry.livenessChecks != 3 {
+		t.Errorf("refreshed record reset liveness checks: %d", entry.livenessChecks)
+	}
+}
+
+// This test checks that a DNS refresh can replace an unsigned sequence-zero
+// inbound v4 update of a configured hostname bootnode.
+func TestTableBootnodeHostnameRefreshAfterUnsignedInboundUpdate(t *testing.T) {
+	key := newkey()
+	bootnode := enode.NewV4(&key.PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tab, err := newTable(newPingRecorder(), db, Config{
+		Bootnodes: []*enode.Node{bootnode},
+	})
+	if err != nil {
+		t.Fatalf("newTable failed: %v", err)
+	}
+	defer tab.cancel()
+	answer := netip.MustParseAddr("8.8.8.1")
+	tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		return []netip.Addr{answer}, nil
+	}
+	tab.loadSeedNodes(true)
+
+	inbound := enode.NewV4(&key.PublicKey, net.IP{8, 8, 4, 4}, 30303, 30303)
+	tab.mutex.Lock()
+	tab.bumpInBucket(tab.bucket(bootnode.ID()), inbound, true)
+	entry := tab.bucket(bootnode.ID()).entries[0]
+	if entry.Hostname() != "" || entry.IP().String() != "8.8.4.4" || entry.Seq() != 0 {
+		tab.mutex.Unlock()
+		t.Fatalf("inbound update entry: hostname %q ip %v seq %d", entry.Hostname(), entry.IP(), entry.Seq())
+	}
+	entry.livenessChecks = 3
+	tab.mutex.Unlock()
+
+	answer = netip.MustParseAddr("8.8.4.1")
+	tab.loadSeedNodes(true)
+	tab.mutex.Lock()
+	entry = tab.bucket(bootnode.ID()).entries[0]
+	if entry.Hostname() != "bootnode.example" || entry.IP().String() != "8.8.4.1" {
+		tab.mutex.Unlock()
+		t.Fatalf("refreshed entry: hostname %q ip %v", entry.Hostname(), entry.IP())
+	}
+	if entry.livenessChecks != 0 {
+		tab.mutex.Unlock()
+		t.Fatalf("refreshed entry kept liveness checks: %d", entry.livenessChecks)
+	}
+	tab.mutex.Unlock()
+	checkIPLimitInvariant(t, tab)
+}
+
+// This test checks that a failing DNS lookup drops the hostname bootnode
+// without failing table creation or refresh.
+func TestTableBootnodeHostnameLookupError(t *testing.T) {
+	node := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var rec tableLogRecorder
+	tab, err := newTable(newPingRecorder(), db, Config{
+		Bootnodes: []*enode.Node{node},
+		Log:       log.NewLogger(&rec),
+	})
+	if err != nil {
+		t.Fatalf("newTable failed: %v", err)
+	}
+	defer tab.cancel()
+	calls := 0
+	tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		calls++
+		return nil, errors.New("DNS unavailable")
+	}
+	tab.loadSeedNodes(true)
+	tab.loadSeedNodes(true)
+	if calls != 2 {
+		t.Fatalf("DNS lookup calls: have %d, want 2", calls)
+	}
+	var levels []slog.Level
+	for _, r := range rec.records {
+		if r.Message == "Bootstrap node DNS lookup failed" {
+			levels = append(levels, r.Level)
+		}
+	}
+	if len(levels) != 2 || levels[0] != slog.LevelWarn || levels[1] != slog.LevelDebug {
+		t.Fatalf("DNS failure log levels: have %v, want [WARN DEBUG]", levels)
+	}
+	if tab.len() != 0 {
+		t.Fatalf("table has %d nodes after failed DNS lookup, want 0", tab.len())
+	}
+}
+
+func TestTableBootnodeHostnameSharedDeadline(t *testing.T) {
+	node1 := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode1.example")
+	node2 := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode2.example")
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tab, err := newTable(newPingRecorder(), db, Config{
+		Bootnodes: []*enode.Node{node1, node2},
+	})
+	if err != nil {
+		t.Fatalf("newTable failed: %v", err)
+	}
+	oldCancel := tab.cancel
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	tab.ctx, tab.cancel = ctx, cancel
+	defer func() {
+		cancel()
+		oldCancel()
+	}()
+	var calls atomic.Int32
+	tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		calls.Add(1)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	start := time.Now()
+	tab.loadSeedNodes(true)
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("DNS lookup calls: have %d, want 2", got)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("bootnode lookups took %v, want bounded by the shared deadline", elapsed)
+	}
+}
+
+// This test checks that a bootnode whose lookup consumes the shared deadline does
+// not prevent later hostname bootnodes from resolving.
+func TestTableBootnodeHostnameSlowLookupDoesNotStarveLaterBootnodes(t *testing.T) {
+	node1 := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode1.example")
+	node2 := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode2.example")
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tab, err := newTable(newPingRecorder(), db, Config{
+		Bootnodes: []*enode.Node{node1, node2},
+	})
+	if err != nil {
+		t.Fatalf("newTable failed: %v", err)
+	}
+	oldCancel := tab.cancel
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	tab.ctx, tab.cancel = ctx, cancel
+	defer func() {
+		cancel()
+		oldCancel()
+	}()
+	answer := netip.MustParseAddr("10.1.2.3")
+	tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		switch name {
+		case "bootnode1.example":
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case "bootnode2.example":
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return []netip.Addr{answer}, nil
+		default:
+			t.Errorf("unexpected DNS lookup %q", name)
+			return nil, fmt.Errorf("unexpected DNS lookup %q", name)
+		}
+	}
+	tab.loadSeedNodes(true)
+	tab.mutex.Lock()
+	defer tab.mutex.Unlock()
+	var haveFirst, haveSecond bool
+	for _, b := range &tab.buckets {
+		for _, entry := range b.entries {
+			switch entry.ID() {
+			case node1.ID():
+				haveFirst = true
+			case node2.ID():
+				haveSecond = true
+				if entry.IP().String() != answer.String() {
+					t.Errorf("resolved bootnode2 IP: have %v, want %v", entry.IP(), answer)
+				}
+			}
+		}
+	}
+	if haveFirst {
+		t.Error("timed-out bootnode1 was added to the table")
+	}
+	if !haveSecond {
+		t.Fatal("bootnode2 was not resolved after bootnode1 timed out")
+	}
+}
+
+// This test checks that hostname bootnodes that resolve outside netrestrict
+// are filtered out when the table refreshes.
+func TestTableBootnodeHostnameNetRestrict(t *testing.T) {
+	node := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	restrict, err := netutil.ParseNetlist("10.2.0.0/16")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tab, err := newTable(newPingRecorder(), db, Config{
+		NetRestrict: restrict,
+		Bootnodes:   []*enode.Node{node},
+	})
+	if err != nil {
+		t.Fatalf("newTable failed: %v", err)
+	}
+	defer tab.cancel()
+	tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("10.1.2.3")}, nil
+	}
+	tab.loadSeedNodes(true)
+	if tab.len() != 0 {
+		t.Fatalf("table has %d nodes after filtered DNS lookup, want 0", tab.len())
+	}
+}
+
+// This test checks that DNS answers are filtered by netrestrict before an
+// endpoint is selected, so an allowed IPv4 answer is not discarded because a
+// disallowed IPv6 answer would otherwise be preferred.
+func TestTableBootnodeHostnameNetRestrictMixedAnswers(t *testing.T) {
+	node := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	restrict, err := netutil.ParseNetlist("10.2.0.0/16")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tab, err := newTable(newPingRecorder(), db, Config{
+		NetRestrict: restrict,
+		Bootnodes:   []*enode.Node{node},
+	})
+	if err != nil {
+		t.Fatalf("newTable failed: %v", err)
+	}
+	defer tab.cancel()
+	tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		return []netip.Addr{
+			netip.MustParseAddr("::ffff:10.2.1.2"),
+			netip.MustParseAddr("2001:db8::1"),
+		}, nil
+	}
+	tab.loadSeedNodes(true)
+	tab.mutex.Lock()
+	defer tab.mutex.Unlock()
+	for _, b := range &tab.buckets {
+		for _, entry := range b.entries {
+			if entry.ID() == node.ID() {
+				wantIP := netip.MustParseAddr("10.2.1.2")
+				if entry.IPAddr() != wantIP {
+					t.Fatalf("resolved bootnode IP: have %v, want %v", entry.IPAddr(), wantIP)
+				}
+				return
+			}
+		}
+	}
+	t.Fatal("resolved hostname bootnode was not added to the table")
+}
+
+// This test checks that closing the table cancels in-progress bootnode DNS
+// lookups.
+func TestTableBootnodeHostnameShutdown(t *testing.T) {
+	node1 := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode1.example")
+	node2 := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode2.example")
+	db, err := enode.OpenDB("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	tab, err := newTable(newPingRecorder(), db, Config{
+		Bootnodes: []*enode.Node{node1, node2},
+	})
+	if err != nil {
+		t.Fatalf("newTable failed: %v", err)
+	}
+	var calls atomic.Int32
+	allStarted := make(chan struct{})
+	tab.dnsLookup = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		if calls.Add(1) == 2 {
+			close(allStarted)
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	go tab.loop()
+
+	select {
+	case <-allStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for DNS lookups")
+	}
+	closed := make(chan struct{})
+	go func() {
+		tab.close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("table close blocked on DNS lookup")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("DNS lookup calls: have %d, want 2", got)
+	}
 }

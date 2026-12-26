@@ -18,8 +18,8 @@ package enode
 
 import (
 	"crypto/ecdsa"
-	"errors"
 	"net"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -27,15 +27,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 )
-
-func init() {
-	lookupIPFunc = func(name string) ([]net.IP, error) {
-		if name == "node.example.org" {
-			return []net.IP{{33, 44, 55, 66}}, nil
-		}
-		return nil, errors.New("no such host")
-	}
-}
 
 var parseNodeTests = []struct {
 	input      string
@@ -71,8 +62,8 @@ var parseNodeTests = []struct {
 	},
 	// Complete node URLs with IP address and ports
 	{
-		input:     "enode://1dd9d65c4552b5eb43d5ad55a2ee3f56c6cbc1c64a5c8d659f51fcd51bace24351232b8d7821617d2b29b54b81cdefb9b3e9c37d7fd5f63270bcc9e1a6f6a439@invalid.:3",
-		wantError: `no such host`,
+		input:     "enode://1dd9d65c4552b5eb43d5ad55a2ee3f56c6cbc1c64a5c8d659f51fcd51bace24351232b8d7821617d2b29b54b81cdefb9b3e9c37d7fd5f63270bcc9e1a6f6a439@:30303",
+		wantError: `invalid host`,
 	},
 	{
 		input:     "enode://1dd9d65c4552b5eb43d5ad55a2ee3f56c6cbc1c64a5c8d659f51fcd51bace24351232b8d7821617d2b29b54b81cdefb9b3e9c37d7fd5f63270bcc9e1a6f6a439@127.0.0.1:foo",
@@ -90,6 +81,15 @@ var parseNodeTests = []struct {
 			52150,
 			52150,
 		),
+	},
+	{
+		input: "enode://1dd9d65c4552b5eb43d5ad55a2ee3f56c6cbc1c64a5c8d659f51fcd51bace24351232b8d7821617d2b29b54b81cdefb9b3e9c37d7fd5f63270bcc9e1a6f6a439@valid.:3",
+		wantResult: NewV4(
+			hexPubkey("1dd9d65c4552b5eb43d5ad55a2ee3f56c6cbc1c64a5c8d659f51fcd51bace24351232b8d7821617d2b29b54b81cdefb9b3e9c37d7fd5f63270bcc9e1a6f6a439"),
+			nil,
+			3,
+			3,
+		).WithHostname("valid."),
 	},
 	{
 		input: "enode://1dd9d65c4552b5eb43d5ad55a2ee3f56c6cbc1c64a5c8d659f51fcd51bace24351232b8d7821617d2b29b54b81cdefb9b3e9c37d7fd5f63270bcc9e1a6f6a439@[::]:52150",
@@ -196,5 +196,29 @@ func TestNodeString(t *testing.T) {
 				t.Errorf("test %d: Node.String() mismatch:\ngot:  %s\nwant: %s", i, str, test.input)
 			}
 		}
+	}
+}
+
+func TestHostnameNodeStringRoundTrip(t *testing.T) {
+	pubkey := hexPubkey("1dd9d65c4552b5eb43d5ad55a2ee3f56c6cbc1c64a5c8d659f51fcd51bace24351232b8d7821617d2b29b54b81cdefb9b3e9c37d7fd5f63270bcc9e1a6f6a439")
+	node := NewV4(pubkey, nil, 30303, 30304).WithHostname("example.com")
+	updated := node.WithIPs(netip.MustParseAddr("192.0.2.1"), netip.Addr{})
+	text := updated.String()
+	if !strings.HasPrefix(text, "enode://") {
+		t.Fatalf("DNS-updated hostname node text = %q, want enode:// URL", text)
+	}
+	var parsed Node
+	if err := parsed.UnmarshalText([]byte(text)); err != nil {
+		t.Fatalf("can't parse text %q: %v", text, err)
+	}
+	if parsed.ID() != updated.ID() || parsed.Hostname() != updated.Hostname() || parsed.TCP() != updated.TCP() || parsed.UDP() != updated.UDP() {
+		t.Errorf("parsed node mismatch: got id %v hostname %q tcp %d udp %d", parsed.ID(), parsed.Hostname(), parsed.TCP(), parsed.UDP())
+	}
+
+	var rec enr.Record
+	rec.Set(enr.UDP(30303))
+	nullNode := SignNull(&rec, updated.ID())
+	if !strings.HasPrefix(nullNode.String(), "enr:") {
+		t.Errorf("null node without hostname text = %q, want enr:", nullNode.String())
 	}
 }

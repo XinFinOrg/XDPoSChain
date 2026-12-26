@@ -18,15 +18,18 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
@@ -131,13 +134,56 @@ func dumpRecordKV(kv []interface{}, indent int) string {
 // parseNode parses a node record and verifies its signature.
 func parseNode(source string) (*enode.Node, error) {
 	if strings.HasPrefix(source, "enode://") {
-		return enode.ParseV4(source)
+		n, err := enode.ParseV4(source)
+		if err != nil {
+			return nil, err
+		}
+		return resolveNodeHostname(n)
 	}
 	r, err := parseRecord(source)
 	if err != nil {
 		return nil, err
 	}
 	return enode.New(enode.ValidSchemes, r)
+}
+
+var lookupNetIP = net.DefaultResolver.LookupNetIP
+
+// resolveNodeHostname resolves a hostname-based node URL for direct discovery commands,
+// which dial the returned node's IP without going through the static dial scheduler.
+func resolveNodeHostname(n *enode.Node) (*enode.Node, error) {
+	if n.Hostname() == "" || n.IPAddr().IsValid() {
+		return n, nil
+	}
+	key := n.Pubkey()
+	if key == nil {
+		return nil, errors.New("node has no secp256k1 key")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ips, err := lookupNetIP(ctx, "ip", n.Hostname())
+	if err != nil {
+		return nil, fmt.Errorf("can't resolve hostname %q: %v", n.Hostname(), err)
+	}
+	var ip4, ip6 netip.Addr
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if ip.Is4() && !ip4.IsValid() {
+			ip4 = ip
+		}
+		if ip.Is6() && !ip6.IsValid() {
+			ip6 = ip
+		}
+	}
+	ip := ip4
+	if !ip.IsValid() {
+		ip = ip6
+	}
+	if !ip.IsValid() {
+		return nil, fmt.Errorf("no IP address found for hostname %q", n.Hostname())
+	}
+	resolved := enode.NewV4(key, net.IP(ip.AsSlice()), n.TCP(), n.UDP()).WithHostname(n.Hostname())
+	return resolved, nil
 }
 
 // parseRecord parses a node record from hex, base64, or raw binary input.
