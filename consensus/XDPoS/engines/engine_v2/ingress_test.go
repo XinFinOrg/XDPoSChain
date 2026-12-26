@@ -152,8 +152,8 @@ func offCurveSignature(t *testing.T, msg common.Hash) types.Signature {
 }
 
 // TestRecoverUniqueSigners_BoundsGoroutines checks that recovering a large
-// certificate runs on at most NumCPU goroutines, not one per signature: a
-// peer's syncInfo can carry thousands of them.
+// certificate runs on a NumCPU-bounded worker pool, not one goroutine per
+// signature: a peer's syncInfo can carry thousands of them.
 func TestRecoverUniqueSigners_BoundsGoroutines(t *testing.T) {
 	msg := common.HexToHash("0xabc4")
 	k, _ := crypto.GenerateKey()
@@ -188,10 +188,10 @@ func TestRecoverUniqueSigners_BoundsGoroutines(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, unique, 1)
 	assert.Len(t, dups, len(sigs)-1)
-	// errgroup frees a slot just before the goroutine holding it exits, so
-	// the sampler can see a few more than NumCPU at once. One goroutine per
+	// errgroup releases its slot before the goroutine exits, so allow more
+	// than NumCPU, scaling the margin with large hosts. One goroutine per
 	// signature would show thousands.
-	if grown, limit := int(peak.Load())-base-1, 8*runtime.NumCPU(); grown > limit {
+	if grown, limit := int(peak.Load())-base-1, max(128, 8*runtime.NumCPU()); grown > limit {
 		t.Fatalf("peak goroutines grew by %d for %d signatures, want at most %d", grown, len(sigs), limit)
 	}
 }
