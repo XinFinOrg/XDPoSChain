@@ -17,6 +17,8 @@
 package rawdb
 
 import (
+	"bytes"
+	"fmt"
 	"math/big"
 	"slices"
 	"testing"
@@ -276,5 +278,345 @@ func TestDeleteFilterMapRowsBoundary(t *testing.T) {
 		} else if !has {
 			t.Fatalf("boundary row %d (base=%v) was deleted", afterLast, base)
 		}
+	}
+}
+
+func TestDeleteFilterMapBoundsPreserveOverlappingLegacyTxMetadata(t *testing.T) {
+	for _, hashScheme := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hashScheme=%v", hashScheme), func(t *testing.T) {
+			db := NewMemoryDatabase()
+			defer db.Close()
+
+			makeLegacy := func(prefix []byte) []byte {
+				key := make([]byte, common.HashLength+len(oldTxMetaSuffix))
+				copy(key, prefix)
+				for i := len(prefix); i < common.HashLength; i++ {
+					key[i] = 0x11
+				}
+				copy(key[common.HashLength:], oldTxMetaSuffix)
+				return key
+			}
+			for _, i := range []uint64{5, 7, 8} {
+				WriteFilterMapExtRow(db, i, []uint32{uint32(i)}, 32)
+				WriteFilterMapBaseRows(db, i, [][]uint32{{uint32(i)}}, 32)
+			}
+			for _, m := range []uint32{10, 12, 13} {
+				WriteFilterMapLastBlock(db, m, uint64(m), common.Hash{byte(m)})
+			}
+			for _, b := range []uint64{20, 22, 23} {
+				WriteBlockLvPointer(db, b, b)
+			}
+			legacyKeys := [][]byte{
+				makeLegacy(filterMapRowKey(6, false)),
+				makeLegacy(filterMapLastBlockKey(11)),
+				makeLegacy(filterMapBlockLVKey(21)),
+			}
+			for i, key := range legacyKeys {
+				if err := db.Put(key, []byte{byte(i + 1)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			noStop := func(bool) bool { return false }
+			if err := DeleteFilterMapRows(db, common.NewRange[uint64](5, 3), hashScheme, noStop); err != nil {
+				t.Fatal(err)
+			}
+			if err := DeleteFilterMapLastBlocks(db, common.NewRange[uint32](10, 3), hashScheme, noStop); err != nil {
+				t.Fatal(err)
+			}
+			if err := DeleteBlockLvPointers(db, common.NewRange[uint64](20, 3), hashScheme, noStop); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range legacyKeys {
+				if has, _ := db.Has(key); !has {
+					t.Fatalf("legacy transaction metadata key %x was deleted", key)
+				}
+			}
+			for _, i := range []uint64{5, 7} {
+				for _, base := range []bool{false, true} {
+					if has, _ := db.Has(filterMapRowKey(i, base)); has {
+						t.Fatalf("row %d (base=%v) was not deleted", i, base)
+					}
+				}
+			}
+			for _, m := range []uint32{10, 12} {
+				if has, _ := db.Has(filterMapLastBlockKey(m)); has {
+					t.Fatalf("last block pointer %d was not deleted", m)
+				}
+			}
+			for _, b := range []uint64{20, 22} {
+				if has, _ := db.Has(filterMapBlockLVKey(b)); has {
+					t.Fatalf("block lv pointer %d was not deleted", b)
+				}
+			}
+			for _, base := range []bool{false, true} {
+				if has, _ := db.Has(filterMapRowKey(8, base)); !has {
+					t.Fatalf("boundary row 8 (base=%v) was deleted", base)
+				}
+			}
+			if has, _ := db.Has(filterMapLastBlockKey(13)); !has {
+				t.Fatal("boundary last block pointer 13 was deleted")
+			}
+			if has, _ := db.Has(filterMapBlockLVKey(23)); !has {
+				t.Fatal("boundary block lv pointer 23 was deleted")
+			}
+		})
+	}
+}
+
+func TestDeleteBloomBitsDbRemovesMetadataFirst(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	metadata := append(bytes.Clone(BloomBitsIndexPrefix), validSectionsKey...)
+	if err := db.Put(metadata, []byte("meta")); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10050; i++ {
+		key := bloomBitsKey(1, uint64(i), common.Hash{})
+		if err := db.Put(key, []byte("bits")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := DeleteBloomBitsDb(db, false, func(deleted bool) bool {
+		if !deleted {
+			t.Error("stop callback called without any deletion")
+		}
+		return true
+	})
+	if err != ErrDeleteRangeInterrupted {
+		t.Fatalf("expected ErrDeleteRangeInterrupted, got %v", err)
+	}
+	if has, _ := db.Has(metadata); has {
+		t.Fatal("legacy index metadata was not removed before vector deletion")
+	}
+	it := db.NewIterator(bloomBitsPrefix, nil)
+	defer it.Release()
+	if !it.Next() {
+		t.Fatal("all vectors were deleted before interruption")
+	}
+}
+
+func TestDeleteBloomBitsDbHashModeOnlyDeletesBloomVectors(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	vector := bloomBitsKey(1, 2, common.HexToHash("0x1234"))
+	nonBloomKey := bytes.Clone(vector[:32])
+	nonBloomValue := []byte("not a bloom vector")
+	if err := db.Put(vector, []byte("bits")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put(nonBloomKey, nonBloomValue); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put(append(bytes.Clone(BloomBitsIndexPrefix), validSectionsKey...), []byte("meta")); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteBloomBitsDb(db, true, func(bool) bool { return false }); err != nil {
+		t.Fatal(err)
+	}
+	if has, _ := db.Has(vector); has {
+		t.Fatal("bloom vector was not deleted")
+	}
+	if has, _ := db.Has(append(bytes.Clone(BloomBitsIndexPrefix), validSectionsKey...)); has {
+		t.Fatal("legacy index metadata was not deleted")
+	}
+	if has, _ := db.Has(nonBloomKey); !has {
+		t.Fatal("non-bloom key in bloom key range was deleted")
+	}
+	if value, _ := db.Get(nonBloomKey); !bytes.Equal(value, nonBloomValue) {
+		t.Fatalf("non-bloom key value changed: have %q, want %q", value, nonBloomValue)
+	}
+}
+
+func TestDeleteBloomBitsDbHashModeResumesInterruptedCleanup(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	const total = 10050
+	for i := 0; i < total; i++ {
+		key := bloomBitsKey(uint(i%2048), uint64(i/2048), common.BigToHash(big.NewInt(int64(i))))
+		if err := db.Put(key, []byte("bits")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := DeleteBloomBitsDb(db, true, func(deleted bool) bool {
+		if !deleted {
+			t.Error("stop callback called without any deletion")
+		}
+		return true
+	}); err != ErrDeleteRangeInterrupted {
+		t.Fatalf("expected ErrDeleteRangeInterrupted, got %v", err)
+	}
+	if err := DeleteBloomBitsDb(db, true, func(bool) bool { return false }); err != nil {
+		t.Fatalf("resumed cleanup failed: %v", err)
+	}
+	it := db.NewIterator(bloomBitsPrefix, nil)
+	defer it.Release()
+	if it.Next() {
+		t.Fatalf("bloom vector left behind after resumed cleanup: %x", it.Key())
+	}
+	if err := it.Error(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeleteBloomBitsDbSkipsCompletedCleanup(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	// Unrelated keys inside the legacy vector key range remain after cleanup
+	// and must not be scanned again on later startups.
+	for i := 0; i < 10050; i++ {
+		key := append(bytes.Clone(bloomBitsPrefix), 0x00, 0x01)
+		key = append(key, common.BigToHash(big.NewInt(int64(i))).Bytes()...)
+		if err := db.Put(key, []byte("unrelated")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := DeleteBloomBitsDb(db, false, func(bool) bool { return false }); err != nil {
+		t.Fatal(err)
+	}
+	if has, _ := db.Has(bloomBitsCleanupDoneKey); !has {
+		t.Fatal("completed cleanup was not recorded")
+	}
+	called := false
+	if err := DeleteBloomBitsDb(db, false, func(bool) bool {
+		called = true
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if called {
+		t.Fatal("completed cleanup scanned the legacy vector range again")
+	}
+}
+
+func TestDeleteBloomBitsDbRerunsAfterDowngradeRebuild(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	if err := DeleteBloomBitsDb(db, false, func(bool) bool { return false }); err != nil {
+		t.Fatal(err)
+	}
+	metadata := append(bytes.Clone(BloomBitsIndexPrefix), validSectionsKey...)
+	if err := db.Put(metadata, []byte("meta")); err != nil {
+		t.Fatal(err)
+	}
+	const total = 10050
+	for i := 0; i < total; i++ {
+		key := bloomBitsKey(uint(i%2048), uint64(i/2048), common.BigToHash(big.NewInt(int64(i))))
+		if err := db.Put(key, []byte("bits")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := DeleteBloomBitsDb(db, false, func(bool) bool { return true }); err != ErrDeleteRangeInterrupted {
+		t.Fatalf("expected ErrDeleteRangeInterrupted, got %v", err)
+	}
+	if has, _ := db.Has(bloomBitsCleanupDoneKey); has {
+		t.Fatal("interrupted rerun kept the completion marker")
+	}
+	if has, _ := db.Has(metadata); has {
+		t.Fatal("legacy index metadata was not removed before vector deletion")
+	}
+	if err := DeleteBloomBitsDb(db, false, func(bool) bool { return false }); err != nil {
+		t.Fatal(err)
+	}
+	if has, _ := db.Has(bloomBitsCleanupDoneKey); !has {
+		t.Fatal("completed rerun was not recorded")
+	}
+	it := db.NewIterator(bloomBitsPrefix, nil)
+	defer it.Release()
+	if it.Next() {
+		t.Fatalf("bloom vector left behind after downgrade cleanup: %x", it.Key())
+	}
+	if err := it.Error(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeleteBloomBitsDbHashModeCountsSkippedKeys(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	for i := 0; i < 10050; i++ {
+		key := append(bytes.Clone(bloomBitsPrefix), 0x00, 0x01)
+		key = append(key, common.BigToHash(big.NewInt(int64(i))).Bytes()...)
+		if err := db.Put(key, []byte("unrelated")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := 0
+	err := DeleteBloomBitsDb(db, true, func(deleted bool) bool {
+		calls++
+		if deleted {
+			t.Error("stop callback reported a deletion")
+		}
+		return true
+	})
+	if err != ErrDeleteRangeInterrupted {
+		t.Fatalf("expected ErrDeleteRangeInterrupted, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("stop callback called %d times, want 1", calls)
+	}
+}
+
+func TestDeleteIndexesPreserveOverlappingLegacyTxMetadata(t *testing.T) {
+	for _, hashScheme := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hashScheme=%v", hashScheme), func(t *testing.T) {
+			db := NewMemoryDatabase()
+			defer db.Close()
+
+			legacyKeys := [][]byte{}
+			for _, prefix := range [][]byte{BloomBitsIndexPrefix, []byte(filterMapsPrefix), {'B', 0x00, 0x00, 0x01}} {
+				hash := make([]byte, common.HashLength)
+				copy(hash, prefix)
+				legacyKeys = append(legacyKeys, hash, append(bytes.Clone(hash), oldTxMetaSuffix...))
+			}
+			for i, key := range legacyKeys {
+				if err := db.Put(key, []byte{byte(i)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			filterMapKeys := [][]byte{
+				filterMapsRangeKey,
+				filterMapRowKey(1, false),
+				filterMapRowKey(1, true),
+				filterMapLastBlockKey(1),
+				filterMapBlockLVKey(1),
+			}
+			for _, key := range filterMapKeys {
+				if err := db.Put(key, []byte("x")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bloomIndexKeys := [][]byte{
+				append(bytes.Clone(BloomBitsIndexPrefix), validSectionsKey...),
+				append(bytes.Clone(BloomBitsIndexPrefix), sectionHeadKey(2)...),
+			}
+			for _, key := range bloomIndexKeys {
+				if err := db.Put(key, []byte("x")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bloomVector := bloomBitsKey(1, 2, common.HexToHash("0x1234"))
+			if err := db.Put(bloomVector, []byte("bits")); err != nil {
+				t.Fatal(err)
+			}
+			if err := DeleteFilterMapsDb(db, hashScheme, func(bool) bool { return false }); err != nil {
+				t.Fatal(err)
+			}
+			if err := DeleteBloomBitsDb(db, hashScheme, func(bool) bool { return false }); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range legacyKeys {
+				if has, _ := db.Has(key); !has {
+					t.Fatalf("legacy transaction key %x was deleted", key)
+				}
+			}
+			for _, key := range append(filterMapKeys, bloomIndexKeys...) {
+				if has, _ := db.Has(key); has {
+					t.Fatalf("index key %x was not deleted", key)
+				}
+			}
+			if has, _ := db.Has(bloomVector); has {
+				t.Fatalf("bloom vector %x was not deleted", bloomVector)
+			}
+		})
 	}
 }

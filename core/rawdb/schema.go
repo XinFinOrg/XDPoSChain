@@ -103,6 +103,10 @@ var (
 	// Chain index prefixes (use `i` + single byte to avoid mixing data types).
 	BloomBitsIndexPrefix = []byte("iB") // BloomBitsIndexPrefix is the data table of a chain indexer to track its progress
 
+	// bloomBitsCleanupDoneKey marks that the legacy bloom bits index and bit
+	// vectors have been removed from the database.
+	bloomBitsCleanupDoneKey = []byte("LegacyBloomBitsCleanupDone")
+
 	// used by old db, now only used for conversion
 	oldTxMetaSuffix = []byte{0x01}
 

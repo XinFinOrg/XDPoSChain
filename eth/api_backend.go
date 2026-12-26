@@ -35,7 +35,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/contracts"
 	"github.com/XinFinOrg/XDPoSChain/core"
-	"github.com/XinFinOrg/XDPoSChain/core/bloombits"
+	"github.com/XinFinOrg/XDPoSChain/core/filtermaps"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool"
@@ -132,6 +132,10 @@ func (b *EthAPIBackend) HeaderByNumberOrHash(ctx context.Context, blockNrOrHash 
 
 func (b *EthAPIBackend) HeaderByHash(ctx context.Context, hash common.Hash) (*types.Header, error) {
 	return b.eth.blockchain.GetHeaderByHash(hash), nil
+}
+
+func (b *EthAPIBackend) HeaderByHashAndNumber(hash common.Hash, number uint64) *types.Header {
+	return b.eth.blockchain.GetHeader(hash, number)
 }
 
 func (b *EthAPIBackend) BlockByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Block, error) {
@@ -442,15 +446,19 @@ func (b *EthAPIBackend) RPCTxFeeCap() float64 {
 	return b.eth.config.RPCTxFeeCap
 }
 
-func (b *EthAPIBackend) BloomStatus() (uint64, uint64) {
-	sections, _, _ := b.eth.bloomIndexer.Sections()
-	return params.BloomBitsBlocks, sections
+// NewMatcherBackend returns a matcher backend for the log index.
+func (b *EthAPIBackend) NewMatcherBackend() filtermaps.MatcherBackend {
+	return b.eth.filterMaps.NewMatcherBackend()
 }
 
-func (b *EthAPIBackend) ServiceFilter(ctx context.Context, session *bloombits.MatcherSession) {
-	for i := 0; i < bloomFilterThreads; i++ {
-		go session.Multiplex(bloomRetrievalBatch, bloomRetrievalWait, b.eth.bloomRequests)
-	}
+// NewMatcherBackendWithContext returns a matcher backend bound to ctx.
+func (b *EthAPIBackend) NewMatcherBackendWithContext(ctx context.Context) (filtermaps.MatcherBackend, error) {
+	return b.eth.filterMaps.NewMatcherBackendWithContext(ctx)
+}
+
+// FastSyncPivot returns the head committed by fast sync.
+func (b *EthAPIBackend) FastSyncPivot() *types.Header {
+	return b.eth.blockchain.FastSyncPivot()
 }
 
 func (b *EthAPIBackend) Engine() consensus.Engine {

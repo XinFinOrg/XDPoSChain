@@ -228,3 +228,37 @@ func TestChainViewBlockHashInterrupt(t *testing.T) {
 		t.Fatalf("resumed BlockHash(2) = %x, want %x", got, testBlockHash(0xa, 2))
 	}
 }
+
+func TestChainViewSharedRangeWhile(t *testing.T) {
+	const head = 10
+	makeView := func(sharedUntil uint64, tag byte) *ChainView {
+		hashes := make([]common.Hash, head+1)
+		for i := range hashes {
+			number := uint64(head - i)
+			if number <= sharedUntil {
+				hashes[i] = testBlockHash(0x11, number)
+			} else {
+				hashes[i] = testBlockHash(tag, number)
+			}
+		}
+		return &ChainView{headNumber: head, hashes: hashes}
+	}
+	viewA := makeView(5, 0xa)
+	viewB := makeView(5, 0xb)
+	if got, want := viewA.SharedRange(viewB), common.NewRange(uint64(0), 6); got != want {
+		t.Fatalf("SharedRange = %v, want %v", got, want)
+	}
+	if got, ok := viewA.SharedRangeWhile(viewB, 4, nil); !ok || got != common.NewRange(uint64(0), 5) {
+		t.Fatalf("capped SharedRangeWhile = %v, ok=%v; want %v, true", got, ok, common.NewRange(uint64(0), 5))
+	}
+	calls := 0
+	if _, ok := viewA.SharedRangeWhile(viewB, head, func() bool {
+		calls++
+		return true
+	}); ok {
+		t.Fatal("stopped shared range walk reported completion")
+	}
+	if calls != 1 {
+		t.Fatalf("stop callback called %d times, want 1", calls)
+	}
+}
