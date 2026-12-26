@@ -1137,7 +1137,7 @@ func applyMessage(ctx context.Context, b Backend, args TransactionArgs, state *s
 	}
 
 	// Get a new instance of the EVM. Under Amsterdam the two-dimensional
-	// pool may hold more regular gas than the state dimension can cover; the
+	// pool may hold more execution gas than the state dimension can cover; the
 	// call has to start from the smaller headroom, as upstream #35773 does.
 	available := gp.Available(b.ChainConfig().IsAmsterdam(header.Number))
 	if err := args.CallDefaults(available, blockContext.BaseFee, b.ChainConfig().ChainID); err != nil {

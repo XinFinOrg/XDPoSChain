@@ -511,8 +511,8 @@ func TestApplyMessageEIP2780Intrinsic(t *testing.T) {
 			// At the intrinsic limit the message is valid. Account creation for
 			// contract deployment is part of the intrinsic state gas; a plain
 			// value transfer to an existing recipient adds nothing on top.
-			successGas := intrinsic.Sum()
-			if res, _, err := apply(t, msg, intrinsic.Sum()-1, tt.setup); res != nil || !errors.Is(err, ErrIntrinsicGas) {
+			successGas := intrinsic.ExecutionGas + intrinsic.StateGas
+			if res, _, err := apply(t, msg, successGas-1, tt.setup); res != nil || !errors.Is(err, ErrIntrinsicGas) {
 				t.Fatalf("below intrinsic: result=%v err=%v, want ErrIntrinsicGas", res, err)
 			}
 			res, statedb, err := apply(t, msg, successGas, tt.setup)
@@ -584,11 +584,11 @@ func TestPreCheckGasCapAcrossAmsterdam(t *testing.T) {
 	}
 }
 
-// TestAmsterdamBuyGasSplitsRegularAndState checks that the per-tx regular
+// TestAmsterdamBuyGasSplitsExecutionAndState checks that the per-tx execution
 // budget is capped at MaxTxGas under Amsterdam, with the rest of the gas
 // limit forming the EIP-8037 state-gas reservoir; using the total cap here
 // would leave the reservoir empty and lift the per-tx execution cap.
-func TestAmsterdamBuyGasSplitsRegularAndState(t *testing.T) {
+func TestAmsterdamBuyGasSplitsExecutionAndState(t *testing.T) {
 	t.Parallel()
 
 	config := params.TestChainConfig.Clone()
@@ -606,18 +606,18 @@ func TestAmsterdamBuyGasSplitsRegularAndState(t *testing.T) {
 	if err := st.buyGas(); err != nil {
 		t.Fatalf("buyGas: %v", err)
 	}
-	if have, want := st.gasRemaining.RegularGas, params.MaxTxGas; have != want {
-		t.Fatalf("regular budget = %d, want %d", have, want)
+	if have, want := st.gasRemaining.ExecutionGas, params.MaxTxGas; have != want {
+		t.Fatalf("execution budget = %d, want %d", have, want)
 	}
 	if have, want := st.gasRemaining.StateGas, uint64(1_000_000); have != want {
 		t.Fatalf("state reservoir = %d, want %d", have, want)
 	}
 }
 
-// TestAmsterdamFloorCappedByRegularBudget checks that the calldata floor may
-// not exceed the per-tx regular cap, even though the total gas limit may go
+// TestAmsterdamFloorCappedByExecutionBudget checks that the calldata floor may
+// not exceed the per-tx execution cap, even though the total gas limit may go
 // up to the EIP-8037 total cap.
-func TestAmsterdamFloorCappedByRegularBudget(t *testing.T) {
+func TestAmsterdamFloorCappedByExecutionBudget(t *testing.T) {
 	t.Parallel()
 
 	config := params.TestChainConfig.Clone()
@@ -648,8 +648,8 @@ func TestAmsterdamFloorCappedByRegularBudget(t *testing.T) {
 }
 
 // TestAmsterdamFloorChargesBlockPool checks that the calldata floor is
-// charged to the regular dimension of the block gas pool, not only recorded
-// in the receipt: the pre-refund regular contribution stays below the floor.
+// charged to the execution dimension of the block gas pool, not only recorded
+// in the receipt: the pre-refund execution contribution stays below the floor.
 func TestAmsterdamFloorChargesBlockPool(t *testing.T) {
 	t.Parallel()
 
@@ -793,13 +793,13 @@ func TestApplyMessageAuthorizationReconciliation(t *testing.T) {
 			if got := gp.cumulativeState; got != tt.wantState {
 				t.Fatalf("block state gas = %d, want %d", got, tt.wantState)
 			}
-			if gp.cumulativeRegular == 0 {
-				t.Fatal("block regular gas was not charged")
+			if gp.cumulativeExecution == 0 {
+				t.Fatal("block execution gas was not charged")
 			}
 			if got, want := res.UsedGas, gp.CumulativeUsed(); got != want {
 				t.Fatalf("receipt gas = %d, pool cumulative gas = %d", got, want)
 			}
-			if got, want := gp.Used(), max(gp.cumulativeRegular, gp.cumulativeState); got != want {
+			if got, want := gp.Used(), max(gp.cumulativeExecution, gp.cumulativeState); got != want {
 				t.Fatalf("block gas used = %d, want %d", got, want)
 			}
 			code := statedb.GetCode(authority)
@@ -884,13 +884,13 @@ func TestApplyMessageCrossFrameStateRefund(t *testing.T) {
 			if got := gp.cumulativeState; got != tt.wantState {
 				t.Fatalf("block state gas = %d, want %d", got, tt.wantState)
 			}
-			if gp.cumulativeRegular == 0 {
-				t.Fatal("block regular gas was not charged")
+			if gp.cumulativeExecution == 0 {
+				t.Fatal("block execution gas was not charged")
 			}
 			if got, want := res.UsedGas, gp.CumulativeUsed(); got != want {
 				t.Fatalf("receipt gas = %d, pool cumulative gas = %d", got, want)
 			}
-			if got, want := gp.Used(), max(gp.cumulativeRegular, gp.cumulativeState); got != want {
+			if got, want := gp.Used(), max(gp.cumulativeExecution, gp.cumulativeState); got != want {
 				t.Fatalf("block gas used = %d, want %d", got, want)
 			}
 		})

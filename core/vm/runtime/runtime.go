@@ -289,7 +289,7 @@ func Create(input []byte, cfg *Config) ([]byte, common.Address, uint64, error) {
 			if cfg.EVMConfig.Tracer != nil && cfg.EVMConfig.Tracer.OnTxEnd != nil {
 				cfg.EVMConfig.Tracer.OnTxEnd(txReceipt(rules, finalErr, leftOverGas.Used(entryGas)), hookErr)
 			}
-			return nil, address, leftOverGas.RegularGas + leftOverGas.StateGas, finalErr
+			return nil, address, leftOverGas.ExecutionGas + leftOverGas.StateGas, finalErr
 		}
 		creationCharged = true
 		if cfg.EVMConfig.Tracer.HasGasHook() {
@@ -318,7 +318,7 @@ func Create(input []byte, cfg *Config) ([]byte, common.Address, uint64, error) {
 	if cfg.EVMConfig.Tracer != nil && cfg.EVMConfig.Tracer.OnTxEnd != nil {
 		cfg.EVMConfig.Tracer.OnTxEnd(txReceipt(rules, err, initialGas.Used(entryGas)), hookErr)
 	}
-	return code, address, initialGas.RegularGas + initialGas.StateGas, err
+	return code, address, initialGas.ExecutionGas + initialGas.StateGas, err
 }
 
 // Call executes the code given by the contract's address. It will return the
@@ -343,5 +343,5 @@ func Call(address common.Address, input []byte, cfg *Config) ([]byte, uint64, er
 	statedb.Prepare(rules, cfg.Origin, cfg.Coinbase, &address, vm.ActivePrecompiles(rules), nil)
 
 	ret, leftOverGas, err := callTopFrame(cfg, vmenv, rules, address, nil, input, false)
-	return ret, leftOverGas.RegularGas + leftOverGas.StateGas, err
+	return ret, leftOverGas.ExecutionGas + leftOverGas.StateGas, err
 }
