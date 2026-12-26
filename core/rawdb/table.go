@@ -158,24 +158,20 @@ func (t *table) Stat(property string) (string, error) {
 // will compact entire data store.
 func (t *table) Compact(start []byte, limit []byte) error {
 	// If no start was specified, use the table prefix as the first value
+	// (preserving nil for an empty prefix so unbounded calls stay nil).
 	if start == nil {
-		start = []byte(t.prefix)
+		if t.prefix != "" {
+			start = []byte(t.prefix)
+		}
+	} else {
+		start = append([]byte(t.prefix), start...)
 	}
 	// If no limit was specified, use the first element not matching the prefix
 	// as the limit
 	if limit == nil {
-		limit = []byte(t.prefix)
-		for i := len(limit) - 1; i >= 0; i-- {
-			// Bump the current character, stopping if it doesn't overflow
-			limit[i]++
-			if limit[i] > 0 {
-				break
-			}
-			// Character overflown, proceed to the next or nil if the last
-			if i == 0 {
-				limit = nil
-			}
-		}
+		limit = tableUpperBound(t.prefix)
+	} else {
+		limit = append([]byte(t.prefix), limit...)
 	}
 	// Range correctly calculated based on table prefix, delegate down
 	return t.db.Compact(start, limit)
