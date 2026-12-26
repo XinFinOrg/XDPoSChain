@@ -3,6 +3,7 @@ package engine_v2
 import (
 	"math/big"
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -163,5 +164,193 @@ func TestFinalizeToleratesYourturnBookkeepingError(t *testing.T) {
 	}
 	if _, err := x.Finalize(chain, header, statedb, statedb, nil, nil, nil); err != nil {
 		t.Fatalf("Finalize failed on a yourturn bookkeeping error: %v", err)
+	}
+}
+
+type pairCheckingChain struct {
+	finalizeTestChain
+	t *testing.T
+}
+
+func (c *pairCheckingChain) GetBlock(hash common.Hash, number uint64) *types.Block {
+	want := common.BigToHash(big.NewInt(int64(number - 99)))
+	if hash != want {
+		c.t.Errorf("FindParentBlockToAssign observed torn QC pair: number=%d hash=%x want=%x", number, hash, want)
+		return nil
+	}
+	return types.NewBlockWithHeader(&types.Header{Number: new(big.Int).SetUint64(number)})
+}
+
+func TestVerifySyncInfoAndFindParentConcurrentWithCertUpdates(t *testing.T) {
+	x := &XDPoS_v2{
+		highestQuorumCert: &types.QuorumCert{
+			ProposedBlockInfo: &types.BlockInfo{
+				Hash:   common.BigToHash(big.NewInt(1)),
+				Round:  types.Round(10),
+				Number: big.NewInt(100),
+			},
+		},
+		highestTimeoutCert: &types.TimeoutCert{
+			Round: types.Round(10),
+		},
+	}
+	chain := &pairCheckingChain{
+		finalizeTestChain: finalizeTestChain{config: params.TestChainConfig},
+		t:                 t,
+	}
+	staleSyncInfo := &types.SyncInfo{
+		HighestQuorumCert: &types.QuorumCert{
+			ProposedBlockInfo: &types.BlockInfo{
+				Hash:   common.Hash{0x2},
+				Round:  types.Round(5),
+				Number: big.NewInt(95),
+			},
+		},
+		HighestTimeoutCert: &types.TimeoutCert{
+			Round: types.Round(5),
+		},
+	}
+	x.syncQCRound.Store(10)
+	x.syncTCRound.Store(10)
+
+	x.lock.Lock()
+	if verified, err := x.VerifySyncInfoMessage(chain, staleSyncInfo); err != nil || verified {
+		x.lock.Unlock()
+		t.Fatalf("VerifySyncInfoMessage under write lock = (%v, %v), want (false, nil)", verified, err)
+	}
+	x.lock.Unlock()
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	wg.Go(func() {
+		<-start
+		for i := range 500 {
+			round := types.Round(10 + i)
+			x.SetPropertiesFaker(
+				&types.QuorumCert{
+					ProposedBlockInfo: &types.BlockInfo{
+						Hash:   common.BigToHash(big.NewInt(int64(i + 1))),
+						Round:  round,
+						Number: big.NewInt(int64(100 + i)),
+					},
+				},
+				&types.TimeoutCert{Round: round},
+			)
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for range 500 {
+			verified, err := x.VerifySyncInfoMessage(chain, staleSyncInfo)
+			if err != nil || verified {
+				t.Errorf("VerifySyncInfoMessage = (%v, %v), want (false, nil)", verified, err)
+				return
+			}
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for range 500 {
+			if parent := x.FindParentBlockToAssign(chain); parent == nil {
+				t.Errorf("FindParentBlockToAssign returned nil for consistent QC pair")
+				return
+			}
+		}
+	})
+	close(start)
+	wg.Wait()
+}
+
+func TestVerifyVoteAndTimeoutConcurrentWithRoundUpdates(t *testing.T) {
+	x := &XDPoS_v2{
+		currentRound: types.Round(10),
+	}
+	x.relayRound.Store(10)
+	chain := &finalizeTestChain{config: params.TestChainConfig}
+	staleVote := &types.Vote{
+		ProposedBlockInfo: &types.BlockInfo{
+			Hash:   common.Hash{0x1},
+			Round:  types.Round(5),
+			Number: big.NewInt(95),
+		},
+	}
+	staleTimeout := &types.Timeout{
+		Round: types.Round(5),
+	}
+
+	x.lock.Lock()
+	if verified, err := x.VerifyVoteMessage(chain, staleVote); err != nil || verified {
+		x.lock.Unlock()
+		t.Fatalf("VerifyVoteMessage under write lock = (%v, %v), want (false, nil)", verified, err)
+	}
+	if verified, err := x.VerifyTimeoutMessage(chain, staleTimeout); err != nil || verified {
+		x.lock.Unlock()
+		t.Fatalf("VerifyTimeoutMessage under write lock = (%v, %v), want (false, nil)", verified, err)
+	}
+	x.lock.Unlock()
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	wg.Go(func() {
+		<-start
+		for i := range 500 {
+			x.SetNewRoundFaker(chain, types.Round(10+i), false)
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for range 500 {
+			verified, err := x.VerifyVoteMessage(chain, staleVote)
+			if err != nil || verified {
+				t.Errorf("VerifyVoteMessage = (%v, %v), want (false, nil)", verified, err)
+				return
+			}
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for range 500 {
+			verified, err := x.VerifyTimeoutMessage(chain, staleTimeout)
+			if err != nil || verified {
+				t.Errorf("VerifyTimeoutMessage = (%v, %v), want (false, nil)", verified, err)
+				return
+			}
+		}
+	})
+	close(start)
+	wg.Wait()
+}
+
+// processQC and processTC must store each new certificate's round in the
+// mirror VerifySyncInfoMessage reads without lock.
+func TestProcessCertsUpdateSyncRounds(t *testing.T) {
+	proposed := &types.Header{Number: big.NewInt(100)}
+	x := &XDPoS_v2{
+		config: &params.XDPoSConfig{
+			V2: &params.V2{SwitchBlock: big.NewInt(1000)},
+		},
+		currentRound: types.Round(100),
+		highestQuorumCert: &types.QuorumCert{
+			ProposedBlockInfo: &types.BlockInfo{Round: types.Round(1), Number: big.NewInt(1)},
+		},
+		highestTimeoutCert: &types.TimeoutCert{Round: types.Round(1)},
+	}
+	chain := &finalizeTestChain{config: params.TestChainConfig, parent: proposed}
+
+	qc := &types.QuorumCert{
+		ProposedBlockInfo: &types.BlockInfo{Hash: proposed.Hash(), Round: types.Round(7), Number: proposed.Number},
+	}
+	if err := x.processQC(chain, qc); err != nil {
+		t.Fatalf("processQC: %v", err)
+	}
+	if got := x.syncQCRound.Load(); got != 7 {
+		t.Errorf("syncQCRound = %d, want 7", got)
+	}
+
+	if err := x.processTC(chain, &types.TimeoutCert{Round: types.Round(9)}); err != nil {
+		t.Fatalf("processTC: %v", err)
+	}
+	if got := x.syncTCRound.Load(); got != 9 {
+		t.Errorf("syncTCRound = %d, want 9", got)
 	}
 }
