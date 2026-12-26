@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -126,6 +127,7 @@ type FilterMaps struct {
 	ptrTailUnindexMap                                            uint32
 
 	targetView            *ChainView
+	targetViewSnapshot    atomic.Pointer[ChainView]
 	historyCutoff         uint64
 	finalBlock, lastFinal uint64
 	finalHash             common.Hash
@@ -290,6 +292,7 @@ func NewFilterMaps(db ethdb.KeyValueStore, initView *ChainView, historyCutoff, f
 		lvPointerCache:      lru.NewCache[uint64, uint64](cachedLvPointers),
 		renderSnapshots:     lru.NewCache[uint64, *renderedMap](cachedRenderSnapshots),
 	}
+	f.targetViewSnapshot.Store(initView)
 	f.checkRevertRange() // revert maps that are inconsistent with the current chain view
 
 	if f.indexedRange.hasIndexedBlocks() {

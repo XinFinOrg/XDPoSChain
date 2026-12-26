@@ -244,6 +244,7 @@ type searchSession struct {
 	matchRange            common.Range[uint64]  // range in which we have results (subset of searchRange)
 	matches               []*types.Log          // valid set of matches in matchRange
 	forceUnindexed        bool                  // revert to unindexed search
+	skipIndexSync         bool                  // index sync was not ready; validate unindexed only
 	indexViewStale        bool                  // indexed view is not on the canonical chain
 	chainView             *filtermaps.ChainView // canonical view used for unindexed scans
 	validRanges           []validatedRange      // ranges whose results are still canonical
@@ -266,6 +267,12 @@ type pendingScan struct {
 	indexed   bool
 	startHash common.Hash
 	endHash   common.Hash
+}
+
+// tryMatcherSyncBackend is implemented by matcher backends that can report
+// whether a consistent snapshot is ready without waiting for the indexer.
+type tryMatcherSyncBackend interface {
+	TrySyncLogIndex(context.Context) (filtermaps.SyncRange, bool, error)
 }
 
 // newSearchSession returns a new searchSession.
@@ -298,9 +305,35 @@ func (s *searchSession) syncMatcher() error {
 		s.filter.rangeLogsTestHook <- rangeLogsTestEvent{event: rangeLogsTestSync, begin: s.matchRange.First(), end: s.matchRange.Last()}
 	}
 	var err error
-	s.syncRange, err = s.mb.SyncLogIndex(s.ctx)
-	if err != nil {
-		return err
+	if !s.skipIndexSync {
+		if mb, ok := s.mb.(tryMatcherSyncBackend); ok {
+			syncRange, ready, err := mb.TrySyncLogIndex(s.ctx)
+			if err != nil {
+				return err
+			}
+			if ready {
+				s.syncRange = syncRange
+			} else {
+				// No consistent index snapshot is ready; scan blocks and
+				// validate the results against the canonical chain without
+				// waiting for the indexer for the rest of this search.
+				s.skipIndexSync = true
+				s.syncRange = filtermaps.SyncRange{}
+				s.forceUnindexed = true
+				s.matchRange = common.Range[uint64]{}
+				s.matches = nil
+				s.validRanges = nil
+				s.pending = nil
+			}
+		} else {
+			var err error
+			s.syncRange, err = s.mb.SyncLogIndex(s.ctx)
+			if err != nil {
+				return err
+			}
+		}
+	} else {
+		s.forceUnindexed = true
 	}
 	if err := s.ctx.Err(); err != nil {
 		return err

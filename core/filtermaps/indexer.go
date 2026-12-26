@@ -331,6 +331,7 @@ func (f *FilterMaps) setTarget(target targetUpdate) {
 		f.targetMetadataChanged = true
 	}
 	f.targetView = target.targetView
+	f.targetViewSnapshot.Store(target.targetView)
 	f.historyCutoff = target.historyCutoff
 	f.finalBlock = target.finalBlock
 	f.finalHash = target.finalHash

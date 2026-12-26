@@ -110,31 +110,33 @@ func TestFilterMapsResumesAfterEnabledRestart(t *testing.T) {
 	}
 }
 
-// TestNewMatcherBackendWithContextHonorsCancel checks that a query waiting for
-// the index lock can stop when its context expires.
-func TestNewMatcherBackendWithContextHonorsCancel(t *testing.T) {
+// TestNewMatcherBackendWithContextDoesNotWaitForIndexLock checks that matcher
+// registration returns while a writer holds the index lock so a query can fall
+// back to an unindexed scan.
+func TestNewMatcherBackendWithContextDoesNotWaitForIndexLock(t *testing.T) {
 	f := &FilterMaps{matchers: make(map[*FilterMapsMatcherBackend]struct{})}
 	f.indexLock.Lock()
 	defer f.indexLock.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
 	start := time.Now()
-	errc := make(chan error, 1)
-	go func() {
-		_, err := f.NewMatcherBackendWithContext(ctx)
-		errc <- err
-	}()
-	select {
-	case err := <-errc:
-		if err != context.DeadlineExceeded {
-			t.Fatalf("NewMatcherBackendWithContext error = %v, want %v", err, context.DeadlineExceeded)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("NewMatcherBackendWithContext did not return after context expiry")
+	mb, err := f.NewMatcherBackendWithContext(context.Background())
+	if err != nil {
+		t.Fatalf("NewMatcherBackendWithContext error = %v", err)
 	}
+	defer mb.Close()
 	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("matcher registration waited %v after context expiry", elapsed)
+		t.Fatalf("matcher registration waited %v for the index lock", elapsed)
+	}
+	if !mb.validBlocks.IsEmpty() {
+		t.Fatalf("matcher registered under the write lock has validBlocks %v, want empty", mb.validBlocks)
+	}
+	if _, ready, err := mb.TrySyncLogIndex(context.Background()); err != nil || ready {
+		t.Fatalf("TrySyncLogIndex under write lock = ready %v, err %v; want ready false, nil", ready, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := f.NewMatcherBackendWithContext(ctx); err != context.Canceled {
+		t.Fatalf("NewMatcherBackendWithContext with canceled context error = %v, want %v", err, context.Canceled)
 	}
 }
 

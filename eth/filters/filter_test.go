@@ -2318,6 +2318,71 @@ func TestRangeLogs(t *testing.T) {
 	expDone()
 }
 
+type notReadySyncMatcherBackend struct {
+	staleViewMatcherBackend
+	tryCalls  int
+	syncCalls int
+}
+
+func (m *notReadySyncMatcherBackend) TrySyncLogIndex(context.Context) (filtermaps.SyncRange, bool, error) {
+	m.tryCalls++
+	return filtermaps.SyncRange{}, false, nil
+}
+
+func (m *notReadySyncMatcherBackend) SyncLogIndex(context.Context) (filtermaps.SyncRange, error) {
+	m.syncCalls++
+	return filtermaps.SyncRange{}, errors.New("blocking sync must not be called")
+}
+
+type customMatcherBackend struct {
+	*testBackend
+	mb filtermaps.MatcherBackend
+}
+
+func (b *customMatcherBackend) NewMatcherBackend() filtermaps.MatcherBackend { return b.mb }
+func (b *customMatcherBackend) NewMatcherBackendWithContext(context.Context) (filtermaps.MatcherBackend, error) {
+	return b.mb, nil
+}
+
+func TestRangeLogsUsesUnindexedWhenIndexSyncNotReady(t *testing.T) {
+	var (
+		db    = rawdb.NewMemoryDatabase()
+		addr  = common.HexToAddress("0x1111111111111111111111111111111111111111")
+		gspec = &core.Genesis{BaseFee: big.NewInt(params.InitialBaseFee), Config: params.TestChainConfig}
+	)
+	defer db.Close()
+	_, chain, receipts := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 2, func(i int, gen *core.BlockGen) {
+		if i == 1 {
+			receipt := makeReceipt(addr)
+			gen.AddUncheckedReceipt(receipt)
+			gen.AddUncheckedTx(types.NewTransaction(999, common.HexToAddress("0x999"), big.NewInt(999), 999, gen.BaseFee(), nil))
+		}
+	})
+	gspec.MustCommit(db)
+	for i, block := range chain {
+		rawdb.WriteBlock(db, block)
+		rawdb.WriteCanonicalHash(db, block.Hash(), block.NumberU64())
+		rawdb.WriteHeadBlockHash(db, block.Hash())
+		rawdb.WriteReceipts(db, block.Hash(), block.NumberU64(), receipts[i])
+	}
+	mb := &notReadySyncMatcherBackend{}
+	backend := &customMatcherBackend{testBackend: &testBackend{db: db}, mb: mb}
+	sys := NewFilterSystem(backend, Config{})
+	logs, err := sys.NewRangeFilter(0, 2, []common.Address{addr}, nil, 0).Logs(context.Background())
+	if err != nil {
+		t.Fatalf("Logs returned error: %v", err)
+	}
+	if len(logs) != 1 || logs[0].BlockNumber != 2 {
+		t.Fatalf("logs = %v, want one log at block 2", logs)
+	}
+	if mb.tryCalls != 1 {
+		t.Fatalf("TrySyncLogIndex calls = %d, want 1", mb.tryCalls)
+	}
+	if mb.syncCalls != 0 {
+		t.Fatalf("blocking SyncLogIndex calls = %d, want 0", mb.syncCalls)
+	}
+}
+
 type cancelOnHeaderNumberBackend struct {
 	*testBackend
 	cancel context.CancelFunc
