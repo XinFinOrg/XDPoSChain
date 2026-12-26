@@ -23,6 +23,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
+	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
@@ -47,6 +48,10 @@ type Config struct {
 	BaseFee     *big.Int
 	Random      *common.Hash
 
+	// State is the state database the invocation operates on. Recipient
+	// creation is priced before frame callbacks run. Finish admission writes
+	// before calling the helper and keep callbacks observational if their
+	// writes must survive a rejection.
 	State     *state.StateDB
 	GetHashFn func(n uint64) common.Hash
 }
@@ -99,11 +104,125 @@ func setDefaults(cfg *Config) {
 	}
 }
 
+// txEndError maps a frame error to the error handed to OnTxEnd: an Amsterdam
+// frame failure is settled by the receipt, so only a pre-execution rejection
+// stays a transaction-level error.
+func txEndError(rules params.Rules, err error) error {
+	if !rules.IsAmsterdam || err == vm.ErrInsufficientBalance || err == vm.ErrNonceUintOverflow {
+		return err
+	}
+	return nil
+}
+
+// txReceipt builds the receipt handed to OnTxEnd. Before Amsterdam the legacy
+// hook receives only GasUsed, with Status left at zero; from Amsterdam the
+// status follows the frame result even when the hook error maps a settled
+// failure to nil.
+func txReceipt(rules params.Rules, err error, gasUsed uint64) *types.Receipt {
+	receipt := &types.Receipt{GasUsed: gasUsed}
+	if rules.IsAmsterdam {
+		receipt.Status = types.ReceiptStatusSuccessful
+		if err != nil {
+			receipt.Status = types.ReceiptStatusFailed
+		}
+	}
+	return receipt
+}
+
+// topFrameErrors returns the error returned to the caller and the error passed
+// to OnTxEnd. A latched state error takes precedence over err.
+func topFrameErrors(cfg *Config, rules params.Rules, err error) (error, error) {
+	if stateErr := cfg.State.Error(); stateErr != nil {
+		return stateErr, stateErr
+	}
+	return err, txEndError(rules, err)
+}
+
+func callTopFrame(cfg *Config, vmenv *vm.EVM, rules params.Rules, address common.Address, code, input []byte, installCode bool) ([]byte, vm.GasBudget, error) {
+	var (
+		tracer     = cfg.EVMConfig.Tracer
+		initialGas = vm.NewTxGasBudget(cfg.GasLimit, rules.IsAmsterdam)
+		entryGas   = initialGas
+		value      = uint256.MustFromBig(cfg.Value)
+	)
+	// Pre-Amsterdam keeps the legacy setup order.
+	if !rules.IsAmsterdam && installCode {
+		cfg.State.CreateAccount(address)
+		cfg.State.SetCode(address, code)
+	}
+	// Reject an unfunded transfer before charging the recipient.
+	if rules.IsAmsterdam && value.Sign() != 0 && !vmenv.Context.CanTransfer(cfg.State, cfg.Origin, value) {
+		vmenv.CaptureTopFrameHalt(vm.CALL, cfg.Origin, address, input, entryGas, entryGas, value.ToBig(), vm.ErrInsufficientBalance)
+		finalErr, hookErr := topFrameErrors(cfg, rules, vm.ErrInsufficientBalance)
+		if tracer != nil && tracer.OnTxEnd != nil {
+			tracer.OnTxEnd(txReceipt(rules, finalErr, 0), hookErr)
+		}
+		return nil, entryGas, finalErr
+	}
+	var charge vm.CallRecipientCharge
+	if rules.IsAmsterdam {
+		// Active precompiles skip the code read; Call prices delegations only after Prague.
+		isPrecompile := vmenv.IsPrecompile(address)
+		var (
+			target    common.Address
+			delegated bool
+			empty     bool
+		)
+		if installCode {
+			empty = len(code) == 0 && cfg.State.GetNonce(address) == 0 && cfg.State.GetBalance(address).Sign() == 0
+		} else {
+			empty = cfg.State.Empty(address)
+		}
+		if rules.IsPrague && !isPrecompile {
+			priced := code
+			if !installCode {
+				priced = cfg.State.GetCode(address)
+			}
+			target, delegated = types.ParseDelegation(priced)
+		}
+		var covered bool
+		charge, covered = vm.ChargeCallRecipient(rules, tracer, &initialGas, vm.CallRecipientFacts{
+			CreateAccount:    cfg.Value.Sign() != 0 && empty,
+			CostPerStateByte: vmenv.Context.CostPerStateByte,
+			IsPrecompile:     isPrecompile,
+			Delegated:        delegated,
+			WarmTarget:       delegated && cfg.State.AddressInAccessList(target),
+		})
+		if !covered {
+			leftOverGas := initialGas
+			vm.HaltTopFrame(vmenv, &leftOverGas, vm.CALL, cfg.Origin, address, input, value.ToBig(), vm.ErrOutOfGas)
+			finalErr, hookErr := topFrameErrors(cfg, rules, vm.ErrOutOfGas)
+			if tracer != nil && tracer.OnTxEnd != nil {
+				tracer.OnTxEnd(txReceipt(rules, finalErr, leftOverGas.Used(entryGas)), hookErr)
+			}
+			return nil, leftOverGas, finalErr
+		}
+		if installCode {
+			cfg.State.SetCode(address, code)
+		}
+		if delegated {
+			cfg.State.AddAddressToAccessList(target)
+		}
+	}
+	ret, result, err := vmenv.Call(cfg.Origin, address, input, initialGas.ForwardAll(), value)
+	initialGas.AbsorbTransaction(result)
+
+	vm.SettleTopFrameCall(rules, tracer, &initialGas, charge, cfg.State, address, err)
+	err, hookErr := topFrameErrors(cfg, rules, err)
+	if tracer != nil && tracer.OnTxEnd != nil {
+		tracer.OnTxEnd(txReceipt(rules, err, initialGas.Used(entryGas)), hookErr)
+	}
+	return ret, initialGas, err
+}
+
 // Execute executes the code using the input as call data during the execution.
 // It returns the EVM's return value, the new state and an error if it failed.
 //
-// Execute sets up an in-memory, temporary, environment for the execution of
-// the given code. It makes sure that it's restored to its original state afterwards.
+// Execute sets up an in-memory, temporary environment for the given code.
+// Before Amsterdam it replaces the synthetic contract account. Under
+// Amsterdam an existing account keeps its balance, nonce and storage and only
+// its code is replaced; callers that need independent executions should use a
+// fresh StateDB or restore their own snapshot.
 func Execute(code, input []byte, cfg *Config) ([]byte, *state.StateDB, error) {
 	if cfg == nil {
 		cfg = new(Config)
@@ -127,25 +246,7 @@ func Execute(code, input []byte, cfg *Config) ([]byte, *state.StateDB, error) {
 	// - reset transient storage(eip 1153)
 	cfg.State.Prepare(rules, cfg.Origin, cfg.Coinbase, &address, vm.ActivePrecompiles(rules), nil)
 
-	cfg.State.CreateAccount(address)
-	// set the receiver's (the executing contract) code for execution.
-	cfg.State.SetCode(address, code)
-	limit := cfg.GasLimit
-	if rules.IsAmsterdam {
-		limit = min(cfg.GasLimit, params.MaxTxGas)
-	}
-	// Call the code with the given configuration.
-	initialGas := vm.NewGasBudget(limit, cfg.GasLimit-limit)
-	ret, leftOverGas, err := vmenv.Call(
-		cfg.Origin,
-		common.BytesToAddress([]byte("contract")),
-		input,
-		initialGas,
-		uint256.MustFromBig(cfg.Value),
-	)
-	if cfg.EVMConfig.Tracer != nil && cfg.EVMConfig.Tracer.OnTxEnd != nil {
-		cfg.EVMConfig.Tracer.OnTxEnd(&types.Receipt{GasUsed: leftOverGas.Used(initialGas)}, err)
-	}
+	ret, _, err := callTopFrame(cfg, vmenv, rules, address, code, input, true)
 	return ret, cfg.State, err
 }
 
@@ -172,22 +273,52 @@ func Create(input []byte, cfg *Config) ([]byte, common.Address, uint64, error) {
 	// - reset transient storage(eip 1153)
 	cfg.State.Prepare(rules, cfg.Origin, cfg.Coinbase, nil, vm.ActivePrecompiles(rules), nil)
 
-	limit := cfg.GasLimit
-	if rules.IsAmsterdam {
-		limit = min(cfg.GasLimit, params.MaxTxGas)
+	entryGas := vm.NewTxGasBudget(cfg.GasLimit, rules.IsAmsterdam)
+	initialGas := entryGas
+	value := uint256.MustFromBig(cfg.Value)
+	creationCost := uint64(params.AccountCreationSize) * vmenv.Context.CostPerStateByte
+	creationCharged := false
+	if rules.IsAmsterdam && cfg.State.GetNonce(cfg.Origin) != math.MaxUint64 &&
+		vmenv.Context.CanTransfer(vmenv.StateDB, cfg.Origin, value) {
+		prior, covered := initialGas.Charge(vm.GasCosts{StateGas: creationCost})
+		if !covered {
+			address := crypto.CreateAddress(cfg.Origin, cfg.State.GetNonce(cfg.Origin))
+			leftOverGas := initialGas
+			vm.HaltTopFrame(vmenv, &leftOverGas, vm.CREATE, cfg.Origin, address, input, value.ToBig(), vm.ErrOutOfGas)
+			finalErr, hookErr := topFrameErrors(cfg, rules, vm.ErrOutOfGas)
+			if cfg.EVMConfig.Tracer != nil && cfg.EVMConfig.Tracer.OnTxEnd != nil {
+				cfg.EVMConfig.Tracer.OnTxEnd(txReceipt(rules, finalErr, leftOverGas.Used(entryGas)), hookErr)
+			}
+			return nil, address, leftOverGas.RegularGas + leftOverGas.StateGas, finalErr
+		}
+		creationCharged = true
+		if cfg.EVMConfig.Tracer.HasGasHook() {
+			cfg.EVMConfig.Tracer.EmitGasChange(prior.AsTracing(), initialGas.AsTracing(), tracing.GasChangeTxRuntimeGas)
+		}
 	}
-	// Call the code with the given configuration.
-	initialGas := vm.NewGasBudget(limit, cfg.GasLimit-limit)
-	code, address, leftOverGas, _, err := vmenv.Create(
+	code, address, result, creation, err := vmenv.Create(
 		cfg.Origin,
 		input,
-		initialGas,
-		uint256.MustFromBig(cfg.Value),
+		initialGas.ForwardAll(),
+		value,
 	)
-	if cfg.EVMConfig.Tracer != nil && cfg.EVMConfig.Tracer.OnTxEnd != nil {
-		cfg.EVMConfig.Tracer.OnTxEnd(&types.Receipt{GasUsed: leftOverGas.Used(initialGas)}, err)
+	initialGas.AbsorbTransaction(result)
+	if rules.IsAmsterdam && creationCharged {
+		prior := initialGas
+		if err == vm.ErrInsufficientBalance || err == vm.ErrNonceUintOverflow {
+			initialGas = entryGas
+		} else if !creation {
+			initialGas.RefundStateToReservoir(creationCost)
+		}
+		if cfg.EVMConfig.Tracer.HasGasHook() && prior.AsTracing() != initialGas.AsTracing() {
+			cfg.EVMConfig.Tracer.EmitGasChange(prior.AsTracing(), initialGas.AsTracing(), tracing.GasChangeTxRefundAccountCreation)
+		}
 	}
-	return code, address, leftOverGas.RegularGas + leftOverGas.StateGas, err
+	err, hookErr := topFrameErrors(cfg, rules, err)
+	if cfg.EVMConfig.Tracer != nil && cfg.EVMConfig.Tracer.OnTxEnd != nil {
+		cfg.EVMConfig.Tracer.OnTxEnd(txReceipt(rules, err, initialGas.Used(entryGas)), hookErr)
+	}
+	return code, address, initialGas.RegularGas + initialGas.StateGas, err
 }
 
 // Call executes the code given by the contract's address. It will return the
@@ -211,21 +342,6 @@ func Call(address common.Address, input []byte, cfg *Config) ([]byte, uint64, er
 	// - reset transient storage(eip 1153)
 	statedb.Prepare(rules, cfg.Origin, cfg.Coinbase, &address, vm.ActivePrecompiles(rules), nil)
 
-	limit := cfg.GasLimit
-	if rules.IsAmsterdam {
-		limit = min(cfg.GasLimit, params.MaxTxGas)
-	}
-	// Call the code with the given configuration.
-	initialGas := vm.NewGasBudget(limit, cfg.GasLimit-limit)
-	ret, leftOverGas, err := vmenv.Call(
-		cfg.Origin,
-		address,
-		input,
-		initialGas,
-		uint256.MustFromBig(cfg.Value),
-	)
-	if cfg.EVMConfig.Tracer != nil && cfg.EVMConfig.Tracer.OnTxEnd != nil {
-		cfg.EVMConfig.Tracer.OnTxEnd(&types.Receipt{GasUsed: leftOverGas.Used(initialGas)}, err)
-	}
+	ret, leftOverGas, err := callTopFrame(cfg, vmenv, rules, address, nil, input, false)
 	return ret, leftOverGas.RegularGas + leftOverGas.StateGas, err
 }

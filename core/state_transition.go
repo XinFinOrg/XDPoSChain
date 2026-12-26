@@ -668,29 +668,42 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 
 		// EIP-2780: charge the transaction recipient before entering the frame.
 		var (
-			charge      recipientCharge
-			executeCall = true
+			charge       vm.CallRecipientCharge
+			executeCall  = true
+			recipient    = *msg.To
+			isPrecompile bool
+			target       common.Address
+			delegated    bool
 		)
 		if rules.IsAmsterdam {
+			isPrecompile = st.evm.IsPrecompile(recipient)
+			if rules.IsPrague && !isPrecompile {
+				target, delegated = types.ParseDelegation(st.state.GetCode(recipient))
+			}
 			var covered bool
-			charge, covered = st.chargeCallRecipientEIP2780(rules, value)
+			charge, covered = vm.ChargeCallRecipient(rules, st.evm.Config.Tracer, &st.gasRemaining, vm.CallRecipientFacts{
+				CreateAccount:    !value.IsZero() && st.state.Empty(recipient),
+				CostPerStateByte: st.evm.Context.CostPerStateByte,
+				IsPrecompile:     isPrecompile,
+				Delegated:        delegated,
+				WarmTarget:       delegated && st.state.AddressInAccessList(target),
+			})
 			if !covered {
 				st.state.RevertToSnapshot(preExecSnapshot)
 				st.revertAuthChanges()
 				vmerr = vm.ErrOutOfGas
-				entry := st.gasRemaining
-				st.gasRemaining = entry.ExitHalt()
-				st.evm.CaptureTopFrameHalt(vm.CALL, msg.From, *msg.To, msg.Data, entry, st.gasRemaining, value.ToBig(), vmerr)
+				vm.HaltTopFrame(st.evm, &st.gasRemaining, vm.CALL, msg.From, recipient, msg.Data, value.ToBig(), vmerr)
 				executeCall = false
 			}
 		}
 		if executeCall {
-			// Warm the recipient's final delegation target after the
-			// pre-execution phase. The target's code is left to EVM.Call, which
-			// resolves it only after its transfer check: loading it here would
-			// latch a code-read error for a call that never dispatches.
-			if !rules.IsAmsterdam || !st.evm.IsPrecompile(*msg.To) {
-				if addr, ok := types.ParseDelegation(st.state.GetCode(*msg.To)); ok {
+			// Warm the recipient's final delegation target after the pre-execution phase.
+			if rules.IsAmsterdam && rules.IsPrague {
+				if delegated {
+					st.state.AddAddressToAccessList(target)
+				}
+			} else if !rules.IsAmsterdam || !st.evm.IsPrecompile(recipient) {
+				if addr, ok := types.ParseDelegation(st.state.GetCode(recipient)); ok {
 					st.state.AddAddressToAccessList(addr)
 				}
 			}
@@ -698,23 +711,7 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 			to := st.to()
 			ret, result, vmerr = st.evm.Call(msg.From, to, msg.Data, st.gasRemaining.ForwardAll(), value)
 			st.gasRemaining.AbsorbTransaction(result)
-
-			// Undo the creation charge exactly; RefundState would turn an older spill into regular gas.
-			if rules.IsAmsterdam && charge.creation && vmerr != nil && st.state.Empty(to) {
-				prior := st.gasRemaining
-				st.gasRemaining.RefundStateExact(charge.stateGas, charge.spilled)
-				if st.evm.Config.Tracer.HasGasHook() {
-					st.evm.Config.Tracer.EmitGasChange(prior.AsTracing(), st.gasRemaining.AsTracing(), tracing.GasChangeRefundAccountCreation)
-				}
-			}
-			// Burn the remaining regular gas on a top-level halt.
-			if rules.IsAmsterdam && vmerr != nil && vmerr != vm.ErrExecutionReverted {
-				prior := st.gasRemaining
-				st.gasRemaining.DrainRegular()
-				if st.evm.Config.Tracer.HasGasHook() && prior.AsTracing() != st.gasRemaining.AsTracing() {
-					st.evm.Config.Tracer.EmitGasChange(prior.AsTracing(), st.gasRemaining.AsTracing(), tracing.GasChangeCallFailedExecution)
-				}
-			}
+			vm.SettleTopFrameCall(rules, st.evm.Config.Tracer, &st.gasRemaining, charge, st.state, to, vmerr)
 		}
 	}
 
@@ -767,69 +764,6 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 		Err:        vmerr,
 		ReturnData: ret,
 	}, nil
-}
-
-// recipientCharge records the EIP-2780 top-level recipient charge and how its
-// state component split across the two gas dimensions. A failed call must undo
-// exactly these debits.
-type recipientCharge struct {
-	creation bool
-	stateGas uint64 // charged to the state reservoir
-	spilled  uint64 // borrowed from regular gas
-}
-
-// chargeCallRecipientEIP2780 applies the EIP-2780 transaction top-level gas costs for
-// a message-call transaction, charged before any opcode executes:
-//
-//   - if the recipient is EIP-161 non-existent and the transaction carries value,
-//     charge for account creation.
-//
-//   - if the recipient is an EIP-7702 delegated account, resolving the delegation
-//     loads the target's code, charged an additional cold account access in
-//     regular gas. EIP-7702 is only resolved from Prague on, and a precompile
-//     recipient runs instead of its code, so neither case loads the target.
-//
-// It reports the applied charge and whether the budget covered the whole cost.
-// The charge is atomic: on failure neither dimension is debited.
-func (st *stateTransition) chargeCallRecipientEIP2780(rules params.Rules, value *uint256.Int) (recipientCharge, bool) {
-	var (
-		cost   vm.GasCosts
-		to     = *st.msg.To
-		charge recipientCharge
-	)
-	// Match the opcode path, which uses StateDB.Empty: a state override can
-	// leave an existing EIP-161-empty account that a value transfer recreates.
-	if !value.IsZero() && st.state.Empty(to) {
-		cost.StateGas += params.AccountCreationSize * st.evm.Context.CostPerStateByte
-		charge.creation = true
-	}
-	if rules.IsPrague && !st.evm.IsPrecompile(to) {
-		if target, ok := types.ParseDelegation(st.state.GetCode(to)); ok {
-			// EIP-2780: resolving the delegation loads the target's code. The
-			// target is warmed right after this charge, so it takes the warm rate
-			// only when the transaction's access list already contains it.
-			access := params.ColdAccountAccessAmsterdam
-			if st.state.AddressInAccessList(target) {
-				access = params.WarmAccountAccessAmsterdam
-			}
-			cost.RegularGas += access
-		}
-	}
-	if cost == (vm.GasCosts{}) {
-		return charge, true
-	}
-	prior, covered := st.gasRemaining.Charge(cost)
-	if !covered {
-		return recipientCharge{}, false
-	}
-	if cost.StateGas > 0 {
-		charge.stateGas = min(cost.StateGas, prior.StateGas)
-		charge.spilled = cost.StateGas - charge.stateGas
-	}
-	if st.evm.Config.Tracer.HasGasHook() {
-		st.evm.Config.Tracer.EmitGasChange(prior.AsTracing(), st.gasRemaining.AsTracing(), tracing.GasChangeTxRuntimeGas)
-	}
-	return charge, true
 }
 
 // validateAuthorization validates an EIP-7702 authorization against the state.

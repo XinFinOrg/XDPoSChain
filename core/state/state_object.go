@@ -468,8 +468,12 @@ func (s *stateObject) CodeSize() int {
 }
 
 func (s *stateObject) SetCode(codeHash common.Hash, code []byte) []byte {
+	prevHash := common.BytesToHash(s.CodeHash())
+	if prevHash == (common.Hash{}) {
+		prevHash = crypto.Keccak256Hash(s.code)
+	}
 	prevCode := slices.Clone(s.code)
-	s.db.journal.setCode(s.address, prevCode)
+	s.db.journal.setCode(s.address, prevHash, prevCode)
 	s.setCode(codeHash, code)
 	return prevCode
 }

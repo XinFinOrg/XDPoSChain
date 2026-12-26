@@ -19,9 +19,12 @@ package runtime
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -109,14 +112,15 @@ func TestAmsterdamRuntimeGasIncludesStateReservoir(t *testing.T) {
 		t.Errorf("Call receipt gas = %d, want %d", *gasUsed, wantUsed)
 	}
 
+	creation := uint64(params.AccountCreationSize * params.CostPerStateByte)
 	cfg, gasUsed = newConfig()
 	if _, _, gasLeft, err := Create(code, cfg); err != nil {
 		t.Fatalf("Create: %v", err)
-	} else if gasLeft != wantLeft {
-		t.Errorf("Create gas left = %d, want %d", gasLeft, wantLeft)
+	} else if want := wantLeft - creation; gasLeft != want {
+		t.Errorf("Create gas left = %d, want %d", gasLeft, want)
 	}
-	if *gasUsed != wantUsed {
-		t.Errorf("Create receipt gas = %d, want %d", *gasUsed, wantUsed)
+	if want := wantUsed + creation; *gasUsed != want {
+		t.Errorf("Create receipt gas = %d, want %d", *gasUsed, want)
 	}
 
 	cfg, gasUsed = newConfig()
@@ -125,6 +129,110 @@ func TestAmsterdamRuntimeGasIncludesStateReservoir(t *testing.T) {
 	}
 	if *gasUsed != wantUsed {
 		t.Errorf("Execute receipt gas = %d, want %d", *gasUsed, wantUsed)
+	}
+}
+
+// TestAmsterdamRuntimeReusedStateGasIsPerInvocation pins that a state-gas
+// refund only credits storage created in the same runtime invocation. Reusing
+// the StateDB without finalising the previous call must not let the second call
+// refund the first call's creation charge and exceed its entry budget.
+func TestAmsterdamRuntimeReusedStateGasIsPerInvocation(t *testing.T) {
+	const gasLimit = 1_000_000
+	var (
+		address = common.BytesToAddress([]byte("contract"))
+		write   = func(value byte) []byte {
+			return []byte{
+				byte(vm.PUSH1), value,
+				byte(vm.PUSH1), 0x00,
+				byte(vm.SSTORE),
+				byte(vm.STOP),
+			}
+		}
+	)
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	var gasUsed uint64
+	cfg := &Config{
+		ChainConfig: params.TestChainConfig,
+		BlockNumber: big.NewInt(1),
+		GasLimit:    gasLimit,
+		State:       statedb,
+		EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+			OnTxEnd: func(receipt *types.Receipt, err error) {
+				if receipt != nil {
+					gasUsed = receipt.GasUsed
+				}
+			},
+		}},
+	}
+	statedb.CreateAccount(address)
+	statedb.SetCode(address, write(1))
+	if _, _, err := Call(address, nil, cfg); err != nil {
+		t.Fatalf("first Call: %v", err)
+	}
+	statedb.SetCode(address, write(0))
+	gasUsed = 0
+	if _, gasLeft, err := Call(address, nil, cfg); err != nil {
+		t.Fatalf("second Call: %v", err)
+	} else {
+		if gasLeft > gasLimit {
+			t.Errorf("second Call gas left = %d, exceeds entry budget %d", gasLeft, gasLimit)
+		}
+		if uint64(gasLimit)-gasLeft != gasUsed {
+			t.Errorf("second Call receipt gas = %d, want %d", gasUsed, uint64(gasLimit)-gasLeft)
+		}
+	}
+	if slot := statedb.GetState(address, common.Hash{}); slot != (common.Hash{}) {
+		t.Errorf("slot 0 = %x, want it cleared", slot)
+	}
+}
+
+// TestRuntimePreAmsterdamKeepsLegacySstoreOriginal pins that the invocation
+// StateDB wrapper is Amsterdam-only, so reused-state SSTORE pricing before
+// Amsterdam keeps the legacy committed original.
+func TestRuntimePreAmsterdamKeepsLegacySstoreOriginal(t *testing.T) {
+	config := params.TestChainConfig.Clone()
+	config.AmsterdamBlock = nil
+	config.OsakaBlock = nil
+	config.PragueBlock = nil
+	config.CancunBlock = nil
+	config.ShanghaiBlock = nil
+	config.LondonBlock = nil
+	config.BerlinBlock = nil
+	config.EIP1559Block = nil
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	address := common.BytesToAddress([]byte("contract"))
+	write := func(value byte) []byte {
+		return []byte{
+			byte(vm.PUSH1), value,
+			byte(vm.PUSH1), 0x00,
+			byte(vm.SSTORE),
+			byte(vm.STOP),
+		}
+	}
+	statedb.CreateAccount(address)
+	statedb.SetCode(address, write(1))
+	cfg := &Config{
+		ChainConfig: config,
+		BlockNumber: big.NewInt(1),
+		GasLimit:    100_000,
+		State:       statedb,
+	}
+	if _, _, err := Call(address, nil, cfg); err != nil {
+		t.Fatalf("first Call: %v", err)
+	}
+	statedb.SetCode(address, write(0))
+	cfg.GasLimit = 4_000
+	if _, _, err := Call(address, nil, cfg); err != nil {
+		t.Fatalf("second Call: %v", err)
+	}
+	if slot := statedb.GetState(address, common.Hash{}); slot != (common.Hash{}) {
+		t.Errorf("slot 0 = %x, want it cleared", slot)
 	}
 }
 
@@ -141,6 +249,8 @@ func TestAmsterdamRuntimeCapsRegularGas(t *testing.T) {
 	}
 	// GAS deducts its own cost before pushing the remaining regular gas.
 	wantGas := params.MaxTxGas - vm.GasQuickStep
+	// GAS + 3 PUSH1 + MSTORE (base gas and one word of memory).
+	execUsed := vm.GasQuickStep + 3*vm.GasFastestStep + vm.GasFastestStep + params.MemoryGas
 
 	newConfig := func(t *testing.T) (*Config, *uint64) {
 		t.Helper()
@@ -169,28 +279,27 @@ func TestAmsterdamRuntimeCapsRegularGas(t *testing.T) {
 			t.Fatalf("GAS = %d, want %d", have, wantGas)
 		}
 	}
-	checkLeft := func(t *testing.T, what string, gasLeft, gasUsed uint64) {
-		t.Helper()
-		// The excess above MaxTxGas lives in the state reservoir, so the
-		// helper must hand it back on top of the regular leftover.
-		if gasLeft <= params.MaxTxGas {
-			t.Fatalf("%s gas left = %d, want more than MaxTxGas", what, gasLeft)
-		}
-		if gasLeft+gasUsed != gasLimit {
-			t.Fatalf("%s gas left + receipt gas = %d, want %d", what, gasLeft+gasUsed, gasLimit)
-		}
-	}
 	t.Run("execute", func(t *testing.T) {
 		cfg, gasUsed := newConfig(t)
+		var initial []tracing.Gas
+		cfg.EVMConfig.Tracer.OnGasChangeV2 = func(_, next tracing.Gas, reason tracing.GasChangeReason) {
+			if reason == tracing.GasChangeCallInitialBalance {
+				initial = append(initial, next)
+			}
+		}
 		ret, _, err := Execute(code, nil, cfg)
 		if err != nil {
 			t.Fatalf("Execute: %v", err)
 		}
 		check(t, ret)
-		// GAS + 3 PUSH1 + MSTORE (base gas and one word of memory).
-		wantUsed := vm.GasQuickStep + 3*vm.GasFastestStep + vm.GasFastestStep + params.MemoryGas
-		if *gasUsed != wantUsed {
-			t.Fatalf("Execute receipt gas = %d, want %d", *gasUsed, wantUsed)
+		if len(initial) != 1 {
+			t.Fatalf("initial balance events = %d, want 1", len(initial))
+		}
+		if want := gasLimit - params.MaxTxGas; initial[0].State != want {
+			t.Errorf("initial state reservoir = %d, want %d", initial[0].State, want)
+		}
+		if *gasUsed != execUsed {
+			t.Fatalf("Execute receipt gas = %d, want %d", *gasUsed, execUsed)
 		}
 	})
 	t.Run("call", func(t *testing.T) {
@@ -203,7 +312,14 @@ func TestAmsterdamRuntimeCapsRegularGas(t *testing.T) {
 			t.Fatalf("Call: %v", err)
 		}
 		check(t, ret)
-		checkLeft(t, "Call", gasLeft, *gasUsed)
+		// The excess above MaxTxGas lives in the state reservoir, so the
+		// helper must hand it back on top of the regular leftover.
+		if *gasUsed != execUsed {
+			t.Errorf("Call receipt gas = %d, want %d", *gasUsed, execUsed)
+		}
+		if want := gasLimit - execUsed; gasLeft != want {
+			t.Errorf("Call gas left = %d, want %d", gasLeft, want)
+		}
 	})
 	t.Run("create", func(t *testing.T) {
 		cfg, gasUsed := newConfig(t)
@@ -212,10 +328,1718 @@ func TestAmsterdamRuntimeCapsRegularGas(t *testing.T) {
 			t.Fatalf("Create: %v", err)
 		}
 		check(t, ret)
-		// The receipt carries the code-deposit charge too, so this compares
-		// the total leftover after the whole create step.
-		checkLeft(t, "Create", gasLeft, *gasUsed)
+		// The receipt also carries the creation charge and code deposit: the
+		// initcode returns 32 bytes, charged one hash word in regular gas and
+		// the code bytes in state gas.
+		creation := uint64(params.AccountCreationSize * params.CostPerStateByte)
+		deposit := uint64(len(ret))*params.CostPerStateByte + uint64((len(ret)+31)/32)*params.Keccak256WordGas
+		if want := execUsed + creation + deposit; *gasUsed != want {
+			t.Errorf("Create receipt gas = %d, want %d", *gasUsed, want)
+		}
+		if want := gasLimit - execUsed - creation - deposit; gasLeft != want {
+			t.Errorf("Create gas left = %d, want %d", gasLeft, want)
+		}
 	})
+}
+
+// TestAmsterdamRuntimeCreateSettledFailure pins that runtime.Create reports a
+// settled Amsterdam frame failure to OnTxEnd with a nil error, matching Call
+// and Execute, while pre-execution rejections stay transaction-level errors.
+func TestAmsterdamRuntimeCreateSettledFailure(t *testing.T) {
+	type txEndCapture struct {
+		receipt *types.Receipt
+		err     error
+	}
+	newConfig := func(t *testing.T, gasLimit uint64) (*Config, *txEndCapture) {
+		t.Helper()
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		if err != nil {
+			t.Fatalf("failed to create state: %v", err)
+		}
+		hook := new(txEndCapture)
+		cfg := &Config{
+			ChainConfig: params.TestChainConfig,
+			BlockNumber: big.NewInt(1),
+			GasLimit:    gasLimit,
+			State:       statedb,
+			EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+				OnTxEnd: func(r *types.Receipt, err error) {
+					hook.receipt = r
+					hook.err = err
+				},
+			}},
+		}
+		return cfg, hook
+	}
+	t.Run("creation charge not covered", func(t *testing.T) {
+		const gasLimit = 100_000
+		cfg, hook := newConfig(t, gasLimit)
+		if _, _, _, err := Create([]byte{byte(vm.STOP)}, cfg); !errors.Is(err, vm.ErrOutOfGas) {
+			t.Fatalf("Create error = %v, want %v", err, vm.ErrOutOfGas)
+		}
+		if hook.err != nil {
+			t.Errorf("OnTxEnd error = %v, want nil for a settled frame halt", hook.err)
+		}
+		if hook.receipt == nil {
+			t.Fatal("OnTxEnd received no receipt")
+		}
+		if hook.receipt.Status != types.ReceiptStatusFailed {
+			t.Errorf("receipt status = %d, want %d", hook.receipt.Status, types.ReceiptStatusFailed)
+		}
+	})
+	t.Run("success", func(t *testing.T) {
+		const gasLimit = 300_000
+		cfg, hook := newConfig(t, gasLimit)
+		if _, _, _, err := Create([]byte{byte(vm.STOP)}, cfg); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if hook.err != nil {
+			t.Errorf("OnTxEnd error = %v, want nil", hook.err)
+		}
+		if hook.receipt == nil {
+			t.Fatal("OnTxEnd received no receipt")
+		}
+		if hook.receipt.Status != types.ReceiptStatusSuccessful {
+			t.Errorf("receipt status = %d, want %d", hook.receipt.Status, types.ReceiptStatusSuccessful)
+		}
+	})
+	t.Run("invalid initcode", func(t *testing.T) {
+		const gasLimit = params.MaxTxGas + 1_000_000
+		cfg, hook := newConfig(t, gasLimit)
+		_, _, gasLeft, err := Create([]byte{byte(vm.INVALID)}, cfg)
+		var invalid *vm.ErrInvalidOpCode
+		if !errors.As(err, &invalid) {
+			t.Fatalf("Create error = %v, want an invalid-opcode halt", err)
+		}
+		if hook.err != nil {
+			t.Errorf("OnTxEnd error = %v, want nil for a settled frame failure", hook.err)
+		}
+		if hook.receipt == nil {
+			t.Fatal("OnTxEnd received no receipt")
+		}
+		if hook.receipt.Status != types.ReceiptStatusFailed {
+			t.Errorf("receipt status = %d, want %d", hook.receipt.Status, types.ReceiptStatusFailed)
+		}
+		if gasLeft != 1_000_000 {
+			t.Errorf("gas left = %d, want 1_000_000 (the state reservoir survives the halt)", gasLeft)
+		}
+		if hook.receipt.GasUsed != params.MaxTxGas {
+			t.Errorf("receipt gas = %d, want %d", hook.receipt.GasUsed, params.MaxTxGas)
+		}
+	})
+	t.Run("insufficient balance", func(t *testing.T) {
+		const gasLimit = 300_000
+		cfg, hook := newConfig(t, gasLimit)
+		cfg.Value = big.NewInt(1)
+		_, _, gasLeft, err := Create([]byte{byte(vm.STOP)}, cfg)
+		if !errors.Is(err, vm.ErrInsufficientBalance) {
+			t.Fatalf("Create error = %v, want %v", err, vm.ErrInsufficientBalance)
+		}
+		if !errors.Is(hook.err, vm.ErrInsufficientBalance) {
+			t.Errorf("OnTxEnd error = %v, want %v", hook.err, vm.ErrInsufficientBalance)
+		}
+		if hook.receipt == nil {
+			t.Fatal("OnTxEnd received no receipt")
+		}
+		if hook.receipt.GasUsed != 0 || gasLeft != gasLimit {
+			t.Errorf("receipt gas = %d, gas left = %d; want 0 and %d", hook.receipt.GasUsed, gasLeft, gasLimit)
+		}
+	})
+	t.Run("nonce overflow", func(t *testing.T) {
+		const gasLimit = 300_000
+		cfg, hook := newConfig(t, gasLimit)
+		cfg.State.SetNonce(cfg.Origin, math.MaxUint64, 0)
+		_, _, gasLeft, err := Create([]byte{byte(vm.STOP)}, cfg)
+		if !errors.Is(err, vm.ErrNonceUintOverflow) {
+			t.Fatalf("Create error = %v, want %v", err, vm.ErrNonceUintOverflow)
+		}
+		if !errors.Is(hook.err, vm.ErrNonceUintOverflow) {
+			t.Errorf("OnTxEnd error = %v, want %v", hook.err, vm.ErrNonceUintOverflow)
+		}
+		if hook.receipt == nil {
+			t.Fatal("OnTxEnd received no receipt")
+		}
+		if hook.receipt.Status != types.ReceiptStatusFailed {
+			t.Errorf("receipt status = %d, want %d", hook.receipt.Status, types.ReceiptStatusFailed)
+		}
+		if hook.receipt.GasUsed != 0 || gasLeft != gasLimit {
+			t.Errorf("receipt gas = %d, gas left = %d; want 0 and %d", hook.receipt.GasUsed, gasLeft, gasLimit)
+		}
+	})
+	t.Run("nonce overflow with uncovered creation charge", func(t *testing.T) {
+		const gasLimit = 100_000
+		cfg, hook := newConfig(t, gasLimit)
+		cfg.State.SetNonce(cfg.Origin, math.MaxUint64, 0)
+		_, _, gasLeft, err := Create([]byte{byte(vm.STOP)}, cfg)
+		if !errors.Is(err, vm.ErrNonceUintOverflow) {
+			t.Fatalf("Create error = %v, want %v", err, vm.ErrNonceUintOverflow)
+		}
+		if !errors.Is(hook.err, vm.ErrNonceUintOverflow) {
+			t.Errorf("OnTxEnd error = %v, want %v", hook.err, vm.ErrNonceUintOverflow)
+		}
+		if hook.receipt == nil {
+			t.Fatal("OnTxEnd received no receipt")
+		}
+		if hook.receipt.Status != types.ReceiptStatusFailed {
+			t.Errorf("receipt status = %d, want %d", hook.receipt.Status, types.ReceiptStatusFailed)
+		}
+		if hook.receipt.GasUsed != 0 || gasLeft != gasLimit {
+			t.Errorf("receipt gas = %d, gas left = %d; want 0 and %d", hook.receipt.GasUsed, gasLeft, gasLimit)
+		}
+	})
+	t.Run("unfunded creator with uncovered creation charge", func(t *testing.T) {
+		const gasLimit = 100_000
+		cfg, hook := newConfig(t, gasLimit)
+		cfg.Value = big.NewInt(1)
+		_, _, gasLeft, err := Create([]byte{byte(vm.STOP)}, cfg)
+		if !errors.Is(err, vm.ErrInsufficientBalance) {
+			t.Fatalf("Create error = %v, want %v", err, vm.ErrInsufficientBalance)
+		}
+		if !errors.Is(hook.err, vm.ErrInsufficientBalance) {
+			t.Errorf("OnTxEnd error = %v, want %v", hook.err, vm.ErrInsufficientBalance)
+		}
+		if hook.receipt == nil {
+			t.Fatal("OnTxEnd received no receipt")
+		}
+		if hook.receipt.Status != types.ReceiptStatusFailed {
+			t.Errorf("receipt status = %d, want %d", hook.receipt.Status, types.ReceiptStatusFailed)
+		}
+		if hook.receipt.GasUsed != 0 || gasLeft != gasLimit {
+			t.Errorf("receipt gas = %d, gas left = %d; want 0 and %d", hook.receipt.GasUsed, gasLeft, gasLimit)
+		}
+	})
+}
+
+// TestRuntimeTxEndReceiptStatus pins that OnTxEnd keeps the legacy
+// pre-Amsterdam receipt (GasUsed set, Status zero) and only sets Status under
+// Amsterdam, where a settled frame failure arrives with a nil hook error.
+func TestRuntimeTxEndReceiptStatus(t *testing.T) {
+	type txEndCapture struct {
+		receipt types.Receipt
+		hookErr error
+		got     bool
+	}
+	newConfig := func(t *testing.T, config *params.ChainConfig, gasLimit uint64) (*Config, *txEndCapture) {
+		t.Helper()
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		if err != nil {
+			t.Fatalf("failed to create state: %v", err)
+		}
+		hook := new(txEndCapture)
+		return &Config{
+			ChainConfig: config,
+			BlockNumber: big.NewInt(1),
+			GasLimit:    gasLimit,
+			State:       statedb,
+			EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+				OnTxEnd: func(r *types.Receipt, err error) {
+					if r != nil {
+						hook.receipt = *r
+						hook.got = true
+					}
+					hook.hookErr = err
+				},
+			}},
+		}, hook
+	}
+	preAmsterdam := params.TestChainConfig.Clone()
+	preAmsterdam.AmsterdamBlock = nil
+
+	t.Run("pre-Amsterdam success", func(t *testing.T) {
+		cfg, hook := newConfig(t, preAmsterdam, 100_000)
+		if _, _, err := Execute([]byte{byte(vm.PUSH1), 0x01}, nil, cfg); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if !hook.got {
+			t.Fatal("OnTxEnd received no receipt")
+		}
+		if hook.hookErr != nil {
+			t.Errorf("OnTxEnd error = %v, want nil", hook.hookErr)
+		}
+		if hook.receipt.Status != 0 {
+			t.Errorf("receipt status = %d, want the legacy zero status", hook.receipt.Status)
+		}
+		if hook.receipt.GasUsed == 0 {
+			t.Errorf("receipt gas = 0, want the execution gas")
+		}
+	})
+	t.Run("pre-Amsterdam failure", func(t *testing.T) {
+		cfg, hook := newConfig(t, preAmsterdam, 100_000)
+		if _, _, _, err := Create([]byte{byte(vm.INVALID)}, cfg); err == nil {
+			t.Fatal("Create: want an invalid-opcode halt")
+		}
+		if !hook.got {
+			t.Fatal("OnTxEnd received no receipt")
+		}
+		var invalid *vm.ErrInvalidOpCode
+		if !errors.As(hook.hookErr, &invalid) {
+			t.Errorf("OnTxEnd error = %v, want an invalid-opcode halt", hook.hookErr)
+		}
+		if hook.receipt.Status != 0 {
+			t.Errorf("receipt status = %d, want the legacy zero status", hook.receipt.Status)
+		}
+		if hook.receipt.GasUsed == 0 {
+			t.Errorf("receipt gas = 0, want the burnt frame gas")
+		}
+	})
+	t.Run("Amsterdam success", func(t *testing.T) {
+		cfg, hook := newConfig(t, params.TestChainConfig, 100_000)
+		if _, _, err := Execute([]byte{byte(vm.PUSH1), 0x01}, nil, cfg); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if !hook.got {
+			t.Fatal("OnTxEnd received no receipt")
+		}
+		if hook.hookErr != nil {
+			t.Errorf("OnTxEnd error = %v, want nil", hook.hookErr)
+		}
+		if hook.receipt.Status != types.ReceiptStatusSuccessful {
+			t.Errorf("receipt status = %d, want %d", hook.receipt.Status, types.ReceiptStatusSuccessful)
+		}
+	})
+	t.Run("Amsterdam failure", func(t *testing.T) {
+		cfg, hook := newConfig(t, params.TestChainConfig, 100_000)
+		if _, _, err := Execute([]byte{byte(vm.INVALID)}, nil, cfg); err == nil {
+			t.Fatal("Execute: want an invalid-opcode halt")
+		}
+		if !hook.got {
+			t.Fatal("OnTxEnd received no receipt")
+		}
+		if hook.hookErr != nil {
+			t.Errorf("OnTxEnd error = %v, want nil for a settled frame failure", hook.hookErr)
+		}
+		if hook.receipt.Status != types.ReceiptStatusFailed {
+			t.Errorf("receipt status = %d, want %d", hook.receipt.Status, types.ReceiptStatusFailed)
+		}
+	})
+}
+
+// TestAmsterdamRuntimeCallChargesRecipient pins that runtime.Call charges the
+// EIP-2780 account-creation state gas for a top-level value transfer to an
+// empty recipient, matching the transaction boundary, and halts out of gas
+// when the configured limit cannot cover it.
+func TestAmsterdamRuntimeCallChargesRecipient(t *testing.T) {
+	const creation = params.AccountCreationSize * params.CostPerStateByte
+	var (
+		empty    = common.BytesToAddress([]byte("empty"))
+		existing = common.BytesToAddress([]byte("existing"))
+	)
+	newConfig := func(t *testing.T, gas uint64) (*Config, *uint64) {
+		t.Helper()
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		if err != nil {
+			t.Fatalf("failed to create state: %v", err)
+		}
+		cfg := &Config{
+			ChainConfig: params.TestChainConfig,
+			BlockNumber: big.NewInt(1),
+			Origin:      common.BytesToAddress([]byte("origin")),
+			GasLimit:    gas,
+			Value:       big.NewInt(1),
+			State:       statedb,
+		}
+		statedb.SetBalance(cfg.Origin, big.NewInt(1), 0)
+		gasUsed := new(uint64)
+		cfg.EVMConfig.Tracer = &tracing.Hooks{
+			OnTxEnd: func(receipt *types.Receipt, err error) {
+				if receipt != nil {
+					*gasUsed = receipt.GasUsed
+				}
+			},
+		}
+		return cfg, gasUsed
+	}
+	t.Run("unaffordable", func(t *testing.T) {
+		cfg, _ := newConfig(t, 100_000)
+		var (
+			enters, exits int
+			hookReceipt   *types.Receipt
+			hookErr       error
+		)
+		cfg.EVMConfig.Tracer.OnEnter = func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) { enters++ }
+		cfg.EVMConfig.Tracer.OnExit = func(int, []byte, uint64, error, bool) { exits++ }
+		cfg.EVMConfig.Tracer.OnTxEnd = func(receipt *types.Receipt, err error) {
+			hookReceipt = receipt
+			hookErr = err
+		}
+		if _, gasLeft, err := Call(empty, nil, cfg); !errors.Is(err, vm.ErrOutOfGas) {
+			t.Fatalf("Call error = %v, want %v", err, vm.ErrOutOfGas)
+		} else if gasLeft != 0 {
+			t.Errorf("gas left = %d, want 0 (the halt burns the regular dimension)", gasLeft)
+		}
+		if enters != 1 || exits != 1 {
+			t.Errorf("trace frames: %d enter, %d exit; want one balanced top-level frame", enters, exits)
+		}
+		if hookReceipt == nil {
+			t.Fatal("OnTxEnd received no receipt")
+		}
+		if hookReceipt.Status != types.ReceiptStatusFailed {
+			t.Errorf("receipt status = %d, want %d", hookReceipt.Status, types.ReceiptStatusFailed)
+		}
+		if hookReceipt.GasUsed != 100_000 {
+			t.Errorf("receipt gas = %d, want 100_000", hookReceipt.GasUsed)
+		}
+		if hookErr != nil {
+			t.Errorf("OnTxEnd error = %v, want nil for a settled frame halt", hookErr)
+		}
+		if cfg.State.Exist(empty) {
+			t.Errorf("recipient exists after the unaffordable charge")
+		}
+	})
+	t.Run("insufficient balance returns the gas", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t, 300_000)
+		cfg.State.SetBalance(cfg.Origin, new(big.Int), 0)
+		if _, gasLeft, err := Call(empty, nil, cfg); !errors.Is(err, vm.ErrInsufficientBalance) {
+			t.Fatalf("Call error = %v, want %v", err, vm.ErrInsufficientBalance)
+		} else if gasLeft != 300_000 {
+			t.Errorf("gas left = %d, want 300_000", gasLeft)
+		}
+		if *gasUsed != 0 {
+			t.Errorf("receipt gas = %d, want 0", *gasUsed)
+		}
+		if cfg.State.Exist(empty) {
+			t.Errorf("recipient exists after the rejected transfer")
+		}
+	})
+	t.Run("insufficient balance after OnEnter returns the gas", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t, 300_000)
+		cfg.State.SetBalance(existing, big.NewInt(1), 0)
+		cfg.EVMConfig.Tracer.OnEnter = func(depth int, _ byte, _, _ common.Address, _ []byte, _ uint64, _ *big.Int) {
+			if depth == 0 {
+				cfg.State.SetBalance(cfg.Origin, new(big.Int), 0)
+			}
+		}
+		if _, gasLeft, err := Call(existing, nil, cfg); !errors.Is(err, vm.ErrInsufficientBalance) {
+			t.Fatalf("Call error = %v, want %v", err, vm.ErrInsufficientBalance)
+		} else if gasLeft != 300_000 {
+			t.Errorf("gas left = %d, want 300_000", gasLeft)
+		}
+		if *gasUsed != 0 {
+			t.Errorf("receipt gas = %d, want 0", *gasUsed)
+		}
+	})
+	t.Run("insufficient balance after OnEnter refunds delegation charge", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t, 300_000)
+		target := common.BytesToAddress([]byte("target"))
+		cfg.State.SetCode(target, []byte{byte(vm.STOP)})
+		cfg.State.SetCode(existing, types.AddressToDelegation(target))
+		cfg.State.SetBalance(existing, big.NewInt(1), 0)
+		var (
+			hookReceipt *types.Receipt
+			refunded    bool
+		)
+		cfg.EVMConfig.Tracer.OnEnter = func(depth int, _ byte, _, _ common.Address, _ []byte, _ uint64, _ *big.Int) {
+			if depth == 0 {
+				cfg.State.SetBalance(cfg.Origin, new(big.Int), 0)
+			}
+		}
+		cfg.EVMConfig.Tracer.OnGasChangeV2 = func(_, _ tracing.Gas, reason tracing.GasChangeReason) {
+			if reason == tracing.GasChangeTxRecipientRefund {
+				refunded = true
+			}
+		}
+		cfg.EVMConfig.Tracer.OnTxEnd = func(receipt *types.Receipt, _ error) {
+			hookReceipt = receipt
+			if receipt != nil {
+				*gasUsed = receipt.GasUsed
+			}
+		}
+		if _, gasLeft, err := Call(existing, nil, cfg); !errors.Is(err, vm.ErrInsufficientBalance) {
+			t.Fatalf("Call error = %v, want %v", err, vm.ErrInsufficientBalance)
+		} else if gasLeft != 300_000 {
+			t.Errorf("gas left = %d, want 300_000", gasLeft)
+		}
+		if *gasUsed != 0 {
+			t.Errorf("receipt gas = %d, want 0", *gasUsed)
+		}
+		if hookReceipt == nil || hookReceipt.GasUsed != 0 {
+			t.Errorf("OnTxEnd receipt = %v, want gas used 0", hookReceipt)
+		}
+		if hookReceipt != nil && hookReceipt.Status != types.ReceiptStatusFailed {
+			t.Errorf("receipt status = %d, want %d", hookReceipt.Status, types.ReceiptStatusFailed)
+		}
+		if !refunded {
+			t.Error("recipient refund gas event not emitted")
+		}
+	})
+	t.Run("unfunded with unaffordable charge", func(t *testing.T) {
+		cfg, _ := newConfig(t, 100_000)
+		cfg.State.SetBalance(cfg.Origin, new(big.Int), 0)
+		var (
+			enters, exits int
+			hookReceipt   *types.Receipt
+			hookErr       error
+		)
+		cfg.EVMConfig.Tracer.OnEnter = func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) { enters++ }
+		cfg.EVMConfig.Tracer.OnExit = func(int, []byte, uint64, error, bool) { exits++ }
+		cfg.EVMConfig.Tracer.OnTxEnd = func(receipt *types.Receipt, err error) {
+			hookReceipt = receipt
+			hookErr = err
+		}
+		if _, gasLeft, err := Call(empty, nil, cfg); !errors.Is(err, vm.ErrInsufficientBalance) {
+			t.Fatalf("Call error = %v, want %v", err, vm.ErrInsufficientBalance)
+		} else if gasLeft != 100_000 {
+			t.Errorf("gas left = %d, want 100_000", gasLeft)
+		}
+		if enters != 1 || exits != 1 {
+			t.Errorf("trace frames: %d enter, %d exit; want one balanced top-level frame", enters, exits)
+		}
+		if hookReceipt == nil {
+			t.Fatal("OnTxEnd received no receipt")
+		}
+		if hookReceipt.Status != types.ReceiptStatusFailed {
+			t.Errorf("receipt status = %d, want %d", hookReceipt.Status, types.ReceiptStatusFailed)
+		}
+		if hookReceipt.GasUsed != 0 {
+			t.Errorf("receipt gas = %d, want 0", hookReceipt.GasUsed)
+		}
+		if !errors.Is(hookErr, vm.ErrInsufficientBalance) {
+			t.Errorf("OnTxEnd error = %v, want %v", hookErr, vm.ErrInsufficientBalance)
+		}
+		if cfg.State.Exist(empty) {
+			t.Errorf("recipient exists after the rejected transfer")
+		}
+	})
+	t.Run("charged", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t, 300_000)
+		if _, gasLeft, err := Call(empty, nil, cfg); err != nil {
+			t.Fatalf("Call: %v", err)
+		} else if want := uint64(300_000) - creation; gasLeft != want {
+			t.Errorf("gas left = %d, want %d", gasLeft, want)
+		}
+		if *gasUsed != creation {
+			t.Errorf("receipt gas = %d, want %d", *gasUsed, creation)
+		}
+		if balance := cfg.State.GetBalance(empty); balance.Cmp(big.NewInt(1)) != 0 {
+			t.Errorf("recipient balance = %v, want 1", balance)
+		}
+	})
+	t.Run("existing account", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t, 300_000)
+		cfg.State.SetBalance(existing, big.NewInt(1), 0)
+		if _, gasLeft, err := Call(existing, nil, cfg); err != nil {
+			t.Fatalf("Call: %v", err)
+		} else if gasLeft != 300_000 {
+			t.Errorf("gas left = %d, want 300_000", gasLeft)
+		}
+		if *gasUsed != 0 {
+			t.Errorf("receipt gas = %d, want 0", *gasUsed)
+		}
+	})
+	t.Run("settled failure keeps the receipt", func(t *testing.T) {
+		const gas = params.AccountCreationSize*params.CostPerStateByte + 100
+		cfg, _ := newConfig(t, gas)
+		ecrecover := common.BytesToAddress([]byte{1})
+		var (
+			gasUsed uint64
+			hookErr error
+		)
+		cfg.EVMConfig.Tracer.OnTxEnd = func(receipt *types.Receipt, err error) {
+			gasUsed = receipt.GasUsed
+			hookErr = err
+		}
+		if _, _, err := Call(ecrecover, nil, cfg); !errors.Is(err, vm.ErrOutOfGas) {
+			t.Fatalf("Call error = %v, want %v", err, vm.ErrOutOfGas)
+		}
+		if hookErr != nil {
+			t.Errorf("OnTxEnd error = %v, want nil for a settled frame failure", hookErr)
+		}
+		if gasUsed != gas {
+			t.Errorf("receipt gas = %d, want %d", gasUsed, gas)
+		}
+	})
+	t.Run("delegated recipient pays the target access", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t, 300_000)
+		target := common.BytesToAddress([]byte("target"))
+		cfg.State.SetCode(target, []byte{byte(vm.STOP)})
+		cfg.State.SetCode(empty, types.AddressToDelegation(target))
+		if _, gasLeft, err := Call(empty, nil, cfg); err != nil {
+			t.Fatalf("Call: %v", err)
+		} else if want := 300_000 - params.ColdAccountAccessAmsterdam; gasLeft != want {
+			t.Errorf("gas left = %d, want %d", gasLeft, want)
+		}
+		if *gasUsed != params.ColdAccountAccessAmsterdam {
+			t.Errorf("receipt gas = %d, want %d", *gasUsed, params.ColdAccountAccessAmsterdam)
+		}
+		if !cfg.State.AddressInAccessList(target) {
+			t.Errorf("delegation target was not warmed")
+		}
+	})
+	t.Run("precompile bypasses the delegation charge", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t, 300_000)
+		var (
+			ecrecover = common.BytesToAddress([]byte{1})
+			target    = common.BytesToAddress([]byte("target"))
+		)
+		cfg.State.SetCode(target, []byte{byte(vm.STOP)})
+		cfg.State.SetCode(ecrecover, types.AddressToDelegation(target))
+		if _, gasLeft, err := Call(ecrecover, nil, cfg); err != nil {
+			t.Fatalf("Call: %v", err)
+		} else if want := 300_000 - params.EcrecoverGas; gasLeft != want {
+			t.Errorf("gas left = %d, want %d", gasLeft, want)
+		}
+		// The precompile runs, so the delegation target is never resolved or
+		// charged.
+		if *gasUsed != params.EcrecoverGas {
+			t.Errorf("receipt gas = %d, want %d", *gasUsed, params.EcrecoverGas)
+		}
+		if cfg.State.AddressInAccessList(target) {
+			t.Errorf("delegation target was warmed for a precompile call")
+		}
+	})
+	t.Run("unaffordable delegation halts before dispatch", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t, 1_000)
+		target := common.BytesToAddress([]byte("target"))
+		cfg.State.SetCode(target, []byte{byte(vm.STOP)})
+		cfg.State.SetCode(empty, types.AddressToDelegation(target))
+		if _, gasLeft, err := Call(empty, nil, cfg); !errors.Is(err, vm.ErrOutOfGas) {
+			t.Fatalf("Call error = %v, want %v", err, vm.ErrOutOfGas)
+		} else if gasLeft != 0 {
+			t.Errorf("gas left = %d, want 0", gasLeft)
+		}
+		if *gasUsed != 1_000 {
+			t.Errorf("receipt gas = %d, want 1_000", *gasUsed)
+		}
+		if cfg.State.AddressInAccessList(target) {
+			t.Errorf("delegation target was warmed despite the unpaid charge")
+		}
+	})
+}
+
+// codeReadCountingDB counts contract-code reads made through the state database.
+type codeReadCountingDB struct {
+	state.Database
+	reads int
+}
+
+func (db *codeReadCountingDB) ContractCode(address common.Address, codeHash common.Hash) ([]byte, error) {
+	db.reads++
+	return db.Database.ContractCode(address, codeHash)
+}
+
+// TestAmsterdamRuntimeCallSkipsCodeReadBeforePrague pins that Call does not
+// read non-precompile recipient code for pricing before Prague, even when the
+// blob is missing.
+func TestAmsterdamRuntimeCallSkipsCodeReadBeforePrague(t *testing.T) {
+	config := params.TestChainConfig.Clone()
+	config.PragueBlock = nil
+	recipient := common.BytesToAddress([]byte("recipient"))
+	origin := common.BytesToAddress([]byte("origin"))
+	code := []byte{byte(vm.STOP)}
+	disk := rawdb.NewMemoryDatabase()
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(disk))
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	statedb.SetCode(recipient, code)
+	root, err := statedb.Commit(0, false)
+	if err != nil {
+		t.Fatalf("failed to commit state: %v", err)
+	}
+	if err := statedb.Database().TrieDB().Commit(root, false); err != nil {
+		t.Fatalf("failed to flush trie: %v", err)
+	}
+	rawdb.DeleteCode(disk, crypto.Keccak256Hash(code))
+	counting := &codeReadCountingDB{Database: state.NewDatabase(disk)}
+	reopened, err := state.New(root, counting)
+	if err != nil {
+		t.Fatalf("failed to reopen state: %v", err)
+	}
+	reopened.SetBalance(origin, big.NewInt(1), 0)
+	cfg := &Config{
+		ChainConfig: config,
+		BlockNumber: big.NewInt(1),
+		Origin:      origin,
+		GasLimit:    100_000,
+		Value:       big.NewInt(1),
+		State:       reopened,
+		EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+			OnEnter: func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) {
+				reopened.SetBalance(origin, new(big.Int), 0)
+			},
+		}},
+	}
+	vmenv := NewEnv(cfg)
+	if rules := config.Rules(vmenv.Context.BlockNumber); !rules.IsAmsterdam || rules.IsPrague {
+		t.Fatal("test config must activate Amsterdam without Prague")
+	}
+	if _, _, err := Call(recipient, nil, cfg); !errors.Is(err, vm.ErrInsufficientBalance) {
+		t.Fatalf("Call error = %v, want %v", err, vm.ErrInsufficientBalance)
+	}
+	if counting.reads != 0 {
+		t.Errorf("recipient code reads = %d, want 0 (code must not be read before Prague)", counting.reads)
+	}
+}
+
+// TestAmsterdamRuntimeCallPrecompileSkipsCode pins that a call to an active
+// precompile does not read the recipient code: a missing blob must not poison
+// the state error, because the precompile runs instead of its code.
+func TestAmsterdamRuntimeCallPrecompileSkipsCode(t *testing.T) {
+	disk := rawdb.NewMemoryDatabase()
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(disk))
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	var (
+		precompile = common.BytesToAddress([]byte{1})
+		code       = []byte{byte(vm.STOP)}
+	)
+	statedb.SetCode(precompile, code)
+	root, err := statedb.Commit(0, false)
+	if err != nil {
+		t.Fatalf("failed to commit state: %v", err)
+	}
+	if err := statedb.Database().TrieDB().Commit(root, false); err != nil {
+		t.Fatalf("failed to flush trie: %v", err)
+	}
+	rawdb.DeleteCode(disk, crypto.Keccak256Hash(code))
+	reopened, err := state.New(root, state.NewDatabase(disk))
+	if err != nil {
+		t.Fatalf("failed to reopen state: %v", err)
+	}
+	cfg := &Config{
+		ChainConfig: params.TestChainConfig,
+		BlockNumber: big.NewInt(1),
+		GasLimit:    100_000,
+		State:       reopened,
+	}
+	if _, _, err := Call(precompile, nil, cfg); err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if err := reopened.Error(); err != nil {
+		t.Errorf("state error = %v, want nil (precompile code must not be read)", err)
+	}
+}
+
+// TestAmsterdamRuntimeExecutePrecompileSkipsDelegationCharge pins that a
+// precompile recipient is never priced as a delegation target, even when the
+// caller is installing code on it. Execute installs code but uses a fixed
+// non-precompile address, so no public helper reaches this combination today;
+// the test drives callTopFrame directly so the guard is not dropped as dead
+// code when the runtime helpers are reworked.
+func TestAmsterdamRuntimeExecutePrecompileSkipsDelegationCharge(t *testing.T) {
+	var (
+		precompile = common.BytesToAddress([]byte{4}) // identity, 15 gas on empty input
+		target     = common.BytesToAddress([]byte("target"))
+	)
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	cfg := &Config{
+		ChainConfig: params.TestChainConfig,
+		BlockNumber: big.NewInt(1),
+		Origin:      common.BytesToAddress([]byte("origin")),
+		GasLimit:    100_000,
+		State:       statedb,
+	}
+	setDefaults(cfg)
+	vmenv := NewEnv(cfg)
+	rules := cfg.ChainConfig.Rules(vmenv.Context.BlockNumber)
+	if !rules.IsAmsterdam || !rules.IsPrague {
+		t.Fatal("test config must activate Amsterdam and Prague")
+	}
+	_, gasLeft, err := callTopFrame(cfg, vmenv, rules, precompile, types.AddressToDelegation(target), nil, true)
+	if err != nil {
+		t.Fatalf("callTopFrame: %v", err)
+	}
+	if used := cfg.GasLimit - (gasLeft.RegularGas + gasLeft.StateGas); used != params.IdentityBaseGas {
+		t.Errorf("gas used = %d, want %d (the precompile cost only)", used, params.IdentityBaseGas)
+	}
+	if statedb.AddressInAccessList(target) {
+		t.Errorf("delegation target warmed through a precompile recipient")
+	}
+}
+
+// TestAmsterdamRuntimeDelegationNeedsPrague pins that runtime.Call prices and
+// warms a delegation target only when EVM.resolveCode would follow it.
+func TestAmsterdamRuntimeDelegationNeedsPrague(t *testing.T) {
+	config := params.TestChainConfig.Clone()
+	config.PragueBlock = nil
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	var (
+		recipient = common.BytesToAddress([]byte("recipient"))
+		target    = common.BytesToAddress([]byte("target"))
+	)
+	statedb.SetCode(target, []byte{byte(vm.STOP)})
+	statedb.SetCode(recipient, types.AddressToDelegation(target))
+	cfg := &Config{
+		ChainConfig: config,
+		BlockNumber: big.NewInt(1),
+		GasLimit:    1_000,
+		State:       statedb,
+	}
+	var invalid *vm.ErrInvalidOpCode
+	if _, _, err := Call(recipient, nil, cfg); !errors.As(err, &invalid) {
+		t.Fatalf("Call error = %v, want the designator bytes to execute as code", err)
+	}
+	if statedb.AddressInAccessList(target) {
+		t.Errorf("delegation target warmed with Prague disabled")
+	}
+	execState, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	execCfg := &Config{
+		ChainConfig: config,
+		BlockNumber: big.NewInt(1),
+		GasLimit:    1_000,
+		State:       execState,
+	}
+	invalid = nil
+	if _, _, err := Execute(types.AddressToDelegation(target), nil, execCfg); !errors.As(err, &invalid) {
+		t.Fatalf("Execute error = %v, want the designator bytes to execute as code", err)
+	}
+	if execState.AddressInAccessList(target) {
+		t.Errorf("delegation target warmed for Execute with Prague disabled")
+	}
+}
+
+// TestAmsterdamRuntimeCallResetsAccessList pins that a reused StateDB starts
+// each runtime invocation with fresh access-list warmth, even when EIP-1559 is
+// not scheduled: the delegation target warmed by a first call must not make a
+// second call's recipient charge cheaper than on fresh state.
+func TestAmsterdamRuntimeCallResetsAccessList(t *testing.T) {
+	config := params.TestChainConfig.Clone()
+	config.EIP1559Block = nil
+
+	var (
+		recipient = common.BytesToAddress([]byte("recipient"))
+		target    = common.BytesToAddress([]byte("target"))
+	)
+	newConfig := func(t *testing.T) *Config {
+		t.Helper()
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		if err != nil {
+			t.Fatalf("failed to create state: %v", err)
+		}
+		statedb.SetCode(target, []byte{byte(vm.STOP)})
+		statedb.SetCode(recipient, types.AddressToDelegation(target))
+		return &Config{
+			ChainConfig: config,
+			BlockNumber: big.NewInt(1),
+			GasLimit:    300_000,
+			State:       statedb,
+		}
+	}
+	cfg := newConfig(t)
+	if _, _, err := Call(recipient, nil, cfg); err != nil {
+		t.Fatalf("first Call: %v", err)
+	}
+	if !cfg.State.AddressInAccessList(target) {
+		t.Fatal("first Call did not warm the delegation target")
+	}
+	// The first call paid the cold target access and warmed it. The second call
+	// must price the target as cold again, exactly like fresh state.
+	cfg.GasLimit = 1_000
+	if _, _, err := Call(recipient, nil, cfg); !errors.Is(err, vm.ErrOutOfGas) {
+		t.Fatalf("second Call error = %v, want %v", err, vm.ErrOutOfGas)
+	}
+	fresh := newConfig(t)
+	fresh.GasLimit = 1_000
+	if _, _, err := Call(recipient, nil, fresh); !errors.Is(err, vm.ErrOutOfGas) {
+		t.Fatalf("fresh Call error = %v, want %v", err, vm.ErrOutOfGas)
+	}
+}
+
+// TestAmsterdamRuntimeCallReportsCreationRefund pins that a failed top-level
+// call reports the account-creation refund: the pairing precompile rejects the
+// input, the frame halts, and the refund refills the reservoir that the failed
+// account creation was charged from.
+func TestAmsterdamRuntimeCallReportsCreationRefund(t *testing.T) {
+	const creation = params.AccountCreationSize * params.CostPerStateByte
+	var (
+		pairing = common.BytesToAddress([]byte{8})
+		origin  = common.BytesToAddress([]byte("origin"))
+	)
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	statedb.SetBalance(origin, big.NewInt(1), 0)
+	var refunds []struct{ old, next tracing.Gas }
+	cfg := &Config{
+		ChainConfig: params.TestChainConfig,
+		BlockNumber: big.NewInt(1),
+		Origin:      origin,
+		GasLimit:    params.MaxTxGas + creation,
+		Value:       big.NewInt(1),
+		State:       statedb,
+		EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+			OnGasChangeV2: func(prior, next tracing.Gas, reason tracing.GasChangeReason) {
+				if reason == tracing.GasChangeTxRefundAccountCreation {
+					refunds = append(refunds, struct{ old, next tracing.Gas }{prior, next})
+				}
+			},
+		}},
+	}
+	_, gasLeft, err := Call(pairing, []byte{0x00}, cfg)
+	if err == nil || err.Error() != "bad elliptic curve pairing size" {
+		t.Fatalf("Call error = %v, want the pairing precompile rejection", err)
+	}
+	if gasLeft != creation {
+		t.Errorf("gas left = %d, want %d (the halt returns the state reservoir)", gasLeft, creation)
+	}
+	if len(refunds) != 1 {
+		t.Fatalf("account-creation refund events = %d, want 1", len(refunds))
+	}
+	want := struct{ old, next tracing.Gas }{
+		old:  tracing.Gas{},
+		next: tracing.Gas{State: creation},
+	}
+	if refunds[0] != want {
+		t.Errorf("refund event = %+v, want %+v", refunds[0], want)
+	}
+}
+
+// TestAmsterdamRuntimeCreateReportsCreationRefund pins that a failed runtime
+// creation reports the account-creation state-gas refund to gas hooks, while a
+// successful fresh creation keeps the charge.
+func TestAmsterdamRuntimeCreateReportsCreationRefund(t *testing.T) {
+	const creation = params.AccountCreationSize * params.CostPerStateByte
+	type gasDelta struct{ prior, next tracing.Gas }
+	newConfig := func(t *testing.T, gasLimit uint64) (*Config, *[]gasDelta) {
+		t.Helper()
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		if err != nil {
+			t.Fatalf("failed to create state: %v", err)
+		}
+		refunds := new([]gasDelta)
+		cfg := &Config{
+			ChainConfig: params.TestChainConfig,
+			BlockNumber: big.NewInt(1),
+			GasLimit:    gasLimit,
+			State:       statedb,
+			EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+				OnGasChangeV2: func(prior, next tracing.Gas, reason tracing.GasChangeReason) {
+					if reason == tracing.GasChangeTxRefundAccountCreation {
+						*refunds = append(*refunds, gasDelta{prior, next})
+					}
+				},
+			}},
+		}
+		return cfg, refunds
+	}
+	t.Run("failed creation", func(t *testing.T) {
+		const gasLimit = params.MaxTxGas + 1_000_000
+		cfg, refunds := newConfig(t, gasLimit)
+		_, _, gasLeft, err := Create([]byte{byte(vm.INVALID)}, cfg)
+		var invalid *vm.ErrInvalidOpCode
+		if !errors.As(err, &invalid) {
+			t.Fatalf("Create error = %v, want an invalid-opcode halt", err)
+		}
+		if gasLeft != 1_000_000 {
+			t.Errorf("gas left = %d, want 1_000_000", gasLeft)
+		}
+		want := []gasDelta{{
+			prior: tracing.Gas{State: 1_000_000 - creation},
+			next:  tracing.Gas{State: 1_000_000},
+		}}
+		if !slices.Equal(*refunds, want) {
+			t.Errorf("creation refund events = %v, want %v", *refunds, want)
+		}
+	})
+	t.Run("successful creation", func(t *testing.T) {
+		const gasLimit = 300_000
+		cfg, refunds := newConfig(t, gasLimit)
+		if _, _, _, err := Create([]byte{byte(vm.STOP)}, cfg); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if len(*refunds) != 0 {
+			t.Errorf("creation refund events = %v, want none", *refunds)
+		}
+	})
+}
+
+// TestAmsterdamRuntimeCallMissingCodeReportsFailure pins that a top-level call
+// to an account (or delegated target) whose code blob cannot be loaded reports
+// the state error and a failed completion receipt instead of success.
+func TestAmsterdamRuntimeCallMissingCodeReportsFailure(t *testing.T) {
+	recipient := common.BytesToAddress([]byte("recipient"))
+	target := common.BytesToAddress([]byte("target"))
+	code := []byte{byte(vm.STOP)}
+	tests := []struct {
+		name      string
+		recipient common.Address
+		missing   common.Hash
+		setup     func(*state.StateDB)
+	}{
+		{
+			name:      "recipient code",
+			recipient: recipient,
+			missing:   crypto.Keccak256Hash(code),
+			setup:     func(db *state.StateDB) { db.SetCode(recipient, code) },
+		},
+		{
+			name:      "delegated target code",
+			recipient: recipient,
+			missing:   crypto.Keccak256Hash(code),
+			setup: func(db *state.StateDB) {
+				db.SetCode(target, code)
+				db.SetCode(recipient, types.AddressToDelegation(target))
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			disk := rawdb.NewMemoryDatabase()
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(disk))
+			if err != nil {
+				t.Fatalf("failed to create state: %v", err)
+			}
+			tt.setup(statedb)
+			root, err := statedb.Commit(1, false)
+			if err != nil {
+				t.Fatalf("failed to commit state: %v", err)
+			}
+			if err := statedb.Database().TrieDB().Commit(root, false); err != nil {
+				t.Fatalf("failed to flush trie: %v", err)
+			}
+			rawdb.DeleteCode(disk, tt.missing)
+			statedb, err = state.New(root, state.NewDatabase(disk))
+			if err != nil {
+				t.Fatalf("failed to reopen state: %v", err)
+			}
+			var (
+				receipt *types.Receipt
+				hookErr error
+			)
+			cfg := &Config{
+				ChainConfig: params.TestChainConfig,
+				BlockNumber: big.NewInt(1),
+				GasLimit:    300_000,
+				State:       statedb,
+				EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+					OnTxEnd: func(r *types.Receipt, err error) {
+						receipt, hookErr = r, err
+					},
+				}},
+			}
+			if _, _, err := Call(tt.recipient, nil, cfg); err == nil {
+				t.Fatal("Call succeeded with missing code")
+			} else if !strings.Contains(err.Error(), "can't load code hash") {
+				t.Errorf("Call error = %v, want a code read error", err)
+			}
+			if receipt == nil {
+				t.Fatal("OnTxEnd received no receipt")
+			}
+			if receipt.Status != types.ReceiptStatusFailed {
+				t.Errorf("receipt status = %d, want %d", receipt.Status, types.ReceiptStatusFailed)
+			}
+			if hookErr == nil {
+				t.Error("OnTxEnd error = nil, want the code read error")
+			}
+		})
+	}
+}
+
+// TestAmsterdamRuntimeStateErrorPrecedesFrameError pins that a state database
+// error latched during a frame that ends in REVERT or INVALID is returned and
+// passed to OnTxEnd, for both Call and Create.
+func TestAmsterdamRuntimeStateErrorPrecedesFrameError(t *testing.T) {
+	missing := common.BytesToAddress([]byte("missing"))
+	outer := common.BytesToAddress([]byte("outer"))
+	missingCode := []byte{byte(vm.STOP)}
+	newState := func(t *testing.T, code []byte, setOuter bool) *state.StateDB {
+		t.Helper()
+		disk := rawdb.NewMemoryDatabase()
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(disk))
+		if err != nil {
+			t.Fatalf("failed to create state: %v", err)
+		}
+		statedb.SetCode(missing, missingCode)
+		if setOuter {
+			statedb.SetCode(outer, code)
+		}
+		root, err := statedb.Commit(1, false)
+		if err != nil {
+			t.Fatalf("failed to commit state: %v", err)
+		}
+		if err := statedb.Database().TrieDB().Commit(root, false); err != nil {
+			t.Fatalf("failed to flush trie: %v", err)
+		}
+		rawdb.DeleteCode(disk, crypto.Keccak256Hash(missingCode))
+		statedb, err = state.New(root, state.NewDatabase(disk))
+		if err != nil {
+			t.Fatalf("failed to reopen state: %v", err)
+		}
+		return statedb
+	}
+	for _, tt := range []struct {
+		name   string
+		failOp vm.OpCode
+	}{
+		{name: "revert", failOp: vm.REVERT},
+		{name: "invalid", failOp: vm.INVALID},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			code := program.New().Call(nil, missing, 0, 0, 0, 0, 0).Op(vm.POP)
+			if tt.failOp == vm.REVERT {
+				code = code.Push(0).Push(0).Op(vm.REVERT)
+			} else {
+				code = code.Op(vm.INVALID)
+			}
+			frameCode := code.Bytes()
+			for _, op := range []string{"call", "create"} {
+				t.Run(op, func(t *testing.T) {
+					statedb := newState(t, frameCode, op == "call")
+					var (
+						receipt *types.Receipt
+						hookErr error
+					)
+					cfg := &Config{
+						ChainConfig: params.TestChainConfig,
+						BlockNumber: big.NewInt(1),
+						Origin:      common.BytesToAddress([]byte("origin")),
+						GasLimit:    300_000,
+						State:       statedb,
+						EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+							OnTxEnd: func(r *types.Receipt, err error) {
+								receipt, hookErr = r, err
+							},
+						}},
+					}
+					var callErr error
+					if op == "call" {
+						_, _, callErr = Call(outer, nil, cfg)
+					} else {
+						_, _, _, callErr = Create(frameCode, cfg)
+					}
+					if callErr == nil || !strings.Contains(callErr.Error(), "can't load code hash") {
+						t.Errorf("%s error = %v, want state code read error", op, callErr)
+					}
+					if hookErr == nil || !strings.Contains(hookErr.Error(), "can't load code hash") {
+						t.Errorf("%s OnTxEnd error = %v, want state code read error", op, hookErr)
+					}
+					if receipt == nil {
+						t.Fatal("OnTxEnd received no receipt")
+					}
+					if receipt.Status != types.ReceiptStatusFailed {
+						t.Errorf("%s receipt status = %d, want %d", op, receipt.Status, types.ReceiptStatusFailed)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestAmsterdamRuntimePreDispatchStateErrorPrecedesExit pins that pre-dispatch
+// early exits return and report a latched state error instead of reaching
+// OnTxEnd with out-of-gas or insufficient-balance errors.
+func TestAmsterdamRuntimePreDispatchStateErrorPrecedesExit(t *testing.T) {
+	missing := common.BytesToAddress([]byte("missing"))
+	missingCode := []byte{byte(vm.STOP)}
+	origin := common.BytesToAddress([]byte("origin"))
+	recipient := common.BytesToAddress([]byte("recipient"))
+	tests := []struct {
+		name    string
+		balance int64
+		value   int64
+		gas     uint64
+		call    func(*Config) error
+	}{
+		{
+			name:    "call unfunded transfer",
+			balance: 0,
+			value:   1,
+			gas:     300_000,
+			call: func(cfg *Config) error {
+				_, _, err := Call(recipient, nil, cfg)
+				return err
+			},
+		},
+		{
+			name:    "call out of gas",
+			balance: 1,
+			value:   1,
+			gas:     100_000,
+			call: func(cfg *Config) error {
+				_, _, err := Call(recipient, nil, cfg)
+				return err
+			},
+		},
+		{
+			name:    "create out of gas",
+			balance: 1,
+			value:   1,
+			gas:     100_000,
+			call: func(cfg *Config) error {
+				_, _, _, err := Create([]byte{byte(vm.STOP)}, cfg)
+				return err
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			disk := rawdb.NewMemoryDatabase()
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(disk))
+			if err != nil {
+				t.Fatalf("failed to create state: %v", err)
+			}
+			statedb.SetCode(missing, missingCode)
+			root, err := statedb.Commit(1, false)
+			if err != nil {
+				t.Fatalf("failed to commit state: %v", err)
+			}
+			if err := statedb.Database().TrieDB().Commit(root, false); err != nil {
+				t.Fatalf("failed to flush trie: %v", err)
+			}
+			rawdb.DeleteCode(disk, crypto.Keccak256Hash(missingCode))
+			statedb, err = state.New(root, state.NewDatabase(disk))
+			if err != nil {
+				t.Fatalf("failed to reopen state: %v", err)
+			}
+			statedb.SetBalance(origin, big.NewInt(tt.balance), 0)
+			var (
+				receipt *types.Receipt
+				hookErr error
+				latched bool
+			)
+			cfg := &Config{
+				ChainConfig: params.TestChainConfig,
+				BlockNumber: big.NewInt(1),
+				Origin:      origin,
+				GasLimit:    tt.gas,
+				Value:       big.NewInt(tt.value),
+				State:       statedb,
+				EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+					OnTxStart: func(*tracing.VMContext, *types.Transaction, common.Address) {
+						statedb.GetCode(missing)
+						latched = statedb.Error() != nil
+					},
+					OnTxEnd: func(r *types.Receipt, err error) {
+						receipt, hookErr = r, err
+					},
+				}},
+			}
+			callErr := tt.call(cfg)
+			if !latched {
+				t.Fatal("state error was not latched before dispatch")
+			}
+			if callErr == nil || !strings.Contains(callErr.Error(), "can't load code hash") {
+				t.Errorf("error = %v, want state code read error", callErr)
+			}
+			if hookErr == nil || !strings.Contains(hookErr.Error(), "can't load code hash") {
+				t.Errorf("OnTxEnd error = %v, want state code read error", hookErr)
+			}
+			if receipt == nil {
+				t.Fatal("OnTxEnd received no receipt")
+			}
+			if receipt.Status != types.ReceiptStatusFailed {
+				t.Errorf("receipt status = %d, want %d", receipt.Status, types.ReceiptStatusFailed)
+			}
+		})
+	}
+}
+
+// TestAmsterdamRuntimeCreateRejectedRestoresEntryGas pins that a pre-execution
+// CREATE rejection after the creation charge restores the entry gas split
+// instead of refunding the charge into the state reservoir.
+func TestAmsterdamRuntimeCreateRejectedRestoresEntryGas(t *testing.T) {
+	const gasLimit = 300_000
+	const creation = params.AccountCreationSize * params.CostPerStateByte
+	origin := common.BytesToAddress([]byte("origin"))
+	tests := []struct {
+		name    string
+		wantErr error
+		reject  func(*state.StateDB)
+	}{
+		{
+			name:    "insufficient balance",
+			wantErr: vm.ErrInsufficientBalance,
+			reject:  func(db *state.StateDB) { db.SetBalance(origin, new(big.Int), 0) },
+		},
+		{
+			name:    "nonce overflow",
+			wantErr: vm.ErrNonceUintOverflow,
+			reject:  func(db *state.StateDB) { db.SetNonce(origin, math.MaxUint64, 0) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			if err != nil {
+				t.Fatalf("failed to create state: %v", err)
+			}
+			statedb.SetBalance(origin, big.NewInt(1), 0)
+			type gasDelta struct{ prior, next tracing.Gas }
+			var (
+				runtimeChanges []gasDelta
+				refunds        []gasDelta
+				receipt        *types.Receipt
+				rejected       bool
+			)
+			cfg := &Config{
+				ChainConfig: params.TestChainConfig,
+				BlockNumber: big.NewInt(1),
+				Origin:      origin,
+				GasLimit:    gasLimit,
+				Value:       big.NewInt(1),
+				State:       statedb,
+				EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+					OnGasChangeV2: func(prior, next tracing.Gas, reason tracing.GasChangeReason) {
+						switch reason {
+						case tracing.GasChangeTxRuntimeGas:
+							runtimeChanges = append(runtimeChanges, gasDelta{prior, next})
+							if !rejected {
+								rejected = true
+								tt.reject(statedb)
+							}
+						case tracing.GasChangeTxRefundAccountCreation:
+							refunds = append(refunds, gasDelta{prior, next})
+						}
+					},
+					OnTxEnd: func(r *types.Receipt, _ error) {
+						receipt = r
+					},
+				}},
+			}
+			if _, _, gasLeft, err := Create([]byte{byte(vm.STOP)}, cfg); !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Create error = %v, want %v", err, tt.wantErr)
+			} else if gasLeft != gasLimit {
+				t.Errorf("gas left = %d, want %d", gasLeft, gasLimit)
+			}
+			if receipt == nil {
+				t.Fatal("OnTxEnd received no receipt")
+			}
+			if receipt.Status != types.ReceiptStatusFailed || receipt.GasUsed != 0 {
+				t.Errorf("receipt = %+v, want failed with gas used 0", receipt)
+			}
+			entry := tracing.Gas{Regular: gasLimit}
+			charged := tracing.Gas{Regular: gasLimit - creation}
+			if want := []gasDelta{{entry, charged}}; !slices.Equal(runtimeChanges, want) {
+				t.Errorf("runtime gas changes = %v, want %v", runtimeChanges, want)
+			}
+			if want := []gasDelta{{charged, entry}}; !slices.Equal(refunds, want) {
+				t.Errorf("creation refunds = %v, want %v", refunds, want)
+			}
+		})
+	}
+}
+
+// TestAmsterdamRuntimeExecuteChargesRecipient pins that runtime.Execute applies
+// the EIP-2780 account-creation state gas to its synthetic recipient: an
+// empty-code recipient is charged, a nonempty-code recipient is exempt, and an
+// unaffordable charge halts before dispatch with a balanced top-level frame.
+func TestAmsterdamRuntimeExecuteChargesRecipient(t *testing.T) {
+	const creation = params.AccountCreationSize * params.CostPerStateByte
+	recipient := common.BytesToAddress([]byte("contract"))
+	newConfig := func(t *testing.T, gas uint64, tracer *tracing.Hooks) (*Config, *uint64) {
+		t.Helper()
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		if err != nil {
+			t.Fatalf("failed to create state: %v", err)
+		}
+		cfg := &Config{
+			ChainConfig: params.TestChainConfig,
+			BlockNumber: big.NewInt(1),
+			Origin:      common.BytesToAddress([]byte("origin")),
+			GasLimit:    gas,
+			Value:       big.NewInt(1),
+			State:       statedb,
+		}
+		statedb.SetBalance(cfg.Origin, big.NewInt(1), 0)
+		gasUsed := new(uint64)
+		if tracer == nil {
+			tracer = &tracing.Hooks{}
+		}
+		tracer.OnTxEnd = func(receipt *types.Receipt, err error) {
+			if receipt != nil {
+				*gasUsed = receipt.GasUsed
+			}
+		}
+		cfg.EVMConfig.Tracer = tracer
+		return cfg, gasUsed
+	}
+	t.Run("unaffordable", func(t *testing.T) {
+		var (
+			enters, exits int
+			hookErr       error
+		)
+		tracer := &tracing.Hooks{
+			OnEnter: func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) { enters++ },
+			OnExit:  func(int, []byte, uint64, error, bool) { exits++ },
+		}
+		cfg, gasUsed := newConfig(t, 100_000, tracer)
+		cfg.EVMConfig.Tracer.OnTxEnd = func(receipt *types.Receipt, err error) {
+			*gasUsed = receipt.GasUsed
+			hookErr = err
+		}
+		if _, _, err := Execute(nil, nil, cfg); !errors.Is(err, vm.ErrOutOfGas) {
+			t.Fatalf("Execute error = %v, want %v", err, vm.ErrOutOfGas)
+		}
+		if enters != 1 || exits != 1 {
+			t.Errorf("trace frames: %d enter, %d exit; want one balanced top-level frame", enters, exits)
+		}
+		if *gasUsed != 100_000 {
+			t.Errorf("receipt gas = %d, want 100_000", *gasUsed)
+		}
+		if hookErr != nil {
+			t.Errorf("OnTxEnd error = %v, want nil for a settled frame halt", hookErr)
+		}
+		if cfg.State.Exist(recipient) {
+			t.Errorf("recipient account exists after the halted transfer")
+		}
+	})
+	t.Run("unfunded with unaffordable charge", func(t *testing.T) {
+		var enters, exits int
+		tracer := &tracing.Hooks{
+			OnEnter: func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) { enters++ },
+			OnExit:  func(int, []byte, uint64, error, bool) { exits++ },
+		}
+		cfg, gasUsed := newConfig(t, 100_000, tracer)
+		cfg.State.SetBalance(cfg.Origin, new(big.Int), 0)
+		if _, _, err := Execute(nil, nil, cfg); !errors.Is(err, vm.ErrInsufficientBalance) {
+			t.Fatalf("Execute error = %v, want %v", err, vm.ErrInsufficientBalance)
+		}
+		if enters != 1 || exits != 1 {
+			t.Errorf("trace frames: %d enter, %d exit; want one balanced top-level frame", enters, exits)
+		}
+		if *gasUsed != 0 {
+			t.Errorf("receipt gas = %d, want 0", *gasUsed)
+		}
+		if cfg.State.Exist(recipient) {
+			t.Errorf("recipient account exists after the rejected transfer")
+		}
+	})
+	t.Run("existing account is preserved", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t, 100_000, nil)
+		cfg.State.SetBalance(recipient, big.NewInt(7), 0)
+		if _, _, err := Execute(nil, nil, cfg); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if *gasUsed != 0 {
+			t.Errorf("receipt gas = %d, want 0 (an existing recipient pays no creation charge)", *gasUsed)
+		}
+		if balance := cfg.State.GetBalance(recipient); balance.Cmp(big.NewInt(8)) != 0 {
+			t.Errorf("recipient balance = %v, want 8 (7 preserved, 1 transferred)", balance)
+		}
+	})
+	t.Run("charged", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t, 300_000, nil)
+		if _, _, err := Execute(nil, nil, cfg); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if *gasUsed != creation {
+			t.Errorf("receipt gas = %d, want %d", *gasUsed, creation)
+		}
+		if balance := cfg.State.GetBalance(recipient); balance.Cmp(big.NewInt(1)) != 0 {
+			t.Errorf("recipient balance = %v, want 1", balance)
+		}
+	})
+	t.Run("nonempty code is exempt", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t, 100_000, nil)
+		if _, _, err := Execute([]byte{byte(vm.STOP)}, nil, cfg); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if *gasUsed != 0 {
+			t.Errorf("receipt gas = %d, want 0", *gasUsed)
+		}
+	})
+	t.Run("delegation designator pays the target access", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t, 300_000, nil)
+		target := common.BytesToAddress([]byte("target"))
+		cfg.State.SetCode(target, []byte{byte(vm.STOP)})
+		if _, _, err := Execute(types.AddressToDelegation(target), nil, cfg); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if *gasUsed != params.ColdAccountAccessAmsterdam {
+			t.Errorf("receipt gas = %d, want %d", *gasUsed, params.ColdAccountAccessAmsterdam)
+		}
+		if !cfg.State.AddressInAccessList(target) {
+			t.Errorf("delegation target was not warmed")
+		}
+	})
+	t.Run("replacement code is priced after install", func(t *testing.T) {
+		cfg, gasUsed := newConfig(t, 300_000, nil)
+		cfg.State.SetCode(recipient, []byte{byte(vm.STOP)})
+		if _, _, err := Execute(nil, nil, cfg); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		// The old code is cleared before dispatch, so the recipient is empty
+		// at frame entry and the creation charge applies.
+		if *gasUsed != creation {
+			t.Errorf("receipt gas = %d, want %d", *gasUsed, creation)
+		}
+		if code := cfg.State.GetCode(recipient); len(code) != 0 {
+			t.Errorf("recipient code = %x, want it cleared", code)
+		}
+		if balance := cfg.State.GetBalance(recipient); balance.Cmp(big.NewInt(1)) != 0 {
+			t.Errorf("recipient balance = %v, want 1", balance)
+		}
+	})
+	t.Run("unaffordable replacement keeps the old code", func(t *testing.T) {
+		cfg, _ := newConfig(t, 100_000, nil)
+		old := []byte{byte(vm.STOP)}
+		cfg.State.SetCode(recipient, old)
+		if _, _, err := Execute(nil, nil, cfg); !errors.Is(err, vm.ErrOutOfGas) {
+			t.Fatalf("Execute error = %v, want %v", err, vm.ErrOutOfGas)
+		}
+		if code := cfg.State.GetCode(recipient); !bytes.Equal(code, old) {
+			t.Errorf("recipient code = %x, want the supplied code %x preserved", code, old)
+		}
+	})
+}
+
+// TestAmsterdamRuntimeExecuteRollbackKeepsCode pins that reverting a snapshot
+// around Execute restores a recipient whose committed code was not cached
+// before the replacement was installed.
+func TestAmsterdamRuntimeExecuteRollbackKeepsCode(t *testing.T) {
+	recipient := common.BytesToAddress([]byte("contract"))
+	old := []byte{byte(vm.PUSH1), 0x00, byte(vm.STOP)}
+	db := state.NewDatabaseForTesting()
+	statedb, err := state.New(types.EmptyRootHash, db)
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	statedb.SetCode(recipient, old)
+	root, err := statedb.Commit(1, false)
+	if err != nil {
+		t.Fatalf("failed to commit state: %v", err)
+	}
+	statedb, err = state.New(root, db)
+	if err != nil {
+		t.Fatalf("failed to reopen state: %v", err)
+	}
+	cfg := &Config{
+		ChainConfig: params.TestChainConfig,
+		BlockNumber: big.NewInt(1),
+		GasLimit:    100_000,
+		State:       statedb,
+	}
+	replacement := []byte{byte(vm.STOP)}
+	snapshot := statedb.Snapshot()
+	if _, _, err := Execute(replacement, nil, cfg); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if code := statedb.GetCode(recipient); !bytes.Equal(code, replacement) {
+		t.Errorf("recipient code after Execute = %x, want %x", code, replacement)
+	}
+	statedb.RevertToSnapshot(snapshot)
+	if code := statedb.GetCode(recipient); !bytes.Equal(code, old) {
+		t.Errorf("recipient code after revert = %x, want %x", code, old)
+	}
+}
+
+// TestAmsterdamRuntimeExecuteMissingOldCodeRuns pins that Execute installs and
+// runs caller-supplied replacement code even when the replaced account's old
+// code blob cannot be loaded, and that a snapshot revert restores its committed
+// code hash.
+func TestAmsterdamRuntimeExecuteMissingOldCodeRuns(t *testing.T) {
+	recipient := common.BytesToAddress([]byte("contract"))
+	old := []byte{byte(vm.STOP)}
+	disk := rawdb.NewMemoryDatabase()
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(disk))
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	statedb.SetCode(recipient, old)
+	root, err := statedb.Commit(1, false)
+	if err != nil {
+		t.Fatalf("failed to commit state: %v", err)
+	}
+	if err := statedb.Database().TrieDB().Commit(root, false); err != nil {
+		t.Fatalf("failed to flush trie: %v", err)
+	}
+	rawdb.DeleteCode(disk, crypto.Keccak256Hash(old))
+	statedb, err = state.New(root, state.NewDatabase(disk))
+	if err != nil {
+		t.Fatalf("failed to reopen state: %v", err)
+	}
+	cfg := &Config{
+		ChainConfig: params.TestChainConfig,
+		BlockNumber: big.NewInt(1),
+		GasLimit:    300_000,
+		State:       statedb,
+	}
+	var (
+		enters      int
+		hookReceipt *types.Receipt
+		hookErr     error
+	)
+	cfg.EVMConfig.Tracer = &tracing.Hooks{
+		OnEnter: func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) { enters++ },
+		OnTxEnd: func(receipt *types.Receipt, err error) {
+			hookReceipt = receipt
+			hookErr = err
+		},
+	}
+	snapshot := statedb.Snapshot()
+	replacement := []byte{
+		byte(vm.PUSH1), 0x2a,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.MSTORE),
+		byte(vm.PUSH1), 0x20,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.RETURN),
+	}
+	ret, _, err := Execute(replacement, nil, cfg)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	wantRet := make([]byte, 32)
+	wantRet[31] = 0x2a
+	if !bytes.Equal(ret, wantRet) {
+		t.Errorf("Execute return = %x, want %x", ret, wantRet)
+	}
+	if enters != 1 {
+		t.Errorf("trace frames entered = %d, want 1", enters)
+	}
+	if hookReceipt == nil {
+		t.Fatal("OnTxEnd received no receipt")
+	}
+	if hookErr != nil {
+		t.Errorf("OnTxEnd error = %v, want nil", hookErr)
+	}
+	if hookReceipt.Status != types.ReceiptStatusSuccessful {
+		t.Errorf("receipt status = %d, want %d", hookReceipt.Status, types.ReceiptStatusSuccessful)
+	}
+	if code := statedb.GetCode(recipient); !bytes.Equal(code, replacement) {
+		t.Errorf("recipient code = %x, want %x", code, replacement)
+	}
+	if statedb.Error() != nil {
+		t.Errorf("state error = %v, want nil", statedb.Error())
+	}
+	statedb.RevertToSnapshot(snapshot)
+	if hash := statedb.GetCodeHash(recipient); hash != crypto.Keccak256Hash(old) {
+		t.Errorf("recipient code hash after revert = %x, want %x", hash, crypto.Keccak256Hash(old))
+	}
+}
+
+// TestRuntimeExecuteLegacySetup pins the pre-Amsterdam Execute setup: the
+// synthetic account is replaced, so a reused StateDB does not carry storage
+// between executions, and a balance rejection still leaves the supplied code
+// installed, as the merge-base helper did.
+func TestRuntimeExecuteLegacySetup(t *testing.T) {
+	recipient := common.BytesToAddress([]byte("contract"))
+	newConfig := func(t *testing.T) *Config {
+		t.Helper()
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		if err != nil {
+			t.Fatalf("failed to create state: %v", err)
+		}
+		return &Config{
+			BlockNumber: big.NewInt(1),
+			GasLimit:    300_000,
+			State:       statedb,
+		}
+	}
+	t.Run("storage does not leak between executions", func(t *testing.T) {
+		cfg := newConfig(t)
+		store := []byte{
+			byte(vm.PUSH1), 0x01, byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+			byte(vm.STOP),
+		}
+		if _, _, err := Execute(store, nil, cfg); err != nil {
+			t.Fatalf("Execute(store): %v", err)
+		}
+		load := []byte{
+			byte(vm.PUSH1), 0x00, byte(vm.SLOAD),
+			byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+			byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+		}
+		ret, _, err := Execute(load, nil, cfg)
+		if err != nil {
+			t.Fatalf("Execute(load): %v", err)
+		}
+		if slot := new(big.Int).SetBytes(ret); slot.Sign() != 0 {
+			t.Errorf("slot 0 = %v, want 0 after the account replacement", slot)
+		}
+	})
+	t.Run("rejected transfer keeps the installed code", func(t *testing.T) {
+		cfg := newConfig(t)
+		cfg.Value = big.NewInt(1)
+		code := []byte{byte(vm.STOP)}
+		if _, _, err := Execute(code, nil, cfg); !errors.Is(err, vm.ErrInsufficientBalance) {
+			t.Fatalf("Execute error = %v, want %v", err, vm.ErrInsufficientBalance)
+		}
+		if have := cfg.State.GetCode(recipient); !bytes.Equal(have, code) {
+			t.Errorf("recipient code = %x, want %x", have, code)
+		}
+	})
+}
+
+// TestAmsterdamRuntimeExecuteReuseKeepsStorage pins that reusing one StateDB
+// across Amsterdam Execute calls keeps the synthetic account's storage: only
+// its code is replaced.
+func TestAmsterdamRuntimeExecuteReuseKeepsStorage(t *testing.T) {
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	cfg := &Config{
+		ChainConfig: params.TestChainConfig,
+		BlockNumber: big.NewInt(1),
+		GasLimit:    300_000,
+		State:       statedb,
+	}
+	increment := []byte{
+		byte(vm.PUSH1), 0x00, byte(vm.SLOAD),
+		byte(vm.PUSH1), 0x01, byte(vm.ADD),
+		byte(vm.DUP1),
+		byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+		byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	}
+	for i, want := range []int64{1, 2} {
+		ret, _, err := Execute(increment, nil, cfg)
+		if err != nil {
+			t.Fatalf("Execute #%d: %v", i+1, err)
+		}
+		if got := new(big.Int).SetBytes(ret); got.Cmp(big.NewInt(want)) != 0 {
+			t.Errorf("Execute #%d return = %v, want %d", i+1, got, want)
+		}
+	}
+}
+
+// TestRuntimeHaltTracerValueSnapshot pins that the synthetic halt hands the
+// tracer a detached frame-entry value: reusing cfg.Value for the next call must
+// not rewrite the value already reported for the halt.
+func TestRuntimeHaltTracerValueSnapshot(t *testing.T) {
+	tests := []struct {
+		name   string
+		funded bool
+	}{
+		{"charge halt", true},
+		{"balance rejection", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			if err != nil {
+				t.Fatalf("failed to create state: %v", err)
+			}
+			cfg := &Config{
+				ChainConfig: params.TestChainConfig,
+				BlockNumber: big.NewInt(1),
+				GasLimit:    100_000,
+				Value:       big.NewInt(1),
+				State:       statedb,
+			}
+			if tt.funded {
+				statedb.SetBalance(cfg.Origin, big.NewInt(1), 0)
+			}
+			var traced *big.Int
+			cfg.EVMConfig.Tracer = &tracing.Hooks{
+				OnEnter: func(_ int, _ byte, _, _ common.Address, _ []byte, _ uint64, value *big.Int) {
+					traced = value
+				},
+			}
+			if _, _, err := Execute(nil, nil, cfg); err == nil {
+				t.Fatal("Execute: want a halt")
+			}
+			if traced == nil {
+				t.Fatal("OnEnter received no call value")
+			}
+			cfg.Value.SetInt64(2)
+			if traced.Cmp(big.NewInt(1)) != 0 {
+				t.Errorf("traced value = %v, want 1 (detached from cfg.Value)", traced)
+			}
+		})
+	}
 }
 
 func TestDefaults(t *testing.T) {

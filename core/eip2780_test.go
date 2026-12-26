@@ -584,7 +584,7 @@ func TestCallRecipientFailedCallRefundsCreation(t *testing.T) {
 				reason: reason,
 			}
 			switch reason {
-			case tracing.GasChangeRefundAccountCreation:
+			case tracing.GasChangeTxRefundAccountCreation:
 				refunds = append(refunds, event)
 			case tracing.GasChangeCallFailedExecution:
 				drains = append(drains, event)
@@ -613,7 +613,7 @@ func TestCallRecipientFailedCallRefundsCreation(t *testing.T) {
 	}
 	// The whole charge spilled into regular gas, so the refund refills it and
 	// the halt drain then burns it.
-	if want := (txGasEvent{new: creation, reason: tracing.GasChangeRefundAccountCreation}); len(refunds) != 1 || refunds[0] != want {
+	if want := (txGasEvent{new: creation, reason: tracing.GasChangeTxRefundAccountCreation}); len(refunds) != 1 || refunds[0] != want {
 		t.Fatalf("account-creation refund events = %v, want [%+v]", refunds, want)
 	}
 	wantDrains := []txGasEvent{
