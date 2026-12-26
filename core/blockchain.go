@@ -82,7 +82,7 @@ var (
 	blockReorgAddMeter  = metrics.NewRegisteredMeter("chain/reorg/add", nil)
 	blockReorgDropMeter = metrics.NewRegisteredMeter("chain/reorg/drop", nil)
 
-	// Reorgs that moved the head onto the XDPoS committed branch.
+	// Reorgs that put the XDPoS committed block on the canonical chain.
 	blockReorgCommittedMeter = metrics.NewRegisteredMeter("chain/reorg/committed", nil)
 
 	// Blocks a futureBlocksLoop pass took out of the queue for good: the queue is the only
@@ -2746,9 +2746,9 @@ var testHookAfterSingleBlockTrace atomic.Pointer[func(*BlockChain)]
 // this is the single place that writes the head after a reorg.
 //
 // The error is returned unwrapped so each caller can classify it: writeBlockWithState wraps
-// errCommittedReorg in ErrLocalInsertRefused and keeps both matchable with errors.Is;
-// writeKnownBlock passes the two chain-inconsistency sentinels up untouched and turns any
-// other error into ErrLocalInsertRefused carrying only its text.
+// errCommittedReorg in ErrLocalInsertRefused; writeKnownBlock passes the two
+// chain-inconsistency sentinels up untouched and wraps any other error in
+// ErrLocalInsertRefused. Both keep the wrapped error matchable with errors.Is.
 //
 // critMsg is the caller's own text for the log.Crit below, kept verbatim so the message a
 // halted node prints still says which adoption path reached the gap block.
@@ -5424,9 +5424,9 @@ func (bc *BlockChain) reorgLocked(oldHead, newHead *types.Header, committed *typ
 		blockReorgAddMeter.Mark(int64(len(newChain)))
 		blockReorgDropMeter.Mark(int64(len(oldChain)))
 		blockReorgMeter.Mark(1)
-		// refuseCommittedReorg passed, so a new chain that replaces the block at the committed
-		// height puts the committed block there.
-		if committed != nil && committed.Number != nil && headerAtNumber(oldChain, committed.Number) != nil {
+		// refuseCommittedReorg passed, so a block the new chain has at the committed height is the
+		// committed block.
+		if committed != nil && committed.Number != nil && headerAtNumber(newChain, committed.Number) != nil {
 			blockReorgCommittedMeter.Mark(1)
 		}
 	} else if len(newChain) > 0 {

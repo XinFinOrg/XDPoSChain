@@ -817,8 +817,12 @@ func TestCommittedBranchWithHeadBelowCommit(t *testing.T) {
 		}
 	}
 
+	before := blockReorgCommittedMeter.Snapshot().Count()
 	if n, err := chain.InsertChain(fork[2:]); err != nil {
 		t.Fatalf("block %d: failed to insert the fork's #4': %v", n, err)
 	}
 	assertCanonical(t, chain, append([]*types.Block{main[0]}, fork...))
+	if after := blockReorgCommittedMeter.Snapshot().Count(); after != before+1 {
+		t.Fatalf("the reorg from below the committed height was not counted once: %d -> %d", before, after)
+	}
 }

@@ -169,9 +169,9 @@ func TestClassifyInsertErr(t *testing.T) {
 }
 
 // TestClassifyInsertErrUnwraps pins that the table keeps matching through the wrapping the
-// insertion paths do: writeKnownBlock reports a refused reorg as "%w: %v", insertSideChain
-// reports a block dated ahead of the local clock as "%w: %w", and the downloader wraps
-// whatever InsertChain returned into errInvalidChain before anyone looks at it again.
+// insertion paths do: writeKnownBlock reports a refused reorg and insertSideChain a block dated
+// ahead of the local clock as "%w: %w", and the downloader wraps whatever InsertChain returned
+// into errInvalidChain before anyone looks at it again.
 func TestClassifyInsertErrUnwraps(t *testing.T) {
 	tests := []struct {
 		name string
