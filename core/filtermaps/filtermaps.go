@@ -17,9 +17,11 @@
 package filtermaps
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -883,6 +885,17 @@ func (f *FilterMaps) deleteTailEpoch(epoch uint32) (bool, error) {
 	}
 }
 
+// tryExportCheckpoints attempts a checkpoint export for the current finalized block.
+func (f *FilterMaps) tryExportCheckpoints() {
+	if f.finalBlock == f.lastFinal {
+		return
+	}
+	f.lastFinal = f.finalBlock
+	if f.exportFileName != "" {
+		f.exportCheckpoints()
+	}
+}
+
 // exportCheckpoints exports epoch checkpoints in the format used by checkpoints.go.
 //
 // Note: acquiring the indexLock read lock is unnecessary here, as this function
@@ -897,15 +910,8 @@ func (f *FilterMaps) exportCheckpoints() {
 	if epochCount == f.lastFinalEpoch {
 		return
 	}
-	w, err := os.Create(f.exportFileName)
-	if err != nil {
-		log.Error("Error creating checkpoint export file", "name", f.exportFileName, "error", err)
-		return
-	}
-	defer w.Close()
-
-	log.Info("Exporting log index checkpoints", "epochs", epochCount, "file", f.exportFileName)
-	w.WriteString("[\n")
+	var buf bytes.Buffer
+	buf.WriteString("[\n")
 	comma := ","
 	for epoch := uint32(0); epoch < epochCount; epoch++ {
 		lastBlock, lastBlockId, err := f.getLastBlockOfMap(f.lastEpochMap(epoch))
@@ -921,8 +927,151 @@ func (f *FilterMaps) exportCheckpoints() {
 		if epoch == epochCount-1 {
 			comma = ""
 		}
-		w.WriteString(fmt.Sprintf("{\"blockNumber\": %d, \"blockId\": \"0x%064x\", \"firstIndex\": %d}%s\n", lastBlock, lastBlockId, lvPtr, comma))
+		fmt.Fprintf(&buf, "{\"blockNumber\": %d, \"blockId\": \"0x%064x\", \"firstIndex\": %d}%s\n", lastBlock, lastBlockId, lvPtr, comma)
 	}
-	w.WriteString("]\n")
+	buf.WriteString("]\n")
+
+	log.Info("Exporting log index checkpoints", "epochs", epochCount, "file", f.exportFileName)
+	if err := writeFileAtomically(f.exportFileName, buf.Bytes()); err != nil {
+		log.Error("Error writing checkpoint export file", "name", f.exportFileName, "error", err)
+		return
+	}
 	f.lastFinalEpoch = epochCount
+}
+
+// resolvePath returns the file path refers to after following symlinks,
+// including a dangling final link.
+func resolvePath(path string) (string, error) {
+	// Stat makes the kernel walk path first, so a traversal refusal on a symlink
+	// that Lstat and Readlink can still inspect (for example Linux
+	// fs.protected_symlinks) is returned instead of bypassed by manual resolution.
+	if _, err := os.Stat(path); err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	for links := 0; ; links++ {
+		if links > 255 {
+			return "", errors.New("too many levels of symbolic links")
+		}
+		dir, base := filepath.Split(path)
+		if dir == "" {
+			dir = "."
+		}
+		dir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return "", err
+		}
+		path = filepath.Join(dir, base)
+		info, err := os.Lstat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return path, nil
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return path, nil
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(target) {
+			target = resolveSymlinkTarget(dir, target)
+		}
+		path = target
+	}
+}
+
+func resolveSymlinkTarget(dir, target string) string {
+	// Windows root-relative targets (such as `\data`) resolve from the link's
+	// volume root rather than its directory.
+	if target != "" && os.IsPathSeparator(target[0]) && filepath.VolumeName(target) == "" {
+		vol := filepath.VolumeName(dir)
+		if vol == "" {
+			if wd, err := os.Getwd(); err == nil {
+				vol = filepath.VolumeName(wd)
+			}
+		}
+		if vol != "" {
+			return vol + target
+		}
+	}
+	return dir + string(filepath.Separator) + target
+}
+
+type atomicTempFile interface {
+	Write([]byte) (int, error)
+	Name() string
+	Chmod(os.FileMode) error
+	Sync() error
+	Close() error
+}
+
+var atomicFileHooks = struct {
+	createTemp func(string, string) (atomicTempFile, error)
+	rename     func(string, string) error
+}{
+	createTemp: func(dir, pattern string) (atomicTempFile, error) {
+		return os.CreateTemp(dir, pattern)
+	},
+	rename: os.Rename,
+}
+
+// writeFileAtomically writes data to a temporary file and renames it over path.
+// If path is a symlink, the link is kept and its target is replaced.
+// An existing destination's mode is preserved; a new file is created with mode 0o600.
+// An existing destination that is not a regular file is rejected.
+func writeFileAtomically(path string, data []byte) error {
+	path, err := resolvePath(path)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	tmp, err := atomicFileHooks.createTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+
+	preserveMode := false
+	var perm os.FileMode
+	if info, err := os.Stat(path); err == nil {
+		// Renaming over a FIFO, socket or device would replace the endpoint with
+		// a regular file, so refuse instead of dropping the destination.
+		if !info.Mode().IsRegular() {
+			tmp.Close()
+			return fmt.Errorf("destination %s is not a regular file (%s)", path, info.Mode())
+		}
+		perm = info.Mode().Perm()
+		preserveMode = true
+	} else if !os.IsNotExist(err) {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if preserveMode {
+		if err := tmp.Chmod(perm); err != nil {
+			tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := atomicFileHooks.rename(tmpName, path); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
 }

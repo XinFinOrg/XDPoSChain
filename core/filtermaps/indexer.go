@@ -72,12 +72,7 @@ func (f *FilterMaps) indexerLoop() {
 				return
 			}
 		} else {
-			if f.finalBlock != f.lastFinal {
-				if f.exportFileName != "" {
-					f.exportCheckpoints()
-				}
-				f.lastFinal = f.finalBlock
-			}
+			f.tryExportCheckpoints()
 			f.targetMetadataChanged = false
 			// always attempt unindexing before indexing the tail in order to
 			// ensure that a potentially dirty previously unindexed epoch is
