@@ -1,6 +1,7 @@
 package engine_v2
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -9,6 +10,11 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
 )
+
+// errEpochSwitchHeaderNotFound reports that getEpochSwitchInfo, or one of its recursive
+// calls, could not read a header by hash from this node's database. Callers that walk this
+// node's own chain mark it as missing history; it is left untyped for header verification.
+var errEpochSwitchHeaderNotFound = errors.New("[getEpochSwitchInfo] can not find header from db")
 
 // Given header and its hash, get epoch switch info from the epoch switch block of that epoch,
 // headers is allow to be nil. if not nil, headers contain header (as last item) and its parents if any, which can be used to avoid
@@ -27,7 +33,7 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 		log.Debug("[getEpochSwitchInfo] header doesn't provide, get header by hash", "hash", hash.Hex())
 		h = chain.GetHeaderByHash(hash)
 		if h == nil {
-			return nil, fmt.Errorf("[getEpochSwitchInfo] can not find header from db hash %v", hash.Hex())
+			return nil, fmt.Errorf("%w hash %v", errEpochSwitchHeaderNotFound, hash.Hex())
 		}
 	} else {
 		if h.Hash() != hash {

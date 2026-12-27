@@ -78,7 +78,7 @@ var RangeTestParams = Params{
 	logMapWidth:        24,
 	logMapsPerEpoch:    0,
 	logValuesPerMap:    0,
-	baseRowGroupSize:   32,
+	baseRowGroupSize:   1,
 	baseRowLengthRatio: 16, // baseRowLength >= 1
 	logLayerDiff:       4,
 }
@@ -117,6 +117,9 @@ func (p *Params) sanitize() error {
 	}
 	if p.baseRowGroupSize == 0 || (p.baseRowGroupSize&(p.baseRowGroupSize-1)) != 0 {
 		return fmt.Errorf("invalid configuration: baseRowGroupSize (%d) must be a power of 2", p.baseRowGroupSize)
+	}
+	if p.baseRowGroupSize > p.mapsPerEpoch {
+		return fmt.Errorf("invalid configuration: baseRowGroupSize (%d) must not exceed mapsPerEpoch (%d)", p.baseRowGroupSize, p.mapsPerEpoch)
 	}
 	return nil
 }

@@ -145,3 +145,19 @@ func TestPotentialMatches(t *testing.T) {
 		t.Fatalf("False positive rate out of expected range (got %d, expected %d +-50%%)", falsePositives, expFalse)
 	}
 }
+
+func TestParamsSanitizeBaseRowGroup(t *testing.T) {
+	for _, params := range []Params{DefaultParams, RangeTestParams} {
+		if err := params.sanitize(); err != nil {
+			t.Fatalf("valid params rejected: %v", err)
+		}
+		if params.baseRowGroupSize > params.mapsPerEpoch {
+			t.Fatalf("baseRowGroupSize %d exceeds mapsPerEpoch %d", params.baseRowGroupSize, params.mapsPerEpoch)
+		}
+	}
+	bad := RangeTestParams
+	bad.baseRowGroupSize = 32
+	if err := bad.sanitize(); err == nil {
+		t.Fatal("params with baseRowGroupSize larger than mapsPerEpoch were accepted")
+	}
+}
