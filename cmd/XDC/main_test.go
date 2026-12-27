@@ -89,6 +89,37 @@ func TestQUICZeroBrowserLimitDumpConfig(t *testing.T) {
 	}
 }
 
+// This test checks that dumpconfig omits the default LogNoHistory value while
+// preserving an explicit disable setting.
+func TestDumpConfigLogNoHistory(t *testing.T) {
+	XDC := runXDC(t, "dumpconfig")
+	_, groups := XDC.ExpectRegexp(`(?s)(.*)`)
+	XDC.ExpectExit()
+	if have, want := XDC.ExitStatus(), 0; have != want {
+		t.Fatalf("exit error, have %d want %d", have, want)
+	}
+	if strings.Contains(groups[1], "LogNoHistory =") {
+		t.Fatalf("dumpconfig wrote default LogNoHistory value:\n%s", groups[1])
+	}
+
+	XDC = runXDC(t, "--history-logs-disable", "dumpconfig")
+	XDC.ExpectRegexp(`LogNoHistory = true`)
+	XDC.WaitExit()
+	if have, want := XDC.ExitStatus(), 0; have != want {
+		t.Fatalf("exit error, have %d want %d", have, want)
+	}
+}
+
+// This test checks that dumpconfig preserves an explicit unlimited range limit.
+func TestRangeLimitZeroDumpConfig(t *testing.T) {
+	XDC := runXDC(t, "--rpc-rangelimit", "0", "dumpconfig")
+	XDC.ExpectRegexp(`RangeLimit = 0\r?\n`)
+	XDC.WaitExit()
+	if have, want := XDC.ExitStatus(), 0; have != want {
+		t.Fatalf("exit error, have %d want %d", have, want)
+	}
+}
+
 // This test checks that dumpconfig keeps the configured password environment
 // variable names and never prints the keystore passwords they resolve to.
 func TestDumpConfigDoesNotResolvePasswords(t *testing.T) {

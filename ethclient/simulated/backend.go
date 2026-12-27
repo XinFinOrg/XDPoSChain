@@ -41,7 +41,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/consensus/ethash"
 	"github.com/XinFinOrg/XDPoSChain/core"
-	"github.com/XinFinOrg/XDPoSChain/core/bloombits"
+	"github.com/XinFinOrg/XDPoSChain/core/filtermaps"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
@@ -214,7 +214,7 @@ func newXDCSimulatedBackend(alloc types.GenesisAlloc, gasLimit uint64, chainConf
 
 	filterBackend := &filterBackend{database, blockchain, backend}
 	backend.filterSystem = filters.NewFilterSystem(filterBackend, filters.Config{})
-	backend.events = filters.NewEventSystem(backend.filterSystem, false)
+	backend.events = filters.NewEventSystem(backend.filterSystem)
 
 	header := backend.blockchain.CurrentBlock()
 	block := backend.blockchain.GetBlock(header.Hash(), header.Number.Uint64())
@@ -224,6 +224,33 @@ func newXDCSimulatedBackend(alloc types.GenesisAlloc, gasLimit uint64, chainConf
 	}
 	return backend
 }
+
+// simulatedMatcherBackend reports no indexed blocks so log searches use the
+// unindexed scan without starting filter-map maintenance on a fresh database.
+type simulatedMatcherBackend struct{}
+
+func (simulatedMatcherBackend) GetParams() *filtermaps.Params { return &filtermaps.DefaultParams }
+
+func (simulatedMatcherBackend) GetBlockLvPointer(context.Context, uint64) (uint64, error) {
+	return 0, nil
+}
+
+func (simulatedMatcherBackend) GetFilterMapRows(context.Context, []uint32, uint32, bool) ([]filtermaps.FilterRow, error) {
+	return nil, nil
+}
+
+func (simulatedMatcherBackend) GetLogByLvIndex(context.Context, uint64) (*types.Log, error) {
+	return nil, nil
+}
+
+func (simulatedMatcherBackend) SyncLogIndex(ctx context.Context) (filtermaps.SyncRange, error) {
+	if err := ctx.Err(); err != nil {
+		return filtermaps.SyncRange{}, err
+	}
+	return filtermaps.SyncRange{}, nil
+}
+
+func (simulatedMatcherBackend) Close() {}
 
 // newEthashSimulatedBackend creates a new binding backend based on the given database
 // and uses a simulated blockchain for testing purposes.
@@ -251,7 +278,7 @@ func newEthashSimulatedBackendWithConfig(alloc types.GenesisAlloc, gasLimit uint
 
 	filterBackend := &filterBackend{database, blockchain, backend}
 	backend.filterSystem = filters.NewFilterSystem(filterBackend, filters.Config{})
-	backend.events = filters.NewEventSystem(backend.filterSystem, false)
+	backend.events = filters.NewEventSystem(backend.filterSystem)
 
 	header := backend.blockchain.CurrentBlock()
 	block := backend.blockchain.GetBlock(header.Hash(), header.Number.Uint64())
@@ -1222,7 +1249,10 @@ func (b *Backend) SubscribeFilterLogs(ctx context.Context, query ethereum.Filter
 func (b *Backend) SubscribeNewHead(ctx context.Context, ch chan<- *types.Header) (ethereum.Subscription, error) {
 	// subscribe to a new head
 	sink := make(chan *types.Header)
-	sub := b.events.SubscribeNewHeads(sink)
+	sub, err := b.events.SubscribeNewHeads(sink)
+	if err != nil {
+		return nil, err
+	}
 
 	return event.NewSubscription(func(quit <-chan struct{}) error {
 		defer sub.Unsubscribe()
@@ -1376,10 +1406,12 @@ func (fb *filterBackend) SubscribePendingLogsEvent(ch chan<- []*types.Log) event
 	return nullSubscription()
 }
 
-func (fb *filterBackend) BloomStatus() (uint64, uint64) { return 4096, 0 }
+func (fb *filterBackend) NewMatcherBackend() filtermaps.MatcherBackend {
+	return simulatedMatcherBackend{}
+}
 
-func (fb *filterBackend) ServiceFilter(ctx context.Context, ms *bloombits.MatcherSession) {
-	panic("not supported")
+func (fb *filterBackend) NewMatcherBackendWithContext(ctx context.Context) (filtermaps.MatcherBackend, error) {
+	return simulatedMatcherBackend{}, nil
 }
 
 func (fb *filterBackend) ChainConfig() *params.ChainConfig {
@@ -1387,7 +1419,7 @@ func (fb *filterBackend) ChainConfig() *params.ChainConfig {
 }
 
 func (fb *filterBackend) CurrentHeader() *types.Header {
-	panic("not supported")
+	return fb.bc.CurrentHeader()
 }
 
 func nullSubscription() event.Subscription {

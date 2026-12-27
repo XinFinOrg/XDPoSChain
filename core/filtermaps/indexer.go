@@ -39,8 +39,9 @@ func (f *FilterMaps) indexerLoop() {
 	}()
 
 	if f.disabled {
-		f.reset()
+		// Let searches fall back to unindexed mode before database cleanup.
 		close(f.disabledCh)
+		f.reset()
 		return
 	}
 	log.Info("Started log indexer")
@@ -199,7 +200,8 @@ func (f *FilterMaps) processSingleEvent(blocking bool) bool {
 	}
 	// Note: acquiring the indexLock read lock is unnecessary here,
 	// as this function is always called within the indexLoop.
-	ready := !f.hasTempRange && equalViews(f.indexedView, f.targetView)
+	ready := !f.hasTempRange && (equalViews(f.indexedView, f.targetView) ||
+		(!f.indexedRange.initialized && f.indexedView == nil && f.targetView.HeadNumber() == 0))
 	if ready {
 		for _, req := range f.takeMatcherSyncRequests() {
 			if req.ctx.Err() != nil || req.fm.isClosed() {

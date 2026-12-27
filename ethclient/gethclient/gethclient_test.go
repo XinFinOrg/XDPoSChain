@@ -36,7 +36,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/eth"
 	"github.com/XinFinOrg/XDPoSChain/eth/ethconfig"
-	"github.com/XinFinOrg/XDPoSChain/eth/filters"
 	"github.com/XinFinOrg/XDPoSChain/eth/tracers"
 	_ "github.com/XinFinOrg/XDPoSChain/eth/tracers/native"
 	"github.com/XinFinOrg/XDPoSChain/ethclient"
@@ -102,12 +101,6 @@ func newTestBackend(t *testing.T) (*node.Node, []*types.Block, []common.Hash) {
 		t.Fatalf("can't create new ethereum service: %v", err)
 	}
 	n.RegisterAPIs(tracers.APIs(ethservice.APIBackend))
-
-	filterSystem := filters.NewFilterSystem(ethservice.APIBackend, filters.Config{})
-	n.RegisterAPIs([]rpc.API{{
-		Namespace: "eth",
-		Service:   filters.NewFilterAPI(filterSystem, false),
-	}})
 
 	// Import the test chain.
 	if err := n.Start(); err != nil {

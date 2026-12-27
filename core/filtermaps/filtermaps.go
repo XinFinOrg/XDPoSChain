@@ -76,7 +76,7 @@ type FilterMaps struct {
 	// We chose to implement disabling this way because it requires less special
 	// case logic in eth/filters.
 	disabled   bool
-	disabledCh chan struct{} // closed by indexer if disabled
+	disabledCh chan struct{} // closed when indexing is disabled so searches can fall back
 
 	closeCh        chan struct{}
 	closeWg        sync.WaitGroup
@@ -236,10 +236,17 @@ type Config struct {
 
 // NewFilterMaps creates a new FilterMaps. Call Start to start the indexer.
 func NewFilterMaps(db ethdb.KeyValueStore, initView *ChainView, historyCutoff, finalBlock uint64, params Params, config Config) (*FilterMaps, error) {
-	rs, initialized, err := rawdb.ReadFilterMapsRange(db)
-	if err != nil || (initialized && rs.Version != databaseVersion) {
-		rs, initialized = rawdb.FilterMapsRange{}, false
-		log.Warn("Invalid log index database version; resetting log index")
+	var (
+		rs          rawdb.FilterMapsRange
+		initialized bool
+		err         error
+	)
+	if !config.Disabled {
+		rs, initialized, err = rawdb.ReadFilterMapsRange(db)
+		if err != nil || (initialized && rs.Version != databaseVersion) {
+			rs, initialized = rawdb.FilterMapsRange{}, false
+			log.Warn("Invalid log index database version; resetting log index")
+		}
 	}
 	if err := params.sanitize(); err != nil {
 		return nil, err
@@ -361,7 +368,10 @@ func (f *FilterMaps) reset() {
 	f.indexLock.Unlock()
 	// deleting the range first ensures that resetDb will be called again at next
 	// startup and any leftover data will be removed even if it cannot finish now.
-	rawdb.DeleteFilterMapsRange(f.db)
+	if err := rawdb.DeleteFilterMapsRange(f.db); err != nil {
+		log.Error("Failed to delete filter maps range; keeping index data for next startup", "error", err)
+		return
+	}
 	f.safeDeleteWithLogs(rawdb.DeleteFilterMapsDb, "Resetting log index database", f.isShuttingDown)
 }
 
@@ -495,7 +505,9 @@ func (f *FilterMaps) setRange(batch ethdb.KeyValueWriter, newView *ChainView, ne
 			mapCountGauge.Update(int64(newRange.maps.Count() + newRange.tailPartialEpoch))
 		}
 	} else {
-		rawdb.DeleteFilterMapsRange(batch)
+		if err := rawdb.DeleteFilterMapsRange(batch); err != nil {
+			log.Error("Failed to delete filter maps range", "error", err)
+		}
 		mapCountGauge.Update(0)
 	}
 }
