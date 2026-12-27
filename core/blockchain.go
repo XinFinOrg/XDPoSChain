@@ -82,6 +82,9 @@ var (
 	blockReorgAddMeter  = metrics.NewRegisteredMeter("chain/reorg/add", nil)
 	blockReorgDropMeter = metrics.NewRegisteredMeter("chain/reorg/drop", nil)
 
+	// Reorgs that put the XDPoS committed block on the canonical chain.
+	blockReorgCommittedMeter = metrics.NewRegisteredMeter("chain/reorg/committed", nil)
+
 	// Blocks a futureBlocksLoop pass took out of the queue for good: the queue is the only
 	// place a parked block lives, so this counts the blocks that have to be delivered again.
 	blockFutureEvictMeter = metrics.NewRegisteredMeter("chain/futureblocks/evictions", nil)
@@ -181,6 +184,9 @@ const (
 	// write needs the chain mutex the batch holds.
 	// TestInsertBlockSkipsABlockWhileTheReimportChunkRuns pins the two-chunk case.
 	downloadingBlockLimit = 2 * prunedAncestorsImportChunk
+	// committedAncestryCacheLimit covers the same two batches as downloadingBlockLimit, so each
+	// block of a replayed batch finds its parent's answer still cached.
+	committedAncestryCacheLimit = 2 * prunedAncestorsImportChunk
 
 	// BlockChainVersion ensures that an incompatible database forces a resync from scratch.
 	//
@@ -334,6 +340,8 @@ type BlockChain struct {
 	// Blocks hash array by block number
 	// cache field for tracking finality purpose, can't use for tracking block vs block relationship
 	blocksHashCache *lru.Cache[uint64, []common.Hash]
+
+	committedAncestry *lru.Cache[committedAncestryKey, bool]
 }
 
 // The full chain must answer both halves of the proposed-block judgment; this
@@ -754,6 +762,8 @@ func newBlockChain(db ethdb.Database, cacheConfig *CacheConfig, engine consensus
 		vmConfig:         vmConfig,
 		logger:           vmConfig.Tracer,
 		blocksHashCache:  lru.NewCache[uint64, []common.Hash](blocksHashCacheLimit),
+
+		committedAncestry: lru.NewCache[committedAncestryKey, bool](committedAncestryCacheLimit),
 	}
 	bc.stateCache = state.NewDatabaseWithNodeDB(bc.db, bc.triedb)
 	bc.validator = NewBlockValidator(chainConfig, bc, engine)
@@ -2450,27 +2460,136 @@ func (bc *BlockChain) isGapBlock(block *types.Block) bool {
 	return bc.isGapBlockNumber(block.NumberU64())
 }
 
-// forkChoiceBeatsHead is the fork-choice rule, in the one place it is written: a higher total
-// difficulty than the head's, or an equal one with a higher number. writeBlockWithState must
-// ask this function rather than spell the comparison out, or a known block could move the head
-// onto a chain an executed block would never be allowed to adopt. The second clause is also the
-// reduction of the selfish-mining vulnerability
+// forkChoiceBeatsHead is the fork-choice rule, in the one place it is written. On XDPoS a block
+// that extends the committed block beats a head that does not, whatever their total
+// difficulties: v2 blocks all have difficulty 1, so total difficulty alone is chain length, and
+// a branch without the committed block can never be final. Otherwise the block beats the head
+// with a higher total difficulty than the head's, or an equal one with a higher number. The
+// second clause is also the reduction of the selfish-mining vulnerability
 // (http://www.cs.cornell.edu/~ie53/publications/btcProcFC.pdf).
+//
+// writeBlockWithState must ask this function rather than spell the comparison out, or a known
+// block could move the head onto a chain an executed block would never be allowed to adopt.
 //
 // Upstream go-ethereum has no counterpart: its skipBlock decides whether a known block may be
 // skipped from the availability of the snapshot state, not from fork choice.
 //
-// It takes the two total difficulties rather than a block because every caller already holds
-// them. A nil on either side is an unknown total difficulty, which cannot be compared and is
-// therefore not beating the head; number 0 is the same case.
-func forkChoiceBeatsHead(td, headTd *big.Int, number uint64, head *types.Header) bool {
-	if head == nil || headTd == nil || td == nil || number == 0 {
+// A nil total difficulty on either side is unknown, cannot be compared and is therefore not
+// beating the head, on the committed branch or not; block number 0 is the same case.
+func (bc *BlockChain) forkChoiceBeatsHead(header *types.Header, td, headTd *big.Int, head *types.Header) bool {
+	if header == nil || head == nil || td == nil || headTd == nil || header.Number.Sign() == 0 {
 		return false
+	}
+	if bc.committedBranchBeatsHead(header, head) {
+		return true
 	}
 	if cmp := td.Cmp(headTd); cmp != 0 {
 		return cmp > 0
 	}
-	return number > head.Number.Uint64()
+	return header.Number.Uint64() > head.Number.Uint64()
+}
+
+// committedBranchBeatsHead reports whether header extends the XDPoS committed block, the block
+// itself included, while the canonical head does not. It is false when the engine knows no
+// committed block.
+//
+// Both ancestries are walked by parent links, never read from the canonical index: the index
+// does not reliably describe the full-block head's chain, even under the chain mutex. A
+// header-only reorg (InsertHeaderChain, which fast sync runs ahead of the blocks it imports)
+// rewrites the index without moving the head, and a block that then extends the head writes
+// only its own height (writeHeadBlock): the index maps the head's height to the head while the
+// heights below it still name the header-only branch. Reading the committed height there would
+// roll back a head that carries the commit, or keep a head that does not. header may also be a
+// block not yet stored, whose parent is.
+//
+// The reorg this causes can lower the head as far as the committed block, and has no depth bound:
+// past one, the node would stay off its own committed block until that branch became the heavier
+// one. It never drops an earlier commit the head's branch carries, because the engine refuses a
+// QC that conflicts with its commit; a node that restored no commit at startup has no such floor.
+func (bc *BlockChain) committedBranchBeatsHead(header, head *types.Header) bool {
+	if header == nil || head == nil {
+		return false
+	}
+	committed := bc.latestCommittedBlock()
+	if committed == nil {
+		return false
+	}
+	if header.Number.Uint64() < committed.Number.Uint64() {
+		return false
+	}
+	if head.Number.Uint64() >= committed.Number.Uint64() {
+		// A head whose ancestry cannot be walked is not known to be off the branch.
+		if onBranch, ok := bc.onCommittedBranch(head, committed); onBranch || !ok {
+			return false
+		}
+	}
+	onBranch, _ := bc.onCommittedBranch(header, committed)
+	return onBranch
+}
+
+// prunedSegmentCanTakeHead reports whether a segment whose ancestors are stored without state
+// is worth rebuilding: whether, once executed, it could take the head. tip is the segment's
+// last block and td its total difficulty, headTd the head's. That is a segment at least as
+// heavy as the head, or one on the committed branch while the head is off it (see
+// forkChoiceBeatsHead), however light. A nil total difficulty is unknown: nothing says the
+// segment could take the head, so it is not rebuilt.
+//
+// insertSideChain, the rebuild before verification in insertChain and the single-block path in
+// getResultBlockWithTracing all decide with it, so that none of them rebuilds a segment fork
+// choice would refuse, or refuses one it would adopt.
+func (bc *BlockChain) prunedSegmentCanTakeHead(tip *types.Header, td, headTd *big.Int, head *types.Header) bool {
+	if td == nil || headTd == nil {
+		return false
+	}
+	return td.Cmp(headTd) >= 0 || bc.committedBranchBeatsHead(tip, head)
+}
+
+// committedAncestryKey keys on hashes only, so a cached answer never goes stale: a new commit
+// is asked under a new key.
+type committedAncestryKey struct {
+	block     common.Hash
+	committed common.Hash
+}
+
+// onCommittedBranch reports whether header is the committed block or descends from it, walking
+// parent links down to the committed height. ok is false when a header on the way is missing,
+// and the answer is then unknown rather than "off the branch".
+//
+// Every header the walk passes shares the answer, since they all have the same ancestor at the
+// committed height, so each is cached under its own hash once the walk reaches that height, and
+// a walk stops at the first header it finds cached. Without that, a batch of known blocks from a
+// third fork - neither the head's branch nor the committed one - walks every block down to the
+// committed height in insertChain's skip loop, quadratic in the batch with the chain mutex held.
+// A walk that stops at a missing header caches nothing: the header may arrive later.
+func (bc *BlockChain) onCommittedBranch(header *types.Header, committed *types.BlockInfo) (onBranch, ok bool) {
+	number := committed.Number.Uint64()
+	if header.Number.Uint64() < number {
+		return false, true
+	}
+	var (
+		hash   = header.Hash()
+		walked []common.Hash
+		cached bool
+	)
+	for header.Number.Uint64() > number {
+		if onBranch, cached = bc.committedAncestry.Get(committedAncestryKey{hash, committed.Hash}); cached {
+			break
+		}
+		walked = append(walked, hash)
+		hash = header.ParentHash
+		if header = bc.GetHeader(hash, header.Number.Uint64()-1); header == nil {
+			return false, false
+		}
+	}
+	if !cached {
+		onBranch = hash == committed.Hash
+	}
+	// Lowest first: a walk longer than the cache then evicts its lowest headers and keeps the
+	// one asked about, which the next block of a batch stops at.
+	for i := len(walked) - 1; i >= 0; i-- {
+		bc.committedAncestry.Add(committedAncestryKey{walked[i], committed.Hash}, onBranch)
+	}
+	return onBranch, true
 }
 
 // blockTd returns the total difficulty this node stored for block: the one it wrote when it
@@ -2559,6 +2678,14 @@ var testHookAfterReorg atomic.Pointer[func()]
 // the batch being built and its write; it is nil in production.
 var testHookBeforeReceiptBatch atomic.Pointer[func()]
 
+// testHookVerifyHeaders stands in for a failure of the engine's batch header verification. A
+// non-nil error it returns fails the batch's first header, both in the probe insertChain runs
+// before deciding on a rebuild and in the verification that follows. Tests use it to fail a
+// batch the way XDPoS does on an epoch switch over a gap block it cannot resolve, which the
+// XDPoS faker never does. The argument is the chain verifying, so a parallel test's chain is
+// not affected. It is nil in production.
+var testHookVerifyHeaders atomic.Pointer[func(bc *BlockChain, headers []*types.Header) error]
+
 // testHookBeforeTracerDrain runs in Stop after tracer admission is closed and the drain
 // wait is registered, just before Stop blocks on it. Tests use it to hold a lifecycle open
 // and know that Stop has reached the drain. The argument is the chain being stopped, so a
@@ -2619,9 +2746,9 @@ var testHookAfterSingleBlockTrace atomic.Pointer[func(*BlockChain)]
 // this is the single place that writes the head after a reorg.
 //
 // The error is returned unwrapped so each caller can classify it: writeBlockWithState wraps
-// errCommittedReorg in ErrLocalInsertRefused and keeps both matchable with errors.Is;
-// writeKnownBlock passes the two chain-inconsistency sentinels up untouched and turns any
-// other error into ErrLocalInsertRefused carrying only its text.
+// errCommittedReorg in ErrLocalInsertRefused; writeKnownBlock passes the two
+// chain-inconsistency sentinels up untouched and wraps any other error in
+// ErrLocalInsertRefused. Both keep the wrapped error matchable with errors.Is.
 //
 // critMsg is the caller's own text for the log.Crit below, kept verbatim so the message a
 // halted node prints still says which adoption path reached the gap block.
@@ -2653,9 +2780,10 @@ func (bc *BlockChain) adoptHead(block *types.Block, current *types.Header, snap 
 		// published while this reorg acts on the one it checked: otherwise a block could be
 		// committed while canonical and then dropped by this reorg, and neither the check nor
 		// processQC would see it. A commit chosen meanwhile is published after the head write,
-		// as chosen, even when it is on the dropped branch. The engine publishes a commit under
-		// its own lock, so nothing up to release may call into the engine's lock (see
-		// HoldCommittedBlock).
+		// as chosen, even when it is on the dropped branch: the head then stays where this
+		// reorg put it until the next block on the committed branch arrives, which
+		// forkChoiceBeatsHead adopts. The engine publishes a commit under its own lock, so
+		// nothing up to release may call into the engine's lock (see HoldCommittedBlock).
 		committed, release := bc.holdCommittedBlock()
 		var err error
 		removed, reborn, err = bc.reorgLocked(current, block.Header(), committed)
@@ -2789,21 +2917,21 @@ func (bc *BlockChain) writeKnownBlock(block *types.Block) (adopted *types.Block,
 		// the executed path. insertSideChain adopts a stored prefix through this function.
 		return nil, false, err
 	}
-	if !forkChoiceBeatsHead(td, headTd, block.NumberU64(), current) {
+	if !bc.forkChoiceBeatsHead(block.Header(), td, headTd, current) {
 		return nil, false, nil
 	}
 	if err := bc.adoptHead(block, current, nil, "Fail to update masternodes during writeKnownBlock"); err != nil {
 		// The two chain-inconsistency sentinels pass through as they are: reorg raises them for
-		// a record of this node's own chain that it could not read, and wrapping them below
-		// would leave only ErrLocalInsertRefused behind. DescribeLocalInsertFailure answers
-		// "the local chain is inconsistent" for these and "cannot be imported" for a refusal,
-		// and an operator has to see which of the two this node is in.
+		// a record of this node's own chain that it could not read, and wrapped below they would
+		// match ErrLocalInsertRefused first. DescribeLocalInsertFailure answers "the local chain
+		// is inconsistent" for these and "cannot be imported" for a refusal, and an operator has
+		// to see which of the two this node is in.
 		if errors.Is(err, errInvalidOldChain) || errors.Is(err, errInvalidNewChain) {
 			return nil, false, err
 		}
 		// The blocks are already on disk and were executed before; a reorg this node refuses
 		// says nothing about the peer that served them.
-		return nil, false, fmt.Errorf("%w: %v", ErrLocalInsertRefused, err)
+		return nil, false, fmt.Errorf("%w: %w", ErrLocalInsertRefused, err)
 	}
 	// Mirror the head side effects of the canonical import path.
 	bc.UpdateBlocksHashCache(block)
@@ -2865,6 +2993,22 @@ func (bc *BlockChain) headEventSince(events []interface{}, before *types.Header)
 	return events
 }
 
+// verifyHeaders runs the engine's batch header verification for insertChain, or the failure
+// testHookVerifyHeaders stands in for.
+func (bc *BlockChain) verifyHeaders(verifier consensus.ChainReader, headers []*types.Header, seals []bool) (chan<- struct{}, <-chan error) {
+	if hook := testHookVerifyHeaders.Load(); hook != nil {
+		if err := (*hook)(bc, headers); err != nil {
+			results := make(chan error, len(headers))
+			results <- err
+			for range headers[1:] {
+				results <- nil
+			}
+			return make(chan struct{}), results
+		}
+	}
+	return bc.engine.VerifyHeaders(verifier, headers, seals)
+}
+
 // verifyAgainstCanonicalChain runs the header verification the batch would go through anyway,
 // ahead of the rebuild decision, and reports whether every header passed. It uses the same
 // reader the import hands the engine, so the probe and the verification it precedes resolve
@@ -2872,7 +3016,7 @@ func (bc *BlockChain) headEventSince(events []interface{}, before *types.Header)
 // not a weaker stand-in. The caller reuses the pass, nothing being written between the two
 // runs, so the same headers are not put through the engine twice.
 func (bc *BlockChain) verifyAgainstCanonicalChain(verifier consensus.ChainReader, headers []*types.Header, seals []bool) error {
-	abort, results := bc.engine.VerifyHeaders(verifier, headers, seals)
+	abort, results := bc.verifyHeaders(verifier, headers, seals)
 	defer close(abort)
 
 	for range headers {
@@ -2930,7 +3074,7 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	// chain exactly when an executed block would, including the same-difficulty split by
 	// block number that reduces the vulnerability to selfish mining.
 	// Please refer to http://www.cs.cornell.edu/~ie53/publications/btcProcFC.pdf
-	canonical := forkChoiceBeatsHead(externTd, headTd, block.NumberU64(), currentBlock)
+	canonical := bc.forkChoiceBeatsHead(block.Header(), externTd, headTd, currentBlock)
 
 	// Derive the next-epoch snapshot of a v2 gap block from the state that was
 	// just executed, still before the block batch is built: a failed derivation
@@ -3393,26 +3537,31 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 				if tdErr != nil {
 					return 0, nil, nil, tdErr
 				}
-				rebuiltEvents, rebuiltLogs, rebuildErr := bc.reimportPrunedAncestors(parent, headTd, bc.GetTd(parent.Hash(), parent.Number.Uint64()))
-				// The rebuild imports the ancestors through the normal path, so it can move the
-				// head before this batch is verified. Its head event is left to the deferred
-				// announcement below; whatever else it reported travels with this batch's events.
-				for _, event := range rebuiltEvents {
-					if ev, ok := event.(ChainHeadEvent); ok {
-						lastCanon = ev.Block
-						continue
+				// Ancestors that could not take the head are left alone: rebuilt, they would only
+				// be a side chain, and the batch goes on to the verification below, which reports
+				// what it fails on.
+				if bc.prunedSegmentCanTakeHead(parent, bc.GetTd(parent.Hash(), parent.Number.Uint64()), headTd, before) {
+					rebuiltEvents, rebuiltLogs, rebuildErr := bc.reimportPrunedAncestors(parent)
+					// The rebuild imports the ancestors through the normal path, so it can move the
+					// head before this batch is verified. Its head event is left to the deferred
+					// announcement below; whatever else it reported travels with this batch's events.
+					for _, event := range rebuiltEvents {
+						if ev, ok := event.(ChainHeadEvent); ok {
+							lastCanon = ev.Block
+							continue
+						}
+						events = append(events, event)
 					}
-					events = append(events, event)
-				}
-				// The rebuilt logs join the ones this batch collects: every return below hands back
-				// coalescedLogs, so a local result would drop them on the way out.
-				coalescedLogs = append(coalescedLogs, rebuiltLogs...)
-				if rebuildErr != nil {
-					// The rebuild can stop half way - a stored ancestor that fails verification,
-					// a chain shutting down - and the head it moved to is still the head. The
-					// deferred announcement only covers returns past this point, so the event is
-					// appended here, from the block the rebuild left behind.
-					return 0, bc.headEventSince(events, before), coalescedLogs, rebuildErr
+					// The rebuilt logs join the ones this batch collects: every return below hands back
+					// coalescedLogs, so a local result would drop them on the way out.
+					coalescedLogs = append(coalescedLogs, rebuiltLogs...)
+					if rebuildErr != nil {
+						// The rebuild can stop half way - a stored ancestor that fails verification,
+						// a chain shutting down - and the head it moved to is still the head. The
+						// deferred announcement only covers returns past this point, so the event is
+						// appended here, from the block the rebuild left behind.
+						return 0, bc.headEventSince(events, before), coalescedLogs, rebuildErr
+					}
 				}
 			} else {
 				// Every header passed against this node's chain as it stands, so no rebuild is
@@ -3434,7 +3583,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 		close(reused)
 		results = reused
 	} else {
-		abort, verifyResults := bc.engine.VerifyHeaders(verifier, headers, seals)
+		abort, verifyResults := bc.verifyHeaders(verifier, headers, seals)
 		defer close(abort)
 		results = verifyResults
 	}
@@ -3490,13 +3639,15 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 			}
 			// A block that wins fork choice stops the skip here: the import loop below adopts
 			// it with writeKnownBlock and carries on with the rest of the batch.
-			if forkChoiceBeatsHead(td, headTd, block.NumberU64(), head) {
+			if bc.forkChoiceBeatsHead(block.Header(), td, headTd, head) {
 				break
 			}
-			// A known block that loses fork choice now loses it later too - the head only
-			// moves forward here - so leaving it parked would have procFutureBlocks re-verify
-			// it on every tick. Dropping it is safe: ErrKnownBlock means the block and its
-			// state are on disk, so a batch carrying it again adopts it on this very path.
+			// A known block that loses fork choice is dropped rather than left parked, where
+			// procFutureBlocks would re-verify it on every tick. The verdict can still change
+			// (the commit can move onto the block's branch), but a tick does not change it: a
+			// later delivery does. ErrKnownBlock means the block and its state are on disk, so
+			// a batch carrying it again adopts it on this very path, and a descendant that wins
+			// fork choice takes it in through its reorg.
 			//
 			// Counted above the head only, as in the import loop below: a known block below
 			// it is the routine skip of an already canonical block. The meter is what makes a
@@ -3560,8 +3711,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 				// Counted above the head only, like the skip loop above: a known block below it
 				// is the routine skip of an already canonical block.
 				//
-				// Drop it from the future queue for the reason the skip loop above gives: a
-				// block that loses fork choice now loses it later too.
+				// Drop it from the future queue for the reason the skip loop above gives.
 				bc.futureBlocks.Remove(block.Hash())
 				// The head is read once for the fork-choice meter and the log below: the two
 				// cannot disagree about which head the batch failed to beat. It is nil only
@@ -3900,12 +4050,8 @@ func (bc *BlockChain) headTd(head *types.Header) (*big.Int, error) {
 // canonical chain, and with that block off it, it still lets this node move over to its fork.
 // Gating on height alone would then refuse the very reorg that brings the node back.
 func (bc *BlockChain) canonicalCommittedNumber() (uint64, bool) {
-	xdpos, ok := bc.Engine().(*XDPoS.XDPoS)
-	if !ok || xdpos.EngineV2 == nil {
-		return 0, false
-	}
-	info := xdpos.EngineV2.GetLatestCommittedBlockInfo()
-	if info == nil || info.Number == nil {
+	info := bc.latestCommittedBlock()
+	if info == nil {
 		return 0, false
 	}
 	number := info.Number.Uint64()
@@ -4162,11 +4308,14 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ve
 	}
 	// If the externTd was larger than our local TD, we now need to reimport the previous
 	// blocks to regenerate the required state
-	localTd, localErr := bc.headTd(bc.CurrentBlock())
+	head := bc.CurrentBlock()
+	localTd, localErr := bc.headTd(head)
 	if localErr != nil {
 		return it.index, nil, nil, localErr
 	}
-	if localTd.Cmp(externTd) > 0 {
+	// A segment on the committed branch is rebuilt even when it is lighter than a head that is
+	// off that branch: importing it is what lets forkChoiceBeatsHead move the head onto it.
+	if !bc.prunedSegmentCanTakeHead(it.previous(), externTd, localTd, head) {
 		log.Info("Sidechain written to disk", "start", it.first().NumberU64(), "end", it.previous().Number, "sidetd", externTd, "localtd", localTd)
 		// The segment linked and was written to disk; this node simply does not switch to it,
 		// because its total difficulty stays below the head. That verdict was made here, on
@@ -4186,7 +4335,7 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ve
 	// Rebuild the ancestors this segment sits on, so that the state to import it becomes
 	// available. The events and logs of the last rebuilt batch come back with it: importing
 	// it is what makes the segment canonical.
-	events, logs, rebuiltErr := bc.reimportPrunedAncestors(it.previous(), localTd, externTd)
+	events, logs, rebuiltErr := bc.reimportPrunedAncestors(it.previous())
 	if rebuiltErr != nil {
 		// The index handed back is the batch's, not the re-imported segment's: it has no offset
 		// into the batch. it.index is the first block this batch has not consumed.
@@ -4203,12 +4352,8 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ve
 // from is the caller asking for the ancestors of a block it does not hold: a record of this
 // node rather than anything about the blocks, reported as a local condition.
 //
-// localTd is the total difficulty of the canonical head, externTd the one of the range being
-// rebuilt: when the head outweighs it, the walk does nothing, because the ancestors would only
-// be taken as a side chain. A nil externTd - a range whose total difficulty this node holds no
-// record for - is left alone too: nothing says it outweighs the head, and the batch is left to
-// the caller's verification, which reports the missing record the way every other read of it
-// does.
+// The caller decides whether the range is worth rebuilding, with prunedSegmentCanTakeHead: a
+// range that could not take the head would only be taken as a side chain.
 //
 // insertChain calls this before verifying a batch, when verifying that batch against the chain
 // as it stands failed and the reason can be the stored ancestors it sits on: XDPoS reads
@@ -4221,14 +4366,11 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ve
 // memory heavy - and the blocks are read back in batches, exactly as the sidechain import
 // does; the events and logs of the last batch are returned, the earlier ones dropped for the
 // same memory reason as in the loop that imports them.
-func (bc *BlockChain) reimportPrunedAncestors(from *types.Header, localTd, externTd *big.Int) (events []interface{}, logs []*types.Log, err error) {
+func (bc *BlockChain) reimportPrunedAncestors(from *types.Header) (events []interface{}, logs []*types.Log, err error) {
 	if from == nil {
 		return nil, nil, localConditionf("segment has no stored ancestor")
 	}
 	if bc.HasState(from.Root) {
-		return nil, nil, nil
-	}
-	if localTd == nil || externTd == nil || localTd.Cmp(externTd) > 0 {
 		return nil, nil, nil
 	}
 	// Gather all the pruned hashes (full blocks may be memory heavy)
@@ -4477,11 +4619,15 @@ func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 b
 		}
 		externTd := new(big.Int).Add(parentTd, block.Difficulty())
 
-		localTd, localErr := bc.headTd(bc.CurrentBlock())
+		head := bc.CurrentBlock()
+		localTd, localErr := bc.headTd(head)
 		if localErr != nil {
 			return nil, nil, nil, false, localErr
 		}
-		if localTd.Cmp(externTd) > 0 {
+		// A lighter block on the committed branch still has its ancestors rebuilt when the head
+		// is off that branch, as in insertSideChain: it is what lets forkChoiceBeatsHead move the
+		// head onto it. The check walks parent headers only and needs no chain mutex.
+		if !bc.prunedSegmentCanTakeHead(block.Header(), externTd, localTd, head) {
 			return nil, nil, nil, false, err
 		}
 		// Competitor chain beat canonical, gather all blocks from the common ancestor
@@ -5008,10 +5154,33 @@ func (bc *BlockChain) collectLogs(b *types.Block, removed bool) []*types.Log {
 // new one until release is called (see XDPoS_v2.HoldCommittedBlock). Any other engine has no
 // committed block, and its release does nothing.
 func (bc *BlockChain) holdCommittedBlock() (*types.BlockInfo, func()) {
-	if xdpos, ok := bc.Engine().(*XDPoS.XDPoS); ok && xdpos.EngineV2 != nil {
-		return xdpos.EngineV2.HoldCommittedBlock()
+	if engine := bc.engineV2(); engine != nil {
+		return engine.HoldCommittedBlock()
 	}
 	return nil, func() {}
+}
+
+// engineV2 returns the XDPoS v2 engine, or nil when the chain runs another engine.
+func (bc *BlockChain) engineV2() *engine_v2.XDPoS_v2 {
+	if xdpos, ok := bc.Engine().(*XDPoS.XDPoS); ok {
+		return xdpos.EngineV2
+	}
+	return nil
+}
+
+// latestCommittedBlock returns the block the XDPoS v2 engine last committed, or nil when the
+// chain runs another engine or the engine has not committed a block yet (startup, v1 range).
+// It does not hold the commit: see holdCommittedBlock for that.
+func (bc *BlockChain) latestCommittedBlock() *types.BlockInfo {
+	engine := bc.engineV2()
+	if engine == nil {
+		return nil
+	}
+	info := engine.GetLatestCommittedBlockInfo()
+	if info == nil || info.Number == nil {
+		return nil
+	}
+	return info
 }
 
 // refuseCommittedReorg reports a reorg that would leave the canonical chain
@@ -5100,7 +5269,8 @@ func headerAtNumber(headers []*types.Header, number *big.Int) *types.Header {
 // The caller holds it with holdCommittedBlock until that same head write, so no commit is
 // published between the check and the last canonical write, and the check cannot act on a
 // commit that has moved. A commit chosen meanwhile is published after the head write, as
-// chosen, even when it is on the branch this reorg dropped.
+// chosen, even when it is on the branch this reorg dropped: the head stays off that branch
+// until the next block on it arrives, which forkChoiceBeatsHead adopts.
 //
 // The two returned slices are the blocks whose receipts hold the removed and the reborn logs,
 // in the order the logs were delivered before: removals ascend from the fork point to the old
@@ -5254,6 +5424,11 @@ func (bc *BlockChain) reorgLocked(oldHead, newHead *types.Header, committed *typ
 		blockReorgAddMeter.Mark(int64(len(newChain)))
 		blockReorgDropMeter.Mark(int64(len(oldChain)))
 		blockReorgMeter.Mark(1)
+		// refuseCommittedReorg passed, so a block the new chain has at the committed height is the
+		// committed block.
+		if committed != nil && committed.Number != nil && headerAtNumber(newChain, committed.Number) != nil {
+			blockReorgCommittedMeter.Mark(1)
+		}
 	} else if len(newChain) > 0 {
 		// Special case happens in the post merge stage that current head is
 		// the ancestor of new head while these two blocks are not consecutive
