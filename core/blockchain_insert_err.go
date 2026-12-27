@@ -121,13 +121,18 @@ var insertErrClasses = []struct {
 	// canonical header or no block body for it: local, and not worth parking.
 	{consensus.ErrMissingPenaltyBlock, insertErrClass{local: true}, "the epoch penalty block is unavailable"},
 
+	// The reward or v2 penalty hooks read an earlier header or block body this node does not
+	// hold: local, and not worth parking.
+	{consensus.ErrMissingHistoryBlock, insertErrClass{local: true}, "a history block is unavailable"},
+
 	// Ahead of this node's clock, so the block is queued rather than failed. Not local on its
 	// own: the one path that hands it out wraps it in ErrLocalInsertAheadOfClock.
 	{consensus.ErrFutureBlock, insertErrClass{retryable: true}, ""},
 
 	// A block the consensus engine refused to finalize: the engines that can fail
 	// answer on the block, so it is a bad block. A local sentinel in the cause chain
-	// (ErrGapSnapshotUnavailable, ErrMissingCanonicalGapHeader, ErrMissingPenaltyBlock)
+	// (ErrGapSnapshotUnavailable, ErrMissingCanonicalGapHeader, ErrMissingPenaltyBlock,
+	// ErrMissingHistoryBlock)
 	// matches its own earlier row first, so a local engine failure is classified there
 	// without any wrapping - engines cannot import this package to wrap it in
 	// ErrLocalInsertCondition.
