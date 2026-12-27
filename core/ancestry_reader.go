@@ -34,10 +34,9 @@ type ancestryReader struct {
 
 	header *types.Header
 
-	lock    sync.Mutex
-	walked  map[uint64]*types.Header
-	lowest  *types.Header
-	missing bool
+	lock   sync.Mutex
+	walked map[uint64]*types.Header
+	lowest *types.Header
 }
 
 var _ consensus.ChainReader = (*ancestryReader)(nil)
@@ -60,22 +59,10 @@ func (r *ancestryReader) GetHeaderByNumber(number uint64) *types.Header {
 	for lowest := r.lowest.Number.Uint64(); lowest > number; lowest-- {
 		parent := r.GetHeader(r.lowest.ParentHash, lowest-1)
 		if parent == nil {
-			r.missing = true
 			return nil
 		}
 		r.walked[lowest-1] = parent
 		r.lowest = parent
 	}
 	return r.walked[number]
-}
-
-// missingAncestor returns the height of the ancestor a lookup needed and this node does not
-// store, if there was one.
-func (r *ancestryReader) missingAncestor() (uint64, bool) {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	if !r.missing {
-		return 0, false
-	}
-	return r.lowest.Number.Uint64() - 1, true
 }

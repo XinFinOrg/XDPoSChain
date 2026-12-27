@@ -937,17 +937,24 @@ func TestVerifyFastSyncEpochSwitch(t *testing.T) {
 	}
 }
 
-// regularEpochSwitch returns a chain with the consensus hooks attached and an honest header for
-// block 1800, its second epoch switch. Block 901 takes its list straight from the snapshot; this
-// one goes through HookPenalty and the penalty comparison, as the epoch switches of a running
-// network do. seal signs the header after a test changed it, under a new hash that keeps it out
-// of the engine's verified-header cache.
-//
-// The leader of an epoch switch is derived[round % Epoch % len], and at round 900 that is one
-// of the fixture's placeholder candidates, which has no key. An epoch switch only needs its
-// round to cross the epoch boundary, so the header moves to the round whose leader is the
-// first keyed masternode of the derived list, which then seals it.
+// regularEpochSwitch uses block 1800 because the first epoch switch, 901, takes its list straight
+// from the snapshot. Block 1800 goes through HookPenalty and the penalty comparison, as the epoch
+// switches of a running network do.
 func regularEpochSwitch(t *testing.T) (blockchain *core.BlockChain, header *types.Header, seal func()) {
+	t.Helper()
+	return epochSwitchAt(t, 1800, nil)
+}
+
+// epochSwitchAt returns a chain with the consensus hooks attached and an honest header for its
+// epoch switch block number. A nil tipUpgradePenalty leaves the TIPUpgradePenalty fork off. seal
+// signs the header after a test changed it, under a new hash that keeps it out of the engine's
+// verified-header cache.
+//
+// The leader of an epoch switch is derived[round % Epoch % len], and at the first round of an
+// epoch that is one of the fixture's placeholder candidates, which has no key. An epoch switch
+// only needs its round to cross the epoch boundary, so the header moves to the round whose leader
+// is the first keyed masternode of the derived list, which then seals it.
+func epochSwitchAt(t *testing.T, number uint64, tipUpgradePenalty *big.Int) (blockchain *core.BlockChain, header *types.Header, seal func()) {
 	t.Helper()
 	b, err := json.Marshal(params.TestXDPoSMockChainConfig)
 	assert.Nil(t, err)
@@ -955,12 +962,13 @@ func regularEpochSwitch(t *testing.T) (blockchain *core.BlockChain, header *type
 	assert.Nil(t, json.Unmarshal(b, &config))
 	config.TIPValidatorOrderBlock = big.NewInt(901)
 
-	blockchain, _, _, _, _, _ = PrepareXDCTestBlockChainForV2Engine(t, 1805, &config, nil)
+	blockchain, _, _, _, _, _ = PrepareXDCTestBlockChainForV2Engine(t, int(number)+5, &config, nil)
 	adaptor := blockchain.Engine().(*XDPoS.XDPoS)
 	chainConfig := blockchain.Config()
+	chainConfig.TIPUpgradePenaltyBlock = tipUpgradePenalty
 	hooks.AttachConsensusV2Hooks(adaptor, blockchain, chainConfig)
 
-	header = blockchain.GetBlockByNumber(1800).Header()
+	header = blockchain.GetBlockByNumber(number).Header()
 	var extra types.ExtraFields_v2
 	assert.Nil(t, utils.DecodeBytesExtraFields(header.Extra, &extra))
 
@@ -971,7 +979,7 @@ func regularEpochSwitch(t *testing.T) (blockchain *core.BlockChain, header *type
 	penalties, err := adaptor.EngineV2.HookPenalty(blockchain, header.Number, header.ParentHash, snap.NextEpochCandidates)
 	assert.Nil(t, err)
 	if len(penalties) == 0 {
-		t.Fatal("the fixture must penalise a masternode at block 1800, or the penalty path goes untested")
+		t.Fatalf("the fixture must penalise a masternode at block %d, or the penalty path goes untested", number)
 	}
 	masternodes := common.RemoveItemFromArray(snap.NextEpochCandidates, penalties)
 	if maxMasternodes := chainConfig.XDPoS.V2.Config(uint64(extra.Round)).MaxMasternodes; len(masternodes) > maxMasternodes {
@@ -989,7 +997,7 @@ func regularEpochSwitch(t *testing.T) (blockchain *core.BlockChain, header *type
 	isSwitch, _, err := adaptor.IsEpochSwitch(header)
 	assert.Nil(t, err)
 	if !isSwitch {
-		t.Fatalf("block 1800 at round %d must still be an epoch switch", extra.Round)
+		t.Fatalf("block %d at round %d must still be an epoch switch", number, extra.Round)
 	}
 	header.Validators = packAddresses(masternodes)
 	header.Penalties = packAddresses(penalties)
@@ -1098,21 +1106,6 @@ func TestVerifyFastSyncEpochSwitchLocalConditions(t *testing.T) {
 			},
 			want: core.ErrLocalInsertCondition,
 		},
-		{
-			// The penalty hook drops the failed lookup of a previous epoch's penalties, so the
-			// check itself ends in a verdict: ErrValidatorsNotLegit.
-			name: "missing ancestor behind the penalties",
-			setup: func(blockchain *core.BlockChain, header *types.Header) {
-				rawdb.DeleteHeader(blockchain.ChainDb(), blockchain.GetHeaderByNumber(800).Hash(), 800)
-				blockchain.Engine().(*XDPoS.XDPoS).EngineV2.HookPenalty = func(chain consensus.ChainReader, _ *big.Int, _ common.Hash, candidates []common.Address) ([]common.Address, error) {
-					if chain.GetHeaderByNumber(700) == nil {
-						return candidates[:1], nil
-					}
-					return nil, errors.New("header 700 must be out of reach")
-				}
-			},
-			want: core.ErrLocalInsertCondition,
-		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -1127,4 +1120,27 @@ func TestVerifyFastSyncEpochSwitchLocalConditions(t *testing.T) {
 			assert.True(t, core.IsLocalInsertError(err), "want a local condition, have %v", err)
 		})
 	}
+}
+
+// TestVerifyFastSyncEpochSwitchMissingHistory checks block 3600, whose penalties count those of
+// the two epochs before it, on a node that lost a header in the older one. The fixture derives the
+// same list with and without that history, so nothing but the failed lookup can fail the check. A
+// retry has to fail as well: the engine answers for a header it once passed without checking it.
+func TestVerifyFastSyncEpochSwitchMissingHistory(t *testing.T) {
+	t.Parallel()
+	blockchain, header, _ := epochSwitchAt(t, 3600, new(big.Int))
+	db := blockchain.ChainDb()
+
+	lost := blockchain.GetHeader(blockchain.GetCanonicalHash(2000), 2000)
+	rawdb.DeleteHeader(db, lost.Hash(), 2000)
+	for _, attempt := range []string{"first check", "retry"} {
+		_, err := blockchain.VerifyFastSyncEpochSwitch(header)
+		assert.ErrorIs(t, err, consensus.ErrMissingHistoryBlock, attempt)
+		assert.True(t, core.IsLocalInsertError(err), attempt)
+	}
+
+	rawdb.WriteHeader(db, lost)
+	isSwitch, err := blockchain.VerifyFastSyncEpochSwitch(header)
+	assert.True(t, isSwitch)
+	assert.Nil(t, err, "the header is honest once the history is complete")
 }

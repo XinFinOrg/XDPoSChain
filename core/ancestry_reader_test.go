@@ -55,9 +55,6 @@ func TestAncestryReader(t *testing.T) {
 			t.Errorf("header %d = %v, want %v", test.number, have, test.want)
 		}
 	}
-	if number, missing := reader.missingAncestor(); missing {
-		t.Errorf("ancestor %d reported missing on a complete branch", number)
-	}
 }
 
 func TestAncestryReaderMissingAncestor(t *testing.T) {
@@ -74,13 +71,7 @@ func TestAncestryReaderMissingAncestor(t *testing.T) {
 	if have := reader.GetHeaderByNumber(7); have == nil || have.Hash() != side[2].Hash() {
 		t.Fatalf("header 7 = %v, want %v", have, side[2])
 	}
-	if number, missing := reader.missingAncestor(); missing {
-		t.Fatalf("ancestor %d reported missing before a lookup needed it", number)
-	}
 	if have := reader.GetHeaderByNumber(4); have != nil {
 		t.Fatalf("header 4 = %v, want nil: 6 links it to the reader's header", have)
-	}
-	if number, missing := reader.missingAncestor(); !missing || number != 6 {
-		t.Fatalf("missing ancestor = (%d, %v), want (6, true)", number, missing)
 	}
 }

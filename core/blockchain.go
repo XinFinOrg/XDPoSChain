@@ -1280,13 +1280,7 @@ func (bc *BlockChain) VerifyFastSyncEpochSwitch(header *types.Header) (bool, err
 	if err := bc.checkFastSyncPenaltyBodies(header); err != nil {
 		return true, err
 	}
-	reader := newAncestryReader(bc, header)
-	if err := engine.VerifyHeader(reader, header, true); err != nil {
-		// The penalty hook drops a failed ancestor lookup and derives other penalties, so the
-		// error can read as a verdict on the header.
-		if number, missing := reader.missingAncestor(); missing {
-			return true, localConditionf("ancestor %d of fast sync epoch switch %d not found: %w", number, header.Number, err)
-		}
+	if err := engine.VerifyHeader(newAncestryReader(bc, header), header, true); err != nil {
 		return true, classifyFastSyncEpochSwitchErr(err)
 	}
 	return true, nil
