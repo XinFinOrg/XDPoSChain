@@ -477,7 +477,11 @@ func (pm *handler) Start(maxPeers int) {
 	pm.bftDispatch.start(pm.quitSync)
 
 	// start sync handlers
-	go pm.syncer()
+	pm.wg.Add(1)
+	go func() {
+		defer pm.wg.Done()
+		pm.syncer()
+	}()
 
 	go pm.syncStatusLogger()
 	go pm.txsyncLoop64() // TODO(karalabe): Legacy initial tx echange, drop with eth/64.

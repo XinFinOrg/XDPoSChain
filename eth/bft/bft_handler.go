@@ -3,6 +3,7 @@ package bft
 import (
 	"errors"
 	"math/big"
+	"sync"
 
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
@@ -28,6 +29,7 @@ type Bfter struct {
 	blockChainReader consensus.ChainReader
 	broadcastCh      chan interface{}
 	quit             chan struct{}
+	wg               sync.WaitGroup
 	consensus        ConsensusFns
 	broadcast        BroadcastFns
 	chainHeight      chainHeightFn // Retrieves the current chain's height
@@ -266,11 +268,20 @@ func (b *Bfter) enqueueForBroadcast(msg interface{}) bool {
 
 // Start Bft receiver
 func (b *Bfter) Start() {
-	go b.loop()
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		b.loop()
+	}()
 }
+
+// Stop signals the loop to quit and waits for it and its in-flight broadcasts
+// to finish.
 func (b *Bfter) Stop() {
 	close(b.quit)
+	b.wg.Wait()
 }
+
 func (b *Bfter) loop() {
 	log.Info("BFT Loop Start")
 	for {
@@ -279,16 +290,24 @@ func (b *Bfter) loop() {
 			log.Warn("BFT Loop Close")
 			return
 		case obj := <-b.broadcastCh:
-			switch v := obj.(type) {
-			case *types.Vote:
-				go b.broadcast.Vote(v)
-			case *types.Timeout:
-				go b.broadcast.Timeout(v)
-			case *types.SyncInfo:
-				go b.broadcast.SyncInfo(v)
-			default:
-				log.Error("Unknown message type received", "value", v)
-			}
+			b.wg.Add(1)
+			go func() {
+				defer b.wg.Done()
+				b.broadcastMessage(obj)
+			}()
 		}
+	}
+}
+
+func (b *Bfter) broadcastMessage(obj interface{}) {
+	switch v := obj.(type) {
+	case *types.Vote:
+		b.broadcast.Vote(v)
+	case *types.Timeout:
+		b.broadcast.Timeout(v)
+	case *types.SyncInfo:
+		b.broadcast.SyncInfo(v)
+	default:
+		log.Error("Unknown message type received", "value", v)
 	}
 }
