@@ -18,7 +18,9 @@ package rpc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -482,5 +484,131 @@ func TestWebsocketMethodNameLengthLimit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestWebsocketBufferedSubscription(t *testing.T) {
+	t.Parallel()
+
+	var (
+		srv     = newTestServer()
+		httpsrv = httptest.NewServer(srv.WebsocketHandler([]string{"*"}))
+		wsURL   = "ws:" + strings.TrimPrefix(httpsrv.URL, "http:")
+	)
+	defer srv.Stop()
+	defer httpsrv.Close()
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("can't dial: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	request := map[string]interface{}{
+		"id":      1,
+		"method":  "nftest_subscribe",
+		"jsonrpc": "2.0",
+		"params":  []interface{}{"bufferedSubscription", 3, 40},
+	}
+	if err := conn.WriteJSON(request); err != nil {
+		t.Fatalf("could not create subscription: %v", err)
+	}
+	readMessage := func() jsonrpcMessage {
+		t.Helper()
+		typ, data, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read message failed: %v", err)
+		}
+		if typ != websocket.TextMessage {
+			t.Fatalf("message type = %d, want %d", typ, websocket.TextMessage)
+		}
+		var msg jsonrpcMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			t.Fatalf("invalid JSON message %q: %v", data, err)
+		}
+		return msg
+	}
+
+	resp := readMessage()
+	if !resp.isResponse() || string(resp.ID) != "1" || resp.Error != nil {
+		t.Fatalf("first message was not the subscribe response: %+v", resp)
+	}
+	var subID string
+	if err := json.Unmarshal(resp.Result, &subID); err != nil {
+		t.Fatalf("invalid subscribe result: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		msg := readMessage()
+		if !msg.isNotification() {
+			t.Fatalf("message %d was not a notification: %+v", i, msg)
+		}
+		var res subscriptionResult
+		if err := json.Unmarshal(msg.Params, &res); err != nil {
+			t.Fatalf("invalid notification params: %v", err)
+		}
+		if res.ID != subID {
+			t.Fatalf("notification subscription = %q, want %q", res.ID, subID)
+		}
+		want := fmt.Sprintf("%d", 40+i)
+		if string(res.Result) != want {
+			t.Fatalf("notification %d result = %s, want %s", i, res.Result, want)
+		}
+	}
+}
+
+func TestWebsocketNotificationEncodeErrorDoesNotSendEmptyFrame(t *testing.T) {
+	t.Parallel()
+
+	connCh := make(chan *websocket.Conn, 1)
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		connCh <- conn
+	}))
+	defer srv.Close()
+
+	url := "ws:" + strings.TrimPrefix(srv.URL, "http:")
+	clientConn, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatalf("can't dial: %v", err)
+	}
+	defer clientConn.Close()
+	serverConn := <-connCh
+	codec := newWebsocketCodec(serverConn, url, nil, wsDefaultReadLimit)
+	defer codec.close()
+
+	id := ID("test")
+	notifier := &Notifier{
+		h:         &handler{conn: codec},
+		namespace: "test",
+		sub:       &Subscription{ID: id},
+		activated: true,
+	}
+	if err := notifier.Notify(id, make(chan int)); err == nil {
+		t.Fatal("Notify succeeded despite an encode error")
+	}
+	if err := notifier.Notify(id, "hello"); err != nil {
+		t.Fatalf("Notify after encode error failed: %v", err)
+	}
+	if err := clientConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	_, data, err := clientConn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read message failed: %v", err)
+	}
+	var got jsonrpcNotification
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("first frame after encode error was not valid JSON: %q: %v", data, err)
+	}
+	if got.Version != vsn || got.Method != "test_subscription" || got.Params == nil ||
+		got.Params.ID != string(id) || got.Params.Result != "hello" {
+		t.Fatalf("unexpected notification: %+v", got)
 	}
 }

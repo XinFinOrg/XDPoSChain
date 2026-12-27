@@ -228,10 +228,11 @@ func (api *API) TraceChain(ctx context.Context, start, end rpc.BlockNumber, conf
 		return &rpc.Subscription{}, rpc.ErrNotificationsUnsupported
 	}
 	sub := notifier.CreateSubscription()
-
-	resCh := api.traceChain(from, to, config, sub.Err())
 	go func() {
-		for result := range resCh {
+		if err := notifier.WaitActivation(); err != nil {
+			return
+		}
+		for result := range api.traceChain(from, to, config, sub.Err()) {
 			notifier.Notify(sub.ID, result)
 		}
 	}()

@@ -60,6 +60,12 @@ type jsonWriter interface {
 	closed() <-chan interface{}
 	// RemoteAddr returns the peer address of the connection.
 	remoteAddr() string
+	// close closes the connection.
+	close()
+}
+
+type rawJSONWriter interface {
+	writeJSONRaw(ctx context.Context, data []byte) error
 }
 
 type BlockNumber int64

@@ -581,6 +581,23 @@ func TestNewBlockChainRepairsMissingHeadStateConsistently(t *testing.T) {
 	if got := reopened.GetBlockByNumber(repaired.NumberU64() + 1); got != nil {
 		t.Fatalf("block #%d above repaired head still served", got.NumberU64())
 	}
+	if head, marker := reopened.RepairedHead(); head != nil || marker != (common.Hash{}) {
+		t.Fatalf("marker-rewriting repair reported repaired head %v marker %s", head, marker)
+	}
+}
+
+func TestRepairedHeadReturnsRecordedState(t *testing.T) {
+	bc := &BlockChain{}
+	if head, marker := bc.RepairedHead(); head != nil || marker != (common.Hash{}) {
+		t.Fatalf("empty chain reported repaired head %v marker %s", head, marker)
+	}
+	head := &types.Header{Number: big.NewInt(7)}
+	marker := common.HexToHash("0x1234")
+	bc.repairedHead.Store(&repairedHeadInfo{head: head, marker: marker})
+	gotHead, gotMarker := bc.RepairedHead()
+	if gotHead != head || gotMarker != marker {
+		t.Fatalf("RepairedHead = (%v, %s), want (%v, %s)", gotHead, gotMarker, head, marker)
+	}
 }
 
 // TestNewBlockChainRepairsMissingHeadStateRespectsRollbackTarget ensures

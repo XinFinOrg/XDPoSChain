@@ -753,3 +753,18 @@ func TestIsFilterMapKeyRejectsNonZeroBaseRowTag(t *testing.T) {
 		t.Fatalf("DeleteFilterMapsDb removed unknown row key (has=%v, err=%v)", has, err)
 	}
 }
+
+func TestDeleteIndexKeyRangeAllowsNilStopCallback(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	const count = 10005
+	for i := uint64(0); i < count; i++ {
+		WriteFilterMapLastBlock(db, uint32(i), i, common.Hash{byte(i)})
+	}
+	if err := deleteIndexKeyRange(db, filterMapLastBlockKey(0), filterMapLastBlockKey(count), isFilterMapKey, nil); err != nil {
+		t.Fatalf("deleteIndexKeyRange with nil stop callback failed: %v", err)
+	}
+	if has, err := db.Has(filterMapLastBlockKey(0)); err != nil || has {
+		t.Fatalf("first key still present: has=%v err=%v", has, err)
+	}
+}

@@ -32,22 +32,36 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 )
 
-type failFilterMapsDeleteRangeDB struct {
+type failFilterMapsCleanupDB struct {
 	ethdb.KeyValueStore
 	fmCalls      atomic.Int32
 	inReset      chan struct{}
 	releaseReset chan struct{}
 }
 
-func (db *failFilterMapsDeleteRangeDB) DeleteRange(start, end []byte) error {
-	if bytes.HasPrefix(start, []byte("fm-")) {
-		if db.fmCalls.Add(1) == 2 && db.inReset != nil {
-			close(db.inReset)
-			<-db.releaseReset
+type failingIterator struct {
+	ethdb.Iterator
+	err error
+}
+
+func (it *failingIterator) Error() error { return it.err }
+
+func (db *failFilterMapsCleanupDB) NewIterator(prefix, start []byte) ethdb.Iterator {
+	if bytes.HasPrefix(prefix, []byte("fm-")) || bytes.HasPrefix(start, []byte("fm-")) {
+		switch db.fmCalls.Add(1) {
+		case 1:
+			return &failingIterator{
+				Iterator: db.KeyValueStore.NewIterator(prefix, start),
+				err:      errors.New("simulated filter maps cleanup failure"),
+			}
+		case 2:
+			if db.inReset != nil {
+				close(db.inReset)
+				<-db.releaseReset
+			}
 		}
-		return errors.New("simulated DeleteRange failure")
 	}
-	return db.KeyValueStore.DeleteRange(start, end)
+	return db.KeyValueStore.NewIterator(prefix, start)
 }
 
 func TestInitFailureSyncLogIndexNoRace(t *testing.T) {
@@ -58,7 +72,7 @@ func TestInitFailureSyncLogIndexNoRace(t *testing.T) {
 	releaseReset := make(chan struct{})
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(releaseReset) }) }
-	db := &failFilterMapsDeleteRangeDB{
+	db := &failFilterMapsCleanupDB{
 		KeyValueStore: base,
 		inReset:       make(chan struct{}),
 		releaseReset:  releaseReset,

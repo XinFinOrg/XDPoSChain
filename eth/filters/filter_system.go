@@ -62,7 +62,9 @@ func (cfg Config) withDefaults() Config {
 type Backend interface {
 	ChainDb() ethdb.Database
 	HeaderByNumber(ctx context.Context, blockNr rpc.BlockNumber) (*types.Header, error)
+	HeaderByNumberWithHash(ctx context.Context, blockNr rpc.BlockNumber) (*types.Header, common.Hash, error)
 	HeaderByHash(ctx context.Context, blockHash common.Hash) (*types.Header, error)
+	HeaderByHashAndNumber(hash common.Hash, number uint64) *types.Header
 	GetBody(ctx context.Context, hash common.Hash, number rpc.BlockNumber) (*types.Body, error)
 	GetReceipts(ctx context.Context, blockHash common.Hash) (types.Receipts, error)
 	GetLogs(ctx context.Context, blockHash common.Hash, number uint64) ([][]*types.Log, error)
@@ -81,6 +83,24 @@ type Backend interface {
 // index resources when the query context is done.
 type contextMatcherBackend interface {
 	NewMatcherBackendWithContext(context.Context) (filtermaps.MatcherBackend, error)
+}
+
+// fastSyncPivotSource is implemented by backends that report the head
+// committed by fast sync.
+type fastSyncPivotSource interface {
+	FastSyncPivot() *types.Header
+}
+
+// repairedHeadSource is implemented by backends that report a head lowered by
+// startup repair together with the head block marker left above it.
+type repairedHeadSource interface {
+	RepairedHead() (*types.Header, common.Hash)
+}
+
+// canonicalHashSnapshotSource is implemented by backends that can read the
+// canonical mapping as one consistent snapshot.
+type canonicalHashSnapshotSource interface {
+	CanonicalHashSnapshot(numbers []uint64) []common.Hash
 }
 
 // FilterSystem holds resources shared by all filters.
@@ -344,16 +364,13 @@ func (es *EventSystem) SubscribeLogs(crit ethereum.FilterQuery, logs chan []*typ
 			}
 		}
 	}
-	var from, to rpc.BlockNumber
-	if crit.FromBlock == nil {
-		from = rpc.LatestBlockNumber
-	} else {
-		from = rpc.BlockNumber(crit.FromBlock.Int64())
+	from, err := blockNumberFromCriteria(crit.FromBlock)
+	if err != nil {
+		return nil, err
 	}
-	if crit.ToBlock == nil {
-		to = rpc.LatestBlockNumber
-	} else {
-		to = rpc.BlockNumber(crit.ToBlock.Int64())
+	to, err := blockNumberFromCriteria(crit.ToBlock)
+	if err != nil {
+		return nil, err
 	}
 
 	// Pending logs are not supported anymore.
@@ -452,7 +469,10 @@ func (es *EventSystem) handleLogs(filters filterIndex, ev []*types.Log) {
 		return
 	}
 	for _, f := range filters[LogsSubscription] {
-		matchedLogs := filterLogs(ev, f.logsCrit.FromBlock, f.logsCrit.ToBlock, f.logsCrit.Addresses, f.logsCrit.Topics)
+		matchedLogs, err := filterLogs(context.Background(), ev, f.logsCrit.FromBlock, f.logsCrit.ToBlock, f.logsCrit.Addresses, f.logsCrit.Topics)
+		if err != nil {
+			return
+		}
 		if len(matchedLogs) > 0 {
 			select {
 			case f.logs <- matchedLogs:

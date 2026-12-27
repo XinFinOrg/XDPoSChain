@@ -19,6 +19,8 @@ package filtermaps
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,7 +28,10 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 )
 
-var errMatcherClosed = errors.New("matcher backend closed")
+var (
+	errMatcherClosed    = errors.New("matcher backend closed")
+	errIndexUnavailable = errors.New("log index unavailable")
+)
 
 // FilterMapsMatcherBackend implements MatcherBackend.
 type FilterMapsMatcherBackend struct {
@@ -53,33 +58,63 @@ func (f *FilterMaps) NewMatcherBackend() *FilterMapsMatcherBackend {
 	return mb
 }
 
-// NewMatcherBackendWithContext is like NewMatcherBackend but stops waiting for
-// the index lock when ctx is done.
-func (f *FilterMaps) NewMatcherBackendWithContext(ctx context.Context) (*FilterMapsMatcherBackend, error) {
+// rlockWithContext acquires the index read lock without waiting and reports
+// errIndexUnavailable while the index write lock is held, so matcher reads can
+// fall back to an unindexed scan instead of blocking behind the indexer.
+func (f *FilterMaps) rlockWithContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if f.indexLock.TryRLock() {
+		return nil
+	}
+	return errIndexUnavailable
+}
+
+// lockMatchersWithContext acquires matchersLock unless ctx is done first.
+func (f *FilterMaps) lockMatchersWithContext(ctx context.Context) error {
+	if f.matchersLock.TryLock() {
+		return nil
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
 	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if !f.indexLock.TryRLock() {
-			timer := time.NewTimer(time.Millisecond)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, ctx.Err()
-			case <-timer.C:
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if f.matchersLock.TryLock() {
+				return nil
 			}
-			continue
 		}
-		f.matchersLock.Lock()
-		fm := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
+	}
+}
+
+// NewMatcherBackendWithContext is like NewMatcherBackend but honors ctx while
+// registering. Registration does not wait for the index lock; a matcher
+// registered while the lock is held starts with an empty valid range so the
+// caller can fall back to an unindexed scan.
+func (f *FilterMaps) NewMatcherBackendWithContext(ctx context.Context) (*FilterMapsMatcherBackend, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	locked := f.indexLock.TryRLock()
+	if err := f.lockMatchersWithContext(ctx); err != nil {
+		if locked {
+			f.indexLock.RUnlock()
+		}
+		return nil, err
+	}
+	fm := &FilterMapsMatcherBackend{f: f, closedCh: make(chan struct{})}
+	if locked {
 		if f.indexedRange.initialized {
 			fm.validBlocks = f.indexedRange.blocks
 		}
-		f.matchers[fm] = struct{}{}
-		f.matchersLock.Unlock()
 		f.indexLock.RUnlock()
-		return fm, nil
 	}
+	f.matchers[fm] = struct{}{}
+	f.matchersLock.Unlock()
+	return fm, nil
 }
 
 // GetParams returns the filtermaps parameters.
@@ -131,11 +166,11 @@ func (fm *FilterMapsMatcherBackend) GetFilterMapRows(ctx context.Context, mapInd
 // valid range is correct.
 // GetBlockLvPointer implements MatcherBackend.
 func (fm *FilterMapsMatcherBackend) GetBlockLvPointer(ctx context.Context, blockNumber uint64) (uint64, error) {
-	fm.f.indexLock.RLock()
+	if err := fm.f.rlockWithContext(ctx); err != nil {
+		return 0, err
+	}
 	defer fm.f.indexLock.RUnlock()
 
-	// The search might have been cancelled while waiting for the indexer to
-	// release the lock.
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -170,16 +205,22 @@ func (fm *FilterMapsMatcherBackend) GetBlockLvPointer(ctx context.Context, block
 // using SyncLogIndex and re-process certain blocks if necessary.
 // GetLogByLvIndex implements MatcherBackend.
 func (fm *FilterMapsMatcherBackend) GetLogByLvIndex(ctx context.Context, lvIndex uint64) (*types.Log, error) {
-	fm.f.indexLock.RLock()
-
-	// The search might have been cancelled while waiting for the indexer to
-	// release the lock.
+	if err := fm.f.rlockWithContext(ctx); err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		fm.f.indexLock.RUnlock()
 		return nil, err
 	}
 	view := fm.f.indexedView
 	blockNumber, lvPointer, ok, err := fm.f.getLogBlock(lvIndex)
+	var (
+		boundaryNumber uint64
+		boundaryHash   common.Hash
+	)
+	if ok && err == nil {
+		boundaryNumber, boundaryHash, err = fm.f.getLastBlockOfMap(uint32(lvIndex >> fm.f.logValuesPerMap))
+	}
 	fm.f.indexLock.RUnlock()
 
 	if !ok || err != nil {
@@ -187,16 +228,21 @@ func (fm *FilterMapsMatcherBackend) GetLogByLvIndex(ctx context.Context, lvIndex
 	}
 	// Retrieving the receipts is expensive and does not access the log index.
 	// Do it without holding the lock so that it does not delay the indexer.
-	log, err := fm.f.getLogInBlock(view, blockNumber, lvPointer, lvIndex)
+	log, err := fm.f.getLogInBlock(ctx, view, blockNumber, lvPointer, lvIndex, boundaryNumber, boundaryHash)
 	if err == nil {
 		return log, nil
+	}
+	// A bounded walk limit failure has no missing receipt to recover from;
+	// propagate it so the caller falls back to an unindexed scan.
+	if errors.Is(err, errPinnedAncestryWalkLimit) {
+		return nil, err
 	}
 	// A rewind between releasing the index lock and reading the receipts can
 	// remove the candidate block's header and receipts. Re-check whether the
 	// candidate is still valid under the current index state and available on
 	// the chain; if it is not, invalidate the affected range and report the log
 	// as unverified instead of returning a hard error.
-	unverified, checkErr := fm.logBlockUnverified(view, blockNumber, lvIndex)
+	unverified, checkErr := fm.logBlockUnverified(ctx, view, blockNumber, lvIndex, pinnedBoundary{number: boundaryNumber, hash: boundaryHash})
 	if checkErr != nil {
 		return nil, checkErr
 	}
@@ -206,39 +252,403 @@ func (fm *FilterMapsMatcherBackend) GetLogByLvIndex(ctx context.Context, lvIndex
 	return nil, err
 }
 
+// candidateBatchSize bounds the number of log value indices resolved while
+// holding the index read lock in one acquisition.
+const candidateBatchSize = 256
+
+type pinnedBoundary struct {
+	number uint64
+	hash   common.Hash
+}
+
+type lvResolution struct {
+	blockNumber uint64
+	lvPointer   uint64
+	ok          bool
+	boundary    pinnedBoundary
+}
+
+// resolveCandidates resolves a bounded batch of candidates while holding the
+// index read lock for reading.
+func (fm *FilterMapsMatcherBackend) resolveCandidates(ctx context.Context, lvIndices []uint64) ([]lvResolution, error) {
+	resolved := make([]lvResolution, len(lvIndices))
+	for i, lvIndex := range lvIndices {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		blockNumber, lvPointer, ok, err := fm.f.getLogBlock(lvIndex)
+		if err != nil {
+			return nil, fmt.Errorf("failed to retrieve log at index %d: %w", lvIndex, err)
+		}
+		resolution := lvResolution{blockNumber: blockNumber, lvPointer: lvPointer, ok: ok}
+		if ok {
+			mapIndex := uint32(lvIndex >> fm.f.logValuesPerMap)
+			if resolution.boundary.number, resolution.boundary.hash, err = fm.f.getLastBlockOfMap(mapIndex); err != nil {
+				return nil, fmt.Errorf("failed to retrieve boundary of map %d for index %d: %w", mapIndex, lvIndex, err)
+			}
+		}
+		resolved[i] = resolution
+	}
+	return resolved, nil
+}
+
+// blockLogLookup streams the log value pointer scan of one block's receipts
+// across candidate batches, so a block spanning batches is read only once.
+type blockLogLookup struct {
+	fm           *FilterMapsMatcherBackend
+	blockNumber  uint64
+	fallback     bool
+	receipts     types.Receipts
+	valuesPerMap uint64
+	lvPos        uint64
+	receiptIdx   int
+	logIdx       int
+	loaded       bool
+	current      *types.Log
+	currentLv    uint64
+	currentLen   uint64
+}
+
+func (l *blockLogLookup) lookup(ctx context.Context, lvIndex uint64) (*types.Log, error) {
+	if l.fallback {
+		return l.fm.GetLogByLvIndex(ctx, lvIndex)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !l.loaded {
+			ok, err := l.loadNext(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, nil
+			}
+			l.loaded = true
+		}
+		if lvIndex < l.currentLv {
+			return nil, nil
+		}
+		if lvIndex == l.currentLv {
+			return l.current, nil
+		}
+		l.lvPos = l.currentLv + l.currentLen
+		l.logIdx++
+		l.loaded = false
+	}
+}
+
+func (l *blockLogLookup) loadNext(ctx context.Context) (bool, error) {
+	for l.receiptIdx < len(l.receipts) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		receiptLogs := l.receipts[l.receiptIdx].Logs
+		if l.logIdx < len(receiptLogs) {
+			log := receiptLogs[l.logIdx]
+			length := uint64(len(log.Topics) + 1)
+			remaining := l.valuesPerMap - l.lvPos%l.valuesPerMap
+			if length > remaining {
+				l.lvPos += remaining
+			}
+			l.current = log
+			l.currentLv = l.lvPos
+			l.currentLen = length
+			return true, nil
+		}
+		l.receiptIdx++
+		l.logIdx = 0
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+type chunkBlockGroup struct {
+	blockNumber uint64
+	lvPointer   uint64
+	boundary    pinnedBoundary
+	lvIndices   []uint64
+}
+
+// scanChunkLogs appends matching logs for one bounded candidate batch in input
+// order. lvIndices must be non-decreasing, and active carries the receipt scan
+// of the last block of the previous batch.
+func (fm *FilterMapsMatcherBackend) scanChunkLogs(ctx context.Context, view *ChainView, lvIndices []uint64, resolved []lvResolution, logs []*types.Log, active *blockLogLookup) ([]*types.Log, *blockLogLookup, error) {
+	var groups []chunkBlockGroup
+	for i, lvIndex := range lvIndices {
+		resolution := resolved[i]
+		if !resolution.ok {
+			continue
+		}
+		if len(groups) == 0 || groups[len(groups)-1].blockNumber != resolution.blockNumber {
+			groups = append(groups, chunkBlockGroup{
+				blockNumber: resolution.blockNumber,
+				lvPointer:   resolution.lvPointer,
+				boundary:    resolution.boundary,
+			})
+		}
+		group := &groups[len(groups)-1]
+		group.lvIndices = append(group.lvIndices, lvIndex)
+	}
+	newGroups := groups
+	if active != nil && len(newGroups) > 0 && newGroups[0].blockNumber == active.blockNumber {
+		newGroups = newGroups[1:]
+	}
+	blockHashes := make(map[uint64]common.Hash)
+	groupsByBoundary := make(map[pinnedBoundary][]uint64)
+	var boundaryOrder []pinnedBoundary
+	for _, group := range newGroups {
+		if _, ok := groupsByBoundary[group.boundary]; !ok {
+			boundaryOrder = append(boundaryOrder, group.boundary)
+		}
+		groupsByBoundary[group.boundary] = append(groupsByBoundary[group.boundary], group.blockNumber)
+	}
+	for _, boundary := range boundaryOrder {
+		blocks := groupsByBoundary[boundary]
+		slices.Sort(blocks)
+		if boundary.hash != (common.Hash{}) && boundary.number >= blocks[0] {
+			hashes, ok, err := view.pinnedHashesWhile(blocks, boundary.number, boundary.hash, func() bool { return ctx.Err() != nil })
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to retrieve receipts for blocks up to %d from boundary %d: %w", blocks[0], boundary.number, err)
+			}
+			if !ok {
+				if err := ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+				return nil, nil, errors.New("receipt lookup interrupted")
+			}
+			for blockNumber, hash := range hashes {
+				blockHashes[blockNumber] = hash
+			}
+		}
+	}
+	for _, group := range groups {
+		if active == nil || active.blockNumber != group.blockNumber {
+			var receipts types.Receipts
+			if blockHash := blockHashes[group.blockNumber]; blockHash != (common.Hash{}) {
+				receipts = view.chain.GetReceiptsByHash(blockHash)
+			}
+			if receipts == nil {
+				active = &blockLogLookup{fm: fm, blockNumber: group.blockNumber, fallback: true}
+			} else {
+				active = &blockLogLookup{
+					fm:           fm,
+					blockNumber:  group.blockNumber,
+					receipts:     receipts,
+					valuesPerMap: fm.f.valuesPerMap,
+					lvPos:        group.lvPointer,
+				}
+			}
+		}
+		for _, lvIndex := range group.lvIndices {
+			log, err := active.lookup(ctx, lvIndex)
+			if err != nil {
+				if active.fallback {
+					return nil, nil, fmt.Errorf("failed to retrieve log at index %d: %w", lvIndex, err)
+				}
+				return nil, nil, err
+			}
+			if log != nil {
+				logs = append(logs, log)
+			}
+		}
+	}
+	return logs, active, nil
+}
+
+type batchLogCursor struct {
+	view   *ChainView
+	active *blockLogLookup
+}
+
+// GetLogsByLvIndices resolves the logs at the given log value indices and
+// returns the non-nil results in input order. Candidates are resolved in
+// bounded ordered chunks while holding the index read lock; each chunk's
+// receipts are then read without the lock. Like GetLogByLvIndex, this function
+// assumes that the log index structure is consistent with the canonical chain
+// at the point where the given log value indices point; it is the caller's
+// responsibility to verify this consistency using SyncLogIndex and re-process
+// certain blocks if necessary.
+func (fm *FilterMapsMatcherBackend) GetLogsByLvIndices(ctx context.Context, lvIndices []uint64) ([]*types.Log, error) {
+	logs, _, err := fm.getLogsByLvIndices(ctx, lvIndices, nil)
+	return logs, err
+}
+
+func (fm *FilterMapsMatcherBackend) getLogsByLvIndices(ctx context.Context, lvIndices []uint64, cursor *batchLogCursor) ([]*types.Log, *batchLogCursor, error) {
+	if len(lvIndices) == 0 {
+		return nil, cursor, nil
+	}
+	sorted := true
+	for i := 1; i < len(lvIndices); i++ {
+		if lvIndices[i] < lvIndices[i-1] {
+			sorted = false
+			break
+		}
+	}
+	if !sorted {
+		var logs []*types.Log
+		for _, lvIndex := range lvIndices {
+			log, err := fm.GetLogByLvIndex(ctx, lvIndex)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to retrieve log at index %d: %w", lvIndex, err)
+			}
+			if log != nil {
+				logs = append(logs, log)
+			}
+		}
+		return logs, nil, nil
+	}
+	if cursor == nil {
+		cursor = &batchLogCursor{}
+	}
+	var logs []*types.Log
+	for start := 0; start < len(lvIndices); start += candidateBatchSize {
+		end := min(start+candidateBatchSize, len(lvIndices))
+		chunk := lvIndices[start:end]
+		if err := fm.f.rlockWithContext(ctx); err != nil {
+			return nil, cursor, err
+		}
+		if err := ctx.Err(); err != nil {
+			fm.f.indexLock.RUnlock()
+			return nil, cursor, err
+		}
+		curView := fm.f.indexedView
+		resolved, err := fm.resolveCandidates(ctx, chunk)
+		if err != nil {
+			fm.f.indexLock.RUnlock()
+			return nil, cursor, err
+		}
+		fm.f.indexLock.RUnlock()
+		if curView != cursor.view {
+			cursor.view, cursor.active = curView, nil
+		}
+		logs, cursor.active, err = fm.scanChunkLogs(ctx, cursor.view, chunk, resolved, logs, cursor.active)
+		if err != nil {
+			return nil, cursor, err
+		}
+	}
+	return logs, cursor, nil
+}
+
 // logBlockUnverified reports whether the candidate block is no longer valid
 // under the current index state or no longer available on the underlying
 // chain, narrowing validBlocks so the next SyncLogIndex excludes the affected
 // range. Index read errors are returned.
-func (fm *FilterMapsMatcherBackend) logBlockUnverified(view *ChainView, blockNumber, lvIndex uint64) (bool, error) {
+func (fm *FilterMapsMatcherBackend) logBlockUnverified(ctx context.Context, view *ChainView, blockNumber, lvIndex uint64, boundary pinnedBoundary) (bool, error) {
 	f := fm.f
-	f.indexLock.RLock()
-	defer f.indexLock.RUnlock()
-
+	if err := f.rlockWithContext(ctx); err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		f.indexLock.RUnlock()
+		return false, err
+	}
 	currentView := f.indexedView
 	currentBlock, _, ok, err := f.getLogBlock(lvIndex)
 	if err != nil {
+		f.indexLock.RUnlock()
 		return false, err
 	}
 	invalidated := !ok || currentBlock != blockNumber || currentView == nil || view == nil
+	var currentBoundary pinnedBoundary
 	if !invalidated {
 		if blockNumber > currentView.HeadNumber() || blockNumber > view.HeadNumber() {
 			invalidated = true
 		} else {
-			hash := view.BlockId(blockNumber)
-			invalidated = hash == (common.Hash{}) || currentView.BlockId(blockNumber) != hash
-			if !invalidated && view.chain.GetHeader(hash, blockNumber) == nil {
-				// A rewind can delete a block before the indexer replaces the
-				// views, while both views still resolve its cached hash.
-				invalidated = true
+			mapIndex := uint32(lvIndex >> f.logValuesPerMap)
+			currentBoundary.number, currentBoundary.hash, err = f.getLastBlockOfMap(mapIndex)
+			if err != nil {
+				f.indexLock.RUnlock()
+				return false, err
 			}
 		}
+	}
+	if invalidated {
+		fm.narrowValidBlocks(blockNumber)
+		f.indexLock.RUnlock()
+		return true, nil
+	}
+	f.indexLock.RUnlock()
+
+	// Resolve both candidate ids from their bounded map-boundary ancestry
+	// without holding the index read lock.
+	hash, err := pinnedBlockHash(ctx, view, blockNumber, boundary)
+	if err != nil {
+		return false, err
+	}
+	currentHash, err := pinnedBlockHash(ctx, currentView, blockNumber, currentBoundary)
+	if err != nil {
+		return false, err
+	}
+	invalidated = hash == (common.Hash{}) || currentHash != hash
+	if !invalidated && view.chain.GetHeader(hash, blockNumber) == nil {
+		// A rewind can delete a block before the indexer replaces the views,
+		// while both views still resolve its cached hash.
+		invalidated = true
 	}
 	if !invalidated {
 		return false, nil
 	}
+	// Recheck the index mapping under the lock before narrowing coverage; the
+	// index may have changed while the ids were resolved.
+	if err := f.rlockWithContext(ctx); err != nil {
+		return false, err
+	}
+	defer f.indexLock.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	currentBlock, _, ok, err = f.getLogBlock(lvIndex)
+	if err != nil {
+		return false, err
+	}
+	if !ok || currentBlock != blockNumber || f.indexedView != currentView {
+		return false, errors.New("log index changed while revalidating candidate")
+	}
 	fm.narrowValidBlocks(blockNumber)
 	return true, nil
+}
+
+func pinnedBlockHash(ctx context.Context, view *ChainView, blockNumber uint64, boundary pinnedBoundary) (common.Hash, error) {
+	hashes, ok, err := view.pinnedHashesWhile([]uint64{blockNumber}, boundary.number, boundary.hash, func() bool { return ctx.Err() != nil })
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if !ok {
+		if err := ctx.Err(); err != nil {
+			return common.Hash{}, err
+		}
+		return common.Hash{}, errors.New("block id lookup stopped")
+	}
+	return hashes[blockNumber], nil
+}
+
+// indexedBlocks returns the blocks covered by the index, trimming a partial
+// head block whose boundary pointer is missing. The caller must hold f.indexLock
+// or run on the indexer goroutine.
+func (f *FilterMaps) indexedBlocks() common.Range[uint64] {
+	indexedBlocks := f.indexedRange.blocks
+	if !f.indexedRange.headIndexed && !indexedBlocks.IsEmpty() {
+		if _, err := f.getBlockLvPointer(indexedBlocks.AfterLast()); err != nil {
+			// The search clamp falls back to the last indexed block when the
+			// boundary pointer is missing, so that block is not covered.
+			indexedBlocks.SetAfterLast(indexedBlocks.Last())
+		}
+	}
+	return indexedBlocks
+}
+
+// syncSnapshot returns the sync range for the current index state. The caller
+// must hold f.matchersLock.
+func (fm *FilterMapsMatcherBackend) syncSnapshot(indexedView *ChainView, indexedBlocks common.Range[uint64]) SyncRange {
+	return SyncRange{
+		IndexedView:   indexedView,
+		ValidBlocks:   fm.validBlocks.Intersection(indexedBlocks),
+		IndexedBlocks: indexedBlocks,
+	}
 }
 
 // synced delivers the sync response to the request's caller, or discards the
@@ -255,6 +665,7 @@ func (req *matcherSyncRequest) synced() {
 	default:
 	}
 
+	indexedView, indexedBlocks := f.indexedView, f.indexedBlocks()
 	f.matchersLock.Lock()
 	defer f.matchersLock.Unlock()
 	if fm.isClosed() {
@@ -263,22 +674,10 @@ func (req *matcherSyncRequest) synced() {
 	if _, ok := f.matchers[fm]; !ok {
 		return
 	}
-	indexedBlocks := f.indexedRange.blocks
-	if !f.indexedRange.headIndexed && !indexedBlocks.IsEmpty() {
-		if _, err := f.getBlockLvPointer(indexedBlocks.AfterLast()); err != nil {
-			// The search clamp falls back to the last indexed block when the
-			// boundary pointer is missing, so that block is not covered.
-			indexedBlocks.SetAfterLast(indexedBlocks.Last())
-		}
-	}
-	syncRange := SyncRange{
-		IndexedView:   f.indexedView,
-		ValidBlocks:   fm.validBlocks.Intersection(indexedBlocks),
-		IndexedBlocks: indexedBlocks,
-	}
+	syncRange := fm.syncSnapshot(indexedView, indexedBlocks)
 	select {
 	case req.replyCh <- syncRange:
-		fm.validBlocks = indexedBlocks
+		fm.validBlocks = syncRange.IndexedBlocks
 	case <-req.ctx.Done():
 	case <-fm.closedCh:
 	case <-f.disabledCh:
@@ -348,6 +747,51 @@ func (fm *FilterMapsMatcherBackend) SyncLogIndex(ctx context.Context) (SyncRange
 		fm.f.indexLock.RUnlock()
 		return SyncRange{IndexedView: view}, nil
 	}
+}
+
+// TrySyncLogIndex returns the current consistent snapshot of the log index
+// without waiting for the indexer to catch up or finish rewriting its range.
+// A lagging target view or a temporary rendered range still yields the
+// committed snapshot; the ready result is false only when a lock is busy or
+// the matcher is unavailable, so the caller can fall back to an unindexed scan.
+func (fm *FilterMapsMatcherBackend) TrySyncLogIndex(ctx context.Context) (SyncRange, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return SyncRange{}, false, err
+	}
+	select {
+	case <-fm.closedCh:
+		return SyncRange{}, false, errMatcherClosed
+	default:
+	}
+	f := fm.f
+	select {
+	case <-f.disabledCh:
+		return SyncRange{}, false, nil
+	case <-f.closeCh:
+		return SyncRange{}, false, nil
+	default:
+	}
+	if !f.indexLock.TryRLock() {
+		return SyncRange{}, false, nil
+	}
+	defer f.indexLock.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return SyncRange{}, false, err
+	}
+	indexedView, indexedBlocks := f.indexedView, f.indexedBlocks()
+	if !f.matchersLock.TryLock() {
+		return SyncRange{}, false, nil
+	}
+	defer f.matchersLock.Unlock()
+	if fm.isClosed() {
+		return SyncRange{}, false, errMatcherClosed
+	}
+	if _, ok := f.matchers[fm]; !ok {
+		return SyncRange{}, false, nil
+	}
+	syncRange := fm.syncSnapshot(indexedView, indexedBlocks)
+	fm.validBlocks = syncRange.IndexedBlocks
+	return syncRange, true, nil
 }
 
 // updateMatchersValidRange iterates through active matchers and limits their

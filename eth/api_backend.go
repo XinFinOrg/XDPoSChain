@@ -81,36 +81,58 @@ func (b *EthAPIBackend) HeaderByNumber(ctx context.Context, number rpc.BlockNumb
 	if number == rpc.PendingBlockNumber {
 		number = rpc.LatestBlockNumber
 	}
-	// Otherwise resolve and return the block
+	// Resolve the latest tag without hashing the header.
 	if number == rpc.LatestBlockNumber {
 		return b.eth.blockchain.CurrentBlock(), nil
 	}
+	header, _, err := b.HeaderByNumberWithHash(ctx, number)
+	return header, err
+}
+
+func (b *EthAPIBackend) HeaderByNumberWithHash(ctx context.Context, number rpc.BlockNumber) (*types.Header, common.Hash, error) {
+	// Pending block is only known by the miner
+	if number == rpc.PendingBlockNumber {
+		number = rpc.LatestBlockNumber
+	}
+	// Otherwise resolve and return the block
+	if number == rpc.LatestBlockNumber {
+		header := b.eth.blockchain.CurrentBlock()
+		if header == nil {
+			return nil, common.Hash{}, nil
+		}
+		return header, header.Hash(), nil
+	}
 	if number == rpc.FinalizedBlockNumber {
 		if b.eth.blockchain.Config().XDPoS == nil {
-			return nil, errors.New("PoW does not support confirmed block lookup")
+			return nil, common.Hash{}, errors.New("PoW does not support confirmed block lookup")
 		}
 		current := b.eth.blockchain.CurrentBlock()
 		if current == nil {
-			return nil, errors.New("current block is nil")
+			return nil, common.Hash{}, errors.New("current block is nil")
 		}
 		if b.eth.blockchain.Config().XDPoS.BlockConsensusVersion(current.Number) == params.ConsensusEngineVersion2 {
 			// TO CHECK: why calling config in XDPoS is blocked (not field and method)
 			info := b.XDPoS.EngineV2.GetLatestCommittedBlockInfo()
 			if info == nil {
-				return nil, errors.New("no committed block info available yet")
+				return nil, common.Hash{}, errors.New("no committed block info available yet")
 			}
-			return b.eth.blockchain.GetHeaderByHash(info.Hash), nil
+			return b.eth.blockchain.GetHeaderByHash(info.Hash), info.Hash, nil
 		} else {
-			return nil, errors.New("PoS V1 does not support confirmed block lookup")
+			return nil, common.Hash{}, errors.New("PoS V1 does not support confirmed block lookup")
 		}
 	} else if number.Int64() < 0 {
-		return nil, fmt.Errorf("invalid block number %d", number.Int64())
+		return nil, common.Hash{}, fmt.Errorf("invalid block number %d", number.Int64())
 	}
-	header := b.eth.blockchain.GetHeaderByNumber(uint64(number))
+	num := uint64(number)
+	hash := b.eth.blockchain.GetCanonicalHash(num)
+	if hash == (common.Hash{}) {
+		return nil, common.Hash{}, errors.New("header for number not found")
+	}
+	header := b.eth.blockchain.GetHeader(hash, num)
 	if header == nil {
-		return nil, errors.New("header for number not found")
+		return nil, common.Hash{}, errors.New("header for number not found")
 	}
-	return header, nil
+	return header, hash, nil
 }
 
 func (b *EthAPIBackend) HeaderByNumberOrHash(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (*types.Header, error) {
@@ -132,6 +154,10 @@ func (b *EthAPIBackend) HeaderByNumberOrHash(ctx context.Context, blockNrOrHash 
 
 func (b *EthAPIBackend) HeaderByHash(ctx context.Context, hash common.Hash) (*types.Header, error) {
 	return b.eth.blockchain.GetHeaderByHash(hash), nil
+}
+
+func (b *EthAPIBackend) HeaderByHashAndNumber(hash common.Hash, number uint64) *types.Header {
+	return b.eth.blockchain.GetHeader(hash, number)
 }
 
 func (b *EthAPIBackend) BlockByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Block, error) {
@@ -418,6 +444,10 @@ func (b *EthAPIBackend) ChainDb() ethdb.Database {
 	return b.eth.ChainDb()
 }
 
+func (b *EthAPIBackend) CanonicalHashSnapshot(numbers []uint64) []common.Hash {
+	return b.eth.blockchain.CanonicalHashSnapshot(numbers)
+}
+
 func (b *EthAPIBackend) EventMux() *event.TypeMux {
 	return b.eth.EventMux()
 }
@@ -450,6 +480,17 @@ func (b *EthAPIBackend) NewMatcherBackend() filtermaps.MatcherBackend {
 // NewMatcherBackendWithContext returns a matcher backend bound to ctx.
 func (b *EthAPIBackend) NewMatcherBackendWithContext(ctx context.Context) (filtermaps.MatcherBackend, error) {
 	return b.eth.filterMaps.NewMatcherBackendWithContext(ctx)
+}
+
+// FastSyncPivot returns the head committed by fast sync.
+func (b *EthAPIBackend) FastSyncPivot() *types.Header {
+	return b.eth.blockchain.FastSyncPivot()
+}
+
+// RepairedHead returns the head lowered by a startup repair and the head block
+// marker it left above it.
+func (b *EthAPIBackend) RepairedHead() (*types.Header, common.Hash) {
+	return b.eth.blockchain.RepairedHead()
 }
 
 func (b *EthAPIBackend) Engine() consensus.Engine {

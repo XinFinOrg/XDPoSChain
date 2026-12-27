@@ -18,9 +18,11 @@ package eth
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,8 +35,11 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/eth/ethconfig"
+	"github.com/XinFinOrg/XDPoSChain/eth/filters"
+	"github.com/XinFinOrg/XDPoSChain/metrics"
 	"github.com/XinFinOrg/XDPoSChain/node"
 	"github.com/XinFinOrg/XDPoSChain/params"
+	"github.com/XinFinOrg/XDPoSChain/rpc"
 )
 
 // newSetHeadGenesis returns a genesis whose startup repair is decided by state
@@ -90,6 +95,47 @@ func TestNewRejectsNegativeLogQueryLimit(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "use 0 for unlimited") {
 		t.Fatalf("New with negative LogQueryLimit returned %v, want unlimited-usage error", err)
 	}
+}
+
+func TestGetLogsRPCEnforcesFilterLimits(t *testing.T) {
+	n, _, err := bootSetHeadNode(t, t.TempDir(), newSetHeadGenesis(), func(cfg *ethconfig.Config) {
+		cfg.LogQueryLimit = 1
+		cfg.RangeLimit = 1
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	client := n.Attach()
+	defer client.Close()
+
+	checkErr := func(err error, want string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("eth_getLogs returned no error, want %q", want)
+		}
+		var rpcErr rpc.Error
+		if !errors.As(err, &rpcErr) || rpcErr.ErrorCode() != -32602 {
+			t.Fatalf("eth_getLogs error %v does not carry -32602", err)
+		}
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("eth_getLogs error %q does not contain %q", err.Error(), want)
+		}
+	}
+
+	var result []*types.Log
+	err = client.Call(&result, "eth_getLogs", map[string]any{
+		"fromBlock": "0x0",
+		"toBlock":   "0x0",
+		"address":   []string{"0x0000000000000000000000000000000000000001", "0x0000000000000000000000000000000000000002"},
+	})
+	checkErr(err, "exceed max addresses or topics per search position")
+
+	err = client.Call(&result, "eth_getLogs", map[string]any{
+		"fromBlock": "0x0",
+		"toBlock":   "0x2",
+	})
+	checkErr(err, "exceed maximum block range 1")
 }
 
 // TestNewResolvesSetHeadAgainstTheHeadRecordedOnDisk pins the startup ordering
@@ -249,4 +295,226 @@ func TestFilterMapsFollowsExecutedHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFilterMapsHead(t, ethservice, 5, chainB[4].Hash())
+}
+
+type unindexedScanProbe struct {
+	filters.Backend
+	unindexed atomic.Int32
+}
+
+func (b *unindexedScanProbe) HeaderByNumberWithHash(ctx context.Context, number rpc.BlockNumber) (*types.Header, common.Hash, error) {
+	b.unindexed.Add(1)
+	return b.Backend.HeaderByNumberWithHash(ctx, number)
+}
+
+func (b *unindexedScanProbe) GetLogs(ctx context.Context, blockHash common.Hash, number uint64) ([][]*types.Log, error) {
+	b.unindexed.Add(1)
+	return b.Backend.GetLogs(ctx, blockHash, number)
+}
+
+// TestGetLogsRPCWithIndexingEnabledAndDisabled checks that the registered
+// eth_getLogs endpoint returns a mined log while the filter-map index covers
+// the chain and after restarting with indexing disabled.
+func TestGetLogsRPCWithIndexingEnabledAndDisabled(t *testing.T) {
+	dataDir := t.TempDir()
+	gspec := newSetHeadGenesis()
+	logAddr := common.HexToAddress("0x1000")
+	// Runtime code: LOG0(0, 0); STOP.
+	gspec.Alloc[logAddr] = types.Account{Code: []byte{0x60, 0x00, 0x60, 0x00, 0xa0, 0x00}}
+	var logTxHash common.Hash
+	_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 3, func(i int, gen *core.BlockGen) {
+		if i != 1 {
+			return
+		}
+		tx, err := types.SignTx(types.NewTransaction(0, logAddr, big.NewInt(0), 30000, gen.BaseFee(), nil), types.HomesteadSigner{}, testBankKey)
+		if err != nil {
+			t.Fatalf("failed to sign log transaction: %v", err)
+		}
+		gen.AddTx(tx)
+		logTxHash = tx.Hash()
+	})
+	checkLogs := func(t *testing.T, logs []*types.Log) {
+		t.Helper()
+		if len(logs) != 1 {
+			t.Fatalf("eth_getLogs returned %d logs, want 1", len(logs))
+		}
+		log := logs[0]
+		if log.Address != logAddr {
+			t.Fatalf("unexpected log address: %x", log.Address)
+		}
+		if log.BlockNumber != 2 || log.BlockHash != blocks[1].Hash() || log.TxHash != logTxHash {
+			t.Fatalf("unexpected log location: block %d %x tx %x", log.BlockNumber, log.BlockHash, log.TxHash)
+		}
+	}
+	queryLogs := func(t *testing.T, client *rpc.Client) {
+		t.Helper()
+		var logs []*types.Log
+		err := client.Call(&logs, "eth_getLogs", map[string]any{
+			"fromBlock": "0x2",
+			"toBlock":   "0x2",
+			"address":   []string{logAddr.Hex()},
+		})
+		if err != nil {
+			t.Fatalf("eth_getLogs error: %v", err)
+		}
+		checkLogs(t, logs)
+	}
+
+	lookupMeter := metrics.GetOrRegisterMeter("filtermaps/match/loglookup", nil)
+	t.Run("indexed", func(t *testing.T) {
+		n1, ethservice, err := bootSetHeadNode(t, dataDir, gspec, func(cfg *ethconfig.Config) {
+			cfg.LogHistory = 100
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := n1.Close(); err != nil {
+				t.Errorf("close indexed node: %v", err)
+			}
+		})
+		if _, err := ethservice.BlockChain().InsertChain(blocks); err != nil {
+			t.Fatal(err)
+		}
+		waitFilterMapsHead(t, ethservice, 3, blocks[2].Hash())
+		client1 := n1.Attach()
+		t.Cleanup(client1.Close)
+		lookupsBefore := lookupMeter.Snapshot().Count()
+		queryLogs(t, client1)
+		if lookupsAfter := lookupMeter.Snapshot().Count(); lookupsAfter <= lookupsBefore {
+			t.Fatalf("indexed eth_getLogs used %d filter-map log lookups, want at least 1", lookupsAfter-lookupsBefore)
+		}
+		probe := &unindexedScanProbe{Backend: ethservice.APIBackend}
+		probeLogs, err := filters.NewFilterSystem(probe, filters.Config{}).
+			NewRangeFilter(2, 2, []common.Address{logAddr}, nil, 0).Logs(context.Background())
+		if err != nil {
+			t.Fatalf("probed indexed eth_getLogs error: %v", err)
+		}
+		checkLogs(t, probeLogs)
+		if scans := probe.unindexed.Load(); scans != 0 {
+			t.Fatalf("indexed eth_getLogs fell back to %d unindexed scan calls, want 0", scans)
+		}
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		n2, ethservice, err := bootSetHeadNode(t, dataDir, gspec, func(cfg *ethconfig.Config) {
+			cfg.LogHistory = 100
+			cfg.LogNoHistory = true
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { n2.Close() })
+		if ethservice.filterMapsIndexing {
+			t.Fatal("log index indexing enabled despite LogNoHistory")
+		}
+		client2 := n2.Attach()
+		t.Cleanup(client2.Close)
+		lookupsBefore := lookupMeter.Snapshot().Count()
+		queryLogs(t, client2)
+		if lookupsAfter := lookupMeter.Snapshot().Count(); lookupsAfter != lookupsBefore {
+			t.Fatalf("disabled eth_getLogs used %d filter-map log lookups, want 0", lookupsAfter-lookupsBefore)
+		}
+	})
+}
+
+// TestFilterMapsCleanupLegacyIndexOnDefaultStartup checks that an on-disk node
+// started with default history settings removes legacy bloom bits keys while
+// keeping unrelated data and mined logs readable.
+func TestFilterMapsCleanupLegacyIndexOnDefaultStartup(t *testing.T) {
+	dataDir := t.TempDir()
+	gspec := newSetHeadGenesis()
+	logAddr := common.HexToAddress("0x1000")
+	// Runtime code: LOG0(0, 0); STOP.
+	gspec.Alloc[logAddr] = types.Account{Code: []byte{0x60, 0x00, 0x60, 0x00, 0xa0, 0x00}}
+	var logTxHash common.Hash
+	_, blocks, _ := core.GenerateChainWithGenesis(gspec, ethash.NewFaker(), 3, func(i int, gen *core.BlockGen) {
+		if i != 1 {
+			return
+		}
+		tx, err := types.SignTx(types.NewTransaction(0, logAddr, big.NewInt(0), 30000, gen.BaseFee(), nil), types.HomesteadSigner{}, testBankKey)
+		if err != nil {
+			t.Fatalf("failed to sign log transaction: %v", err)
+		}
+		gen.AddTx(tx)
+		logTxHash = tx.Hash()
+	})
+	n1, eth1, err := bootSetHeadNode(t, dataDir, gspec, func(cfg *ethconfig.Config) {
+		cfg.LogHistory = 100
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n1.Close() })
+	if _, err := eth1.BlockChain().InsertChain(blocks); err != nil {
+		n1.Close()
+		t.Fatal(err)
+	}
+	waitFilterMapsHead(t, eth1, 3, blocks[2].Hash())
+	dbPath := n1.ResolvePath("chaindata")
+	if err := n1.Close(); err != nil {
+		t.Fatalf("close preparing node: %v", err)
+	}
+
+	db, err := rawdb.NewLevelDBDatabase(dbPath, 0, 0, "", false)
+	if err != nil {
+		t.Fatalf("open chaindata: %v", err)
+	}
+	legacyMetadataKey := append(append([]byte{}, rawdb.BloomBitsIndexPrefix...), []byte("count")...)
+	unrelatedKey := []byte("test-unrelated-key")
+	if err := db.Put(legacyMetadataKey, []byte("meta")); err != nil {
+		db.Close()
+		t.Fatalf("seed legacy metadata: %v", err)
+	}
+	rawdb.WriteBloomBits(db, 0, 0, blocks[1].Hash(), []byte{1, 2, 3})
+	if err := db.Put(unrelatedKey, []byte("keep")); err != nil {
+		db.Close()
+		t.Fatalf("seed unrelated key: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close seeded chaindata: %v", err)
+	}
+
+	n2, eth2, err := bootSetHeadNode(t, dataDir, gspec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := n2.Attach()
+	var logs []*types.Log
+	err = client.Call(&logs, "eth_getLogs", map[string]any{
+		"fromBlock": "0x2",
+		"toBlock":   "0x2",
+		"address":   []string{logAddr.Hex()},
+	})
+	client.Close()
+	if err != nil {
+		n2.Close()
+		t.Fatalf("eth_getLogs error: %v", err)
+	}
+	if len(logs) != 1 || logs[0].TxHash != logTxHash || logs[0].BlockHash != blocks[1].Hash() {
+		n2.Close()
+		t.Fatalf("eth_getLogs returned %+v, want log from block 2 tx %x", logs, logTxHash)
+	}
+	if eth2.filterMapsIndexing {
+		n2.Close()
+		t.Fatal("log index indexing enabled with default history settings")
+	}
+	if err := n2.Close(); err != nil {
+		t.Fatalf("close cleaned node: %v", err)
+	}
+
+	db2, err := rawdb.NewLevelDBDatabase(dbPath, 0, 0, "", true)
+	if err != nil {
+		t.Fatalf("reopen chaindata: %v", err)
+	}
+	defer db2.Close()
+	if has, err := db2.Has(legacyMetadataKey); err != nil || has {
+		t.Fatalf("legacy metadata key present after cleanup: has=%v err=%v", has, err)
+	}
+	if bits, err := rawdb.ReadBloomBits(db2, 0, 0, blocks[1].Hash()); err == nil {
+		t.Fatalf("legacy bloom bits vector present after cleanup: %v", bits)
+	}
+	if val, err := db2.Get(unrelatedKey); err != nil || string(val) != "keep" {
+		t.Fatalf("unrelated key after cleanup = %q, %v; want %q", val, err, "keep")
+	}
 }

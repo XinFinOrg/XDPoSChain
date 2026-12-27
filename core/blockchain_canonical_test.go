@@ -436,6 +436,9 @@ func TestKnownHeaderReplayRestoresCanonicalAssignments(t *testing.T) {
 	if err := reopened.FastSyncCommitHead(blocks[5].Hash()); err != nil {
 		t.Fatalf("failed to commit the pivot: %v", err)
 	}
+	if pivot := reopened.FastSyncPivot(); pivot == nil || pivot.Hash() != blocks[5].Hash() {
+		t.Fatalf("FastSyncCommitHead did not record pivot %s: have %v", blocks[5].Hash(), pivot)
+	}
 	tx, blockHash, number, index := rawdb.ReadTransaction(db, blocks[3].Transactions()[0].Hash())
 	if tx == nil || blockHash != blocks[3].Hash() || number != blocks[3].NumberU64() || index != 0 {
 		t.Fatalf("transaction of #%d unreadable after the pivot commit", blocks[3].NumberU64())

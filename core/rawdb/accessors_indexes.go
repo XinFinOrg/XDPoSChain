@@ -519,37 +519,8 @@ func DeleteFilterMapsRange(db ethdb.KeyValueWriter) error {
 
 // deleteIndexKeyRange deletes only the keys in [start, end) accepted by match.
 func deleteIndexKeyRange(db ethdb.KeyValueStore, start, end []byte, match func([]byte) bool, stopCallback func(bool) bool) error {
-	batch := db.NewBatch()
-	it := db.NewIterator(nil, start)
-	defer func() { it.Release() }()
-	var count, deleted int
-	for it.Next() && bytes.Compare(end, it.Key()) > 0 {
-		key := it.Key()
-		if match(key) {
-			if err := batch.Delete(key); err != nil {
-				return err
-			}
-			deleted++
-		}
-		count++
-		if count > 10000 {
-			if err := batch.Write(); err != nil {
-				return err
-			}
-			if stopCallback(deleted != 0) {
-				return ErrDeleteRangeInterrupted
-			}
-			start := append(bytes.Clone(key), 0)
-			it.Release()
-			batch = db.NewBatch()
-			it = db.NewIterator(nil, start)
-			count = 0
-		}
-	}
-	if err := it.Error(); err != nil {
-		return err
-	}
-	return batch.Write()
+	_, _, err := deleteRangeIterator(db, start, end, func(key, _ []byte) bool { return match(key) }, stopCallback)
+	return err
 }
 
 // deleteIndexKeys deletes only the keys in the prefix range accepted by match.

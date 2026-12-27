@@ -50,6 +50,171 @@ func (v *failStateValidator) ValidateState(block *types.Block, statedb *state.St
 //
 // TestInsertChainReportsMidBatchFailure does not cover this: it fails the batch in the header
 // verifier, so the loop ends on its own condition and reaches the tail.
+func TestInsertChainAnnouncesBlockProcessing(t *testing.T) {
+	chain, blocks := newInsertChainTester(t, nil, 4, 0)
+	procCh := make(chan struct{}, 8)
+	sub := chain.SubscribeBlockProcessingEvent(procCh)
+	defer sub.Unsubscribe()
+
+	if _, err := chain.InsertChain(blocks); err != nil {
+		t.Fatalf("InsertChain failed: %v", err)
+	}
+	if got := len(procCh); got != 2 {
+		t.Fatalf("got %d block processing wakeups, want 2", got)
+	}
+	if chain.IsBlockProcessing() {
+		t.Fatal("block processing still active after InsertChain")
+	}
+}
+
+func TestBlockProcessingSubscriptionSeesActiveState(t *testing.T) {
+	chain, _ := newInsertChainTester(t, nil, 1, 0)
+	done := chain.beginBlockProcessing()
+
+	procCh := make(chan struct{}, 1)
+	sub := chain.SubscribeBlockProcessingEvent(procCh)
+	defer sub.Unsubscribe()
+	if !chain.IsBlockProcessing() {
+		t.Fatal("active block processing not visible to a new subscription")
+	}
+	done()
+	select {
+	case <-procCh:
+	default:
+		t.Fatal("block processing stop did not wake the subscription")
+	}
+	if chain.IsBlockProcessing() {
+		t.Fatal("block processing still active after the last execution finished")
+	}
+}
+
+func TestBlockProcessingGuardOrdersOverlappingExecutions(t *testing.T) {
+	chain, _ := newInsertChainTester(t, nil, 1, 0)
+	procCh := make(chan struct{}, 8)
+	sub := chain.SubscribeBlockProcessingEvent(procCh)
+	defer sub.Unsubscribe()
+	if chain.IsBlockProcessing() {
+		t.Fatal("block processing active before any execution started")
+	}
+	first := chain.beginBlockProcessing()
+	select {
+	case <-procCh:
+	default:
+		t.Fatal("first processing execution did not wake subscribers")
+	}
+	if !chain.IsBlockProcessing() {
+		t.Fatal("first processing execution not reported active")
+	}
+	second := chain.beginBlockProcessing()
+	first()
+	select {
+	case <-procCh:
+		t.Fatal("overlapping processing woke subscribers while another execution was active")
+	default:
+	}
+	if !chain.IsBlockProcessing() {
+		t.Fatal("overlapping processing reported inactive")
+	}
+	second()
+	select {
+	case <-procCh:
+	default:
+		t.Fatal("last processing execution did not wake subscribers")
+	}
+	if chain.IsBlockProcessing() {
+		t.Fatal("last processing execution reported active")
+	}
+}
+
+func TestBlockProcessingReleaseIsIdempotent(t *testing.T) {
+	chain, _ := newInsertChainTester(t, nil, 1, 0)
+	procCh := make(chan struct{}, 4)
+	sub := chain.SubscribeBlockProcessingEvent(procCh)
+	defer sub.Unsubscribe()
+	done := chain.beginBlockProcessing()
+	<-procCh
+	done()
+	<-procCh
+	done()
+	select {
+	case <-procCh:
+		t.Fatal("duplicate release woke subscribers")
+	default:
+	}
+	if chain.blockProcCount != 0 || chain.IsBlockProcessing() {
+		t.Fatalf("block processing count = %d after duplicate release, want 0", chain.blockProcCount)
+	}
+}
+
+func TestInsertBlockReleasesProcessingOnPanic(t *testing.T) {
+	chain, _ := newInsertChainTester(t, nil, 1, 0)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("InsertBlock(nil) did not panic")
+			}
+		}()
+		_ = chain.InsertBlock(nil)
+	}()
+	if chain.IsBlockProcessing() {
+		t.Fatal("block processing remained active after a panic")
+	}
+}
+
+func TestBlockProcessingSharedChannelSubscriptionCounts(t *testing.T) {
+	chain, _ := newInsertChainTester(t, nil, 1, 0)
+	procCh := make(chan struct{}, 1)
+	first := chain.SubscribeBlockProcessingEvent(procCh)
+	second := chain.SubscribeBlockProcessingEvent(procCh)
+
+	first.Unsubscribe()
+	done := chain.beginBlockProcessing()
+	select {
+	case <-procCh:
+	default:
+		t.Fatal("unsubscribing one shared subscription removed the remaining wakeup")
+	}
+	done()
+	<-procCh
+
+	second.Unsubscribe()
+	done = chain.beginBlockProcessing()
+	select {
+	case <-procCh:
+		t.Fatal("wakeup delivered after both shared subscriptions unsubscribed")
+	default:
+	}
+	done()
+}
+
+func TestSingleBlockEntryPointsAnnounceBlockProcessing(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(*BlockChain, *types.Block) error
+	}{
+		{"InsertBlock", func(chain *BlockChain, block *types.Block) error { return chain.InsertBlock(block) }},
+		{"PrepareBlock", func(chain *BlockChain, block *types.Block) error { return chain.PrepareBlock(block) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chain, blocks := newInsertChainTester(t, nil, 1, 0)
+			procCh := make(chan struct{}, 8)
+			sub := chain.SubscribeBlockProcessingEvent(procCh)
+			defer sub.Unsubscribe()
+
+			if err := tt.call(chain, blocks[0]); err != nil {
+				t.Fatalf("%s failed: %v", tt.name, err)
+			}
+			if got := len(procCh); got != 2 {
+				t.Fatalf("got %d block processing wakeups, want 2", got)
+			}
+			if chain.IsBlockProcessing() {
+				t.Fatal("block processing still active after call")
+			}
+		})
+	}
+}
+
 func TestInsertChainAnnouncesThePrefixOfAFailedBatch(t *testing.T) {
 	failErr := errors.New("state root mismatch after execution")
 	chain, blocks := newInsertChainTester(t, nil, 5, 0)

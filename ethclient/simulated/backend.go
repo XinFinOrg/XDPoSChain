@@ -1324,42 +1324,61 @@ func (fb *filterBackend) ChainDb() ethdb.Database  { return fb.db }
 func (fb *filterBackend) EventMux() *event.TypeMux { panic("not supported") }
 
 func (fb *filterBackend) HeaderByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Header, error) {
+	header, _, err := fb.HeaderByNumberWithHash(ctx, number)
+	return header, err
+}
+
+func (fb *filterBackend) HeaderByNumberWithHash(ctx context.Context, number rpc.BlockNumber) (*types.Header, common.Hash, error) {
 	switch number {
 	case rpc.PendingBlockNumber:
 		if block := fb.backend.pendingBlock; block != nil {
-			return block.Header(), nil
+			header := block.Header()
+			return header, block.Hash(), nil
 		}
-		return nil, nil
+		return nil, common.Hash{}, nil
 	case rpc.LatestBlockNumber:
-		return fb.bc.CurrentHeader(), nil
+		header := fb.bc.CurrentBlock()
+		if header == nil {
+			return nil, common.Hash{}, nil
+		}
+		return header, header.Hash(), nil
 	case rpc.FinalizedBlockNumber:
 		if fb.bc.Config().XDPoS == nil {
-			return nil, errors.New("only XDPoS v2 supports committed block lookup")
+			return nil, common.Hash{}, errors.New("only XDPoS v2 supports committed block lookup")
 		}
 		current := fb.bc.CurrentBlock()
 		if current == nil {
-			return nil, errors.New("current block is nil")
+			return nil, common.Hash{}, errors.New("current block is nil")
 		}
 		if fb.bc.Config().XDPoS.BlockConsensusVersion(current.Number) == params.ConsensusEngineVersion2 {
 			// Naming XDPoS v2 in the config does not make the engine XDPoS.
 			engine, ok := fb.bc.Engine().(*XDPoS.XDPoS)
 			if !ok {
-				return nil, errEngineNotXDPoS
+				return nil, common.Hash{}, errEngineNotXDPoS
 			}
 			info := engine.EngineV2.GetLatestCommittedBlockInfo()
 			if info == nil {
-				return nil, errors.New("no committed block info available yet")
+				return nil, common.Hash{}, errors.New("no committed block info available yet")
 			}
-			return fb.bc.GetHeaderByHash(info.Hash), nil
+			return fb.bc.GetHeaderByHash(info.Hash), info.Hash, nil
 		}
-		return nil, errNotXDPoSV2
+		return nil, common.Hash{}, errNotXDPoSV2
 	default:
-		return fb.bc.GetHeaderByNumber(uint64(number.Int64())), nil
+		num := uint64(number.Int64())
+		hash := fb.bc.GetCanonicalHash(num)
+		if hash == (common.Hash{}) {
+			return nil, common.Hash{}, nil
+		}
+		return fb.bc.GetHeader(hash, num), hash, nil
 	}
 }
 
 func (fb *filterBackend) HeaderByHash(ctx context.Context, hash common.Hash) (*types.Header, error) {
 	return fb.bc.GetHeaderByHash(hash), nil
+}
+
+func (fb *filterBackend) HeaderByHashAndNumber(hash common.Hash, number uint64) *types.Header {
+	return fb.bc.GetHeader(hash, number)
 }
 
 func (fb *filterBackend) GetReceipts(ctx context.Context, hash common.Hash) (types.Receipts, error) {
