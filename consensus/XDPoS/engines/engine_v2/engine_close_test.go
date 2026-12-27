@@ -123,7 +123,8 @@ func TestCloseReleasesStrandedSends(t *testing.T) {
 
 // TestInitialAfterCloseSendsOnQuitPath drives the exported Initial, which owns
 // x.lock, on a minimal chain: a stored gap snapshot keeps it off the
-// checkpoint branch, and the bootstrapped gap header keeps it off a nil deref.
+// checkpoint branch, the bootstrapped gap header keeps it off a nil deref, and
+// the switch header carries the masternodes that snapshot is checked against.
 func TestInitialAfterCloseSendsOnQuitPath(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	chainConfig := params.TestXDPoSMockChainConfig.Clone()
@@ -136,6 +137,9 @@ func TestInitialAfterCloseSendsOnQuitPath(t *testing.T) {
 	gapHeader := &types.Header{Number: new(big.Int).SetUint64(gapNumber)}
 	chain := NewMockChainReader()
 	chain.AddHeader(gapHeader)
+	// The bootstrap snapshot is checked against the masternodes in the switch
+	// header, so the chain needs one.
+	chain.AddHeader(&types.Header{Number: new(big.Int).SetUint64(switchBlock), Extra: bootstrapExtra([]common.Address{{0x1}})})
 	require.NoError(t, StoreSnapshot(NewSnapshot(gapNumber, gapHeader.Hash(), []common.Address{{0x1}}), db))
 
 	require.NoError(t, engine.Close())

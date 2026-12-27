@@ -136,7 +136,7 @@ func (b *Bfter) Vote(peer string, vote *types.Vote) error {
 	verified, err := b.consensus.verifyVote(b.blockChainReader, vote)
 
 	if err != nil {
-		log.Error("[Vote] Verify BFT Vote", "error", err)
+		utils.SigFaultLog(err, log.Error)("[Vote] Verify BFT Vote", "error", err)
 		return err
 	}
 
@@ -185,7 +185,7 @@ func (b *Bfter) Timeout(peer string, timeout *types.Timeout) error {
 
 	verified, err := b.consensus.verifyTimeout(b.blockChainReader, timeout)
 	if err != nil {
-		log.Error("[Timeout] Verify BFT Timeout", "timeoutRound", timeout.Round, "timeoutGapNum", gapNum, "error", err)
+		utils.SigFaultLog(err, log.Error)("[Timeout] Verify BFT Timeout", "timeoutRound", timeout.Round, "timeoutGapNum", gapNum, "error", err)
 		return err
 	}
 	log.Debug("[Timeout] Received Timeout", "gap", gapNum, "hash", timeout.Hash().Hex(), "round", timeout.Round, "signer", timeout.GetSigner().Hex()) //get signer after verifyTimeout
@@ -237,7 +237,7 @@ func (b *Bfter) SyncInfo(peer string, syncInfo *types.SyncInfo) error {
 
 	verified, err := b.consensus.verifySyncInfo(b.blockChainReader, syncInfo)
 	if err != nil {
-		log.Error("[SyncInfo] Verify BFT SyncInfo", "error", err)
+		utils.SigFaultLog(err, log.Error)("[SyncInfo] Verify BFT SyncInfo", "error", err)
 		return err
 	}
 

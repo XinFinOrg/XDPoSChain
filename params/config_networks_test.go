@@ -474,3 +474,39 @@ func TestBuiltInBootnodesWellFormed(t *testing.T) {
 		})
 	}
 }
+
+// TestPinnedV2SwitchBlock checks that only XDC mainnet and Apothem pin their v2
+// switch blocks, and only at their own switch heights.
+func TestPinnedV2SwitchBlock(t *testing.T) {
+	for name, tt := range map[string]struct {
+		cfg  *ChainConfig
+		want V2SwitchBlockPin
+	}{
+		"xdc mainnet": {XDCMainnetChainConfig, V2SwitchBlockPin{Number: mainnetV2SwitchBlock, Hash: MainnetV2SwitchBlockHash}},
+		"apothem":     {TestnetChainConfig, V2SwitchBlockPin{Number: testnetV2SwitchBlock, Hash: TestnetV2SwitchBlockHash}},
+	} {
+		if pin := tt.cfg.PinnedV2SwitchBlock(); pin == nil || *pin != tt.want {
+			t.Errorf("%s pin = %+v, want %+v", name, pin, tt.want)
+		}
+		// The same chain ID with another switch height is not this network's switch.
+		moved := tt.cfg.Clone()
+		moved.XDPoS.V2.SwitchBlock = new(big.Int).SetUint64(tt.want.Number + 900)
+		if pin := moved.PinnedV2SwitchBlock(); pin != nil {
+			t.Errorf("a %s chain ID config with another switch block is pinned: %+v", name, pin)
+		}
+		if tt.cfg.PinnedV2SwitchBlock() == nil {
+			t.Errorf("changing the clone changed the %s config", name)
+		}
+	}
+	for name, cfg := range map[string]*ChainConfig{
+		"mainnet":  MainnetChainConfig,
+		"devnet":   DevnetChainConfig,
+		"mock":     TestXDPoSMockChainConfig,
+		"no XDPoS": TestChainConfig,
+		"nil":      nil,
+	} {
+		if pin := cfg.PinnedV2SwitchBlock(); pin != nil {
+			t.Errorf("%s pins a v2 switch block: %+v", name, pin)
+		}
+	}
+}

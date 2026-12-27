@@ -80,6 +80,8 @@ type downloadTester struct {
 	ownReceipts map[common.Hash]types.Receipts // Receipts belonging to the tester
 	ownChainTd  map[common.Hash]*big.Int       // Total difficulties of the blocks in the local chain
 
+	// insertHeaderChainHook runs before InsertHeaderChain takes the lock, so it may block until
+	// the simulated chain changes.
 	insertHeaderChainHook func([]*types.Header) error
 
 	// insertChainHook, when non-nil, makes InsertChain fail with the returned error before
@@ -104,6 +106,18 @@ type downloadTester struct {
 	// configOverride, when non-nil, is returned by Config() instead of the
 	// default TestChainConfig.  Used by tests that require XDPoS to be active.
 	configOverride *params.ChainConfig
+
+	// verifyEpochSwitch, when non-nil, answers VerifyFastSyncEpochSwitch. The simulated
+	// chain has no consensus engine, so it reports no epoch switch otherwise.
+	verifyEpochSwitch func(*types.Header) (bool, error)
+
+	// rejectedEpochSwitches holds the headers RejectEpochSwitch recorded, by hash.
+	rejectedEpochSwitches map[common.Hash]*types.Header
+
+	// retainRolledBack makes Rollback move only the head markers and keep the rolled-back
+	// headers, blocks and receipts, as BlockChain.Rollback does. A later import of a kept
+	// header moves the markers back up.
+	retainRolledBack bool
 
 	// proposedBlocks records the headers handed to the proposed-block callback.
 	proposedBlocks []*types.Header
@@ -279,11 +293,16 @@ func (dl *downloadTester) getTd(hash common.Hash) *big.Int {
 
 // InsertHeaderChain injects a new batch of headers into the simulated chain.
 func (dl *downloadTester) InsertHeaderChain(headers []*types.Header, checkFreq int) (i int, err error) {
-	dl.lock.Lock()
-	defer dl.lock.Unlock()
 	if dl.insertHeaderChainHook != nil {
 		if err := dl.insertHeaderChainHook(headers); err != nil {
 			return 0, err
+		}
+	}
+	dl.lock.Lock()
+	defer dl.lock.Unlock()
+	for i, header := range headers {
+		if _, ok := dl.rejectedEpochSwitches[header.Hash()]; ok {
+			return i, core.ErrDenylistedHash
 		}
 	}
 	// Do a quick check, as the blockchain.InsertHeaderChain doesn't insert anything in case of errors
@@ -302,7 +321,13 @@ func (dl *downloadTester) InsertHeaderChain(headers []*types.Header, checkFreq i
 	// Do a full insert if pre-checks passed
 	for i, header := range headers {
 		hash := hashes[i]
+		if dl.retainRolledBack {
+			dl.restoreOwnHashes(header.ParentHash)
+		}
 		if dl.getHeaderByHash(hash) != nil {
+			if dl.retainRolledBack && !slices.Contains(dl.ownHashes, hash) {
+				dl.ownHashes = append(dl.ownHashes, hash)
+			}
 			continue
 		}
 		if dl.getHeaderByHash(header.ParentHash) == nil {
@@ -316,6 +341,19 @@ func (dl *downloadTester) InsertHeaderChain(headers []*types.Header, checkFreq i
 		dl.ownChainTd[hash] = new(big.Int).Add(td, header.Difficulty)
 	}
 	return len(headers), nil
+}
+
+// restoreOwnHashes puts back the hashes a rollback took off the chain up to hash, so that a header
+// imported on top of a rolled-back one makes its whole ancestry canonical again, as
+// HeaderChain.WriteHeader does. The caller holds dl.lock.
+func (dl *downloadTester) restoreOwnHashes(hash common.Hash) {
+	var missing []common.Hash
+	for dl.ownHeaders[hash] != nil && !slices.Contains(dl.ownHashes, hash) {
+		missing = append(missing, hash)
+		hash = dl.ownHeaders[hash].ParentHash
+	}
+	slices.Reverse(missing)
+	dl.ownHashes = append(dl.ownHashes, missing...)
 }
 
 // InsertChain injects a new batch of blocks into the simulated chain.
@@ -399,6 +437,40 @@ func (dl *downloadTester) IsLocalInsertError(err error) bool {
 	return core.IsLocalInsertError(err)
 }
 
+// RejectEpochSwitch records header in memory.
+func (dl *downloadTester) RejectEpochSwitch(header *types.Header) error {
+	dl.lock.Lock()
+	defer dl.lock.Unlock()
+	if dl.rejectedEpochSwitches == nil {
+		dl.rejectedEpochSwitches = make(map[common.Hash]*types.Header)
+	}
+	dl.rejectedEpochSwitches[header.Hash()] = header
+	return nil
+}
+
+// RejectedEpochSwitchAncestor walks the ancestry of header through the simulated chain.
+func (dl *downloadTester) RejectedEpochSwitchAncestor(header *types.Header) *types.Header {
+	dl.lock.RLock()
+	defer dl.lock.RUnlock()
+	for h := header; h != nil; h = dl.ownHeaders[h.ParentHash] {
+		if rejected, ok := dl.rejectedEpochSwitches[h.Hash()]; ok {
+			return rejected
+		}
+		if h.Number.Sign() == 0 {
+			break
+		}
+	}
+	return nil
+}
+
+// VerifyFastSyncEpochSwitch forwards to verifyEpochSwitch when a test sets it.
+func (dl *downloadTester) VerifyFastSyncEpochSwitch(header *types.Header) (bool, error) {
+	if dl.verifyEpochSwitch == nil {
+		return false, nil
+	}
+	return dl.verifyEpochSwitch(header)
+}
+
 // Rollback removes some recently added elements from the chain.
 func (dl *downloadTester) Rollback(hashes []common.Hash) {
 	dl.lock.Lock()
@@ -407,6 +479,9 @@ func (dl *downloadTester) Rollback(hashes []common.Hash) {
 	for i := len(hashes) - 1; i >= 0; i-- {
 		if dl.ownHashes[len(dl.ownHashes)-1] == hashes[i] {
 			dl.ownHashes = dl.ownHashes[:len(dl.ownHashes)-1]
+		}
+		if dl.retainRolledBack {
+			continue
 		}
 		delete(dl.ownChainTd, hashes[i])
 		delete(dl.ownHeaders, hashes[i])

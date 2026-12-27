@@ -841,9 +841,21 @@ func (api *API) GetBlockInfoByEpochNum(epochNumber uint64) (*utils.EpochNumInfo,
 
 // GetSigningTxCountByEpoch returns the signing transaction count for ALL masternodes
 // (including non-active ones) in the epoch that immediately precedes the epoch
-// that starts at epochBlockNum. In other words, it walks blocks from
-// epochBlockNum-1 backwards to the previous epoch-switch block (inclusive).
+// that starts at epochBlockNum, counted over the same window the reward hook uses
+// when it pays that epoch at the following epoch switch:
+//   - the sign slots are the blocks after the previous epoch switch block up to
+//     epochBlockNum-1 when the v2 reward hook pays the epoch, which never counts an
+//     epoch switch block as a sign slot; when the v1 reward hook pays it (the next
+//     switch is a v1 checkpoint), the slots run up to epochBlockNum itself, since
+//     that hook counts the closing checkpoint,
+//   - signing txs are gathered up to the block before the next epoch switch, since
+//     the signatures for the last slots of an epoch are often mined in the next one.
+//
+// If the next epoch switch is not mined yet, signing txs are gathered up to the
+// current head, so the counts can still grow until that switch.
 // epochBlockNum must be an epoch-switch block number that marks the start of an epoch.
+// The first v2 block is not accepted: the reward hook does not end an epoch there, and
+// the last v1 epoch is counted under the v2 switch block instead.
 // The genesis block is an epoch switch block but no epoch precedes it, so its count
 // is empty.
 func (api *API) GetSigningTxCountByEpoch(epochBlockNum rpc.BlockNumber) (map[common.Address]uint64, error) {
@@ -855,7 +867,18 @@ func (api *API) GetSigningTxCountByEpoch(epochBlockNum rpc.BlockNumber) (map[com
 		return nil, fmt.Errorf("block %d not found", epochBlockNum)
 	}
 
-	isEpochSwitch, _, err := api.XDPoS.IsEpochSwitch(header)
+	// isBoundary mirrors the reward hook: the first v2 block is an epoch switch to the
+	// engine, but the hook does not end an epoch there.
+	v2 := api.XDPoS.config.V2
+	isBoundary := func(h *types.Header) (bool, error) {
+		isSwitch, _, err := api.XDPoS.IsEpochSwitch(h)
+		if err != nil || !isSwitch {
+			return false, err
+		}
+		return v2 == nil || v2.SwitchBlock == nil || h.Number.Uint64() != v2.SwitchBlock.Uint64()+1, nil
+	}
+
+	isEpochSwitch, err := isBoundary(header)
 	if err != nil {
 		return nil, err
 	}
@@ -872,27 +895,14 @@ func (api *API) GetSigningTxCountByEpoch(epochBlockNum rpc.BlockNumber) (map[com
 		return map[common.Address]uint64{}, nil
 	}
 
-	// Walk backwards from epochBlockNum-1 to the previous epoch switch block,
-	// collecting signing txs from every block.
-	mapBlkHash := map[uint64]common.Hash{}
 	// sigData maps blockHash -> list of signers who signed for that block
 	sigData := make(map[common.Hash][]common.Address)
-
-	h := header
-	for i := header.Number.Uint64() - 1; ; i-- {
-		parentHash := h.ParentHash
-		h = api.chain.GetHeader(parentHash, i)
-		if h == nil {
-			return nil, fmt.Errorf("failed to get header at number %d hash %s", i, parentHash.Hex())
-		}
-
-		mapBlkHash[i] = h.Hash()
-
+	collect := func(h *types.Header) error {
 		signingTxs, ok := api.XDPoS.GetCachedSigningTxs(h.Hash())
 		if !ok {
-			block := api.chain.GetBlock(h.Hash(), i)
+			block := api.chain.GetBlock(h.Hash(), h.Number.Uint64())
 			if block == nil {
-				return nil, fmt.Errorf("failed to get block at number %d hash %s", i, h.Hash().Hex())
+				return fmt.Errorf("failed to get block at number %d hash %s", h.Number.Uint64(), h.Hash().Hex())
 			}
 			signingTxs = api.XDPoS.CacheSigningTxs(h.Hash(), block.Transactions())
 		}
@@ -901,13 +911,59 @@ func (api *API) GetSigningTxCountByEpoch(epochBlockNum rpc.BlockNumber) (map[com
 			from := *tx.From()
 			sigData[blkHash] = append(sigData[blkHash], from)
 		}
+		return nil
+	}
 
-		prevIsEpochSwitch, _, err := api.XDPoS.IsEpochSwitch(h)
+	// Walk backwards from epochBlockNum-1 to the block after the previous epoch switch
+	// block. These are the blocks whose sign slots are counted.
+	mapBlkHash := map[uint64]common.Hash{}
+	// An epoch that closes before the v2 switch block is paid by the v1 reward hook
+	// (contracts.GetRewardForCheckpoint), whose slots end at the closing checkpoint itself.
+	// The last v1 epoch closes at the v2 switch block and is paid by the v2 hook.
+	if v2 == nil || v2.SwitchBlock == nil || header.Number.Cmp(v2.SwitchBlock) < 0 {
+		mapBlkHash[header.Number.Uint64()] = header.Hash()
+	}
+	h := header
+	for i := header.Number.Uint64() - 1; ; i-- {
+		parentHash := h.ParentHash
+		h = api.chain.GetHeader(parentHash, i)
+		if h == nil {
+			return nil, fmt.Errorf("failed to get header at number %d hash %s", i, parentHash.Hex())
+		}
+		prevIsEpochSwitch, err := isBoundary(h)
 		if err != nil {
 			return nil, err
 		}
-		if prevIsEpochSwitch || i == 0 {
+		if prevIsEpochSwitch {
 			break
+		}
+		mapBlkHash[i] = h.Hash()
+		if err := collect(h); err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			break
+		}
+	}
+
+	// Walk forward from epochBlockNum to the block before the next epoch switch block,
+	// or to the head if it is not mined yet, for signatures mined late.
+	for i := header.Number.Uint64(); ; i++ {
+		h := header
+		if i > header.Number.Uint64() {
+			if h = api.chain.GetHeaderByNumber(i); h == nil {
+				break
+			}
+			nextIsEpochSwitch, err := isBoundary(h)
+			if err != nil {
+				return nil, err
+			}
+			if nextIsEpochSwitch {
+				break
+			}
+		}
+		if err := collect(h); err != nil {
+			return nil, err
 		}
 	}
 

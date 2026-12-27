@@ -115,6 +115,10 @@ var (
 	// so snapshot prefix scans never see it.
 	xdposV2HighestVotedRoundKey = []byte("XDPoSV2HighestVotedRound")
 
+	// rejectedEpochSwitchPrefix + number (uint64 big endian) + hash records an epoch-switch
+	// header the full check rejected during fast sync. Outside xdposV1Prefix like the key above.
+	rejectedEpochSwitchPrefix = []byte("XDPoSRejectedEpochSwitch")
+
 	randomizeKey         = []byte("randomizeKey")
 	sectionHeadKeyPrefix = []byte("shead")
 	validSectionsKey     = []byte("count")
@@ -312,6 +316,11 @@ func xdposV1Key(hash common.Hash) []byte {
 // xdposV2Key = xdposV2Prefix + hash
 func xdposV2Key(hash common.Hash) []byte {
 	return append(xdposV2Prefix, hash.Bytes()...)
+}
+
+// rejectedEpochSwitchKey = rejectedEpochSwitchPrefix + num (uint64 big endian) + hash
+func rejectedEpochSwitchKey(number uint64, hash common.Hash) []byte {
+	return append(append(rejectedEpochSwitchPrefix, encodeBlockNumber(number)...), hash.Bytes()...)
 }
 
 // sectionHeadKey = sectionHeadKeyPrefix + section (uint64 big endian)

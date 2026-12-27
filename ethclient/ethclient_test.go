@@ -70,6 +70,12 @@ var (
 	revertCode         = common.FromHex("7f08c379a0000000000000000000000000000000000000000000000000000000006000526020600452600a6024527f75736572206572726f7200000000000000000000000000000000000000000000604452604e6000fd")
 )
 
+// emptyRecipientGas is the EIP-2780 value-transfer cost plus the EIP-8037
+// account-creation state gas charged for a recipient that does not exist at
+// transaction start.
+const emptyRecipientGas = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxValueCost2780 +
+	params.AccountCreationSize*params.CostPerStateByte
+
 var testChainConfig = func() *params.ChainConfig {
 	config := *params.AllDevChainProtocolChanges
 	if config.XDPoS != nil {
@@ -103,7 +109,7 @@ var testTx1 = types.MustSignNewTx(testKey, types.LatestSigner(genesis.Config), &
 	Nonce:    0,
 	Value:    big.NewInt(12),
 	GasPrice: big.NewInt(params.InitialBaseFee),
-	Gas:      params.TxGas,
+	Gas:      emptyRecipientGas,
 	To:       &common.Address{2},
 })
 
@@ -111,7 +117,7 @@ var testTx2 = types.MustSignNewTx(testKey, types.LatestSigner(genesis.Config), &
 	Nonce:    1,
 	Value:    big.NewInt(8),
 	GasPrice: big.NewInt(params.InitialBaseFee),
-	Gas:      params.TxGas,
+	Gas:      emptyRecipientGas,
 	To:       &common.Address{2},
 })
 
@@ -233,6 +239,9 @@ func TestEthClient(t *testing.T) {
 		},
 		"TransactionSender": {
 			func(t *testing.T) { testTransactionSender(t, client) },
+		},
+		"TransactionReceipt": {
+			func(t *testing.T) { testTransactionReceipt(t, client) },
 		},
 	}
 
@@ -373,6 +382,29 @@ func testTransactionInBlock(t *testing.T, client *rpc.Client) {
 	}
 }
 
+func testTransactionReceipt(t *testing.T, client *rpc.Client) {
+	ec := ethclient.NewClient(client)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	for _, tx := range []*types.Transaction{testTx1, testTx2} {
+		receipt, err := ec.TransactionReceipt(ctx, tx.Hash())
+		if err != nil {
+			t.Fatalf("TransactionReceipt(%v): %v", tx.Hash(), err)
+		}
+		if receipt.Status != types.ReceiptStatusSuccessful {
+			t.Fatalf("receipt status = %d, want successful for %v", receipt.Status, tx.Hash())
+		}
+	}
+	balance, err := ec.BalanceAt(ctx, common.Address{2}, big.NewInt(2))
+	if err != nil {
+		t.Fatalf("BalanceAt(Address{2}): %v", err)
+	}
+	if balance.Cmp(big.NewInt(20)) != 0 {
+		t.Fatalf("Address{2} balance = %v, want 20", balance)
+	}
+}
+
 func testChainID(t *testing.T, client *rpc.Client) {
 	ec := ethclient.NewClient(client)
 	id, err := ec.ChainID(context.Background())
@@ -510,8 +542,8 @@ func testCallContractAtHash(t *testing.T, client *rpc.Client) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 21_000 {
-		t.Fatalf("unexpected gas price: %v", gas)
+	if gas != emptyRecipientGas {
+		t.Fatalf("unexpected gas: %v", gas)
 	}
 	block, err := ec.HeaderByNumber(context.Background(), big.NewInt(1))
 	if err != nil {
@@ -537,8 +569,8 @@ func testCallContract(t *testing.T, client *rpc.Client) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 21_000 {
-		t.Fatalf("unexpected gas price: %v", gas)
+	if gas != emptyRecipientGas {
+		t.Fatalf("unexpected gas: %v", gas)
 	}
 	// CallContract
 	if _, err := ec.CallContract(context.Background(), msg, big.NewInt(1)); err != nil {
@@ -680,7 +712,7 @@ func testAtFunctions(t *testing.T, client *rpc.Client) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 21_000 {
+	if gas != emptyRecipientGas {
 		t.Fatalf("unexpected gas limit: %v", gas)
 	}
 	// EstimateGasAtBlockHash
@@ -688,7 +720,7 @@ func testAtFunctions(t *testing.T, client *rpc.Client) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if gas != 21_000 {
+	if gas != emptyRecipientGas {
 		t.Fatalf("unexpected gas limit: %v", gas)
 	}
 

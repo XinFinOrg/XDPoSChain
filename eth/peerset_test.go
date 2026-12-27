@@ -89,6 +89,36 @@ func TestPeerSetUnregisterTwice(t *testing.T) {
 	}
 }
 
+// TestPeerSetUnregisterConnLeavesReplacement checks that UnregisterConn removes
+// only the exact connection it is given: a stale connection with the same ID
+// neither removes nor closes the registered one.
+func TestPeerSetUnregisterConnLeavesReplacement(t *testing.T) {
+	peers := newPeerSet()
+	stale := &peer{Peer: ethproto.NewPeer(ethproto.XDC165, p2p.NewPeer(enode.ID{1}, "stale", nil), new(nilReadWriter), nil)}
+	current := &peer{Peer: ethproto.NewPeer(ethproto.XDC165, p2p.NewPeer(enode.ID{1}, "current", nil), new(nilReadWriter), nil)}
+	defer stale.Close()
+	defer current.Close()
+
+	if err := peers.Register(current); err != nil {
+		t.Fatalf("register failed: %v", err)
+	}
+	if err := peers.UnregisterConn(stale); err != errNotRegistered {
+		t.Fatalf("stale unregister error mismatch: got %v want %v", err, errNotRegistered)
+	}
+	if got := peers.Peer(current.ID()); got != current {
+		t.Fatalf("stale unregister removed the registered connection: got %p want %p", got, current)
+	}
+	if err := peers.UnregisterConn(current); err != nil {
+		t.Fatalf("unregister of the registered connection failed: %v", err)
+	}
+	if peers.Len() != 0 {
+		t.Fatalf("peer set size mismatch: got %d want 0", peers.Len())
+	}
+	if err := peers.UnregisterConn(current); err != errNotRegistered {
+		t.Fatalf("second unregister error mismatch: got %v want %v", err, errNotRegistered)
+	}
+}
+
 // nilReadWriter is a p2p.MsgReadWriter whose reads and writes fail, standing in
 // for a connection the tests never use.
 type nilReadWriter struct{}

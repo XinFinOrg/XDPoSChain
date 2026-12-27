@@ -64,7 +64,15 @@ make tidy
 
 Tidy makes sure go.mod matches the source code in the module. It adds any missing modules necessary to build the current module's packages and dependencies, and it removes unused modules that don't provide any relevant packages. It also adds any missing entries to go.sum and removes any unnecessary ones. If this command fails, report the error and exit.
 
-### 5. Generated Code
+### 5. Lint
+
+```sh
+make lint
+```
+
+Runs the linters used by CI.
+
+### 6. Generated Code
 
 ```sh
 make generate
