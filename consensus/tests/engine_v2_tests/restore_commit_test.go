@@ -24,6 +24,11 @@ func restartEngine(t *testing.T, blockchain *core.BlockChain) *engine_v2.XDPoS_v
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := engine.Close(); err != nil {
+			t.Errorf("closing restarted engine: %v", err)
+		}
+	})
 	if err := engine.Initial(blockchain, blockchain.CurrentBlock()); err != nil {
 		t.Fatal(err)
 	}
