@@ -2621,7 +2621,6 @@ func (api *BlockChainAPI) GetStakerROIMasternode(masternode common.Address) (flo
 		return 0, errXDPoSConfigMissing
 	}
 	blockNumber := api.b.CurrentBlock().Number.Uint64()
-	// GetEpochDuration looks two epochs back and underflows below one epoch.
 	if config.Epoch == 0 || blockNumber < config.Epoch {
 		return 0, nil
 	}

@@ -605,8 +605,16 @@ func (b *EthAPIBackend) GetVotersRewards(masternodeAddr common.Address) map[comm
 
 // GetVotersCap return all voters's capability at a checkpoint
 func (b *EthAPIBackend) GetVotersCap(checkpoint *big.Int, masterAddr common.Address, voters []common.Address) map[common.Address]*big.Int {
+	if checkpoint == nil || !checkpoint.IsUint64() {
+		log.Error("invalid checkpoint in GetVotersCap", "checkpoint", checkpoint)
+		return nil
+	}
 	chain := b.eth.blockchain
 	checkpointBlock := chain.GetBlockByNumber(checkpoint.Uint64())
+	if checkpointBlock == nil {
+		log.Error("fail to get block in GetVotersCap", "checkpoint", checkpoint)
+		return nil
+	}
 	statedb, err := chain.StateAt(checkpointBlock.Root())
 
 	if err != nil {
@@ -626,23 +634,47 @@ func (b *EthAPIBackend) GetVotersCap(checkpoint *big.Int, masterAddr common.Addr
 	return voterCaps
 }
 
-// GetEpochDuration return latest generating velocity epoch by minute
-// ie 30min for each epoch
+// GetEpochDuration returns the elapsed seconds between the two most recent
+// epoch checkpoint blocks, or nil if unavailable.
 func (b *EthAPIBackend) GetEpochDuration() *big.Int {
+	cfg := b.ChainConfig()
+	if cfg == nil || cfg.XDPoS == nil || cfg.XDPoS.Epoch == 0 {
+		return nil
+	}
+	xdposCfg := cfg.XDPoS
 	chain := b.eth.blockchain
 	header := chain.CurrentBlock()
+	if header == nil || header.Number == nil || !header.Number.IsUint64() {
+		return nil
+	}
 	number := header.Number.Uint64()
-	lastCheckpointNumber := number - (number % b.ChainConfig().XDPoS.Epoch)
-	lastCheckpointBlockTime := chain.GetBlockByNumber(lastCheckpointNumber).Time()
-	secondToLastCheckpointNumber := lastCheckpointNumber - b.ChainConfig().XDPoS.Epoch
-	secondToLastCheckpointBlockTime := chain.GetBlockByNumber(secondToLastCheckpointNumber).Time()
+	lastCheckpointNumber := number - (number % xdposCfg.Epoch)
+	if lastCheckpointNumber < xdposCfg.Epoch {
+		return nil
+	}
+	lastCheckpointBlock := chain.GetBlockByNumber(lastCheckpointNumber)
+	if lastCheckpointBlock == nil {
+		return nil
+	}
+	secondToLastCheckpointNumber := lastCheckpointNumber - xdposCfg.Epoch
+	secondToLastCheckpointBlock := chain.GetBlockByNumber(secondToLastCheckpointNumber)
+	if secondToLastCheckpointBlock == nil {
+		return nil
+	}
 
-	return new(big.Int).SetInt64(int64(secondToLastCheckpointBlockTime) - int64(lastCheckpointBlockTime))
+	return new(big.Int).Sub(
+		new(big.Int).SetUint64(lastCheckpointBlock.Time()),
+		new(big.Int).SetUint64(secondToLastCheckpointBlock.Time()),
+	)
 }
 
 // GetMasternodesCap return a cap of all masternode at a checkpoint
 func (b *EthAPIBackend) GetMasternodesCap(checkpoint uint64) map[common.Address]*big.Int {
 	checkpointBlock := b.eth.blockchain.GetBlockByNumber(checkpoint)
+	if checkpointBlock == nil {
+		log.Error("fail to get block in GetMasternodesCap", "checkpoint", checkpoint)
+		return nil
+	}
 	statedb, err := b.eth.blockchain.StateAt(checkpointBlock.Root())
 	if err != nil {
 		log.Error("fail to get state in GetMasternodesCap", "checkpoint", checkpoint, "err", err)
