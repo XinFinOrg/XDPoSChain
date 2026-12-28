@@ -501,7 +501,7 @@ func ApplyTransactionWithEVM(msg *Message, gp *GasPool, statedb *state.StateDB, 
 	applyHistoricalBalanceBypass(statedb, blockNumber, msg.From)
 
 	// Apply the transaction to the current state (included in the env)
-	coinbaseOwner := statedb.GetOwner(evm.Context.Coinbase)
+	coinbaseOwner := statedb.GetCandidateOwner(evm.Context.Coinbase)
 	result, err := ApplyMessage(evm, msg, gp, coinbaseOwner)
 	if err != nil {
 		return nil, 0, false, err
@@ -713,7 +713,7 @@ func ApplyTransactionForReplay(msg *Message, gp *GasPool, blockNumber *big.Int, 
 
 	applyHistoricalBalanceBypass(statedb, blockNumber, msg.From)
 
-	coinbaseOwner := statedb.GetOwner(evm.Context.Coinbase)
+	coinbaseOwner := statedb.GetCandidateOwner(evm.Context.Coinbase)
 	result, err := ApplyMessage(evm, msg, gp, coinbaseOwner)
 	if err != nil {
 		return err

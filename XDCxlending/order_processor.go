@@ -659,7 +659,7 @@ func DoSettleBalance(coinbase common.Address, takerOrder, makerOrder *lendingsta
 		}
 		mapBalances[settleBalance.Maker.OutToken][common.LendingLockAddressBinary] = newCollateralTokenLock
 	}
-	masternodeOwner := statedb.GetOwner(coinbase)
+	masternodeOwner := statedb.GetCandidateOwner(coinbase)
 	statedb.AddBalance(masternodeOwner, matchingFee, tracing.BalanceChangeUnspecified)
 	for token, balances := range mapBalances {
 		for adrr, value := range balances {
@@ -738,7 +738,7 @@ func (l *Lending) ProcessCancelOrder(header *types.Header, lendingStateDB *lendi
 	if err := lendingstate.SubRelayerFee(originOrder.Relayer, common.RelayerLendingCancelFee, statedb); err != nil {
 		log.Warn("ProcessCancelOrder SubRelayerFee", "err", err, "originOrder.Relayer", originOrder.Relayer, "common.RelayerLendingCancelFee", *common.RelayerLendingCancelFee)
 	}
-	masternodeOwner := statedb.GetOwner(coinbase)
+	masternodeOwner := statedb.GetCandidateOwner(coinbase)
 	statedb.AddBalance(masternodeOwner, common.RelayerLendingCancelFee, tracing.BalanceChangeUnspecified)
 	relayerOwner := lendingstate.GetRelayerOwner(originOrder.Relayer, statedb)
 	switch originOrder.Side {
