@@ -295,6 +295,7 @@ type BlockFetcher struct {
 
 	canonicalHash func(number uint64) common.Hash // Returns the canonical hash at a height, or the zero hash
 	syncing       func() bool                     // Reports whether the node is still snap syncing
+	isLocalError  func(error) bool                // Reports whether a verification or import error is a local condition
 	signerGate    func() bool                     // Reports whether parking is worthwhile; nil means always ready
 
 	// Testing hooks
@@ -309,7 +310,7 @@ type BlockFetcher struct {
 }
 
 // NewBlockFetcher creates a block fetcher to retrieve blocks based on hash announcements.
-func NewBlockFetcher(getBlock blockRetrievalFn, verifyHeader headerVerifierFn, handleProposedBlock proposeBlockHandlerFn, broadcastBlock blockBroadcasterFn, chainHeight chainHeightFn, insertBlock blockInsertFn, prepareBlock blockPrepareFn, dropPeer peerDropFn, canonicalHash func(number uint64) common.Hash, syncing func() bool) *BlockFetcher {
+func NewBlockFetcher(getBlock blockRetrievalFn, verifyHeader headerVerifierFn, handleProposedBlock proposeBlockHandlerFn, broadcastBlock blockBroadcasterFn, chainHeight chainHeightFn, insertBlock blockInsertFn, prepareBlock blockPrepareFn, dropPeer peerDropFn, canonicalHash func(number uint64) common.Hash, syncing func() bool, isLocalError func(error) bool) *BlockFetcher {
 	return &BlockFetcher{
 		notify:              make(chan *blockAnnounce),
 		inject:              make(chan *blockInject),
@@ -334,6 +335,7 @@ func NewBlockFetcher(getBlock blockRetrievalFn, verifyHeader headerVerifierFn, h
 		parkedTimeout:       parkedImportTimeout,
 		canonicalHash:       canonicalHash,
 		syncing:             syncing,
+		isLocalError:        isLocalError,
 		getBlock:            getBlock,
 		verifyHeader:        verifyHeader,
 		handleProposedBlock: handleProposedBlock,
@@ -1062,6 +1064,11 @@ func (f *BlockFetcher) insert(peer string, block *types.Block) {
 			// stays the delivery identity and must not be updated here.
 			goto again
 		default:
+			if f.isLocalError != nil && f.isLocalError(err) {
+				log.Debug("Deferred propagated block verification on local condition", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
+				f.knowns.Remove(hash)
+				return
+			}
 			// Something went very wrong, drop the peer
 			if f.queueDropHook != nil {
 				f.queueDropHook(hash, peer, dropReasonHeaderInvalid, -1, -1)
@@ -1072,6 +1079,11 @@ func (f *BlockFetcher) insert(peer string, block *types.Block) {
 		}
 		// Run the actual import and log any issues
 		if err := f.insertBlock(block); err != nil {
+			if f.isLocalError != nil && f.isLocalError(err) {
+				log.Debug("Deferred propagated block import on local condition", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
+				f.knowns.Remove(hash)
+				return
+			}
 			log.Warn("Propagated block import failed", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
 			return
 		}

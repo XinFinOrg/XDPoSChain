@@ -282,7 +282,7 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	// The sign gates are constructor arguments, so they cannot be forgotten. The
 	// callback is the gated closure above: swapping it back for the bare
 	// handleProposedBlock would drop the snapSync and executed-state halves.
-	manager.blockFetcher = fetcher.NewBlockFetcher(config.Chain.GetBlockByHash, validator, manager.fetcherHandleProposedBlock, manager.BroadcastBlock, heighter, inserter, prepare, manager.removePeer, config.Chain.GetCanonicalHash, func() bool { return atomic.LoadUint32(&manager.snapSync) == 1 })
+	manager.blockFetcher = fetcher.NewBlockFetcher(config.Chain.GetBlockByHash, validator, manager.fetcherHandleProposedBlock, manager.BroadcastBlock, heighter, inserter, prepare, manager.removePeer, config.Chain.GetCanonicalHash, func() bool { return atomic.LoadUint32(&manager.snapSync) == 1 }, config.Chain.IsLocalInsertError)
 
 	fetchTx := func(peer string, hashes []common.Hash) error {
 		p := manager.peers.Peer(peer)
