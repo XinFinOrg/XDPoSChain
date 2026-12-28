@@ -322,9 +322,13 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 					- Use the above public key to find out the xdc address
 					- Use the above xdc address to check against the master node list from step 1(For the received TC epoch)
 	*/
-	if timeoutCert == nil || timeoutCert.Signatures == nil {
-		log.Warn("[verifyTC] TC or TC signatures is Nil")
+	if timeoutCert == nil {
+		log.Debug("[verifyTC] TC is nil")
 		return utils.ErrInvalidTC
+	}
+	if len(timeoutCert.Signatures) == 0 {
+		log.Debug("[verifyTC] Invalid TC Signature is less or empty", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", 0)
+		return utils.ErrInvalidTCSignatures
 	}
 	// Bound the peer-controlled gap before the snapshot lookup reads a header for it
 	if !x.gapNumberInWindow(chain, timeoutCert.GapNumber) {
@@ -368,7 +372,7 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 
 	certThreshold := x.config.V2.Config(uint64(timeoutCert.Round)).CertThreshold
 	if float64(len(signatures)) < float64(epochInfo.MasternodesLen)*certThreshold {
-		log.Warn("[verifyTC] Invalid TC Signature is less or empty", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(timeoutCert.Signatures), "certThreshold", float64(epochInfo.MasternodesLen)*certThreshold)
+		log.Debug("[verifyTC] Invalid TC Signature is less or empty", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(timeoutCert.Signatures), "certThreshold", float64(epochInfo.MasternodesLen)*certThreshold)
 		return utils.ErrInvalidTCSignatures
 	}
 

@@ -57,6 +57,8 @@ func TestSigFaultLog(t *testing.T) {
 	for _, err := range []error{
 		ErrUnrecoverableSignature,
 		ErrInvalidSignature,
+		ErrInvalidQCSignatures,
+		ErrInvalidTCSignatures,
 		fmt.Errorf("fail to verify TC due to signature mis-match: %w", ErrSignerNotMasternode),
 	} {
 		assert.Equal(t, ptr(log.Debug), ptr(SigFaultLog(err, log.Warn)), err.Error())

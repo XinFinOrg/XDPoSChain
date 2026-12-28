@@ -2,16 +2,22 @@ package engine_v2
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"log/slog"
 	"math/big"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
+	"github.com/XinFinOrg/XDPoSChain/consensus/misc/eip1559"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
+	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/stretchr/testify/assert"
 )
@@ -288,4 +294,240 @@ func TestCertSignatureCapCoversBootstrapCommittee(t *testing.T) {
 	// MaxMasternodesV2.
 	noTIP := &XDPoS_v2{config: &params.XDPoSConfig{MaxMasternodesV2: 5, V2: v2}}
 	assert.Equal(t, 2*common.MaxMasternodes, noTIP.certSignatureCap(1))
+}
+
+type levelLogCapture struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (c *levelLogCapture) Enabled(context.Context, slog.Level) bool { return true }
+
+func (c *levelLogCapture) Handle(_ context.Context, r slog.Record) error {
+	c.mu.Lock()
+	c.records = append(c.records, r.Clone())
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *levelLogCapture) WithAttrs([]slog.Attr) slog.Handler { return c }
+func (c *levelLogCapture) WithGroup(string) slog.Handler      { return c }
+
+func (c *levelLogCapture) atOrAbove(minLevel slog.Level) []slog.Record {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []slog.Record
+	for _, r := range c.records {
+		if r.Level >= minLevel {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+type syncInfoLogChain struct {
+	config   *params.ChainConfig
+	byHash   map[common.Hash]*types.Header
+	byNumber map[uint64]*types.Header
+	current  *types.Header
+}
+
+func (c *syncInfoLogChain) Config() *params.ChainConfig  { return c.config }
+func (c *syncInfoLogChain) CurrentHeader() *types.Header { return c.current }
+func (c *syncInfoLogChain) GetHeader(hash common.Hash, number uint64) *types.Header {
+	if h := c.byHash[hash]; h != nil && h.Number.Uint64() == number {
+		return h
+	}
+	return nil
+}
+func (c *syncInfoLogChain) GetHeaderByNumber(number uint64) *types.Header  { return c.byNumber[number] }
+func (c *syncInfoLogChain) GetHeaderByHash(hash common.Hash) *types.Header { return c.byHash[hash] }
+func (c *syncInfoLogChain) GetBlock(common.Hash, uint64) *types.Block      { return nil }
+
+// TestVerifyErrorLog checks that relayed syncInfo messages with under-threshold
+// QC or TC signatures log only at Debug, while block header verification keeps
+// logging at Warn.
+func TestVerifyErrorLog(t *testing.T) {
+	prev := log.Root()
+	t.Cleanup(func() { log.SetDefault(prev) })
+
+	cfg := params.TestXDPoSMockChainConfig.Clone()
+	db := rawdb.NewMemoryDatabase()
+	x, err := New(cfg, db, make(chan int), make(chan types.Round, 1))
+	assert.NoError(t, err)
+	t.Cleanup(func() { _ = x.Close() })
+	x.isInitilised = true
+
+	keys := make([]*ecdsa.PrivateKey, 3)
+	addrs := make([]common.Address, 3)
+	for i := range 3 {
+		k, err := crypto.GenerateKey()
+		assert.NoError(t, err)
+		keys[i] = k
+		addrs[i] = addrOf(k)
+	}
+	valBytes := make([]byte, 0, len(addrs)*common.AddressLength)
+	for _, a := range addrs {
+		valBytes = append(valBytes, a.Bytes()...)
+	}
+
+	switchNum := cfg.XDPoS.V2.SwitchBlock.Uint64()
+	gapNum := switchNum - cfg.XDPoS.Gap
+	gapHeader := &types.Header{Number: new(big.Int).SetUint64(gapNum), GasLimit: 8_000_000}
+	switchHeader := &types.Header{
+		Number:   new(big.Int).SetUint64(switchNum),
+		Time:     1000,
+		GasLimit: 8_000_000,
+		BaseFee:  big.NewInt(params.InitialBaseFee),
+		Extra:    bootstrapExtra(addrs),
+	}
+	err = StoreSnapshot(NewSnapshot(gapNum, gapHeader.Hash(), addrs), db)
+	assert.NoError(t, err)
+
+	h901Extra, err := (&types.ExtraFields_v2{
+		Round: 1,
+		QuorumCert: &types.QuorumCert{
+			ProposedBlockInfo: &types.BlockInfo{
+				Hash:   switchHeader.Hash(),
+				Round:  0,
+				Number: new(big.Int).Set(switchHeader.Number),
+			},
+			GapNumber: gapNum,
+		},
+	}).EncodeToBytes()
+	assert.NoError(t, err)
+	h901 := &types.Header{
+		ParentHash: switchHeader.Hash(),
+		UncleHash:  utils.UncleHash,
+		Coinbase:   addrs[1],
+		Difficulty: big.NewInt(1),
+		Number:     new(big.Int).SetUint64(switchNum + 1),
+		GasLimit:   switchHeader.GasLimit,
+		BaseFee:    eip1559.CalcBaseFee(cfg, switchHeader),
+		Time:       switchHeader.Time + uint64(cfg.XDPoS.V2.Config(1).MinePeriod),
+		Extra:      h901Extra,
+		Validators: valBytes,
+	}
+	h901Sig, err := crypto.Sign(sigHash(h901).Bytes(), keys[1])
+	assert.NoError(t, err)
+	h901.Validator = h901Sig
+
+	chain := &syncInfoLogChain{
+		config: cfg,
+		byHash: map[common.Hash]*types.Header{
+			gapHeader.Hash():    gapHeader,
+			switchHeader.Hash(): switchHeader,
+			h901.Hash():         h901,
+		},
+		byNumber: map[uint64]*types.Header{
+			gapNum:        gapHeader,
+			switchNum:     switchHeader,
+			switchNum + 1: h901,
+		},
+		current: h901,
+	}
+
+	proposed := &types.BlockInfo{Hash: h901.Hash(), Round: 1, Number: new(big.Int).Set(h901.Number)}
+	voteHash := types.VoteSigHash(&types.VoteForSign{ProposedBlockInfo: proposed, GapNumber: gapNum})
+	validQCSigs := make([]types.Signature, 0, len(keys))
+	for _, k := range keys {
+		validQCSigs = append(validQCSigs, signMsg(t, k, voteHash))
+	}
+	validQC := &types.QuorumCert{ProposedBlockInfo: proposed, Signatures: validQCSigs, GapNumber: gapNum}
+
+	oneTCSig := signMsg(t, keys[0], types.TimeoutSigHash(&types.TimeoutForSign{Round: 5, GapNumber: gapNum}))
+
+	for _, tc := range []struct {
+		name     string
+		syncInfo *types.SyncInfo
+		wantErr  error
+	}{
+		{
+			name: "under-threshold QC with 0 sigs",
+			syncInfo: &types.SyncInfo{
+				HighestQuorumCert:  &types.QuorumCert{ProposedBlockInfo: proposed, Signatures: nil, GapNumber: gapNum},
+				HighestTimeoutCert: &types.TimeoutCert{},
+			},
+			wantErr: utils.ErrInvalidQCSignatures,
+		},
+		{
+			name: "under-threshold QC with 1 sig",
+			syncInfo: &types.SyncInfo{
+				HighestQuorumCert:  &types.QuorumCert{ProposedBlockInfo: proposed, Signatures: validQCSigs[:1], GapNumber: gapNum},
+				HighestTimeoutCert: &types.TimeoutCert{},
+			},
+			wantErr: utils.ErrInvalidQCSignatures,
+		},
+		{
+			name: "under-threshold TC with nil sigs",
+			syncInfo: &types.SyncInfo{
+				HighestQuorumCert:  validQC,
+				HighestTimeoutCert: &types.TimeoutCert{Round: 5, Signatures: nil, GapNumber: gapNum},
+			},
+			wantErr: utils.ErrInvalidTCSignatures,
+		},
+		{
+			name: "under-threshold TC with empty sigs",
+			syncInfo: &types.SyncInfo{
+				HighestQuorumCert:  validQC,
+				HighestTimeoutCert: &types.TimeoutCert{Round: 5, Signatures: []types.Signature{}, GapNumber: gapNum},
+			},
+			wantErr: utils.ErrInvalidTCSignatures,
+		},
+		{
+			name: "under-threshold TC with 1 sig",
+			syncInfo: &types.SyncInfo{
+				HighestQuorumCert:  validQC,
+				HighestTimeoutCert: &types.TimeoutCert{Round: 5, Signatures: []types.Signature{oneTCSig}, GapNumber: gapNum},
+			},
+			wantErr: utils.ErrInvalidTCSignatures,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := &levelLogCapture{}
+			log.SetDefault(log.NewLogger(capture))
+
+			verified, err := x.VerifySyncInfoMessage(chain, tc.syncInfo)
+			assert.False(t, verified)
+			assert.ErrorIs(t, err, tc.wantErr)
+			assert.Empty(t, capture.atOrAbove(slog.LevelWarn), "relayed syncInfo must not log at Warn/Error")
+		})
+	}
+
+	t.Run("header verification keeps Warn level", func(t *testing.T) {
+		capture := &levelLogCapture{}
+		log.SetDefault(log.NewLogger(capture))
+
+		badHeaderExtra, err := (&types.ExtraFields_v2{
+			Round: 2,
+			QuorumCert: &types.QuorumCert{
+				ProposedBlockInfo: proposed,
+				Signatures:        validQCSigs[:1],
+				GapNumber:         gapNum,
+			},
+		}).EncodeToBytes()
+		assert.NoError(t, err)
+		badHeader := &types.Header{
+			ParentHash: h901.Hash(),
+			UncleHash:  utils.UncleHash,
+			Coinbase:   addrs[2],
+			Difficulty: big.NewInt(1),
+			Number:     new(big.Int).SetUint64(switchNum + 2),
+			GasLimit:   h901.GasLimit,
+			BaseFee:    eip1559.CalcBaseFee(cfg, h901),
+			Time:       h901.Time + uint64(cfg.XDPoS.V2.Config(2).MinePeriod),
+			Extra:      badHeaderExtra,
+		}
+		badSig, err := crypto.Sign(sigHash(badHeader).Bytes(), keys[2])
+		assert.NoError(t, err)
+		badHeader.Validator = badSig
+
+		err = x.verifyHeader(chain, badHeader, []*types.Header{h901}, false)
+		assert.ErrorIs(t, err, utils.ErrInvalidQCSignatures)
+		warns := capture.atOrAbove(slog.LevelWarn)
+		assert.NotEmpty(t, warns, "header verification failure must keep Warn log level")
+		if len(warns) > 0 {
+			assert.Equal(t, "[verifyHeader] fail to verify QC", warns[0].Message)
+		}
+	})
 }
