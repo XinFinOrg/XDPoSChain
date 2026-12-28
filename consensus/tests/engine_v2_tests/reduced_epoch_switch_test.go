@@ -115,6 +115,11 @@ func TestReducedEpochSwitchCheckWithoutBodies(t *testing.T) {
 	honest := switchHeader(masternodes, penalties)
 
 	assert.NoError(t, adaptor.VerifyHeader(headerChain, honest, false), "honest switch on a reduced check without bodies")
+	// This runs before the passing full check below, which caches the header.
+	hook := engine.HookPenalty
+	engine.HookPenalty = nil
+	assert.NoError(t, adaptor.VerifyHeader(headerChain, honest, false), "honest switch on a reduced check without a penalty hook")
+	engine.HookPenalty = hook
 	// Full verification recomputes the penalties, so it needs the bodies. This
 	// one runs before the passing full check below, which caches the header.
 	assert.ErrorIs(t, adaptor.VerifyHeader(headerChain, honest, true), utils.ErrValidatorsNotLegit, "full check without bodies")
@@ -132,6 +137,10 @@ func TestReducedEpochSwitchCheckWithoutBodies(t *testing.T) {
 	kept := switchHeader(masternodes, penalties)
 	kept.Penalties = addressBytes(append(slices.Clone(penalties), returning))
 	assert.ErrorIs(t, adaptor.VerifyHeader(headerChain, kept, false), utils.ErrValidatorsNotLegit, "penalized candidate kept in the list")
+
+	firstPenalized := types.CopyHeader(blockchain.GetHeaderByNumber(firstV2))
+	firstPenalized.Penalties = addressBytes([]common.Address{returning})
+	assert.ErrorIs(t, adaptor.VerifyHeader(headerChain, firstPenalized, false), utils.ErrPenaltiesNotLegit, "penalties on the first v2 block")
 
 	// A penalty list that is consistent with the validator list but wrong is
 	// what the reduced check leaves to full verification: it can only drop

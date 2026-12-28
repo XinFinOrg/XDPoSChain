@@ -149,9 +149,9 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 		}
 
 		// Check the validator list against the gap snapshot when one exists and,
-		// on a reduced check, the header is not the first v2 switch. Otherwise
-		// use the header list only for this pass, or when the header sits under
-		// a pinned fast-sync pivot.
+		// on a reduced check, the header does not read the bootstrap snapshot.
+		// Otherwise use the header list only for this pass, or when the header
+		// sits under a pinned fast-sync pivot.
 		//
 		// A reduced check does not recompute the penalties: they depend on the
 		// signing transactions in the epoch's blocks, which a header chain cannot
@@ -279,10 +279,9 @@ func (x *XDPoS_v2) VerifyEpochSwitchMasternodes(chain consensus.ChainReader, hea
 // switch header is still the stored canonical one.
 func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, header *types.Header, round types.Round) ([]common.Address, error) {
 	penalties := common.ExtractAddressFromBytes(header.Penalties)
-	// calcMasternodes assigns no penalties to the first v2 block, nor when no
-	// penalty hook is set.
+	// calcMasternodes never assigns penalties to the first v2 block.
 	firstV2 := header.Number.Cmp(new(big.Int).Add(x.config.V2.SwitchBlock, big.NewInt(1))) == 0
-	if (firstV2 || x.HookPenalty == nil) && len(penalties) != 0 {
+	if firstV2 && len(penalties) != 0 {
 		return nil, utils.ErrPenaltiesNotLegit
 	}
 	if gap, _ := x.config.GapBlockNumber(header.Number.Uint64()); gap == x.bootstrapGapNumber() {

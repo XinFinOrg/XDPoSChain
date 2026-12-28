@@ -3979,6 +3979,39 @@ func TestFastSyncShortChainNeedsNoPivot(t *testing.T) {
 	}
 }
 
+// The blocks run out while the state is still being fetched, as in
+// TestFastSyncShortChainNeedsNoPivot. That sync has no pivot to commit and
+// succeeds; success here would report a fast sync as complete with no committed
+// pivot.
+func TestFastSyncPinnedPivotAboveServedHead(t *testing.T) {
+	t.Parallel()
+
+	tester := newTester()
+	tester.configOverride = params.TestXDPoSMockChainConfig
+	defer tester.terminate()
+
+	const (
+		chainLen = 300
+		pivotNum = 350
+	)
+	pivot := testChainBase.headerm[testChainBase.chain[pivotNum]]
+	tester.newPeer("peer", xdc100, testChainBase.shorten(chainLen))
+	if err := tester.downloader.UnregisterPeer("peer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.downloader.RegisterPeer("peer", xdc100, silentStatePeer{tester.peers["peer"]}); err != nil {
+		t.Fatal(err)
+	}
+	tester.downloader.SetPivotBlock(pivotNum, pivot.Hash(), pivot.Root)
+
+	if err := tester.sync("peer", nil, FastSync); err == nil {
+		t.Fatal("fast sync succeeded although the peer never served the pinned pivot")
+	}
+	if len(tester.trustedPivots) != 0 {
+		t.Fatalf("trusted pivots = %v, want none without the pivot block", tester.trustedPivots)
+	}
+}
+
 // storeSnapBlocks stores blocks 1..n of chain in tester as a fast sync commits
 // them below its pivot: header, body and receipts, but no state.
 func storeSnapBlocks(tester *downloadTester, chain *testChain, n int) {

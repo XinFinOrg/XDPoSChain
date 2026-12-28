@@ -423,6 +423,13 @@ const AnyFastSyncPivot = math.MaxUint64
 // the ancestor search. A heavier stale snap branch makes the handler skip every
 // peer, and a fork deeper than MaxForkAncestry fails the ancestor search with
 // every peer, so the refusal in syncWithPeer would never run.
+//
+// The handler's call runs before synchronise, so it does not hold the
+// downloader's busy lock. When only a stale snap head selects fast sync, the
+// fetcher does not drop propagated blocks, and one can be imported between the
+// check for an executed block head and the rewind. SetHead takes the chain lock,
+// so the import and the rewind do not overlap. The rewind drops that block, and
+// the full sync fetches it again.
 func (d *Downloader) RefuseUnanchoredFastSync(pivot uint64) error {
 	if !fastSyncPivotUnanchored(d.blockchain.Config(), pivot, d.pivotHash != (common.Hash{})) {
 		return nil
