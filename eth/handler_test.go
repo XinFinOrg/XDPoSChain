@@ -1098,3 +1098,75 @@ func TestRemovePeerIfCurrentIgnoresReconnect(t *testing.T) {
 		t.Fatalf("old verdict removed the reconnected peer")
 	}
 }
+
+func TestHandlerUnregisterDropsBlockFetcherAnnounces(t *testing.T) {
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	defer pm.chain.Stop()
+	defer pm.Stop()
+
+	var id enode.ID
+	rand.Read(id[:])
+	newConn := func(name string) *peer {
+		app, net := p2p.MsgPipe()
+		t.Cleanup(func() { app.Close() })
+		p := &peer{
+			Peer: ethproto.NewPeer(ethproto.XDC166, p2p.NewPeer(id, name, nil), net, pm.txpool.Get),
+		}
+		t.Cleanup(p.Close)
+		return p
+	}
+
+	oldConn := newConn("old")
+	if err := pm.peers.Register(oldConn); err != nil {
+		t.Fatalf("failed to register old connection: %v", err)
+	}
+
+	var oldCalls atomic.Int32
+	oldHeader := func(hash common.Hash, sink chan *ethproto.Response) (*ethproto.Request, error) {
+		oldCalls.Add(1)
+		return nil, nil
+	}
+	oldBody := func(hashes []common.Hash, sink chan *ethproto.Response) (*ethproto.Request, error) {
+		oldCalls.Add(1)
+		return nil, nil
+	}
+
+	// Queue an announcement from oldConn, then disconnect it before the fetch timer fires.
+	h1 := common.HexToHash("0x1111")
+	h2 := common.HexToHash("0x2222")
+	if err := pm.blockFetcher.Notify(oldConn.ID(), h1, 1, time.Now(), oldHeader, oldBody); err != nil {
+		t.Fatalf("Notify old: %v", err)
+	}
+	pm.removeConn(oldConn)
+
+	// Reconnect under the same peer ID and announce h2 with a live requester.
+	newConnPeer := newConn("new")
+	if err := pm.peers.Register(newConnPeer); err != nil {
+		t.Fatalf("failed to register reconnected peer: %v", err)
+	}
+	defer pm.removeConn(newConnPeer)
+
+	liveCh := make(chan common.Hash, 2)
+	liveHeader := func(hash common.Hash, sink chan *ethproto.Response) (*ethproto.Request, error) {
+		liveCh <- hash
+		return nil, nil
+	}
+	liveBody := func(hashes []common.Hash, sink chan *ethproto.Response) (*ethproto.Request, error) {
+		return nil, nil
+	}
+	if err := pm.blockFetcher.Notify(newConnPeer.ID(), h2, 1, time.Now(), liveHeader, liveBody); err != nil {
+		t.Fatalf("Notify new: %v", err)
+	}
+
+	select {
+	case got := <-liveCh:
+		if got != h2 {
+			t.Fatalf("live requester fetched %v, want %v", got, h2)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for live connection header fetch")
+	}
+	if got := oldCalls.Load(); got != 0 {
+		t.Fatalf("disconnected connection requester called %d times, want 0", got)
+	}
+}

@@ -366,8 +366,8 @@ func (pm *handler) claimConn(p *peer) bool {
 	return pm.peers.Peer(p.ID()) == p && p.markRemoved()
 }
 
-// doUnregister removes p from the downloader, tx fetcher and peer set. The
-// caller must have claimed the removal with claimConn.
+// doUnregister removes p from the downloader, block fetcher, tx fetcher and
+// peer set. The caller must have claimed the removal with claimConn.
 func (pm *handler) doUnregister(p *peer) {
 	id := p.ID()
 	log.Debug("Removing Ethereum peer", "peer", id)
@@ -378,6 +378,7 @@ func (pm *handler) doUnregister(p *peer) {
 	// unregistered below, and the ID-keyed cleanups here can only reach p. Keep
 	// them ahead of the peer set unregister.
 	pm.downloader.UnregisterPeer(id)
+	pm.blockFetcher.Drop(id)
 	pm.txFetcher.Drop(id)
 
 	// Unregister cannot fail by the same argument; it removes only p.

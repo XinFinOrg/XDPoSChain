@@ -219,6 +219,11 @@ type blockInject struct {
 	block  *types.Block
 }
 
+type peerDrop struct {
+	peer string
+	done chan struct{}
+}
+
 type parkedBlock struct {
 	block      *types.Block
 	deadline   time.Time
@@ -248,6 +253,7 @@ type BlockFetcher struct {
 	headerFilter chan chan *headerFilterTask
 	bodyFilter   chan chan *bodyFilterTask
 
+	drop     chan peerDrop
 	done     chan common.Hash
 	quit     chan struct{}
 	loopDone chan struct{} // closed when the loop returns; never closed for a fetcher that was never started
@@ -315,6 +321,7 @@ func NewBlockFetcher(getBlock blockRetrievalFn, verifyHeader headerVerifierFn, h
 		inject:              make(chan *blockInject),
 		headerFilter:        make(chan chan *headerFilterTask),
 		bodyFilter:          make(chan chan *bodyFilterTask),
+		drop:                make(chan peerDrop),
 		done:                make(chan common.Hash),
 		quit:                make(chan struct{}),
 		loopDone:            make(chan struct{}),
@@ -385,6 +392,23 @@ func (f *BlockFetcher) Enqueue(peer string, block *types.Block) error {
 	}
 	select {
 	case f.inject <- op:
+		return nil
+	case <-f.quit:
+		return errTerminated
+	}
+}
+
+// Drop removes all pending announcements and in-flight header/body fetch state
+// belonging to a disconnected peer, keeping other peers' announcements intact.
+func (f *BlockFetcher) Drop(peer string) error {
+	req := peerDrop{peer: peer, done: make(chan struct{})}
+	select {
+	case f.drop <- req:
+	case <-f.quit:
+		return errTerminated
+	}
+	select {
+	case <-req.done:
 		return nil
 	case <-f.quit:
 		return errTerminated
@@ -580,6 +604,12 @@ func (f *BlockFetcher) loop() {
 			blockBroadcastInMeter.Mark(1)
 			f.enqueue(op.origin, op.block, nil)
 
+		case req := <-f.drop:
+			f.dropPeerState(req.peer)
+			f.rescheduleFetch(fetchTimer)
+			f.rescheduleComplete(completeTimer)
+			close(req.done)
+
 		case hash := <-f.done:
 			// A pending import finished, remove all traces of the notification
 			f.forgetHash(hash)
@@ -606,15 +636,21 @@ func (f *BlockFetcher) loop() {
 			for peer, hashes := range request {
 				log.Trace("Fetching scheduled headers", "peer", peer, "list", hashes)
 
-				// Create a closure of the fetch and schedule in on a new thread
-				fetchHeader := f.fetching[hashes[0]].fetchHeader
-				go func(peer string) {
+				type headerFetch struct {
+					hash  common.Hash
+					fetch headerRequesterFn
+				}
+				fetches := make([]headerFetch, len(hashes))
+				for i, hash := range hashes {
+					fetches[i] = headerFetch{hash: hash, fetch: f.fetching[hash].fetchHeader}
+				}
+				go func(peer string, hashes []common.Hash, fetches []headerFetch) {
 					if f.fetchingHook != nil {
 						f.fetchingHook(hashes)
 					}
-					for _, hash := range hashes {
+					for _, item := range fetches {
 						headerFetchMeter.Mark(1)
-						go func(hash common.Hash) {
+						go func(hash common.Hash, fetchHeader headerRequesterFn) {
 							resCh := make(chan *eth.Response)
 
 							req, err := fetchHeader(hash, resCh)
@@ -639,9 +675,9 @@ func (f *BlockFetcher) loop() {
 							// fed them to the downloader, which cannot tell them
 							// apart from a reply to its own request.
 							f.FilterHeaders(peer, *res.Res.(*eth.BlockHeadersPacket), time.Now())
-						}(hash)
+						}(item.hash, item.fetch)
 					}
-				}(peer)
+				}(peer, hashes, fetches)
 			}
 			// Schedule the next fetch if blocks are still pending
 			f.rescheduleFetch(fetchTimer)
@@ -721,7 +757,7 @@ func (f *BlockFetcher) loop() {
 					// If the delivered header does not match the promised number, drop the announcer
 					if header.Number.Uint64() != announce.number {
 						log.Trace("Invalid block number fetched", "peer", announce.origin, "hash", header.Hash(), "announced", announce.number, "provided", header.Number)
-						f.dropPeer(announce.origin)
+						go f.dropPeer(announce.origin)
 						f.forgetHash(hash)
 						continue
 					}
@@ -1816,6 +1852,65 @@ func (f *BlockFetcher) signatureVerdictOf(block *types.Block) signatureVerdict {
 		return signNotCanonical
 	}
 	return signNow
+}
+
+// dropPeerState removes all pending announcements and in-flight fetch entries
+// belonging to peer while leaving other peers' announcements and already queued
+// blocks untouched. Must only be called on the fetcher loop goroutine.
+func (f *BlockFetcher) dropPeerState(peer string) {
+	for hash, announces := range f.announced {
+		kept := announces[:0]
+		removed := 0
+		for _, announce := range announces {
+			if announce.origin == peer {
+				removed++
+				continue
+			}
+			kept = append(kept, announce)
+		}
+		if removed > 0 {
+			f.announces[peer] -= removed
+			if f.announces[peer] <= 0 {
+				delete(f.announces, peer)
+			}
+		}
+		if len(kept) == 0 {
+			delete(f.announced, hash)
+			if f.announceChangeHook != nil {
+				f.announceChangeHook(hash, false)
+			}
+		} else if removed > 0 {
+			clear(announces[len(kept):])
+			f.announced[hash] = kept
+		}
+	}
+	for hash, announce := range f.fetching {
+		if announce.origin == peer {
+			delete(f.fetching, hash)
+		}
+	}
+	for hash, announces := range f.fetched {
+		kept := announces[:0]
+		removed := 0
+		for _, announce := range announces {
+			if announce.origin == peer {
+				removed++
+				continue
+			}
+			kept = append(kept, announce)
+		}
+		if len(kept) == 0 {
+			delete(f.fetched, hash)
+		} else if removed > 0 {
+			clear(announces[len(kept):])
+			f.fetched[hash] = kept
+		}
+	}
+	for hash, announce := range f.completing {
+		if f.queued[hash] == nil && announce.origin == peer {
+			delete(f.completing, hash)
+		}
+	}
 }
 
 // forgetHash removes all traces of a block announcement from the fetcher's
