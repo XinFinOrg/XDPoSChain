@@ -450,6 +450,10 @@ func (x *XDPoS_v2) OnCountdownTimeout(time time.Time, chain interface{}) error {
 	if x.quitClosed() {
 		return nil
 	}
+	// A rewind to or below the v2 switch block leaves the timer running with no highestQC to send.
+	if !x.isInitilised {
+		return nil
+	}
 
 	// Check if we are within the master node list
 	allow := x.allowedToSend(chain.(consensus.ChainReader), chain.(consensus.ChainReader).CurrentHeader(), "timeout")
