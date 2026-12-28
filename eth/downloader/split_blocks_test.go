@@ -205,3 +205,155 @@ func TestImportBlockResultsSplitsBeforeVerification(t *testing.T) {
 		t.Fatalf("blocks %v, want %v", flat, numbersOf(blocks))
 	}
 }
+
+func makeV2Block(t *testing.T, number uint64, round, parentRound types.Round, parentNumber uint64) *types.Block {
+	t.Helper()
+	extra, err := (&types.ExtraFields_v2{
+		Round: round,
+		QuorumCert: &types.QuorumCert{
+			ProposedBlockInfo: &types.BlockInfo{
+				Number: new(big.Int).SetUint64(parentNumber),
+				Round:  parentRound,
+			},
+		},
+	}).EncodeToBytes()
+	if err != nil {
+		t.Fatalf("encode extra for block %d: %v", number, err)
+	}
+	return types.NewBlockWithHeader(&types.Header{
+		Number: new(big.Int).SetUint64(number),
+		Extra:  extra,
+	})
+}
+
+func TestSplitBlocksForVerificationV2RoundShiftedEpochSwitch(t *testing.T) {
+	// TestXDPoSMockChainConfig: Epoch=900, Gap=450, V2.SwitchBlock=900.
+	cfg := params.TestXDPoSMockChainConfig
+
+	for _, tc := range []struct {
+		name   string
+		blocks []*types.Block
+		want   [][2]uint64
+	}{
+		{
+			name: "round-shifted V2 epoch switch cuts before switch block",
+			blocks: []*types.Block{
+				makeV2Block(t, 1790, 898, 897, 1789),
+				makeV2Block(t, 1791, 899, 898, 1790),
+				makeV2Block(t, 1792, 905, 899, 1791),
+				makeV2Block(t, 1793, 906, 905, 1792),
+			},
+			want: [][2]uint64{{1790, 1791}, {1792, 1793}},
+		},
+		{
+			name: "batch starting on round-shifted V2 epoch switch produces no empty segment",
+			blocks: []*types.Block{
+				makeV2Block(t, 1792, 905, 899, 1791),
+				makeV2Block(t, 1793, 906, 905, 1792),
+			},
+			want: [][2]uint64{{1792, 1793}},
+		},
+		{
+			name: "first V2 block after SwitchBlock cuts after SwitchBlock",
+			blocks: []*types.Block{
+				types.NewBlockWithHeader(&types.Header{Number: big.NewInt(900)}),
+				makeV2Block(t, 901, 1, 0, 900),
+				makeV2Block(t, 902, 2, 1, 901),
+			},
+			want: [][2]uint64{{900, 900}, {901, 902}},
+		},
+		{
+			name: "round-shifted V2 epoch switch immediately after gap block produces no empty segment",
+			blocks: []*types.Block{
+				makeV2Block(t, 1349, 898, 897, 1348),
+				makeV2Block(t, 1350, 899, 898, 1349),
+				makeV2Block(t, 1351, 900, 899, 1350),
+				makeV2Block(t, 1352, 901, 900, 1351),
+			},
+			want: [][2]uint64{{1349, 1350}, {1351, 1352}},
+		},
+		{
+			name: "round-shifted V2 epoch switch landing directly on gap block is isolated",
+			blocks: []*types.Block{
+				makeV2Block(t, 1349, 899, 898, 1348),
+				makeV2Block(t, 1350, 900, 899, 1349),
+				makeV2Block(t, 1351, 901, 900, 1350),
+			},
+			want: [][2]uint64{{1349, 1349}, {1350, 1350}, {1351, 1351}},
+		},
+		{
+			name: "gap+V2-switch as first block of batch",
+			blocks: []*types.Block{
+				makeV2Block(t, 1350, 900, 899, 1349),
+				makeV2Block(t, 1351, 901, 900, 1350),
+			},
+			want: [][2]uint64{{1350, 1350}, {1351, 1351}},
+		},
+		{
+			name: "gap+V2-switch as last block of batch",
+			blocks: []*types.Block{
+				makeV2Block(t, 1349, 899, 898, 1348),
+				makeV2Block(t, 1350, 900, 899, 1349),
+			},
+			want: [][2]uint64{{1349, 1349}, {1350, 1350}},
+		},
+		{
+			name: "malformed V2 extra does not panic or cut",
+			blocks: []*types.Block{
+				types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1791), Extra: []byte{2, 0xff}}),
+				types.NewBlockWithHeader(&types.Header{Number: big.NewInt(1792), Extra: []byte{2, 0xde, 0xad}}),
+			},
+			want: [][2]uint64{{1791, 1792}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &Downloader{blockchain: configOnlyChain{cfg: cfg}}
+			segments := d.splitBlocksForVerification(tc.blocks)
+
+			got := make([][2]uint64, 0, len(segments))
+			var flat []uint64
+			for _, seg := range segments {
+				if len(seg) == 0 {
+					t.Fatalf("empty segment in %v", got)
+				}
+				got = append(got, [2]uint64{seg[0].NumberU64(), seg[len(seg)-1].NumberU64()})
+				flat = append(flat, numbersOf(seg)...)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("segments = %v, want %v", got, tc.want)
+			}
+			if !slices.Equal(flat, numbersOf(tc.blocks)) {
+				t.Fatalf("blocks = %v, want %v", flat, numbersOf(tc.blocks))
+			}
+		})
+	}
+}
+
+func TestImportBlockResultsSplitsRoundShiftedV2EpochSwitch(t *testing.T) {
+	cfg := params.TestXDPoSMockChainConfig
+	chain := &recordingChain{cfg: cfg}
+	d := &Downloader{blockchain: chain, quitCh: make(chan struct{})}
+
+	blocks := []*types.Block{
+		makeV2Block(t, 1790, 898, 897, 1789),
+		makeV2Block(t, 1791, 899, 898, 1790),
+		makeV2Block(t, 1792, 905, 899, 1791), // round-shifted V2 epoch switch
+		makeV2Block(t, 1793, 906, 905, 1792),
+	}
+	results := make([]*fetchResult, 0, len(blocks))
+	for _, b := range blocks {
+		results = append(results, &fetchResult{Header: b.Header()})
+	}
+	if err := d.importBlockResults(results); err != nil {
+		t.Fatalf("importBlockResults: %v", err)
+	}
+	want := [][]uint64{{1790, 1791}, {1792, 1793}}
+	if len(chain.segments) != len(want) {
+		t.Fatalf("segments = %v, want %v", chain.segments, want)
+	}
+	for i := range want {
+		if !slices.Equal(chain.segments[i], want[i]) {
+			t.Fatalf("segment[%d] = %v, want %v", i, chain.segments[i], want[i])
+		}
+	}
+}

@@ -7,8 +7,10 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
 // errEpochSwitchHeaderNotFound reports that getEpochSwitchInfo, or one of its recursive
@@ -170,6 +172,30 @@ func (x *XDPoS_v2) GetCurrentEpochSwitchBlock(chain consensus.ChainReader, block
 	currentCheckpointNumber := epochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()
 	epochNum := x.config.V2.SwitchEpoch + uint64(epochSwitchInfo.EpochSwitchBlockInfo.Round)/x.config.Epoch
 	return currentCheckpointNumber, epochNum, nil
+}
+
+// IsV2EpochSwitchHeader reports whether header is an XDPoS V2 epoch-switch
+// header based solely on its decoded V2 extra fields (without mutating engine
+// caches). Non-V2 or malformed headers return false.
+func IsV2EpochSwitchHeader(cfg *params.XDPoSConfig, header *types.Header) bool {
+	if cfg == nil || cfg.Epoch == 0 || cfg.V2 == nil || cfg.V2.SwitchBlock == nil {
+		return false
+	}
+	if header == nil || header.Number == nil || cfg.BlockConsensusVersion(header.Number) != params.ConsensusEngineVersion2 {
+		return false
+	}
+	var extra types.ExtraFields_v2
+	if err := utils.DecodeBytesExtraFields(header.Extra, &extra); err != nil {
+		return false
+	}
+	if extra.QuorumCert == nil || extra.QuorumCert.ProposedBlockInfo == nil || extra.QuorumCert.ProposedBlockInfo.Number == nil {
+		return false
+	}
+	if extra.QuorumCert.ProposedBlockInfo.Number.Cmp(cfg.V2.SwitchBlock) == 0 {
+		return true
+	}
+	epochStartRound := extra.Round - extra.Round%types.Round(cfg.Epoch)
+	return extra.QuorumCert.ProposedBlockInfo.Round < epochStartRound
 }
 
 func (x *XDPoS_v2) IsEpochSwitch(header *types.Header) (bool, uint64, error) {
