@@ -34,7 +34,7 @@ import (
 
 // Chain layout shared by most tests below (Epoch=900, Gap=450, V2 from genesis):
 //
-//	chain:  1200 blocks, automatic pivot = 1200-1-64 = 1135
+//	chain:  1200 blocks, pinned pivot = 1200-1-64 = 1135
 //	gaps:   gapPivotNumbers(1135) = [450], the gap block of every block in 900-1799, and the
 //	        bootstrap gap block 0 of every block in 1-899
 //	window: the V2 headers 1-1135, cut at TIPValidatorOrderBlock
@@ -76,8 +76,9 @@ func descending(hi, lo uint64) []uint64 {
 	return out
 }
 
-// newEpochSwitchTester syncs from a chain of chainLen blocks; a nil switchBlock keeps the mock
-// config's V2 switch block, 900.
+// newEpochSwitchTester syncs from a chain of chainLen blocks, with the pivot pinned
+// fsMinFullBlocks below its head: an XDPoS fast sync without a pinned pivot is refused. A nil
+// switchBlock keeps the mock config's V2 switch block, 900.
 func newEpochSwitchTester(t *testing.T, forkBlock, switchBlock *big.Int, chainLen int, fail map[uint64]error) (*downloadTester, *testChain, *epochSwitchRecorder) {
 	t.Helper()
 	tester := newTester()
@@ -92,6 +93,8 @@ func newEpochSwitchTester(t *testing.T, forkBlock, switchBlock *big.Int, chainLe
 	tester.retainRolledBack = true
 
 	chain := testChainBase.shorten(chainLen)
+	pivot := chain.headerm[chain.chain[chainLen-1-fsMinFullBlocks]]
+	tester.downloader.SetPivotBlock(pivot.Number.Uint64(), pivot.Hash(), pivot.Root)
 	tester.newPeer("peer", xdc166, chain)
 	return tester, chain, recorder
 }
@@ -133,6 +136,36 @@ func TestFastSyncVerifiesEpochSwitchesBelowPivot(t *testing.T) {
 				t.Fatalf("pivot %d not committed", epochSwitchPivot)
 			}
 		})
+	}
+}
+
+// TestFastSyncVerifiesEpochSwitchesAfterTrustingPivot checks that the pinned pivot is recorded
+// before the epoch switches below it get the full check: that check accepts a switch whose gap
+// snapshot is missing only when the recorded pivot covers it.
+func TestFastSyncVerifiesEpochSwitchesAfterTrustingPivot(t *testing.T) {
+	t.Parallel()
+	tester, chain, recorder := newEpochSwitchTester(t, big.NewInt(901), big.NewInt(0), epochSwitchChainLen, nil)
+	defer tester.terminate()
+
+	pivotHash := chain.chain[epochSwitchPivot]
+	var early []uint64
+	tester.verifyEpochSwitch = func(header *types.Header) (bool, error) {
+		tester.lock.RLock()
+		trusted := slices.ContainsFunc(tester.trustedPivots, func(p trustedPivotRecord) bool { return p.hash == pivotHash })
+		tester.lock.RUnlock()
+		if !trusted {
+			early = append(early, header.Number.Uint64())
+		}
+		return recorder.verify(header)
+	}
+	if err := tester.sync("peer", nil, FastSync); err != nil {
+		t.Fatalf("fast sync failed: %v", err)
+	}
+	if !slices.Contains(recorder.numbers(), 901) {
+		t.Fatal("epoch switch 901 was not checked")
+	}
+	if len(early) != 0 {
+		t.Fatalf("%d headers checked before the pinned pivot was recorded", len(early))
 	}
 }
 
