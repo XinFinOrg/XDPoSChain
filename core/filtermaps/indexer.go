@@ -58,8 +58,8 @@ func (f *FilterMaps) indexerLoop() {
 				if errors.Is(err, errIndexerStopped) {
 					return
 				}
+				f.reset() // remove broken index from DB before closing disabledCh
 				f.disableForError("initialization", err)
-				f.reset() // remove broken index from DB
 				return
 			}
 		}
