@@ -94,6 +94,12 @@ var (
 	filterMapLastBlockPrefix = []byte(filterMapsPrefix + "b") // filterMapLastBlockPrefix + mapIndex (uint32 big endian) -> block number (uint64 big endian)
 	filterMapBlockLVPrefix   = []byte(filterMapsPrefix + "p") // filterMapBlockLVPrefix + num (uint64 big endian) -> log value pointer (uint64 big endian)
 
+	// bloomBitsCleanedKey marks that legacy bloombits data ([B, C) and [iB, iC))
+	// has been completely removed, preventing restarts under the hash scheme from
+	// rescanning [B, C) on every boot. Kept outside filterMapsPrefix so log-index
+	// resets do not re-trigger the scan.
+	bloomBitsCleanedKey = []byte("LegacyBloomBitsCleaned")
+
 	// used by old db, now only used for conversion
 	oldReceiptsPrefix = []byte("receipts-")
 

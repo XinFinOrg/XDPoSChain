@@ -539,3 +539,13 @@ func DeleteBloomBitsDb(db ethdb.KeyValueStore, hashScheme bool, stopCallback fun
 	}
 	return deletePrefixRange(db, BloomBitsIndexPrefix, hashScheme, stopCallback)
 }
+
+// HasBloomBitsCleaned reports whether legacy bloombits cleanup has completed.
+func HasBloomBitsCleaned(db ethdb.KeyValueReader) (bool, error) {
+	return db.Has(bloomBitsCleanedKey)
+}
+
+// WriteBloomBitsCleaned records that legacy bloombits cleanup has completed.
+func WriteBloomBitsCleaned(db ethdb.KeyValueWriter) error {
+	return db.Put(bloomBitsCleanedKey, []byte{1})
+}
