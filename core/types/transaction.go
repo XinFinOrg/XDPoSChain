@@ -624,17 +624,53 @@ func (tx *Transaction) IsNonEVMTx() bool {
 	}
 }
 
+const (
+	signTxSelectorLen = 4
+	signTxWordLen     = 32
+	signTxMinDataLen  = signTxSelectorLen + 2*signTxWordLen
+)
+
+var signMethodSelector = common.FromHex(common.SignMethod)
+
+// ParseSignTxPayload extracts the signed block number and block hash from
+// BlockSigners sign(uint256,bytes32) calldata at fixed offsets [4:36] and [36:68].
+func ParseSignTxPayload(data []byte) (blockNumber *big.Int, blockHash common.Hash, ok bool) {
+	if len(data) < signTxMinDataLen || !bytes.Equal(data[:signTxSelectorLen], signMethodSelector) {
+		return nil, common.Hash{}, false
+	}
+	blockNumber = new(big.Int).SetBytes(data[signTxSelectorLen : signTxSelectorLen+signTxWordLen])
+	blockHash = common.BytesToHash(data[signTxSelectorLen+signTxWordLen : signTxMinDataLen])
+	return blockNumber, blockHash, true
+}
+
+// SigningTxInfo returns the signed block hash and recovered sender of a signing
+// transaction, or ok=false if the payload is malformed or sender recovery fails.
+func (tx *Transaction) SigningTxInfo() (blockHash common.Hash, from common.Address, ok bool) {
+	if tx == nil {
+		return common.Hash{}, common.Address{}, false
+	}
+	to := tx.To()
+	if to == nil || *to != common.BlockSignersBinary {
+		return common.Hash{}, common.Address{}, false
+	}
+	_, blockHash, ok = ParseSignTxPayload(tx.Data())
+	if !ok {
+		return common.Hash{}, common.Address{}, false
+	}
+	sender := tx.From()
+	if sender == nil {
+		return common.Hash{}, common.Address{}, false
+	}
+	return blockHash, *sender, true
+}
+
 func (tx *Transaction) IsSigningTransaction() bool {
 	to := tx.To()
 	if to == nil || *to != common.BlockSignersBinary {
 		return false
 	}
 	data := tx.Data()
-	if len(data) != (32*2 + 4) {
-		return false
-	}
-	method := hexutil.Encode(data[0:4])
-	return method == common.SignMethod
+	return len(data) == signTxMinDataLen && bytes.Equal(data[:signTxSelectorLen], signMethodSelector)
 }
 
 func (tx *Transaction) IsVotingTransaction() (bool, *common.Address) {

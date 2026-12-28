@@ -192,3 +192,37 @@ func TestGetSigningTxCountFailsOnMissingHeader(t *testing.T) {
 		t.Fatalf("err = %v, want %v", err, consensus.ErrMissingHistoryBlock)
 	}
 }
+
+func TestGetSigningTxCountSkipsUnsignedSigningTx(t *testing.T) {
+	config := params.TestXDPoSMockChainConfig.Clone()
+	engine, err := XDPoS.New(config, rawdb.NewMemoryDatabase())
+	if err != nil {
+		t.Fatalf("failed to create XDPoS engine: %v", err)
+	}
+	t.Cleanup(func() { _ = engine.Close() })
+
+	genesis := &types.Header{Number: big.NewInt(0)}
+	parent := &types.Header{Number: big.NewInt(1), ParentHash: genesis.Hash()}
+	header := &types.Header{Number: big.NewInt(2), ParentHash: parent.Hash()}
+	chain := &missingBodyChain{config: config, headers: map[common.Hash]*types.Header{
+		genesis.Hash(): genesis,
+		parent.Hash():  parent,
+	}}
+
+	data := append([]byte{}, common.FromHex(common.SignMethod)...)
+	data = append(data, common.LeftPadBytes(genesis.Number.Bytes(), 32)...)
+	data = append(data, common.LeftPadBytes(genesis.Hash().Bytes(), 32)...)
+	unsigned := types.NewTransaction(0, common.BlockSignersBinary, big.NewInt(0), 200_000, big.NewInt(0), data)
+	engine.CacheSigningTxs(parent.Hash(), []*types.Transaction{unsigned})
+	engine.CacheSigningTxs(genesis.Hash(), nil)
+
+	signers, _, _, err := GetSigningTxCount(engine, chain, header, nil)
+	if err != nil {
+		t.Fatalf("GetSigningTxCount returned unexpected error on unsigned cached sign tx: %v", err)
+	}
+	for beneficiary, m := range signers {
+		if len(m) != 0 {
+			t.Fatalf("expected 0 credited signers for beneficiary %v, got %d", beneficiary, len(m))
+		}
+	}
+}

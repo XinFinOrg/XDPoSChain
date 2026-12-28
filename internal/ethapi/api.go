@@ -2526,8 +2526,14 @@ func GetSignersFromBlocks(b Backend, blockNumber uint64, blockHash common.Hash, 
 				}
 			}
 			for _, signtx := range signTxs {
-				blkHash := common.BytesToHash(signtx.Data()[len(signtx.Data())-32:])
-				from, _ := types.Sender(signer, signtx)
+				_, blkHash, ok := types.ParseSignTxPayload(signtx.Data())
+				if !ok {
+					continue
+				}
+				from, err := types.Sender(signer, signtx)
+				if err != nil {
+					continue
+				}
 				if blkHash == blockHash && mapMN[from] {
 					addrs = append(addrs, from)
 					delete(mapMN, from)
