@@ -32,6 +32,7 @@ const (
 	portMapRefreshInterval = 8 * time.Minute
 	portMapRetryInterval   = 5 * time.Minute
 	extipRetryInterval     = 2 * time.Minute
+	maxRetries             = 5 // max number of failed attempts to refresh the mapping
 )
 
 // portMappingKind identifies the service a port mapping belongs to, so UDP
@@ -49,9 +50,11 @@ type portMapping struct {
 	name     string
 	kind     portMappingKind
 	port     int
+	retries  int // number of failed attempts to refresh the mapping
 
 	// for use by the portMappingLoop goroutine:
 	extPort  int // the mapped port returned by the NAT interface
+	leaseEnd mclock.AbsTime
 	nextTime mclock.AbsTime
 }
 
@@ -166,32 +169,60 @@ func (srv *Server) portMappingLoop() {
 
 				log := newLogger(m.protocol, m.extPort, m.port)
 				log.Trace("Attempting port mapping")
+				leaseEnd := srv.clock.Now().Add(portMapDuration)
 				p, err := srv.NAT.AddMapping(m.protocol, m.extPort, m.port, m.name, portMapDuration)
 				if err != nil {
-					log.Debug("Couldn't add port mapping", "err", err)
-					m.extPort = 0
-					m.nextTime = srv.clock.Now().Add(portMapRetryInterval)
+					// Failed to add or refresh port mapping.
+					if m.extPort == 0 {
+						log.Debug("Couldn't add port mapping", "err", err)
+					} else {
+						// Failed refresh. Since UPnP implementation are often buggy,
+						// and lifetime is larger than the retry interval, this does not
+						// mean we lost our existing mapping. We do not reset the external
+						// port, as it is still our best chance, but we do retry soon.
+						// We could check the error code, but UPnP implementations are buggy.
+						log.Debug("Couldn't refresh port mapping", "err", err)
+						m.retries++
+						if m.retries > maxRetries {
+							m.retries = 0
+							err := srv.NAT.DeleteMapping(m.protocol, m.extPort, m.port)
+							log.Debug("Couldn't refresh port mapping, trying to delete it:", "err", err)
+							m.extPort = 0
+						}
+					}
+					now := srv.clock.Now()
+					retryAt := now.Add(portMapRetryInterval)
+					if m.extPort != 0 && m.leaseEnd > now && m.leaseEnd < retryAt {
+						retryAt = m.leaseEnd
+					}
+					m.nextTime = retryAt
+					// Note ENR is not updated here, i.e. we keep the last port.
 					continue
 				}
-				// It was mapped!
-				m.extPort = int(p)
-				m.nextTime = srv.clock.Now().Add(portMapRefreshInterval)
-				log = newLogger(m.protocol, m.extPort, m.port)
-				if m.port != m.extPort {
-					log.Info("NAT mapped alternative port")
-				} else {
-					log.Info("NAT mapped port")
-				}
 
-				// Update port in local ENR.
-				switch m.kind {
-				case portMappingTCP:
-					srv.localnode.Set(enr.TCP(m.extPort))
-				case portMappingDiscovery:
-					srv.localnode.SetFallbackUDP(m.extPort)
-				case portMappingQUIC:
-					srv.localnode.Set(enr.QUIC(m.extPort))
+				// It was mapped!
+				m.retries = 0
+				m.leaseEnd = leaseEnd
+				log = newLogger(m.protocol, int(p), m.port)
+				if int(p) != m.extPort {
+					m.extPort = int(p)
+					if m.port != m.extPort {
+						log.Info("NAT mapped alternative port")
+					} else {
+						log.Info("NAT mapped port")
+					}
+
+					// Update port in local ENR.
+					switch m.kind {
+					case portMappingTCP:
+						srv.localnode.Set(enr.TCP(m.extPort))
+					case portMappingDiscovery:
+						srv.localnode.SetFallbackUDP(m.extPort)
+					case portMappingQUIC:
+						srv.localnode.Set(enr.QUIC(m.extPort))
+					}
 				}
+				m.nextTime = srv.clock.Now().Add(portMapRefreshInterval)
 			}
 		}
 	}
