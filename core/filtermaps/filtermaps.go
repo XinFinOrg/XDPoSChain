@@ -438,6 +438,7 @@ func (f *FilterMaps) init() error {
 func (f *FilterMaps) removeBloomBits() {
 	defer f.closeWg.Done()
 	if cleaned, err := rawdb.HasBloomBitsCleaned(f.db); err != nil {
+		// Intentionally fall through to the cleanup sweep if the marker cannot be read.
 		log.Error("Failed to check legacy bloom bits cleanup marker", "error", err)
 	} else if cleaned {
 		return
