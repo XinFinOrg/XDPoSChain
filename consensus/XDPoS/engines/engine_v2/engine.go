@@ -1240,10 +1240,6 @@ func (x *XDPoS_v2) verifyQC(blockChainReader consensus.ChainReader, quorumCert *
 		return err
 	}
 
-	if len(duplicates) != 0 {
-		log.Warn("[verifyQC] duplicated signatures in QC", "count", len(duplicates), "qcRound", quorumCert.ProposedBlockInfo.Round)
-	}
-
 	qcRound := quorumCert.ProposedBlockInfo.Round
 	certThreshold := x.config.V2.Config(uint64(qcRound)).CertThreshold
 	if (qcRound > 0) && (signatures == nil || float64(len(signatures)) < float64(epochInfo.MasternodesLen)*certThreshold) {
@@ -1283,6 +1279,9 @@ func (x *XDPoS_v2) verifyQC(blockChainReader consensus.ChainReader, quorumCert *
 	log.Debug("[verifyQC] time verify message signatures of qc", "elapsed", elapsed)
 	if err != nil {
 		return err
+	}
+	if len(duplicates) != 0 {
+		log.Warn("[verifyQC] duplicated signatures in QC", "count", len(duplicates), "qcRound", quorumCert.ProposedBlockInfo.Round)
 	}
 	epochSwitchNumber := epochInfo.EpochSwitchBlockInfo.Number.Uint64()
 	gapNumber, _ := x.config.GapBlockNumber(epochSwitchNumber)

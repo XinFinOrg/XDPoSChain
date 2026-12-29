@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math/big"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -325,6 +326,14 @@ func (c *levelLogCapture) atOrAbove(minLevel slog.Level) []slog.Record {
 	return out
 }
 
+func (c *levelLogCapture) hasRecord(level slog.Level, msg string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.ContainsFunc(c.records, func(r slog.Record) bool {
+		return r.Level == level && r.Message == msg
+	})
+}
+
 type syncInfoLogChain struct {
 	config   *params.ChainConfig
 	byHash   map[common.Hash]*types.Header
@@ -435,12 +444,27 @@ func TestVerifyErrorLog(t *testing.T) {
 	}
 	validQC := &types.QuorumCert{ProposedBlockInfo: proposed, Signatures: validQCSigs, GapNumber: gapNum}
 
-	oneTCSig := signMsg(t, keys[0], types.TimeoutSigHash(&types.TimeoutForSign{Round: 5, GapNumber: gapNum}))
+	tcHash := types.TimeoutSigHash(&types.TimeoutForSign{Round: 5, GapNumber: gapNum})
+	validTCSigs := make([]types.Signature, 0, len(keys))
+	for _, k := range keys {
+		validTCSigs = append(validTCSigs, signMsg(t, k, tcHash))
+	}
+	oneTCSig := validTCSigs[0]
+
+	qcDebugMsgs := []string{
+		"[verifyQC] Invalid QC Signature is nil or less then config",
+		"[VerifySyncInfoMessage] SyncInfo message verification failed due to QC",
+	}
+	tcDebugMsgs := []string{
+		"[verifyTC] Invalid TC Signature is less or empty",
+		"[VerifySyncInfoMessage] SyncInfo message verification failed due to TC",
+	}
 
 	for _, tc := range []struct {
-		name     string
-		syncInfo *types.SyncInfo
-		wantErr  error
+		name          string
+		syncInfo      *types.SyncInfo
+		wantErr       error
+		wantDebugMsgs []string
 	}{
 		{
 			name: "under-threshold QC with 0 sigs",
@@ -448,7 +472,8 @@ func TestVerifyErrorLog(t *testing.T) {
 				HighestQuorumCert:  &types.QuorumCert{ProposedBlockInfo: proposed, Signatures: nil, GapNumber: gapNum},
 				HighestTimeoutCert: &types.TimeoutCert{},
 			},
-			wantErr: utils.ErrInvalidQCSignatures,
+			wantErr:       utils.ErrInvalidQCSignatures,
+			wantDebugMsgs: qcDebugMsgs,
 		},
 		{
 			name: "under-threshold QC with 1 sig",
@@ -456,7 +481,17 @@ func TestVerifyErrorLog(t *testing.T) {
 				HighestQuorumCert:  &types.QuorumCert{ProposedBlockInfo: proposed, Signatures: validQCSigs[:1], GapNumber: gapNum},
 				HighestTimeoutCert: &types.TimeoutCert{},
 			},
-			wantErr: utils.ErrInvalidQCSignatures,
+			wantErr:       utils.ErrInvalidQCSignatures,
+			wantDebugMsgs: qcDebugMsgs,
+		},
+		{
+			name: "under-threshold QC with repeated sig",
+			syncInfo: &types.SyncInfo{
+				HighestQuorumCert:  &types.QuorumCert{ProposedBlockInfo: proposed, Signatures: []types.Signature{validQCSigs[0], validQCSigs[0]}, GapNumber: gapNum},
+				HighestTimeoutCert: &types.TimeoutCert{},
+			},
+			wantErr:       utils.ErrInvalidQCSignatures,
+			wantDebugMsgs: qcDebugMsgs,
 		},
 		{
 			name: "under-threshold TC with nil sigs",
@@ -464,7 +499,8 @@ func TestVerifyErrorLog(t *testing.T) {
 				HighestQuorumCert:  validQC,
 				HighestTimeoutCert: &types.TimeoutCert{Round: 5, Signatures: nil, GapNumber: gapNum},
 			},
-			wantErr: utils.ErrInvalidTCSignatures,
+			wantErr:       utils.ErrInvalidTCSignatures,
+			wantDebugMsgs: tcDebugMsgs,
 		},
 		{
 			name: "under-threshold TC with empty sigs",
@@ -472,7 +508,8 @@ func TestVerifyErrorLog(t *testing.T) {
 				HighestQuorumCert:  validQC,
 				HighestTimeoutCert: &types.TimeoutCert{Round: 5, Signatures: []types.Signature{}, GapNumber: gapNum},
 			},
-			wantErr: utils.ErrInvalidTCSignatures,
+			wantErr:       utils.ErrInvalidTCSignatures,
+			wantDebugMsgs: tcDebugMsgs,
 		},
 		{
 			name: "under-threshold TC with 1 sig",
@@ -480,7 +517,17 @@ func TestVerifyErrorLog(t *testing.T) {
 				HighestQuorumCert:  validQC,
 				HighestTimeoutCert: &types.TimeoutCert{Round: 5, Signatures: []types.Signature{oneTCSig}, GapNumber: gapNum},
 			},
-			wantErr: utils.ErrInvalidTCSignatures,
+			wantErr:       utils.ErrInvalidTCSignatures,
+			wantDebugMsgs: tcDebugMsgs,
+		},
+		{
+			name: "under-threshold TC with repeated sig",
+			syncInfo: &types.SyncInfo{
+				HighestQuorumCert:  validQC,
+				HighestTimeoutCert: &types.TimeoutCert{Round: 5, Signatures: []types.Signature{oneTCSig, oneTCSig}, GapNumber: gapNum},
+			},
+			wantErr:       utils.ErrInvalidTCSignatures,
+			wantDebugMsgs: tcDebugMsgs,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -491,8 +538,84 @@ func TestVerifyErrorLog(t *testing.T) {
 			assert.False(t, verified)
 			assert.ErrorIs(t, err, tc.wantErr)
 			assert.Empty(t, capture.atOrAbove(slog.LevelWarn), "relayed syncInfo must not log at Warn/Error")
+			for _, msg := range tc.wantDebugMsgs {
+				assert.True(t, capture.hasRecord(slog.LevelDebug, msg), "expected Debug log %q", msg)
+			}
 		})
 	}
+
+	t.Run("non-masternode QC and TC with duplicate sigs skip duplicate Warn", func(t *testing.T) {
+		nonMasternodeQCSigs := make([]types.Signature, 0, len(keys)+1)
+		nonMasternodeTCSigs := make([]types.Signature, 0, len(keys)+1)
+		for range len(keys) {
+			k, err := crypto.GenerateKey()
+			assert.NoError(t, err)
+			nonMasternodeQCSigs = append(nonMasternodeQCSigs, signMsg(t, k, voteHash))
+			nonMasternodeTCSigs = append(nonMasternodeTCSigs, signMsg(t, k, tcHash))
+		}
+		nonMasternodeQCSigs = append(nonMasternodeQCSigs, nonMasternodeQCSigs[0])
+		nonMasternodeTCSigs = append(nonMasternodeTCSigs, nonMasternodeTCSigs[0])
+
+		qcCapture := &levelLogCapture{}
+		log.SetDefault(log.NewLogger(qcCapture))
+		verified, err := x.VerifySyncInfoMessage(chain, &types.SyncInfo{
+			HighestQuorumCert:  &types.QuorumCert{ProposedBlockInfo: proposed, Signatures: nonMasternodeQCSigs, GapNumber: gapNum},
+			HighestTimeoutCert: &types.TimeoutCert{},
+		})
+		assert.False(t, verified)
+		assert.ErrorIs(t, err, utils.ErrSignerNotMasternode)
+		assert.False(t, qcCapture.hasRecord(slog.LevelWarn, "[verifyQC] duplicated signatures in QC"))
+		assert.True(t, qcCapture.hasRecord(slog.LevelDebug, "[VerifySyncInfoMessage] SyncInfo message verification failed due to QC"))
+
+		tcCapture := &levelLogCapture{}
+		log.SetDefault(log.NewLogger(tcCapture))
+		verified, err = x.VerifySyncInfoMessage(chain, &types.SyncInfo{
+			HighestQuorumCert:  validQC,
+			HighestTimeoutCert: &types.TimeoutCert{Round: 5, Signatures: nonMasternodeTCSigs, GapNumber: gapNum},
+		})
+		assert.False(t, verified)
+		assert.ErrorIs(t, err, utils.ErrSignerNotMasternode)
+		assert.False(t, tcCapture.hasRecord(slog.LevelWarn, "[verifyTC] duplicated signatures in TC"))
+		assert.True(t, tcCapture.hasRecord(slog.LevelDebug, "[VerifySyncInfoMessage] SyncInfo message verification failed due to TC"))
+	})
+
+	t.Run("threshold-satisfying QC and TC with duplicate sigs retain Warn", func(t *testing.T) {
+		capture := &levelLogCapture{}
+		log.SetDefault(log.NewLogger(capture))
+
+		dupQCSigs := append(slices.Clone(validQCSigs), validQCSigs[0])
+		dupTCSigs := append(slices.Clone(validTCSigs), validTCSigs[0])
+		syncInfo := &types.SyncInfo{
+			HighestQuorumCert:  &types.QuorumCert{ProposedBlockInfo: proposed, Signatures: dupQCSigs, GapNumber: gapNum},
+			HighestTimeoutCert: &types.TimeoutCert{Round: 5, Signatures: dupTCSigs, GapNumber: gapNum},
+		}
+		verified, err := x.VerifySyncInfoMessage(chain, syncInfo)
+		assert.True(t, verified)
+		assert.NoError(t, err)
+		assert.True(t, capture.hasRecord(slog.LevelWarn, "[verifyQC] duplicated signatures in QC"))
+		assert.True(t, capture.hasRecord(slog.LevelWarn, "[verifyTC] duplicated signatures in TC"))
+	})
+
+	t.Run("out-of-window TC with empty non-nil sigs preserves valid newer QC", func(t *testing.T) {
+		capture := &levelLogCapture{}
+		log.SetDefault(log.NewLogger(capture))
+
+		outOfWindowGap := gapNum + cfg.XDPoS.Epoch
+		syncInfo := &types.SyncInfo{
+			HighestQuorumCert: validQC,
+			HighestTimeoutCert: &types.TimeoutCert{
+				Round:      5,
+				Signatures: []types.Signature{},
+				GapNumber:  outOfWindowGap,
+			},
+		}
+		verified, err := x.VerifySyncInfoMessage(chain, syncInfo)
+		assert.True(t, verified)
+		assert.NoError(t, err)
+		assert.True(t, isBlankTC(syncInfo.HighestTimeoutCert), "out-of-window TC must be stripped while retaining the QC")
+		assert.Empty(t, capture.atOrAbove(slog.LevelWarn), "out-of-window TC fallback must not log at Warn/Error")
+		assert.True(t, capture.hasRecord(slog.LevelDebug, "[verifyTC] Disqualified TC, gap number is not a gap block within reach of the head"))
+	})
 
 	t.Run("header verification keeps Warn level", func(t *testing.T) {
 		capture := &levelLogCapture{}

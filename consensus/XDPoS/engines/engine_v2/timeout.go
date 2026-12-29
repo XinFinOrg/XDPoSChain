@@ -326,10 +326,6 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 		log.Debug("[verifyTC] TC is nil")
 		return utils.ErrInvalidTC
 	}
-	if len(timeoutCert.Signatures) == 0 {
-		log.Debug("[verifyTC] Invalid TC Signature is less or empty", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", 0)
-		return utils.ErrInvalidTCSignatures
-	}
 	// Bound the peer-controlled gap before the snapshot lookup reads a header for it
 	if !x.gapNumberInWindow(chain, timeoutCert.GapNumber) {
 		log.Debug("[verifyTC] Disqualified TC, gap number is not a gap block within reach of the head", "tcGapNumber", timeoutCert.GapNumber, "tcRound", timeoutCert.Round)
@@ -339,6 +335,10 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 	if !x.tcRoundInWindow(chain, timeoutCert.Round) {
 		log.Debug("[verifyTC] Disqualified TC, round is too far behind current round", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber)
 		return errTCRoundOutOfWindow
+	}
+	if len(timeoutCert.Signatures) == 0 {
+		log.Debug("[verifyTC] Invalid TC Signature is less or empty", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", 0)
+		return utils.ErrInvalidTCSignatures
 	}
 
 	snap, err := x.getSnapshot(chain, timeoutCert.GapNumber, true)
@@ -359,10 +359,6 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 	if err != nil {
 		utils.SigFaultLog(err, log.Error)("[verifyTC] Error while getting unique signatures", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(timeoutCert.Signatures), "error", err)
 		return err
-	}
-
-	if len(duplicates) != 0 {
-		log.Warn("[verifyTC] duplicated signatures in TC", "count", len(duplicates), "tcRound", timeoutCert.Round)
 	}
 
 	epochInfo, err := x.getTCEpochInfo(chain, timeoutCert.Round)
@@ -400,6 +396,9 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 	if err := eg.Wait(); err != nil {
 		utils.SigFaultLog(err, log.Warn)("[verifyTC] TC signature verification failed", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(signatures), "error", err)
 		return err
+	}
+	if len(duplicates) != 0 {
+		log.Warn("[verifyTC] duplicated signatures in TC", "count", len(duplicates), "tcRound", timeoutCert.Round)
 	}
 	return nil
 }
