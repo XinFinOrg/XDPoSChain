@@ -5,8 +5,10 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/common/countdown"
 	"github.com/XinFinOrg/XDPoSChain/common/lru"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
@@ -456,5 +458,67 @@ func TestProcessCertsUpdateSyncRounds(t *testing.T) {
 	}
 	if got := x.syncTCRound.Load(); got != 9 {
 		t.Errorf("syncTCRound = %d, want 9", got)
+	}
+}
+
+func TestCommitRewindAndRestoreUpdateSyncQCRound(t *testing.T) {
+	timer, err := countdown.NewExpCountDown(time.Hour, 0, 0)
+	if err != nil {
+		t.Fatalf("NewExpCountDown: %v", err)
+	}
+	t.Cleanup(timer.StopTimer)
+
+	x := &XDPoS_v2{
+		config: &params.XDPoSConfig{
+			V2: &params.V2{SwitchBlock: big.NewInt(1000)},
+		},
+		timeoutWorker: timer,
+		currentRound:  types.Round(100),
+		highestQuorumCert: &types.QuorumCert{
+			ProposedBlockInfo: &types.BlockInfo{
+				Hash:   common.Hash{0x1},
+				Round:  types.Round(55),
+				Number: big.NewInt(1055),
+			},
+		},
+		highestTimeoutCert: &types.TimeoutCert{Round: types.Round(1)},
+		provenDescendants:  lru.NewCache[common.Hash, struct{}](provenDescendantsLimit),
+	}
+	x.syncQCRound.Store(55)
+	x.highestCommitBlock.Store(&types.BlockInfo{
+		Hash:   common.Hash{0x2},
+		Round:  types.Round(50),
+		Number: big.NewInt(1050),
+	})
+	chain := &finalizeTestChain{config: params.TestChainConfig}
+
+	x.RewindCommittedBlock(chain, &types.Header{Number: big.NewInt(1000)})
+	if got := x.syncQCRound.Load(); got != 0 {
+		t.Fatalf("syncQCRound after RewindCommittedBlock = %d, want 0", got)
+	}
+
+	restoredQC := &types.QuorumCert{
+		ProposedBlockInfo: &types.BlockInfo{
+			Hash:   common.Hash{0x3},
+			Round:  types.Round(12),
+			Number: big.NewInt(1012),
+		},
+	}
+	x.raiseToRestoredCommit(chain, restoredQC, nil)
+	if got := x.syncQCRound.Load(); got != 12 {
+		t.Fatalf("syncQCRound after raiseToRestoredCommit (raise) = %d, want 12", got)
+	}
+
+	x.highestQuorumCert = &types.QuorumCert{
+		ProposedBlockInfo: &types.BlockInfo{
+			Hash:   common.Hash{0x99},
+			Round:  types.Round(25),
+			Number: big.NewInt(1025),
+		},
+	}
+	x.syncQCRound.Store(25)
+	x.raiseToRestoredCommit(chain, restoredQC, nil)
+	if got := x.syncQCRound.Load(); got != 12 {
+		t.Fatalf("syncQCRound after raiseToRestoredCommit (off-commit replace) = %d, want 12", got)
 	}
 }

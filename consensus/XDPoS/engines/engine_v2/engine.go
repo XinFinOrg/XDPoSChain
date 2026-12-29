@@ -84,7 +84,9 @@ type XDPoS_v2 struct {
 	// syncQCRound and syncTCRound mirror the rounds of highestQuorumCert and
 	// highestTimeoutCert for VerifySyncInfoMessage, which runs without lock so
 	// stale SyncInfo messages never wait on x.lock. Every write of either
-	// certificate stores its round here; outside test fakers both rounds only grow.
+	// certificate stores its round here; during normal consensus both rounds
+	// only grow (syncQCRound can be lowered only on commit rewind/restore or in
+	// test fakers).
 	syncQCRound atomic.Uint64
 	syncTCRound atomic.Uint64
 	// relayRound mirrors currentRound for VerifyVoteMessage, VerifyTimeoutMessage,
@@ -859,8 +861,9 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 		return false, errors.New("[VerifySyncInfoMessage] nil syncInfo or missing QC/TC fields")
 	}
 
-	// Each round only grows, so even a mixed old/new pair is no higher than the
-	// current one: a message dropped here would also be dropped under the lock.
+	// During normal consensus each round only grows, so even a mixed old/new
+	// pair is no higher than the current one: a message dropped here would also
+	// be dropped under the lock.
 	highestQCRound := types.Round(x.syncQCRound.Load())
 	highestTCRound := types.Round(x.syncTCRound.Load())
 	if (highestQCRound >= syncInfo.HighestQuorumCert.ProposedBlockInfo.Round) && (highestTCRound >= syncInfo.HighestTimeoutCert.Round) {
@@ -1533,6 +1536,7 @@ func (x *XDPoS_v2) RewindCommittedBlock(chain consensus.ChainReader, head *types
 	}
 	x.publishCommittedBlock(nil)
 	x.highestQuorumCert = blankQuorumCert()
+	x.syncQCRound.Store(0)
 	x.lockQuorumCert = nil
 	x.isInitilised = false
 	// At or below the switch block, ensureInitialised runs initial at the next v2 header.
@@ -1623,6 +1627,7 @@ func (x *XDPoS_v2) raiseToRestoredCommit(chain consensus.ChainReader, qc, certif
 	replacedHighestQC := false
 	if qc.ProposedBlockInfo.Round > x.highestQuorumCert.ProposedBlockInfo.Round || x.certifiesOffCommit(chain, x.highestQuorumCert) {
 		x.highestQuorumCert = qc
+		x.syncQCRound.Store(uint64(qc.ProposedBlockInfo.Round))
 		replacedHighestQC = true
 	}
 	// A lock off the commit can be above highestQuorumCert's round, and verifyVotingRule would
