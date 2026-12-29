@@ -214,15 +214,70 @@ func TestServerQUICPortMapping(t *testing.T) {
 	}
 }
 
+func TestServerPortMappingUnsupported(t *testing.T) {
+	clock := new(mclock.Simulated)
+	mockNAT := &mockNAT{mappedPort: 30000, noMapping: true}
+	srv := Server{
+		Config: Config{
+			PrivateKey: newkey(),
+			NoDial:     true,
+			ListenAddr: ":0",
+			DiscAddr:   ":0",
+			NAT:        mockNAT,
+			Logger:     testlog.Logger(t, log.LvlTrace),
+			clock:      clock,
+		},
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	deadline := clock.Now().Add(extipRetryInterval)
+	for clock.Now() < deadline {
+		if mockNAT.ipRequests.Load() > 0 && srv.LocalNode().Node().IP().String() == "192.0.2.0" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+		clock.Run(1 * time.Second)
+	}
+	if mockNAT.ipRequests.Load() == 0 {
+		t.Fatal("external IP was never requested")
+	}
+	if ip := srv.LocalNode().Node().IP(); ip == nil || ip.String() != "192.0.2.0" {
+		t.Fatalf("wrong IP in ENR: %v", ip)
+	}
+	time.Sleep(50 * time.Millisecond)
+	clock.Run(portMapRefreshInterval)
+	for i := 0; i < 100 && mockNAT.ipRequests.Load() < 2; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if mockNAT.ipRequests.Load() < 2 {
+		t.Fatal("external IP was never re-requested")
+	}
+	srv.Stop()
+	if n := mockNAT.mapRequests.Load(); n != 0 {
+		t.Fatalf("AddMapping called %d times for NAT without mapping support", n)
+	}
+	if n := mockNAT.unmapRequests.Load(); n != 0 {
+		t.Fatalf("DeleteMapping called %d times for NAT without mapping support", n)
+	}
+}
+
 type mockNAT struct {
 	mappedPort    uint16
 	mappedPorts   map[string]uint16
+	noMapping     bool
 	mapRequests   atomic.Int32
 	unmapRequests atomic.Int32
 	ipRequests    atomic.Int32
 
 	mu       sync.Mutex
 	mappings []natMappingRequest
+}
+
+func (m *mockNAT) SupportsMapping() bool {
+	return !m.noMapping
 }
 
 func (m *mockNAT) AddMapping(protocol string, extport, intport int, name string, lifetime time.Duration) (uint16, error) {
@@ -255,4 +310,100 @@ func (m *mockNAT) ExternalIP() (net.IP, error) {
 
 func (m *mockNAT) String() string {
 	return "mockNAT"
+}
+
+type bindingNAT struct {
+	*mockNAT
+	mu     sync.Mutex
+	called bool
+	src    net.IP
+	usable bool
+}
+
+func (m *bindingNAT) SetListenerBinding(src net.IP, usable bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.called = true
+	m.src = src
+	m.usable = usable
+}
+
+func (m *bindingNAT) binding() (called bool, src net.IP, usable bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.called, m.src, m.usable
+}
+
+func TestServerSetListenerBinding(t *testing.T) {
+	clock := new(mclock.Simulated)
+	binding := &bindingNAT{mockNAT: &mockNAT{mappedPort: 30000}}
+	srv := Server{
+		Config: Config{
+			PrivateKey:  newkey(),
+			NoDial:      true,
+			ListenAddr:  "127.0.0.1:0",
+			NoDiscovery: true,
+			NAT:         binding,
+			Logger:      testlog.Logger(t, log.LvlTrace),
+			clock:       clock,
+		},
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	called, src, usable := binding.binding()
+	if !called {
+		t.Fatal("SetListenerBinding was not called")
+	}
+	if src != nil || usable {
+		t.Fatalf("SetListenerBinding(%v, %v), want (nil, false) for loopback listener", src, usable)
+	}
+}
+
+func TestNATSTUNBinding(t *testing.T) {
+	for _, tc := range []struct {
+		listenTCP, listenQUIC, discAddr string
+		noDiscovery                     bool
+		wantSrc                         string
+		wantUsable                      bool
+	}{
+		{listenTCP: ":30303", wantUsable: true},
+		{listenTCP: "0.0.0.0:30303", wantSrc: "0.0.0.0", wantUsable: true},
+		{listenTCP: "[::]:30303", wantUsable: true},
+		{listenTCP: "192.0.2.1:30303", wantSrc: "192.0.2.1", wantUsable: true},
+		{listenTCP: "[2001:db8::1]:30303", wantSrc: "2001:db8::1", wantUsable: true},
+		{listenTCP: "127.0.0.1:30303"},
+		{listenQUIC: "192.0.2.1:0", wantSrc: "192.0.2.1", wantUsable: true},
+		{listenQUIC: "[2001:db8::1]:0", wantSrc: "2001:db8::1", wantUsable: true},
+		{wantUsable: true},
+		{listenTCP: "0.0.0.0:30303", listenQUIC: "[::]:30304", wantSrc: "0.0.0.0", wantUsable: true},
+		{listenTCP: "0.0.0.0:30303", listenQUIC: "[2001:db8::1]:30304"},
+		{listenTCP: "[::]:30303", listenQUIC: "192.0.2.1:30304", wantSrc: "192.0.2.1", wantUsable: true},
+		{listenTCP: "192.0.2.1:30303", listenQUIC: "192.0.2.1:30304", wantSrc: "192.0.2.1", wantUsable: true},
+		{listenTCP: ":30303", listenQUIC: "192.0.2.1:30304", wantSrc: "192.0.2.1", wantUsable: true},
+		{listenTCP: "192.0.2.1:30303", listenQUIC: "[2001:db8::1]:30304"},
+		{listenTCP: "192.0.2.1:30303", listenQUIC: "192.0.2.2:30304"},
+		{listenTCP: ":30303", discAddr: "192.0.2.1:30304", wantSrc: "192.0.2.1", wantUsable: true},
+		{listenTCP: ":30303", discAddr: "[2001:db8::1]:30304", wantSrc: "2001:db8::1", wantUsable: true},
+		{listenTCP: "192.0.2.1:30303", discAddr: "192.0.2.2:30304"},
+		{listenTCP: ":30303", discAddr: "192.0.2.1:30304", noDiscovery: true, wantUsable: true},
+	} {
+		srv := &Server{Config: Config{
+			ListenAddr:     tc.listenTCP,
+			ListenQUICAddr: tc.listenQUIC,
+			DiscAddr:       tc.discAddr,
+			NoDiscovery:    tc.noDiscovery,
+		}}
+		src, usable := srv.natSTUNBinding()
+		gotSrc := ""
+		if src != nil {
+			gotSrc = src.String()
+		}
+		if gotSrc != tc.wantSrc || usable != tc.wantUsable {
+			t.Errorf("natSTUNBinding(tcp=%q, quic=%q, disc=%q, noDiscovery=%v) = (%q, %v), want (%q, %v)",
+				tc.listenTCP, tc.listenQUIC, tc.discAddr, tc.noDiscovery, gotSrc, usable, tc.wantSrc, tc.wantUsable)
+		}
+	}
 }
