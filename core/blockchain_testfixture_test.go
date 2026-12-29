@@ -424,6 +424,11 @@ func newShortEpochXDPoSChain(t *testing.T) (*BlockChain, *Genesis, *params.Chain
 	if engine == nil {
 		t.Fatal("failed to create the XDPoS faker engine")
 	}
+	t.Cleanup(func() {
+		if err := engine.Close(); err != nil {
+			t.Errorf("closing XDPoS faker engine: %v", err)
+		}
+	})
 	chain, err := NewBlockChain(rawdb.NewMemoryDatabase(), nil, genesis, engine, vm.Config{})
 	if err != nil {
 		t.Fatalf("failed to create chain: %v", err)
