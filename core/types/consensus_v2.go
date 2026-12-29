@@ -183,7 +183,9 @@ func (e *ExtraFields_v2) EncodeToBytes() ([]byte, error) {
 }
 
 type EpochSwitchInfo struct {
-	Penalties                  []common.Address
+	Penalties []common.Address
+	// Deprecated: Standbynodes is always nil; use XDPoS.GetStandbynodes to
+	// derive the standby pool from the epoch's gap snapshot.
 	Standbynodes               []common.Address
 	Masternodes                []common.Address
 	MasternodesLen             int
