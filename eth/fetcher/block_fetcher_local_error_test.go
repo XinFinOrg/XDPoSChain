@@ -3,6 +3,7 @@ package fetcher
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,7 +12,22 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/log"
 )
+
+func assertLoggedAtLevel(t *testing.T, capture *logCapture, wantMessage string, wantLevel slog.Level) {
+	t.Helper()
+	for _, record := range capture.snapshot() {
+		if record.Message != wantMessage {
+			continue
+		}
+		if record.Level != wantLevel {
+			t.Fatalf("message %q logged at %s, want %s", wantMessage, record.Level, wantLevel)
+		}
+		return
+	}
+	t.Fatalf("expected log message %q at %s", wantMessage, wantLevel)
+}
 
 func waitForImportDone(t *testing.T, doneCh <-chan common.Hash, want common.Hash) {
 	t.Helper()
@@ -43,6 +59,11 @@ func TestBlockFetcherLocalVerifyErrorDoesNotDropPeerAndAllowsRetry(t *testing.T)
 		released <- hash
 	}
 
+	capture := &logCapture{}
+	prevLog := log.Root()
+	log.SetDefault(log.NewLogger(capture))
+	t.Cleanup(func() { log.SetDefault(prevLog) })
+
 	tester.fetcher.Start()
 	t.Cleanup(tester.fetcher.Stop)
 
@@ -50,6 +71,7 @@ func TestBlockFetcherLocalVerifyErrorDoesNotDropPeerAndAllowsRetry(t *testing.T)
 		t.Fatalf("first Enqueue failed: %v", err)
 	}
 	waitForImportDone(t, released, block.Hash())
+	assertLoggedAtLevel(t, capture, "Propagated block verification skipped on local condition", slog.LevelWarn)
 
 	tester.lock.RLock()
 	dropped := tester.drops["peer-a"]
@@ -138,6 +160,11 @@ func TestBlockFetcherLocalInsertErrorEvictsKnownsAndAllowsRetry(t *testing.T) {
 		released <- hash
 	}
 
+	capture := &logCapture{}
+	prevLog := log.Root()
+	log.SetDefault(log.NewLogger(capture))
+	t.Cleanup(func() { log.SetDefault(prevLog) })
+
 	tester.fetcher.Start()
 	t.Cleanup(tester.fetcher.Stop)
 
@@ -145,6 +172,7 @@ func TestBlockFetcherLocalInsertErrorEvictsKnownsAndAllowsRetry(t *testing.T) {
 		t.Fatalf("first Enqueue failed: %v", err)
 	}
 	waitForImportDone(t, released, block.Hash())
+	assertLoggedAtLevel(t, capture, "Propagated block import skipped on local condition", slog.LevelWarn)
 
 	tester.lock.RLock()
 	dropped := tester.drops["peer-a"]

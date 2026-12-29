@@ -1065,7 +1065,7 @@ func (f *BlockFetcher) insert(peer string, block *types.Block) {
 			goto again
 		default:
 			if f.isLocalError != nil && f.isLocalError(err) {
-				log.Debug("Deferred propagated block verification on local condition", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
+				log.Warn("Propagated block verification skipped on local condition", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
 				f.knowns.Remove(hash)
 				return
 			}
@@ -1080,7 +1080,7 @@ func (f *BlockFetcher) insert(peer string, block *types.Block) {
 		// Run the actual import and log any issues
 		if err := f.insertBlock(block); err != nil {
 			if f.isLocalError != nil && f.isLocalError(err) {
-				log.Debug("Deferred propagated block import on local condition", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
+				log.Warn("Propagated block import skipped on local condition", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
 				f.knowns.Remove(hash)
 				return
 			}
