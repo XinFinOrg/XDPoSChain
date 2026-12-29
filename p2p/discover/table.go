@@ -591,7 +591,7 @@ func (tab *Table) addReplacement(b *bucket, n *node) {
 }
 
 func (tab *Table) nodeAdded(b *bucket, n *node) {
-	if n.addedToTable == (time.Time{}) {
+	if n.addedToTable.IsZero() {
 		n.addedToTable = time.Now()
 	}
 	n.addedToBucket = time.Now()
