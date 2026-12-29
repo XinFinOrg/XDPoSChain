@@ -81,8 +81,9 @@ type XDPoS_v2 struct {
 	// by setNewRound. Protected by lock.
 	futureTimeouts     map[futureTimeoutKey]*types.Timeout
 	futureTimeoutRound types.Round
-	// relayRound mirrors currentRound for RelayVote and RelayTimeout, which
-	// run without lock. voteRelay and timeoutRelay hold what they relayed.
+	// relayRound mirrors currentRound for RelayVote, RelayTimeout, and
+	// tcRoundInWindow, which run without lock. voteRelay and timeoutRelay hold
+	// what they relayed.
 	relayRound            atomic.Uint64
 	voteRelay             relaySeen
 	timeoutRelay          relaySeen
@@ -890,8 +891,8 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 			// before the caller's broadcast: SyncInfo.Hash() covers the TC
 			// round, so an attached certificate would be relayed and give each
 			// forged round its own relay.
-			if errors.Is(err, errGapNumberOutOfWindow) || isLocalTCFailure(err) {
-				log.Debug("[VerifySyncInfoMessage] Ignored TC, gap number out of window or the gap block is unavailable to this node, requalifying the message on the QC", "gapNum", syncInfo.HighestTimeoutCert.GapNumber, "round", syncInfo.HighestTimeoutCert.Round, "error", err)
+			if isTCOutOfWindow(err) || isLocalTCFailure(err) {
+				log.Debug("[VerifySyncInfoMessage] Ignored TC, gap number or round out of window or the gap block is unavailable to this node, requalifying the message on the QC", "gapNum", syncInfo.HighestTimeoutCert.GapNumber, "round", syncInfo.HighestTimeoutCert.Round, "error", err)
 				syncInfo.HighestTimeoutCert = &types.TimeoutCert{}
 				// The forged round that passed the freshness check is gone, so
 				// the message requalifies on its QC: not newer than the highest
@@ -958,8 +959,8 @@ func (x *XDPoS_v2) SyncInfoHandler(chain consensus.ChainReader, syncInfo *types.
 	// the certificate here, where processTC advances the round.
 	if tc := syncInfo.HighestTimeoutCert; tc != nil && !isBlankTC(tc) {
 		if err := x.verifyTC(chain, tc); err != nil {
-			if errors.Is(err, errGapNumberOutOfWindow) || isLocalTCFailure(err) {
-				log.Debug("[SyncInfoHandler] Skipped TC, gap number out of window or the gap block is unavailable to this node", "gapNum", tc.GapNumber, "round", tc.Round, "error", err)
+			if isTCOutOfWindow(err) || isLocalTCFailure(err) {
+				log.Debug("[SyncInfoHandler] Skipped TC, gap number or round out of window or the gap block is unavailable to this node", "gapNum", tc.GapNumber, "round", tc.Round, "error", err)
 				return qcErr
 			}
 			// Report authenticity failures; the QC above stays processed
