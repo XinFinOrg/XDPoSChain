@@ -634,6 +634,8 @@ var signMethodSelector = common.FromHex(common.SignMethod)
 
 // ParseSignTxPayload extracts the signed block number and block hash from
 // BlockSigners sign(uint256,bytes32) calldata at fixed offsets [4:36] and [36:68].
+// It intentionally accepts payloads longer than 68 bytes (ignoring trailing bytes
+// past offset 68), while IsSigningTransaction enforces the exact 68-byte consensus filter.
 func ParseSignTxPayload(data []byte) (blockNumber *big.Int, blockHash common.Hash, ok bool) {
 	if len(data) < signTxMinDataLen || !bytes.Equal(data[:signTxSelectorLen], signMethodSelector) {
 		return nil, common.Hash{}, false
