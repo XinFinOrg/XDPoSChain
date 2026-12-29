@@ -6,16 +6,24 @@ All notable changes to the tracing interface will be documented in this file.
 
 ### Added methods
 
-- `OnGasChangeV2(old, new Gas, reason GasChangeReason)`: this hook is called when any gas dimension changes. It is a successor to `OnGasChange` that exposes the EIP-8037 state-access dimension alongside the regular one: the dimension that did not change is passed through unchanged, so consumers always see the complete vector, and `Gas.State` is always zero before Amsterdam. Register only one of the pair; when both are set, only V2 is invoked.
+EIP-8037 splits gas into an execution and a state dimension, so every hook that carried a `uint64` amount has a `V2` successor carrying the `Gas` vector instead. The V1 hooks are **not** deprecated: they keep reporting the execution dimension and fire unchanged across the fork, which is all a tracer that does not care about state gas needs. Registering both variants of a pair is a mistake — only V2 is invoked.
+
+- `OnGasChangeV2(old, new Gas, reason GasChangeReason)`: successor to `OnGasChange`. The dimension that did not change is passed through unchanged, so consumers always see the complete vector.
+- `OnEnterV2(depth int, typ byte, from common.Address, to common.Address, input []byte, gas Gas, value *big.Int)`: successor to `OnEnter`, reporting the frame's complete entry budget.
+- `OnExitV2(depth int, output []byte, gasLeft Gas, err error, reverted bool)`: successor to `OnExit`. It reports the budget the frame leaves behind rather than the gas it used: a frame can be refilled more state-gas than it charged, so its state usage can be negative and does not fit `OnExit`'s unsigned difference. Usage is the difference against the matching `OnEnterV2`.
+- `OnOpcodeV2(pc uint64, op byte, gas, cost Gas, scope OpContext, rData []byte, depth int, err error)` and `OnFaultV2(pc uint64, op byte, gas, cost Gas, scope OpContext, depth int, err error)`: successors to `OnOpcode` and `OnFault`. Note that `gas.Execution - cost.Execution` is not the balance after the opcode when a state charge exceeds the reservoir and spills into the execution dimension. The sum of both dimensions is conserved instead, except when the opcode refills state gas, as an SSTORE that restores a slot created in the same transaction (0→A→0) does. The refill is not part of `cost`. It is visible in the `GasChangeCallOpCode` event and in the next opcode's `gas`.
 
 ### New types
 
 - `Gas` is the two-dimensional gas vector introduced by EIP-8037, pairing ordinary execution gas with the state-access dimension.
-- `GasChangeHookV2` is the hook signature of `OnGasChangeV2`.
+- `GasChangeHookV2`, `EnterHookV2`, `ExitHookV2`, `OpcodeHookV2` and `FaultHookV2` are the hook signatures of the methods above.
 
 ### Modified types
 
-- `Hooks` gains the `OnGasChangeV2` field. Within the gas hook pair the V2 hook takes precedence; the V1 hook is invoked only when no V2 hook is registered.
+- `Hooks` gains the `OnGasChangeV2`, `OnEnterV2`, `OnExitV2`, `OnOpcodeV2` and `OnFaultV2` fields. Within each pair the V2 hook takes precedence; the V1 hook is invoked only when no V2 hook is registered.
+- `GasChangeReason` has a new value `GasChangeTxGasForwarded`, reported when the transaction hands its whole budget to the top-level frame. The receiving side was already reported as `GasChangeCallInitialBalance`, but the giving side was not, leaving a hole in the event stream at the transaction level.
+- `GasChangeReason` has a new value `GasChangeStateGasRepaid`, reported after `GasChangeCallLeftOverRefunded` when the merge of a child moves state-gas from the reservoir back to `gas_left`, repaying execution gas the frame had lent to a state charge the child refilled (EIP-8037). Previously that movement was folded into the leftover-refunded event, which then rose by more than the child had actually returned.
+- `GasChangeReason` value `GasChangeRefundRevertedState` (23) changed meaning: it now reports the state-gas refilled into a frame's budget when the frame reverts, because the state creations it paid for are rolled back (EIP-8037). A top-frame halt, whose pre-execution phase is rolled back, now reports its whole entry-to-exit movement, reservoir change included, as `GasChangeCallFailedExecution` (14). Previously 23 carried only that top-frame halt rollback and a reverting frame reported no gas change at all.
 
 ## [v1.15.0](https://github.com/ethereum/go-ethereum/releases/tag/v1.15.0)
 

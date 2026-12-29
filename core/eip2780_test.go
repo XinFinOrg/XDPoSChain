@@ -273,9 +273,9 @@ func TestCallRecipientOOGRejectsAuthorizations(t *testing.T) {
 	msg.SetCodeAuthorizations = []types.SetCodeAuthorization{auth}
 
 	var (
-		enters, exits  int
-		stateRollbacks []txGasEvent
-		haltBurns      []txGasEvent
+		enters, exits int
+		rollbacks     int
+		haltBurns     []txGasEvent
 	)
 	tracer := &tracing.Hooks{
 		OnEnter: func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) { enters++ },
@@ -288,7 +288,7 @@ func TestCallRecipientOOGRejectsAuthorizations(t *testing.T) {
 			}
 			switch reason {
 			case tracing.GasChangeRefundRevertedState:
-				stateRollbacks = append(stateRollbacks, event)
+				rollbacks++
 			case tracing.GasChangeCallFailedExecution:
 				haltBurns = append(haltBurns, event)
 			}
@@ -319,17 +319,17 @@ func TestCallRecipientOOGRejectsAuthorizations(t *testing.T) {
 		t.Fatalf("execution gas = %d, want %d (halt burns all execution gas)", gp.cumulativeExecution, gas)
 	}
 	// The banked authorization refund disappears with the rolled-back state.
-	// It must be reported as a reservoir rollback, not as a failed-execution
-	// burn; no execution gas is left for the halt to burn here.
-	wantRollback := txGasEvent{
+	// The halt reports the whole entry-to-exit movement, including the state
+	// reservoir change; GasChangeRefundRevertedState is for frame reverts.
+	wantHalt := txGasEvent{
 		oldState: uint64(params.AccountCreationSize * params.CostPerStateByte),
-		reason:   tracing.GasChangeRefundRevertedState,
+		reason:   tracing.GasChangeCallFailedExecution,
 	}
-	if len(stateRollbacks) != 1 || stateRollbacks[0] != wantRollback {
-		t.Fatalf("state rollback events = %v, want [%+v]", stateRollbacks, wantRollback)
+	if rollbacks != 0 {
+		t.Fatalf("frame-revert refund events = %d, want none", rollbacks)
 	}
-	if len(haltBurns) != 0 {
-		t.Fatalf("failed-execution events = %v, want none", haltBurns)
+	if len(haltBurns) != 1 || haltBurns[0] != wantHalt {
+		t.Fatalf("failed-execution events = %v, want [%+v]", haltBurns, wantHalt)
 	}
 }
 
