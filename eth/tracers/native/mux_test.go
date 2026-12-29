@@ -39,7 +39,7 @@ func v1GasTracer(events *[]uint64) *tracers.Tracer {
 func TestMuxTracerGasChangeV1Fallback(t *testing.T) {
 	var events []uint64
 	mux := &muxTracer{names: []string{"v1"}, tracers: []*tracers.Tracer{v1GasTracer(&events)}}
-	mux.OnGasChangeV2(tracing.Gas{Regular: 10, State: 1}, tracing.Gas{Regular: 5, State: 2}, tracing.GasChangeCallOpCode)
+	mux.OnGasChangeV2(tracing.Gas{Execution: 10, State: 1}, tracing.Gas{Execution: 5, State: 2}, tracing.GasChangeCallOpCode)
 	if len(events) != 2 || events[0] != 10 || events[1] != 5 {
 		t.Fatalf("V1-only child got %v, want [10 5]", events)
 	}
@@ -51,15 +51,15 @@ func TestMuxTracerGasChangeV2Preference(t *testing.T) {
 	var v1, v2 []tracing.Gas
 	mux := &muxTracer{names: []string{"both"}, tracers: []*tracers.Tracer{{Hooks: &tracing.Hooks{
 		OnGasChange: func(old, new uint64, _ tracing.GasChangeReason) {
-			v1 = append(v1, tracing.Gas{Regular: old}, tracing.Gas{Regular: new})
+			v1 = append(v1, tracing.Gas{Execution: old}, tracing.Gas{Execution: new})
 		},
 		OnGasChangeV2: func(old, new tracing.Gas, _ tracing.GasChangeReason) { v2 = append(v2, old, new) },
 	}}}}
-	mux.OnGasChangeV2(tracing.Gas{Regular: 10, State: 1}, tracing.Gas{Regular: 5, State: 2}, tracing.GasChangeCallOpCode)
+	mux.OnGasChangeV2(tracing.Gas{Execution: 10, State: 1}, tracing.Gas{Execution: 5, State: 2}, tracing.GasChangeCallOpCode)
 	if len(v1) != 0 {
 		t.Fatalf("V1 hook called alongside V2: %v", v1)
 	}
-	if want := []tracing.Gas{{Regular: 10, State: 1}, {Regular: 5, State: 2}}; len(v2) != 2 || v2[0] != want[0] || v2[1] != want[1] {
+	if want := []tracing.Gas{{Execution: 10, State: 1}, {Execution: 5, State: 2}}; len(v2) != 2 || v2[0] != want[0] || v2[1] != want[1] {
 		t.Fatalf("V2 hook got %v, want %v", v2, want)
 	}
 }
@@ -78,7 +78,7 @@ func TestMuxTracerExposesGasV2(t *testing.T) {
 	if tracer.Hooks.OnGasChangeV2 == nil {
 		t.Fatal("mux tracer does not expose OnGasChangeV2 upward")
 	}
-	tracer.Hooks.EmitGasChange(tracing.Gas{Regular: 10}, tracing.Gas{Regular: 5}, tracing.GasChangeCallOpCode)
+	tracer.Hooks.EmitGasChange(tracing.Gas{Execution: 10}, tracing.Gas{Execution: 5}, tracing.GasChangeCallOpCode)
 	if len(events) != 2 || events[0] != 10 || events[1] != 5 {
 		t.Fatalf("child got %v through the mux, want [10 5]", events)
 	}

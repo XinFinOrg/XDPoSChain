@@ -167,7 +167,7 @@ func TestTxGasChangeStream(t *testing.T) {
 					hooks := &tracing.Hooks{}
 					if v2Only {
 						hooks.OnGasChangeV2 = func(old, new tracing.Gas, reason tracing.GasChangeReason) {
-							events = append(events, txGasEvent{old.Regular, new.Regular, old.State, new.State, reason})
+							events = append(events, txGasEvent{old.Execution, new.Execution, old.State, new.State, reason})
 						}
 					} else {
 						hooks.OnGasChange = func(old, new uint64, reason tracing.GasChangeReason) {
@@ -215,10 +215,10 @@ func TestTxGasChangeStream(t *testing.T) {
 }
 
 // TestTxGasChangeStreamStateLeftover pins that settlement reports the scalar
-// leftover total in the regular slot for both V1 and V2, including when it
+// leftover total in the execution slot for both V1 and V2, including when it
 // comes entirely from state gas. A wrong-chain-ID authorization refunds its
 // state-gas prepayment into the reservoir, and the top-level halt burns only
-// regular gas, so the leftover returned to the sender is state gas.
+// execution gas, so the leftover returned to the sender is state gas.
 func TestTxGasChangeStreamStateLeftover(t *testing.T) {
 	config := eip8037CreateConfig()
 	authKey, err := crypto.GenerateKey()
@@ -247,7 +247,7 @@ func TestTxGasChangeStreamStateLeftover(t *testing.T) {
 			hooks.OnGasChangeV2 = func(old, new tracing.Gas, reason tracing.GasChangeReason) {
 				switch reason {
 				case tracing.GasChangeTxRefunds, tracing.GasChangeTxDataFloor, tracing.GasChangeTxLeftOverReturned:
-					events = append(events, txGasEvent{old.Regular, new.Regular, old.State, new.State, reason})
+					events = append(events, txGasEvent{old.Execution, new.Execution, old.State, new.State, reason})
 				}
 			}
 		} else {
@@ -348,5 +348,57 @@ func TestGasPoolReceiptGasSplit(t *testing.T) {
 				t.Fatalf("block gas mismatch: have %d, want %d", gp.Used(), 20_006)
 			}
 		})
+	}
+}
+
+// TestSStoreRefillBlockGasUsed pins the transaction-level gas accounting for an
+// SSTORE 0->x->0 cycle, whose state-gas charge is refilled in the same frame.
+func TestSStoreRefillBlockGasUsed(t *testing.T) {
+	contract := common.HexToAddress("0x4444444444444444444444444444444444444444")
+	// PUSH1 1; PUSH1 0; SSTORE; PUSH1 0; PUSH1 0; SSTORE; STOP
+	code := []byte{
+		byte(vm.PUSH1), 0x01, byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+		byte(vm.STOP),
+	}
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+	if err != nil {
+		t.Fatalf("failed to open state: %v", err)
+	}
+	statedb.SetCode(contract, code)
+
+	author := common.Address{}
+	header := &types.Header{
+		Number:     common.Big1,
+		Difficulty: new(big.Int),
+		GasLimit:   8_000_000,
+		BaseFee:    new(big.Int),
+	}
+	config := params.TestChainConfig.Clone()
+	config.AmsterdamBlock = big.NewInt(0)
+	evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, config, vm.Config{NoBaseFee: true})
+
+	msg := newTestMessage()
+	msg.To = &contract
+	msg.GasLimit = 1_000_000
+	gp := NewGasPool(msg.GasLimit)
+	result, err := ApplyMessage(evm, msg, gp, common.Address{})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if result.Err != nil {
+		t.Fatalf("execution failed: %v", result.Err)
+	}
+	if gp.cumulativeState != 0 {
+		t.Fatalf("state gas = %d, want 0 (refilled)", gp.cumulativeState)
+	}
+	if result.UsedGas != 17_312 {
+		t.Fatalf("receipt gas mismatch: have %d, want %d", result.UsedGas, 17_312)
+	}
+	if gp.Used() != 20_112 {
+		t.Fatalf("block gas mismatch: have %d, want %d", gp.Used(), 20_112)
+	}
+	if gp.CumulativeUsed() != result.UsedGas {
+		t.Fatalf("receipt gas mismatch: pool has %d, result has %d", gp.CumulativeUsed(), result.UsedGas)
 	}
 }
