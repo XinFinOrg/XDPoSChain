@@ -59,6 +59,43 @@ func TestENREntry(t *testing.T) {
 	}
 }
 
+func TestNodeFilter(t *testing.T) {
+	backend := newTestBackend(t, 1, nil)
+	filter := NewNodeFilter(backend.chain)
+
+	newNode := func(entries ...enr.Entry) *enode.Node {
+		db, err := enode.OpenDB("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(db.Close)
+		ln := enode.NewLocalNode(db, testBankKey)
+		for _, entry := range entries {
+			ln.Set(entry)
+		}
+		return ln.Node()
+	}
+
+	valid := currentENREntry(backend.chain)
+	if !filter(newNode(valid)) {
+		t.Fatal("node with compatible eth fork ID was rejected")
+	}
+
+	incompatible := *valid
+	incompatible.ForkID.Hash[0] ^= 0xff
+	if filter(newNode(&incompatible)) {
+		t.Fatal("node with incompatible eth fork ID was accepted")
+	}
+
+	if !filter(newNode()) {
+		t.Fatal("legacy node without eth ENR entry was rejected")
+	}
+
+	if filter(newNode(enr.WithEntry("eth", "invalid"))) {
+		t.Fatal("node with malformed eth ENR entry was accepted")
+	}
+}
+
 // TestENRUpdater checks that the updater the node layer starts keeps the local
 // node's eth entry current as the chain head moves, and stops with the chain.
 func TestENRUpdater(t *testing.T) {

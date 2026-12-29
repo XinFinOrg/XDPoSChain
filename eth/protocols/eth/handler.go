@@ -80,7 +80,7 @@ type Backend interface {
 }
 
 // MakeProtocols constructs the P2P protocol definitions for `eth`.
-func MakeProtocols(backend Backend) []p2p.Protocol {
+func MakeProtocols(backend Backend, disc enode.Iterator) []p2p.Protocol {
 	protocols := make([]p2p.Protocol, len(ProtocolVersions))
 	for i, version := range ProtocolVersions {
 		length, ok := ProtocolLengths[version]
@@ -105,7 +105,8 @@ func MakeProtocols(backend Backend) []p2p.Protocol {
 			PeerInfo: func(id enode.ID) interface{} {
 				return backend.PeerInfo(id)
 			},
-			Attributes: []enr.Entry{currentENREntry(backend.Chain())},
+			Attributes:     []enr.Entry{currentENREntry(backend.Chain())},
+			DialCandidates: disc,
 		}
 	}
 	return protocols

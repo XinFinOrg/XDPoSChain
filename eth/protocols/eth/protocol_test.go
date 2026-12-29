@@ -35,7 +35,7 @@ import (
 // their order, and the message-code space bound of each version.
 func TestProtocolRegistration(t *testing.T) {
 	backend := newTestBackend(t, 0, nil)
-	protos := MakeProtocols(backend)
+	protos := MakeProtocols(backend, nil)
 
 	want := []struct {
 		version uint

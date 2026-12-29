@@ -18,6 +18,7 @@
 package eth
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,10 +64,32 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/miner"
 	"github.com/XinFinOrg/XDPoSChain/node"
 	"github.com/XinFinOrg/XDPoSChain/p2p"
+	"github.com/XinFinOrg/XDPoSChain/p2p/discover"
+	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
 	"github.com/XinFinOrg/XDPoSChain/rpc"
 	ver "github.com/XinFinOrg/XDPoSChain/version"
+)
+
+const (
+	// This is the fairness knob for the discovery mixer. When looking for peers, we'll
+	// wait this long for a single source of candidates before moving on and trying other
+	// sources. If this timeout expires, the source will be skipped in this round, but it
+	// will continue to fetch in the background and will have a chance with a new timeout
+	// in the next rounds, giving it overall more time but a proportionally smaller share.
+	// We expect a normal source to produce ~10 candidates per second.
+	discmixTimeout = 100 * time.Millisecond
+
+	// discoveryPrefetchBuffer is the number of peers to pre-fetch from a discovery
+	// source. It is useful to avoid the negative effects of potential longer timeouts
+	// in the discovery, keeping dial progress while waiting for the next batch of
+	// candidates.
+	discoveryPrefetchBuffer = 32
+
+	// maxParallelENRRequests is the maximum number of parallel ENR requests that can be
+	// performed by a disc/v4 source.
+	maxParallelENRRequests = 16
 )
 
 // Ethereum implements the Ethereum full node service.
@@ -83,6 +106,7 @@ type Ethereum struct {
 	orderPool   *legacypool.OrderPool
 	lendingPool *legacypool.LendingPool
 	handler     *handler
+	discmix     *enode.FairMix
 
 	// DB interfaces
 	chainDb ethdb.Database // Block chain database
@@ -176,6 +200,7 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 		bloomRequests:  make(chan chan *bloombits.Retrieval),
 		bloomIndexer:   NewBloomIndexer(chainDb, params.BloomBitsBlocks, params.BloomConfirms),
 		p2pServer:      stack.Server(),
+		discmix:        enode.NewFairMix(discmixTimeout),
 	}
 	// Inject XDCX Service into main Eth Service.
 	if XDCXServ != nil {
@@ -758,7 +783,7 @@ func (e *Ethereum) BloomIndexer() *core.ChainIndexer   { return e.bloomIndexer }
 
 // Protocols returns all the currently configured
 func (e *Ethereum) Protocols() []p2p.Protocol {
-	protos := ethproto.MakeProtocols(ethHandler{e.handler})
+	protos := ethproto.MakeProtocols(ethHandler{e.handler}, e.discmix)
 	protos = append(protos, webtx.NewProtocol(e.handler.txpool))
 	return protos
 }
@@ -766,7 +791,9 @@ func (e *Ethereum) Protocols() []p2p.Protocol {
 // Start implements node.Lifecycle, starting all internal goroutines needed by the
 // Ethereum protocol implementation.
 func (e *Ethereum) Start() error {
-	ethproto.StartENRUpdater(e.blockchain, e.p2pServer.LocalNode())
+	if err := e.setupDiscovery(); err != nil {
+		return err
+	}
 
 	// Start the bloom bits servicing goroutines
 	e.startBloomHandlers(params.BloomBitsBlocks)
@@ -784,9 +811,48 @@ func (e *Ethereum) Start() error {
 	return nil
 }
 
+func (e *Ethereum) setupDiscovery() error {
+	ethproto.StartENRUpdater(e.blockchain, e.p2pServer.LocalNode())
+
+	// Add DHT nodes from discv4.
+	if e.p2pServer.DiscoveryV4() != nil {
+		iter := e.p2pServer.DiscoveryV4().RandomNodes()
+		iter = enode.WithSourceName("discv4", iter)
+		resolverFunc := func(ctx context.Context, enr *enode.Node) *enode.Node {
+			// RequestENR does not yet support context. It will simply time out.
+			// Nodes that do not implement EIP-868 time out; keep the unresolved
+			// node so pre-v2.9 peers stay dialable. Other errors reject the node.
+			nn, err := e.p2pServer.DiscoveryV4().RequestENR(enr)
+			if err != nil {
+				if errors.Is(err, discover.ErrTimeout) {
+					return enr
+				}
+				return nil
+			}
+			return nn.WithPreferredIP(enr.IPAddr())
+		}
+		iter = enode.AsyncFilter(iter, resolverFunc, maxParallelENRRequests)
+		iter = enode.Filter(iter, ethproto.NewNodeFilter(e.blockchain))
+		iter = enode.NewBufferIter(iter, discoveryPrefetchBuffer)
+		e.discmix.AddSource(iter)
+	}
+
+	// Add DHT nodes from discv5.
+	if e.p2pServer.DiscoveryV5() != nil {
+		filter := ethproto.NewNodeFilter(e.blockchain)
+		iter := e.p2pServer.DiscoveryV5().RandomNodes()
+		iter = enode.WithSourceName("discv5", iter)
+		iter = enode.Filter(iter, filter)
+		iter = enode.NewBufferIter(iter, discoveryPrefetchBuffer)
+		e.discmix.AddSource(iter)
+	}
+	return nil
+}
+
 // Stop implements node.Lifecycle, terminating all internal goroutines used by the
 // Ethereum protocol.
 func (e *Ethereum) Stop() error {
+	e.discmix.Close()
 	log.Info("Stopping Ethereum bloomIndexer start")
 	e.bloomIndexer.Close()
 	log.Info("Ethereum bloomIndexer stopped")
