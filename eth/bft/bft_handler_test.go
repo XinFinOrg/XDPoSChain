@@ -1,8 +1,10 @@
 package bft
 
 import (
+	"bytes"
 	"errors"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/stretchr/testify/assert"
 )
@@ -710,5 +713,93 @@ func TestSyncInfoToleratesMissingProposedBlockInfo(t *testing.T) {
 
 	if err := tester.bfter.SyncInfo(peerID, &types.SyncInfo{HighestQuorumCert: &types.QuorumCert{}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// TestStopWaitsForLoopExit checks that Stop returns only after the loop has
+// finished logging its exit.
+func TestStopWaitsForLoopExit(t *testing.T) {
+	prev := log.Root()
+	defer log.SetDefault(prev)
+
+	logging, release := make(chan struct{}), make(chan struct{})
+	var once, releaseOnce sync.Once
+	releaseLogs := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseLogs()
+	log.SetDefault(log.NewLogger(log.NewTerminalHandler(writerFunc(func(p []byte) (int, error) {
+		if bytes.Contains(p, []byte("BFT Loop Close")) {
+			once.Do(func() { close(logging) })
+			<-release
+		}
+		return len(p), nil
+	}), false)))
+
+	tester := newTester()
+	stopped := make(chan struct{})
+	go func() {
+		tester.bfter.Stop()
+		close(stopped)
+	}()
+
+	select {
+	case <-logging:
+	case <-time.After(5 * time.Second):
+		t.Fatal("BFT loop did not log its exit")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned before the loop finished its exit log")
+	case <-time.After(50 * time.Millisecond):
+	}
+	releaseLogs()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return after the loop exited")
+	}
+}
+
+// TestStopWaitsForBroadcasts checks that Stop returns only after broadcasts
+// already handed to the loop finish.
+func TestStopWaitsForBroadcasts(t *testing.T) {
+	tester := newTester()
+	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	releaseBroadcast := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseBroadcast()
+	tester.bfter.broadcast.Vote = func(*types.Vote) {
+		close(started)
+		<-release
+	}
+	select {
+	case tester.bfter.broadcastCh <- &types.Vote{}:
+	case <-time.After(5 * time.Second):
+		t.Fatal("loop did not accept the broadcast")
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("broadcast did not start")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		tester.bfter.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while a broadcast was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	releaseBroadcast()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return after the broadcast finished")
 	}
 }
