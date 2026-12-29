@@ -165,3 +165,107 @@ func TestFinalizeToleratesYourturnBookkeepingError(t *testing.T) {
 		t.Fatalf("Finalize failed on a yourturn bookkeeping error: %v", err)
 	}
 }
+
+func TestVerifySyncInfoMessageNilInputs(t *testing.T) {
+	x := &XDPoS_v2{
+		highestQuorumCert: &types.QuorumCert{
+			ProposedBlockInfo: &types.BlockInfo{
+				Hash:   common.Hash{0x01},
+				Round:  types.Round(1),
+				Number: big.NewInt(1),
+			},
+		},
+		highestTimeoutCert: &types.TimeoutCert{Round: types.Round(1)},
+	}
+	chain := &numberChain{headers: map[uint64]*types.Header{}}
+
+	cases := []struct {
+		name     string
+		syncInfo *types.SyncInfo
+	}{
+		{name: "nil syncInfo", syncInfo: nil},
+		{
+			name: "nil HighestQuorumCert",
+			syncInfo: &types.SyncInfo{
+				HighestTimeoutCert: &types.TimeoutCert{Round: types.Round(2)},
+			},
+		},
+		{
+			name: "nil ProposedBlockInfo",
+			syncInfo: &types.SyncInfo{
+				HighestQuorumCert:  &types.QuorumCert{},
+				HighestTimeoutCert: &types.TimeoutCert{Round: types.Round(2)},
+			},
+		},
+		{
+			name: "nil ProposedBlockInfo.Number",
+			syncInfo: &types.SyncInfo{
+				HighestQuorumCert: &types.QuorumCert{
+					ProposedBlockInfo: &types.BlockInfo{
+						Hash:  common.Hash{0x02},
+						Round: types.Round(2),
+					},
+				},
+				HighestTimeoutCert: &types.TimeoutCert{Round: types.Round(2)},
+			},
+		},
+		{
+			name: "nil HighestTimeoutCert",
+			syncInfo: &types.SyncInfo{
+				HighestQuorumCert: &types.QuorumCert{
+					ProposedBlockInfo: &types.BlockInfo{
+						Hash:   common.Hash{0x02},
+						Round:  types.Round(2),
+						Number: big.NewInt(2),
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			verified, err := x.VerifySyncInfoMessage(chain, tc.syncInfo)
+			assert.False(t, verified)
+			assert.Error(t, err)
+		})
+	}
+}
+
+func TestVerifyBlockInfoNilInputs(t *testing.T) {
+	x := &XDPoS_v2{
+		config: &params.XDPoSConfig{
+			Epoch: 900,
+			V2:    &params.V2{SwitchBlock: big.NewInt(900)},
+		},
+	}
+	header := &types.Header{Number: big.NewInt(901)}
+	nilNumberHeader := &types.Header{}
+	chain := &numberChain{headers: map[uint64]*types.Header{901: header}}
+
+	cases := []struct {
+		name      string
+		blockInfo *types.BlockInfo
+		header    *types.Header
+	}{
+		{name: "nil blockInfo without header", blockInfo: nil, header: nil},
+		{name: "nil blockInfo with header", blockInfo: nil, header: header},
+		{
+			name:      "nil blockInfo.Number with matching header",
+			blockInfo: &types.BlockInfo{Hash: header.Hash(), Round: types.Round(1)},
+			header:    header,
+		},
+		{
+			name:      "nil blockHeader.Number with matching hash",
+			blockInfo: &types.BlockInfo{Hash: nilNumberHeader.Hash(), Number: big.NewInt(901), Round: types.Round(1)},
+			header:    nilNumberHeader,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := x.VerifyBlockInfo(chain, tc.blockInfo, tc.header)
+			assert.Error(t, err)
+		})
+	}
+}

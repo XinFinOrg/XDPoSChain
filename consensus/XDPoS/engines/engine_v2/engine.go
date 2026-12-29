@@ -845,6 +845,11 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 		3. Broadcast(Not part of consensus)
 	*/
 
+	if syncInfo == nil || syncInfo.HighestQuorumCert == nil || syncInfo.HighestQuorumCert.ProposedBlockInfo == nil || syncInfo.HighestQuorumCert.ProposedBlockInfo.Number == nil || syncInfo.HighestTimeoutCert == nil {
+		log.Warn("[VerifySyncInfoMessage] Received nil SyncInfo or missing QC/TC fields")
+		return false, errors.New("[VerifySyncInfoMessage] nil syncInfo or missing QC/TC fields")
+	}
+
 	if (x.highestQuorumCert.ProposedBlockInfo.Round >= syncInfo.HighestQuorumCert.ProposedBlockInfo.Round) && (x.highestTimeoutCert.Round >= syncInfo.HighestTimeoutCert.Round) {
 		log.Debug("[VerifySyncInfoMessage] Round from incoming syncInfo message is no longer qualified", "Highest QC Round", x.highestQuorumCert.ProposedBlockInfo.Round, "Incoming SyncInfo QC Round", syncInfo.HighestQuorumCert.ProposedBlockInfo.Round, "highestTimeoutCert Round", x.highestTimeoutCert.Round, "Incoming syncInfo TC Round", syncInfo.HighestTimeoutCert.Round)
 		return false, nil
@@ -859,11 +864,9 @@ func (x *XDPoS_v2) VerifySyncInfoMessage(chain consensus.ChainReader, syncInfo *
 		log.Debug("[VerifySyncInfoMessage] Disqualified syncInfo, QC has too many signatures", "qcRound", qc.ProposedBlockInfo.Round, "signatures", n, "limit", limit)
 		return false, nil
 	}
-	if tc != nil {
-		if n, limit := len(tc.Signatures), x.certSignatureCap(tc.Round); n > limit {
-			log.Debug("[VerifySyncInfoMessage] Disqualified syncInfo, TC has too many signatures", "tcRound", tc.Round, "signatures", n, "limit", limit)
-			return false, nil
-		}
+	if n, limit := len(tc.Signatures), x.certSignatureCap(tc.Round); n > limit {
+		log.Debug("[VerifySyncInfoMessage] Disqualified syncInfo, TC has too many signatures", "tcRound", tc.Round, "signatures", n, "limit", limit)
+		return false, nil
 	}
 	// verifyQC fails, with an Error log, on a block this node does not have: a
 	// peer can name any hash, and an honest syncInfo can outrun its block. The
@@ -1162,6 +1165,10 @@ func (x *XDPoS_v2) VerifyBlockInfo(blockChainReader consensus.ChainReader, block
 		1. Check if is able to get header by hash from the chain
 		2. Check the header from step 1 matches what's in the blockInfo. This includes the block number and the round
 	*/
+	if blockInfo == nil || blockInfo.Number == nil {
+		log.Warn("[VerifyBlockInfo] Received nil blockInfo or blockInfo.Number")
+		return errors.New("[VerifyBlockInfo] blockInfo or blockInfo.Number is nil")
+	}
 	if blockHeader == nil {
 		blockHeader = blockChainReader.GetHeaderByHash(blockInfo.Hash)
 		if blockHeader == nil {
@@ -1176,7 +1183,7 @@ func (x *XDPoS_v2) VerifyBlockInfo(blockChainReader consensus.ChainReader, block
 		}
 	}
 
-	if blockHeader.Number.Cmp(blockInfo.Number) != 0 {
+	if blockHeader.Number == nil || blockHeader.Number.Cmp(blockInfo.Number) != 0 {
 		log.Warn("[VerifyBlockInfo] Block Number mismatch", "BlockInfoHash", blockInfo.Hash.Hex(), "BlockInfoNum", blockInfo.Number, "BlockInfoRound", blockInfo.Round, "blockHeaderNum", blockHeader.Number)
 		return fmt.Errorf("[VerifyBlockInfo] chain header number does not match for the received blockInfo at hash: %v", blockInfo.Hash.Hex())
 	}
