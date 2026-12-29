@@ -228,10 +228,17 @@ func makeV2Block(t *testing.T, number uint64, round, parentRound types.Round, pa
 
 func TestSplitBlocksForVerificationV2RoundShiftedEpochSwitch(t *testing.T) {
 	// TestXDPoSMockChainConfig: Epoch=900, Gap=450, V2.SwitchBlock=900.
-	cfg := params.TestXDPoSMockChainConfig
+	defaultCfg := params.TestXDPoSMockChainConfig
+
+	negSwitchCfg := defaultCfg.Clone()
+	negSwitchCfg.XDPoS.V2.SwitchBlock = big.NewInt(-1)
+
+	hugeSwitchCfg := defaultCfg.Clone()
+	hugeSwitchCfg.XDPoS.V2.SwitchBlock = new(big.Int).Lsh(big.NewInt(1), 65)
 
 	for _, tc := range []struct {
 		name   string
+		cfg    *params.ChainConfig
 		blocks []*types.Block
 		want   [][2]uint64
 	}{
@@ -305,8 +312,31 @@ func TestSplitBlocksForVerificationV2RoundShiftedEpochSwitch(t *testing.T) {
 			},
 			want: [][2]uint64{{1791, 1792}},
 		},
+		{
+			name: "negative SwitchBlock activates V2 round-shifted split",
+			cfg:  negSwitchCfg,
+			blocks: []*types.Block{
+				makeV2Block(t, 10, 899, 898, 9),
+				makeV2Block(t, 11, 905, 899, 10),
+				makeV2Block(t, 12, 906, 905, 11),
+			},
+			want: [][2]uint64{{10, 10}, {11, 12}},
+		},
+		{
+			name: "SwitchBlock above uint64 does not trigger V2 split",
+			cfg:  hugeSwitchCfg,
+			blocks: []*types.Block{
+				makeV2Block(t, 1791, 899, 898, 1790),
+				makeV2Block(t, 1792, 905, 899, 1791),
+			},
+			want: [][2]uint64{{1791, 1792}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			if cfg == nil {
+				cfg = defaultCfg
+			}
 			d := &Downloader{blockchain: configOnlyChain{cfg: cfg}}
 			segments := d.splitBlocksForVerification(tc.blocks)
 

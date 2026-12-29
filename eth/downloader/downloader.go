@@ -2438,12 +2438,19 @@ func (d *Downloader) splitBlocksForVerification(blocks []*types.Block) [][]*type
 	trigger, hasGap := cfg.XDPoS.GapTrigger()
 	var (
 		hasV2           = cfg.XDPoS.V2 != nil && cfg.XDPoS.V2.SwitchBlock != nil
-		v2SwitchIsU64   bool
 		v2SwitchBlock64 uint64
+		v2AlwaysActive  bool
 	)
-	if hasV2 && cfg.XDPoS.V2.SwitchBlock.IsUint64() {
-		v2SwitchIsU64 = true
-		v2SwitchBlock64 = cfg.XDPoS.V2.SwitchBlock.Uint64()
+	if hasV2 {
+		switch {
+		case cfg.XDPoS.V2.SwitchBlock.Sign() < 0:
+			v2AlwaysActive = true
+		case cfg.XDPoS.V2.SwitchBlock.IsUint64():
+			v2SwitchBlock64 = cfg.XDPoS.V2.SwitchBlock.Uint64()
+		default:
+			// SwitchBlock > MaxUint64: no uint64 block number can reach V2.
+			hasV2 = false
+		}
 	}
 
 	var segments [][]*types.Block
@@ -2455,16 +2462,8 @@ func (d *Downloader) splitBlocksForVerification(blocks []*types.Block) [][]*type
 		// before its header is verified. Checked before the gap-block cut so a
 		// V2 epoch switch landing on a gap block is isolated into its own segment.
 		isEpochSwitch := number%epoch == 0
-		if !isEpochSwitch && i > start && hasV2 {
-			inV2 := false
-			if v2SwitchIsU64 {
-				inV2 = number > v2SwitchBlock64
-			} else {
-				inV2 = cfg.XDPoS.BlockConsensusVersion(block.Number()) == params.ConsensusEngineVersion2
-			}
-			if inV2 {
-				isEpochSwitch = engine_v2.IsV2EpochSwitchHeader(cfg.XDPoS, block.Header())
-			}
+		if !isEpochSwitch && i > start && hasV2 && (v2AlwaysActive || number > v2SwitchBlock64) {
+			isEpochSwitch = engine_v2.IsV2EpochSwitchExtra(cfg.XDPoS, number, block.Extra())
 		}
 		if i > start && isEpochSwitch {
 			segments = append(segments, blocks[start:i])
