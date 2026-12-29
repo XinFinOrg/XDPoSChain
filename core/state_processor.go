@@ -746,10 +746,10 @@ func applySignTransactionNonce(msg *Message, config *params.ChainConfig, statedb
 		}
 	}
 	nonce := statedb.GetNonce(from)
-	// For tracing/simulation calls (e.g., debug_traceCall), SkipNonceChecks is true,
+	// For tracing/simulation calls (e.g., debug_traceCall), skipNonceCheck is true,
 	// so nonce checks and incrementing are skipped, allowing the transaction to be processed
 	// regardless of the current account nonce. For regular transactions, nonce checks are enforced.
-	if !msg.SkipNonceChecks {
+	if !msg.skipNonceCheck {
 		if nonce < tx.Nonce() {
 			return ErrNonceTooHigh
 		} else if nonce > tx.Nonce() {

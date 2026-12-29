@@ -937,7 +937,7 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 		return nil, err
 	}
 	var (
-		msg         = args.ToMessage(api.backend, vmctx.BaseFee, true)
+		msg         = args.ToMessage(api.backend, vmctx.BaseFee, true).SkipExecutionGasCapCheck()
 		tx          = args.ToTransaction(types.LegacyTxType)
 		traceConfig *TraceConfig
 	)

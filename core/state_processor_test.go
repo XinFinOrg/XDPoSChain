@@ -2309,17 +2309,16 @@ func TestBaseFeeBurnFeeCases(t *testing.T) {
 
 	simulated := func(price *big.Int) (*Message, *types.Transaction) {
 		_, tx := legacy(price, nil)
-		return &Message{
-			From:                  sender,
-			To:                    &recipient,
-			GasLimit:              21_000,
-			GasPrice:              new(big.Int).Set(price),
-			GasFeeCap:             new(big.Int),
-			GasTipCap:             new(big.Int),
-			Value:                 new(big.Int),
-			SkipNonceChecks:       true,
-			SkipTransactionChecks: true,
-		}, tx
+		msg := &Message{
+			From:      sender,
+			To:        &recipient,
+			GasLimit:  21_000,
+			GasPrice:  new(big.Int).Set(price),
+			GasFeeCap: new(big.Int),
+			GasTipCap: new(big.Int),
+			Value:     new(big.Int),
+		}
+		return msg.SkipNonceCheck().SkipEOACheck().SkipGasLimitCapCheck(), tx
 	}
 
 	for _, price := range []*big.Int{new(big.Int), big.NewInt(1_000_000_000)} {

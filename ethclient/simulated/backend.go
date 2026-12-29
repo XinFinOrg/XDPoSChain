@@ -773,7 +773,7 @@ func (b *Backend) callContractAtHead(ctx context.Context, call ethereum.CallMsg)
 		return nil, err
 	}
 	header := b.blockchain.CurrentBlock()
-	res, err := b.callContract(ctx, call, header, stateDB)
+	res, err := b.callContract(ctx, call, header, stateDB, true)
 	if err != nil {
 		return nil, err
 	}
@@ -790,7 +790,7 @@ func (b *Backend) PendingCallContract(ctx context.Context, call ethereum.CallMsg
 	defer b.mu.Unlock()
 	defer b.pendingState.RevertToSnapshot(b.pendingState.Snapshot())
 
-	res, err := b.callContract(ctx, call, b.pendingBlock.Header(), b.pendingState)
+	res, err := b.callContract(ctx, call, b.pendingBlock.Header(), b.pendingState, true)
 	if err != nil {
 		return nil, err
 	}
@@ -984,7 +984,7 @@ func (b *Backend) EstimateGas(ctx context.Context, call ethereum.CallMsg) (uint6
 		call.Gas = gas
 
 		snapshot := b.pendingState.Snapshot()
-		res, err := b.callContract(ctx, call, b.pendingBlock.Header(), b.pendingState)
+		res, err := b.callContract(ctx, call, b.pendingBlock.Header(), b.pendingState, false)
 		b.pendingState.RevertToSnapshot(snapshot)
 
 		if err != nil {
@@ -1036,7 +1036,7 @@ func (b *Backend) EstimateGas(ctx context.Context, call ethereum.CallMsg) (uint6
 
 // callContract implements common code between normal and pending contract calls.
 // state is modified during execution, make sure to copy it if necessary.
-func (b *Backend) callContract(ctx context.Context, call ethereum.CallMsg, block *types.Header, stateDB *state.StateDB) (*core.ExecutionResult, error) {
+func (b *Backend) callContract(ctx context.Context, call ethereum.CallMsg, block *types.Header, stateDB *state.StateDB, skipExecutionGasCap bool) (*core.ExecutionResult, error) {
 	// Gas prices post 1559 need to be initialized
 	if call.GasPrice != nil && (call.GasFeeCap != nil || call.GasTipCap != nil) {
 		return nil, errors.New("both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified")
@@ -1085,17 +1085,19 @@ func (b *Backend) callContract(ctx context.Context, call ethereum.CallMsg, block
 
 	// Execute the call.
 	msg := &core.Message{
-		From:                  call.From,
-		To:                    call.To,
-		Value:                 call.Value,
-		GasLimit:              call.Gas,
-		GasPrice:              call.GasPrice,
-		GasFeeCap:             call.GasFeeCap,
-		GasTipCap:             call.GasTipCap,
-		Data:                  call.Data,
-		AccessList:            call.AccessList,
-		SkipNonceChecks:       true,
-		SkipTransactionChecks: true,
+		From:       call.From,
+		To:         call.To,
+		Value:      call.Value,
+		GasLimit:   call.Gas,
+		GasPrice:   call.GasPrice,
+		GasFeeCap:  call.GasFeeCap,
+		GasTipCap:  call.GasTipCap,
+		Data:       call.Data,
+		AccessList: call.AccessList,
+	}
+	msg.SkipNonceCheck().SkipEOACheck().SkipGasLimitCapCheck()
+	if skipExecutionGasCap {
+		msg.SkipExecutionGasCapCheck()
 	}
 	feeCapacity := stateDB.GetTRC21FeeCapacityFromState()
 	if msg.To != nil {
