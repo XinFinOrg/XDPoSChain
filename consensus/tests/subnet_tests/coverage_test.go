@@ -301,11 +301,11 @@ func TestSubnetRPCCandidatesAndHistoricalPenalties(t *testing.T) {
 	// 1. Verify GetPreviousPenaltyByHash(head, limit=1) finds epoch 2's snapshot penalty
 	//    even after skipped rounds.
 	headHash := h.head().Hash()
-	if prev := h.engine.EngineV2.GetPreviousPenaltyByHash(h.bc, headHash, 1); !slices.Equal(prev, []common.Address{slashedNode}) {
-		t.Fatalf("GetPreviousPenaltyByHash(limit=1) = %v, want [%v]", prev, slashedNode)
+	if prev, err := h.engine.EngineV2.GetPreviousPenaltyByHash(h.bc, headHash, 1); err != nil || !slices.Equal(prev, []common.Address{slashedNode}) {
+		t.Fatalf("GetPreviousPenaltyByHash(limit=1) = %v, err=%v, want [%v]", prev, err, slashedNode)
 	}
-	if prev0 := h.engine.EngineV2.GetPreviousPenaltyByHash(h.bc, headHash, 3); len(prev0) != 0 {
-		t.Fatalf("GetPreviousPenaltyByHash(limit=3 -> epoch 0) = %v, want empty", prev0)
+	if prev0, err := h.engine.EngineV2.GetPreviousPenaltyByHash(h.bc, headHash, 3); err != nil || len(prev0) != 0 {
+		t.Fatalf("GetPreviousPenaltyByHash(limit=3 -> epoch 0) = %v, err=%v, want empty", prev0, err)
 	}
 
 	// 2. Wire a minimal ethapi.BlockChainAPI backed by our real subnet chain.

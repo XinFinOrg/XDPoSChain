@@ -1,6 +1,7 @@
 package engine_v2
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -9,6 +10,11 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
 )
+
+// errEpochSwitchHeaderNotFound reports that getEpochSwitchInfo, or one of its recursive
+// calls, could not read a header by hash from this node's database. Callers that walk this
+// node's own chain mark it as missing history; it is left untyped for header verification.
+var errEpochSwitchHeaderNotFound = errors.New("[getEpochSwitchInfo] can not find header from db")
 
 // Given header and its hash, get epoch switch info from the epoch switch block of that epoch,
 // headers is allow to be nil. if not nil, headers contain header (as last item) and its parents if any, which can be used to avoid
@@ -37,7 +43,7 @@ func (x *XDPoS_v2) getEpochSwitchInfoInternal(chain consensus.ChainReader, heade
 		log.Debug("[getEpochSwitchInfo] header doesn't provide, get header by hash", "hash", hash.Hex())
 		h = chain.GetHeaderByHash(hash)
 		if h == nil {
-			return nil, nil, fmt.Errorf("[getEpochSwitchInfo] can not find header from db hash %v", hash.Hex())
+			return nil, nil, fmt.Errorf("%w hash %v", errEpochSwitchHeaderNotFound, hash.Hex())
 		}
 	} else {
 		if h.Hash() != hash {
@@ -55,10 +61,8 @@ func (x *XDPoS_v2) getEpochSwitchInfoInternal(chain consensus.ChainReader, heade
 			// handle genesis block differently as follows
 			masternodes := common.ExtractAddressFromBytes(h.Extra[32 : len(h.Extra)-65])
 			penalties := []common.Address{}
-			standbynodes := []common.Address{}
 			epochSwitchInfo := &types.EpochSwitchInfo{
 				Penalties:      penalties,
-				Standbynodes:   standbynodes,
 				Masternodes:    masternodes,
 				MasternodesLen: len(masternodes),
 				EpochSwitchBlockInfo: &types.BlockInfo{
@@ -80,41 +84,30 @@ func (x *XDPoS_v2) getEpochSwitchInfoInternal(chain consensus.ChainReader, heade
 		}
 
 		penalties := common.ExtractAddressFromBytes(h.Penalties)
+		var snapErr error
 		if x.config.IsSubnet {
 			// A subnet epoch switch carries no penalties: they are published
 			// with the candidates and kept in the gap block snapshot, read below.
 			penalties = []common.Address{}
-		}
-		standbynodes := []common.Address{}
-		var (
-			snap    *SnapshotV2
-			snapErr error
-		)
-		if x.config.IsSubnet {
+			var snap *SnapshotV2
 			snap, snapErr = x.subnetGapSnapshotForEpochSwitch(chain, h.Number.Uint64(), h.ParentHash, headers)
-		} else {
-			snap, snapErr = x.getSnapshot(chain, h.Number.Uint64(), false)
-		}
-		if snapErr != nil {
-			// While syncing, snapshots for old blocks may not be built yet, so
-			// standbynodes (and subnet penalties) can't be derived — expected
-			// and benign during sync, log at Debug. At a synced head a missing
-			// snapshot is unexpected, so Warn instead.
-			if x.HookSyncing != nil && x.HookSyncing() {
-				log.Debug("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes, fast syncing", "err", snapErr)
+			if snapErr != nil {
+				// While syncing, snapshots for old blocks may not be built yet, so
+				// subnet penalties can't be derived — expected and benign during
+				// sync, log at Debug. At a synced head a missing snapshot is
+				// unexpected, so Warn instead.
+				if x.HookSyncing != nil && x.HookSyncing() {
+					log.Debug("[getEpochSwitchInfo] subnet gap snapshot unavailable while syncing", "number", h.Number.Uint64(), "err", snapErr)
+				} else {
+					log.Warn("[getEpochSwitchInfo] subnet gap snapshot unavailable", "number", h.Number.Uint64(), "err", snapErr)
+				}
 			} else {
-				log.Warn("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes", "err", snapErr)
-			}
-		} else {
-			if x.config.IsSubnet {
 				penalties = snap.NextEpochPenalties
 			}
-			standbynodes = standbynodesFromSnapshot(snap, masternodes, penalties)
 		}
 
 		epochSwitchInfo := &types.EpochSwitchInfo{
 			Penalties:      penalties,
-			Standbynodes:   standbynodes,
 			Masternodes:    masternodes,
 			MasternodesLen: len(masternodes),
 			EpochSwitchBlockInfo: &types.BlockInfo{

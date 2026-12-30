@@ -232,7 +232,25 @@ func (c *Codec) encode(id enode.ID, addr string, packet Packet, challenge *Whoar
 	)
 	switch {
 	case packet.Kind() == WhoareyouPacket:
-		head, err = c.encodeWhoareyou(id, packet.(*Whoareyou))
+		// Replay the cached packet bytes when this is the active challenge for
+		// the destination and its fields were not edited since encoding,
+		// without extending its lifetime. Otherwise encode a fresh challenge
+		// for the requested destination.
+		w := packet.(*Whoareyou)
+		if len(w.Encoded) > 0 {
+			cached, raw := c.sc.getHandshake(id, addr)
+			if cached == w && raw != nil &&
+				w.encodedNonce == w.Nonce &&
+				w.encodedIDNonce == w.IDNonce &&
+				w.encodedRecordSeq == w.RecordSeq {
+				return bytes.Clone(raw), w.Nonce, nil, nil
+			}
+			wc := *w
+			wc.Encoded = nil
+			w = &wc
+			packet = w
+		}
+		head, err = c.encodeWhoareyou(id, w)
 	case challenge != nil:
 		// We have an unanswered challenge, send handshake.
 		head, session, err = c.encodeHandshakeHeader(id, addr, challenge)
@@ -265,15 +283,25 @@ func (c *Codec) encode(id enode.ID, addr string, packet Packet, challenge *Whoar
 	// Store sent WHOAREYOU challenges.
 	if challenge, ok := packet.(*Whoareyou); ok {
 		challenge.ChallengeData = bytesCopy(&c.buf)
+		enc, err := c.EncodeRaw(id, head, msgData)
+		if err != nil {
+			return nil, Nonce{}, nil, err
+		}
+		challenge.Encoded = bytes.Clone(enc)
+		challenge.encodedNonce = challenge.Nonce
+		challenge.encodedIDNonce = challenge.IDNonce
+		challenge.encodedRecordSeq = challenge.RecordSeq
 		c.sc.storeSentHandshake(id, addr, challenge)
-	} else if msgData == nil {
+		return enc, head.Nonce, nil, nil
+	}
+
+	if msgData == nil {
 		headerData := c.buf.Bytes()
 		msgData, err = c.encryptMessage(session, packet, &head, headerData)
 		if err != nil {
 			return nil, Nonce{}, nil, err
 		}
 	}
-
 	enc, err := c.EncodeRaw(id, head, msgData)
 	if err != nil {
 		return nil, Nonce{}, nil, err
@@ -296,6 +324,14 @@ func (c *Codec) EncodeRaw(id enode.ID, head Header, msgdata []byte) ([]byte, err
 	// Write message data.
 	c.buf.Write(msgdata)
 	return c.buf.Bytes(), nil
+}
+
+// CurrentChallenge returns the latest challenge sent to the given node.
+// This will return non-nil while a handshake is in progress, for handshakeTimeout
+// after the challenge was sent.
+func (c *Codec) CurrentChallenge(id enode.ID, addr string) *Whoareyou {
+	challenge, _ := c.sc.getHandshake(id, addr)
+	return challenge
 }
 
 func (c *Codec) writeHeaders(head *Header) {
@@ -579,7 +615,7 @@ func (c *Codec) decodeHandshake(fromAddr string, head *Header) (n *enode.Node, a
 	}
 
 	// Verify against our last WHOAREYOU.
-	challenge := c.sc.getHandshake(auth.h.SrcID, fromAddr)
+	challenge, _ := c.sc.getHandshake(auth.h.SrcID, fromAddr)
 	if challenge == nil {
 		return nil, auth, nil, errUnexpectedHandshake
 	}

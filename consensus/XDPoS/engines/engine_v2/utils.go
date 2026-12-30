@@ -116,6 +116,15 @@ func decodeMasternodesFromHeaderExtra(checkpointHeader *types.Header) []common.A
 }
 
 func RecoverUniqueSigners(signedHash common.Hash, signatureList []types.Signature) ([]types.Signature, []types.Signature, error) {
+	return recoverUniqueSigners(signedHash, signatureList, func(_ context.Context, hash common.Hash, sig types.Signature) (common.Address, error) {
+		return recoverSigner(hash, sig)
+	})
+}
+
+// recoverUniqueSigners is RecoverUniqueSigners with the signer recovery
+// injected so tests can observe how many signatures were processed and when
+// the worker context is canceled.
+func recoverUniqueSigners(signedHash common.Hash, signatureList []types.Signature, recoverFn func(context.Context, common.Hash, types.Signature) (common.Address, error)) ([]types.Signature, []types.Signature, error) {
 	if (signedHash == common.Hash{}) {
 		return nil, nil, errors.New("signedHash cannot be empty")
 	}
@@ -123,32 +132,45 @@ func RecoverUniqueSigners(signedHash common.Hash, signatureList []types.Signatur
 		return []types.Signature{}, []types.Signature{}, nil
 	}
 
-	// The signatures come from a peer's certificate, so recover them on at
-	// most NumCPU goroutines and stop at the first bad one: a certificate is
-	// rejected whole, and its other signatures are not worth recovering.
+	// The signatures come from a peer's certificate, so recover them on a
+	// worker pool of at most NumCPU goroutines and stop at the first bad one:
+	// a certificate is rejected whole, and its other signatures are not worth
+	// recovering.
 	signers := make([]common.Address, len(signatureList))
+	jobs := make(chan int)
 	eg, ctx := errgroup.WithContext(context.Background())
-	eg.SetLimit(runtime.NumCPU())
-	for i, signature := range signatureList {
+	for range min(runtime.NumCPU(), len(signatureList)) {
 		eg.Go(func() error {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			signer, err := recoverSigner(signedHash, signature)
-			if err != nil {
-				log.Debug("[RecoverUniqueSigners] error while recovering public key", "error", err, "signature", common.Bytes2Hex(signature), "signedHash", signedHash.Hex())
-				return err
-			}
-			signers[i] = signer
+			for i := range jobs {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				signature := signatureList[i]
+				signer, err := recoverFn(ctx, signedHash, signature)
+				if err != nil {
+					log.Debug("[RecoverUniqueSigners] error while recovering public key", "error", err, "signature", common.Bytes2Hex(signature), "signedHash", signedHash.Hex())
+					return err
+				}
+				signers[i] = signer
 
-			// check flipped signature
-			if !hasLowS(signature) {
-				peerSigWarns.highS.log("[RecoverUniqueSigners] found evidence of attack", "signer", signer, "message", signedHash.Hex())
-				return utils.ErrInvalidSignature
+				// check flipped signature
+				if !hasLowS(signature) {
+					peerSigWarns.highS.log("[RecoverUniqueSigners] found evidence of attack", "signer", signer, "message", signedHash.Hex())
+					return utils.ErrInvalidSignature
+				}
 			}
 			return nil
 		})
 	}
+send:
+	for i := range signatureList {
+		select {
+		case jobs <- i:
+		case <-ctx.Done():
+			break send
+		}
+	}
+	close(jobs)
 	if err := eg.Wait(); err != nil {
 		return nil, nil, err
 	}
@@ -484,12 +506,17 @@ func (x *XDPoS_v2) getBlockByEpochNumberInCache(chain consensus.ChainReader, est
 	return nil
 }
 
+// errNoEpochSwitchInSearch reports that binarySearchBlockByEpochNumber read every header it
+// needed and none of them is the epoch switch of the target epoch: all rounds of that epoch
+// were missed, so the epoch has no switch block. It is not missing data.
+var errNoEpochSwitchInSearch = errors.New("no epoch switch header in binary search (all rounds in this epoch are missed, which is very rare)")
+
 func (x *XDPoS_v2) binarySearchBlockByEpochNumber(chain consensus.ChainReader, targetEpochNum uint64, start, end uint64) (*types.BlockInfo, *types.Header, error) {
 	// `end` must be larger than the target and `start` could be the target
 	for start < end {
 		header := chain.GetHeaderByNumber((start + end) / 2)
 		if header == nil {
-			return nil, nil, errors.New("header nil in binary search")
+			return nil, nil, fmt.Errorf("%w: header %d nil in binary search", consensus.ErrMissingHistoryBlock, (start+end)/2)
 		}
 		isEpochSwitch, epochNum, err := x.IsEpochSwitch(header)
 		if err != nil {
@@ -531,7 +558,7 @@ func (x *XDPoS_v2) binarySearchBlockByEpochNumber(chain consensus.ChainReader, t
 			start = nextStart
 		}
 	}
-	return nil, nil, errors.New("no epoch switch header in binary search (all rounds in this epoch are missed, which is very rare)")
+	return nil, nil, errNoEpochSwitchInSearch
 }
 
 func (x *XDPoS_v2) GetBlockByEpochNumber(chain consensus.ChainReader, targetEpochNum uint64) (*types.BlockInfo, error) {

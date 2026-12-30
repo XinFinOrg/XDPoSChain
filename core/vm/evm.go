@@ -222,15 +222,39 @@ func (evm *EVM) SetPrecompiles(precompiles PrecompiledContracts) {
 	evm.precompiles = precompiles
 }
 
+// IsPrecompile reports whether addr is in the EVM's effective precompile set,
+// including any overrides installed with SetPrecompiles.
+func (evm *EVM) IsPrecompile(addr common.Address) bool {
+	_, ok := evm.precompile(addr)
+	return ok
+}
+
+// PrecompileAddresses returns the addresses in the EVM's effective precompile
+// set, including any overrides installed with SetPrecompiles.
+func (evm *EVM) PrecompileAddresses() []common.Address {
+	addresses := make([]common.Address, 0, len(evm.precompiles))
+	for addr := range evm.precompiles {
+		addresses = append(addresses, addr)
+	}
+	return addresses
+}
+
 // SetJumpDestCache configures the analysis cache.
 func (evm *EVM) SetJumpDestCache(jumpDests JumpDestCache) {
 	evm.jumpDests = jumpDests
+}
+
+type invocationStateResetter interface {
+	ResetInvocationState()
 }
 
 // SetTxContext updates the EVM with a new transaction context.
 // This is not threadsafe and should only be done very cautiously.
 func (evm *EVM) SetTxContext(txCtx TxContext) {
 	evm.TxContext = txCtx
+	if resetter, ok := evm.StateDB.(invocationStateResetter); ok {
+		resetter.ResetInvocationState()
+	}
 }
 
 // Cancel cancels any running EVM operation. This may be called concurrently and
@@ -516,7 +540,7 @@ func (evm *EVM) create(caller common.Address, code []byte, gas GasBudget, value 
 			evm.Config.Tracer.EmitGasChange(gas.AsTracing(), halt.AsTracing(), tracing.GasChangeCallFailedExecution)
 		}
 		// EIP-8037 collision rule: the state reservoir is fully preserved on
-		// address collision while regular gas is burnt.
+		// address collision while execution gas is burnt.
 		return nil, common.Address{}, halt, false, ErrContractAddressCollision
 	}
 	// Create a new account on the state only if the object was not present.
@@ -591,9 +615,9 @@ func (evm *EVM) initNewContract(contract *Contract, address common.Address) ([]b
 		if err := CheckMaxCodeSize(&evm.chainRules, uint64(len(ret))); err != nil {
 			return ret, err
 		}
-		// Charge regular gas (hash cost) before state gas.
-		regularCost := toWordSize(uint64(len(ret))) * params.Keccak256WordGas
-		if !contract.chargeRegular(regularCost, evm.Config.Tracer, tracing.GasChangeCallCodeStorage) {
+		// Charge execution gas (hash cost) before state gas.
+		executionCost := toWordSize(uint64(len(ret))) * params.Keccak256WordGas
+		if !contract.chargeExecution(executionCost, evm.Config.Tracer, tracing.GasChangeCallCodeStorage) {
 			return ret, ErrCodeStoreOutOfGas
 		}
 		// Charge state gas (code-deposit) afterwards.
@@ -603,7 +627,7 @@ func (evm *EVM) initNewContract(contract *Contract, address common.Address) ([]b
 		}
 	} else {
 		createDataCost := uint64(len(ret)) * params.CreateDataGas
-		if !contract.chargeRegular(createDataCost, evm.Config.Tracer, tracing.GasChangeCallCodeStorage) {
+		if !contract.chargeExecution(createDataCost, evm.Config.Tracer, tracing.GasChangeCallCodeStorage) {
 			return ret, ErrCodeStoreOutOfGas
 		}
 		if err := CheckMaxCodeSize(&evm.chainRules, uint64(len(ret))); err != nil {
@@ -667,7 +691,7 @@ func (evm *EVM) ChainConfig() *params.ChainConfig { return evm.chainConfig }
 func (evm *EVM) captureBegin(depth int, typ OpCode, from common.Address, to common.Address, input []byte, startGas GasBudget, value *big.Int) {
 	tracer := evm.Config.Tracer
 	if tracer.OnEnter != nil {
-		tracer.OnEnter(depth, byte(typ), from, to, input, startGas.RegularGas, value)
+		tracer.OnEnter(depth, byte(typ), from, to, input, startGas.ExecutionGas, value)
 	}
 	if tracer.HasGasHook() {
 		tracer.EmitGasChange(tracing.Gas{}, startGas.AsTracing(), tracing.GasChangeCallInitialBalance)
@@ -687,8 +711,31 @@ func (evm *EVM) captureEnd(depth int, startGas GasBudget, leftOverGas GasBudget,
 		reverted = false
 	}
 	if tracer.OnExit != nil {
-		tracer.OnExit(depth, ret, startGas.RegularGas-leftOverGas.RegularGas, VMErrorFromErr(err), reverted)
+		tracer.OnExit(depth, ret, startGas.ExecutionGas-leftOverGas.ExecutionGas, VMErrorFromErr(err), reverted)
 	}
+}
+
+// CaptureTopFrameHalt emits a balanced top-level frame for a transaction that
+// halts before the EVM enters its first call, e.g. when a pre-execution runtime
+// charge cannot be paid. The frame is entered with entryGas and exits with
+// exitGas, so live tracers always see one top-level OnEnter/OnExit pair.
+func (evm *EVM) CaptureTopFrameHalt(typ OpCode, from common.Address, to common.Address, input []byte, entryGas, exitGas GasBudget, value *big.Int, err error) {
+	if evm.Config.Tracer == nil {
+		return
+	}
+	evm.captureBegin(0, typ, from, to, input, entryGas, value)
+	// Compare tracing balances; usage counters can differ even when balances match.
+	if evm.Config.Tracer.HasGasHook() {
+		// Report the state rollback separately from the execution-gas burn.
+		rolledBack := tracing.Gas{Execution: entryGas.ExecutionGas, State: exitGas.StateGas}
+		if prior := entryGas.AsTracing(); prior != rolledBack {
+			evm.Config.Tracer.EmitGasChange(prior, rolledBack, tracing.GasChangeRefundRevertedState)
+		}
+		if rolledBack.Execution != exitGas.ExecutionGas {
+			evm.Config.Tracer.EmitGasChange(rolledBack, exitGas.AsTracing(), tracing.GasChangeCallFailedExecution)
+		}
+	}
+	evm.captureEnd(0, entryGas, exitGas, nil, err)
 }
 
 // GetVMContext provides context about the block being executed as well as state

@@ -302,15 +302,22 @@ type callGasCountingStateDB struct {
 	StateDB
 	emptyReads int
 	codeReads  int
+	firstRead  string
 }
 
 func (s *callGasCountingStateDB) Empty(addr common.Address) bool {
 	s.emptyReads++
+	if s.firstRead == "" {
+		s.firstRead = "empty"
+	}
 	return s.StateDB.Empty(addr)
 }
 
 func (s *callGasCountingStateDB) GetCode(addr common.Address) []byte {
 	s.codeReads++
+	if s.firstRead == "" {
+		s.firstRead = "code"
+	}
 	return s.StateDB.GetCode(addr)
 }
 
@@ -424,7 +431,7 @@ func TestCallVariantGasBinding(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if want := (GasCosts{RegularGas: tt.want}); got != want {
+			if want := (GasCosts{ExecutionGas: tt.want}); got != want {
 				t.Errorf("gas mismatch: have %v, want %v", got, want)
 			}
 		})
@@ -475,7 +482,7 @@ func TestCallVariantGasCost(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if want := (GasCosts{RegularGas: tt.want}); got != want {
+			if want := (GasCosts{ExecutionGas: tt.want}); got != want {
 				t.Errorf("gas mismatch: have %v, want %v", got, want)
 			}
 			if evm.callGasTemp != tt.wantCallGas {
@@ -513,6 +520,10 @@ func TestCallVariantGasEIP7702(t *testing.T) {
 		{"call, warm account and cold target", gasCallEIP7702, delegated, noValue, true, false, 100000, 2600 + 95879, 95879},
 		{"call, no delegation", gasCallEIP7702, plainAddr, noValue, false, false, 100000, 2500 + 95977, 95977},
 		{"call code, value", gasCallCodeEIP7702, plainAddr, oneWei, false, false, 17900, 2500 + params.CallValueTransferGas + 6300, 6300},
+		// The delegated-call intrinsic is charged before the delegation lookup,
+		// so the cold account charge, the value transfer and the cold delegation
+		// charge all have to fit: an exact fit leaves nothing for the nested call.
+		{"call code, value, cold delegation", gasCallCodeEIP7702, delegated, oneWei, false, false, 2500 + params.CallValueTransferGas + 2600, 2500 + params.CallValueTransferGas + 2600, 0},
 		{"delegate call", gasDelegateCallEIP7702, plainAddr, noValue, false, false, 8900, 2500 + 6300, 6300},
 		{"static call", gasStaticCallEIP7702, plainAddr, noValue, false, false, 8900, 2500 + 6300, 6300},
 	}
@@ -537,17 +548,104 @@ func TestCallVariantGasEIP7702(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if want := (GasCosts{RegularGas: tt.want}); got != want {
+			if want := (GasCosts{ExecutionGas: tt.want}); got != want {
 				t.Errorf("gas mismatch: have %v, want %v", got, want)
 			}
 			if evm.callGasTemp != tt.wantCallGas {
 				t.Errorf("callGasTemp mismatch: have %d, want %d", evm.callGasTemp, tt.wantCallGas)
 			}
-			if contract.Gas.RegularGas != tt.contractGas {
-				t.Errorf("contract gas not restored: have %d, want %d", contract.Gas.RegularGas, tt.contractGas)
+			if contract.Gas.ExecutionGas != tt.contractGas {
+				t.Errorf("contract gas not restored: have %d, want %d", contract.Gas.ExecutionGas, tt.contractGas)
+			}
+			if contract.Gas.UsedExecutionGas != 0 {
+				t.Errorf("contract usage not restored: have %d, want 0", contract.Gas.UsedExecutionGas)
 			}
 		})
 	}
+}
+
+// TestCallVariantGasEIP8037 pins the Amsterdam wrapper's temporary charges and
+// the state-gas cost returned to the interpreter.
+func TestCallVariantGasEIP8037(t *testing.T) {
+	var (
+		emptyAddr = common.HexToAddress("0xaa")
+		oneWei    = uint256.NewInt(1)
+		coldCost  = params.ColdAccountAccessCostEIP2929 - params.WarmStorageReadCostEIP2929
+		stateGas  = uint64(params.AccountCreationSize * params.CostPerStateByte)
+		rules     = params.Rules{IsEIP150: true, IsEIP158: true, IsAmsterdam: true}
+		huge      = uint64(1) << 40
+	)
+	for _, tt := range []struct {
+		name        string
+		reservoir   uint64
+		requested   uint64
+		wantCallGas uint64
+	}{
+		{"no reservoir", 0, 0, 0},
+		// 63/64 of the 404900 execution gas left after the 83600 state-gas spill.
+		{"partial reservoir", 100_000, huge, 398574},
+		{"covered reservoir", 200_000, 0, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			statedb := newCallGasTestStateDB(t)
+			evm := newCallGasTestEVM(t, statedb, rules)
+			evm.Context.CostPerStateByte = params.CostPerStateByte
+
+			initial := NewGasBudget(500_000, tt.reservoir)
+			contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), initial, nil)
+			stack := callGasTestStack(tt.requested, emptyAddr, oneWei)
+			defer returnStack(stack)
+
+			got, err := gasCallEIP8037(evm, contract, stack, NewMemory(), 0)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			wantCost := GasCosts{
+				ExecutionGas: coldCost + params.CallValueTransferGas + tt.wantCallGas,
+				StateGas:     stateGas,
+			}
+			if got != wantCost {
+				t.Errorf("gas mismatch: have %v, want %v", got, wantCost)
+			}
+			if evm.callGasTemp != tt.wantCallGas {
+				t.Errorf("callGasTemp mismatch: have %d, want %d", evm.callGasTemp, tt.wantCallGas)
+			}
+			if contract.Gas != initial {
+				t.Errorf("contract gas not restored: have %v, want %v", contract.Gas, initial)
+			}
+			if _, ok := contract.Gas.Charge(got); !ok {
+				t.Fatalf("interpreter charge rejected: got %v from %v", got, initial)
+			}
+			spill := stateGas - min(stateGas, tt.reservoir)
+			wantBudget := GasBudget{
+				ExecutionGas:     initial.ExecutionGas - coldCost - params.CallValueTransferGas - spill - tt.wantCallGas,
+				StateGas:         initial.StateGas - (stateGas - spill),
+				UsedExecutionGas: coldCost + params.CallValueTransferGas + tt.wantCallGas,
+				UsedStateGas:     int64(stateGas),
+				Spilled:          spill,
+			}
+			if contract.Gas != wantBudget {
+				t.Errorf("budget mismatch: have %v, want %v", contract.Gas, wantBudget)
+			}
+		})
+	}
+	t.Run("temporary charge failure restores gas", func(t *testing.T) {
+		statedb := newCallGasTestStateDB(t)
+		evm := newCallGasTestEVM(t, statedb, rules)
+
+		// One unit short of the value-transfer charge after the cold access debit.
+		initial := NewGasBudget(coldCost+params.CallValueTransferGas-1, 0)
+		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), initial, nil)
+		stack := callGasTestStack(0, emptyAddr, oneWei)
+		defer returnStack(stack)
+
+		if _, err := gasCallEIP8037(evm, contract, stack, NewMemory(), 0); !errors.Is(err, ErrOutOfGas) {
+			t.Fatalf("error mismatch: have %v, want %v", err, ErrOutOfGas)
+		}
+		if contract.Gas != initial {
+			t.Errorf("contract gas not restored: have %v, want %v", contract.Gas, initial)
+		}
+	})
 }
 
 // TestCallVariantGasEarlyOut covers the guards of all three layers: the plain
@@ -559,7 +657,9 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 	var (
 		emptyAddr   = common.HexToAddress("0xaa")
 		fundedAddr  = common.HexToAddress("0xbb")
+		delegated   = common.HexToAddress("0xcc")
 		oneWei      = uint256.NewInt(1)
+		coldCost    = params.ColdAccountAccessCostEIP2929 - params.WarmStorageReadCostEIP2929
 		rules       = params.Rules{IsEIP150: true, IsEIP158: true}
 		berlinRules = params.Rules{IsEIP150: true, IsEIP158: true, IsBerlin: true}
 	)
@@ -610,6 +710,62 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 		if statedb.codeReads != 0 {
 			t.Errorf("target code read before the intrinsic cost was covered: %d reads", statedb.codeReads)
 		}
+		if contract.Gas.ExecutionGas != 36000-coldCost || contract.Gas.UsedExecutionGas != coldCost {
+			t.Errorf("contract gas mismatch: have %d/%d, want %d/%d", contract.Gas.ExecutionGas, contract.Gas.UsedExecutionGas, 36000-coldCost, coldCost)
+		}
+	})
+	t.Run("7702 charges the intrinsic before the delegation lookup", func(t *testing.T) {
+		statedb := &callGasCountingStateDB{StateDB: newCallGasTestStateDB(t)}
+		statedb.SetCode(delegated, types.AddressToDelegation(fundedAddr))
+		evm := newCallGasTestEVM(t, statedb, rules)
+
+		// The intrinsic is deducted before the lookup, so the lookup's charge is
+		// rejected against the reduced balance.
+		initial := coldCost + params.CallValueTransferGas + params.ColdAccountAccessCostEIP2929 - 1
+		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int),
+			NewGasBudget(initial, 0), nil)
+		stack := callGasTestStack(0, delegated, oneWei)
+		defer returnStack(stack)
+
+		if _, err := gasCallEIP7702(evm, contract, stack, NewMemory(), 0); !errors.Is(err, ErrOutOfGas) {
+			t.Fatalf("error mismatch: have %v, want %v", err, ErrOutOfGas)
+		}
+		// The intrinsic reads the recipient before the delegation lookup reads
+		// the authority's code.
+		if statedb.firstRead != "empty" {
+			t.Errorf("first state read = %q, want the intrinsic's account check", statedb.firstRead)
+		}
+		// The provisional cold and intrinsic charges stay on the error path.
+		if wantExecution, wantUsed := initial-coldCost-params.CallValueTransferGas, coldCost+params.CallValueTransferGas; contract.Gas.ExecutionGas != wantExecution || contract.Gas.UsedExecutionGas != wantUsed {
+			t.Errorf("contract gas mismatch: have %d/%d, want %d/%d", contract.Gas.ExecutionGas, contract.Gas.UsedExecutionGas, wantExecution, wantUsed)
+		}
+	})
+	t.Run("7702 keeps provisional debits without an opcode event on error", func(t *testing.T) {
+		statedb := newCallGasTestStateDB(t)
+		statedb.SetCode(delegated, types.AddressToDelegation(fundedAddr))
+		statedb.AddAddressToAccessList(delegated)
+		statedb.AddAddressToAccessList(fundedAddr)
+		evm := newCallGasTestEVM(t, statedb, rules)
+		var events []tracing.GasChangeReason
+		evm.Config.Tracer = &tracing.Hooks{
+			OnGasChangeV2: func(old, next tracing.Gas, reason tracing.GasChangeReason) {
+				events = append(events, reason)
+			},
+		}
+		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int),
+			NewGasBudget(params.CallValueTransferGas+99, 0), nil)
+		stack := callGasTestStack(0, delegated, oneWei)
+		defer returnStack(stack)
+
+		if _, err := gasCallCodeEIP7702(evm, contract, stack, NewMemory(), 0); !errors.Is(err, ErrOutOfGas) {
+			t.Fatalf("error mismatch: have %v, want %v", err, ErrOutOfGas)
+		}
+		if len(events) != 0 {
+			t.Fatalf("gas events = %+v, want none", events)
+		}
+		if wantExecution, wantUsed := uint64(99), params.CallValueTransferGas; contract.Gas.ExecutionGas != wantExecution || contract.Gas.UsedExecutionGas != wantUsed {
+			t.Errorf("contract gas mismatch: have %d/%d, want %d/%d", contract.Gas.ExecutionGas, contract.Gas.UsedExecutionGas, wantExecution, wantUsed)
+		}
 	})
 	t.Run("7702 write protection before the access list", func(t *testing.T) {
 		statedb := newCallGasTestStateDB(t)
@@ -628,8 +784,8 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 		if statedb.AddressInAccessList(emptyAddr) {
 			t.Errorf("target joined the access list before the write protection check")
 		}
-		if contract.Gas.RegularGas != 100000 {
-			t.Errorf("contract gas changed: have %d, want %d", contract.Gas.RegularGas, 100000)
+		if contract.Gas.ExecutionGas != 100000 {
+			t.Errorf("contract gas changed: have %d, want %d", contract.Gas.ExecutionGas, 100000)
 		}
 	})
 	t.Run("2929 wrapper propagates the early out", func(t *testing.T) {
@@ -665,7 +821,7 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 		if err != nil {
 			t.Fatalf("exactly covered intrinsic rejected: %v", err)
 		}
-		if want := (GasCosts{RegularGas: params.CallValueTransferGas}); gas != want {
+		if want := (GasCosts{ExecutionGas: params.CallValueTransferGas}); gas != want {
 			t.Errorf("gas mismatch: have %v, want %v", gas, want)
 		}
 	})
@@ -685,7 +841,7 @@ func TestCallVariantGasEarlyOut(t *testing.T) {
 		if err != nil {
 			t.Fatalf("exactly covered intrinsic rejected: %v", err)
 		}
-		if want := (GasCosts{RegularGas: coldCost + params.CallValueTransferGas}); gas != want {
+		if want := (GasCosts{ExecutionGas: coldCost + params.CallValueTransferGas}); gas != want {
 			t.Errorf("gas mismatch: have %v, want %v", gas, want)
 		}
 	})
@@ -785,8 +941,8 @@ func TestCallVariantGasColdAccessTracerReason(t *testing.T) {
 		}
 		// The cold charge is part of the returned cost, so the temporary
 		// direct charge must not stay in the usage accumulator.
-		if contract.Gas.UsedRegularGas != 0 {
-			t.Errorf("cold charge counted twice: used regular %d, want 0", contract.Gas.UsedRegularGas)
+		if contract.Gas.UsedExecutionGas != 0 {
+			t.Errorf("cold charge counted twice: used execution %d, want 0", contract.Gas.UsedExecutionGas)
 		}
 	})
 	t.Run("EIP-7702 wrapper", func(t *testing.T) {
@@ -809,8 +965,8 @@ func TestCallVariantGasColdAccessTracerReason(t *testing.T) {
 			t.Errorf("cold access reported to the tracer: %v", reasons)
 		}
 		// The direct charges are undone and re-charged through the returned cost.
-		if contract.Gas.UsedRegularGas != 0 {
-			t.Errorf("direct charge counted twice: used regular %d, want 0", contract.Gas.UsedRegularGas)
+		if contract.Gas.UsedExecutionGas != 0 {
+			t.Errorf("direct charge counted twice: used execution %d, want 0", contract.Gas.UsedExecutionGas)
 		}
 	})
 	t.Run("interpreter reports the whole budget once", func(t *testing.T) {
@@ -926,18 +1082,18 @@ func TestCallVariantGasEIP2929BindingPosition(t *testing.T) {
 				if err != nil {
 					t.Fatalf("call %d: unexpected error: %v", i, err)
 				}
-				if contract.Gas.RegularGas != startGas {
-					t.Errorf("call %d: contract gas not restored: have %d, want %d", i, contract.Gas.RegularGas, startGas)
+				if contract.Gas.ExecutionGas != startGas {
+					t.Errorf("call %d: contract gas not restored: have %d, want %d", i, contract.Gas.ExecutionGas, startGas)
 				}
 				got[i] = gas
 			}
 			if !statedb.AddressInAccessList(target) {
 				t.Errorf("call target was not added to the access list")
 			}
-			if want := (GasCosts{RegularGas: coldCost}); got[0] != want {
+			if want := (GasCosts{ExecutionGas: coldCost}); got[0] != want {
 				t.Errorf("first call: have %v, want %v", got[0], want)
 			}
-			if want := (GasCosts{RegularGas: 1}); got[1] != want {
+			if want := (GasCosts{ExecutionGas: 1}); got[1] != want {
 				t.Errorf("second call to the same address is not warm: have %v, want %v", got[1], want)
 			}
 		})

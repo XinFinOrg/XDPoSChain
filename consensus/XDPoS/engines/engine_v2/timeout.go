@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"strconv"
 	"strings"
@@ -246,12 +247,45 @@ func isBlankTC(timeoutCert *types.TimeoutCert) bool {
 // of the head. Callers drop the certificate, not the QC.
 var errGapNumberOutOfWindow = errors.New("timeout certificate gap number out of window")
 
+// errTCRoundOutOfWindow marks a TC whose round is far behind the node's current
+// round (more than 3 epochs back). Callers drop the certificate, not the QC.
+var errTCRoundOutOfWindow = errors.New("timeout certificate round out of window")
+
+// isTCOutOfWindow reports a TC rejected by the gap or round window gate before
+// snapshot or epoch-history lookups.
+func isTCOutOfWindow(err error) bool {
+	return errors.Is(err, errGapNumberOutOfWindow) || errors.Is(err, errTCRoundOutOfWindow)
+}
+
 // isLocalTCFailure reports a TC failure caused by this node's own chain or
 // database. verifyTC must keep wrapping these with %w, or callers drop the QC
 // along with the certificate.
 func isLocalTCFailure(err error) bool {
 	return errors.Is(err, consensus.ErrMissingCanonicalGapHeader) ||
 		errors.Is(err, consensus.ErrGapSnapshotUnavailable)
+}
+
+// tcRoundInWindow bounds a peer-supplied TC round before verifyTC walks
+// historical epochs in getTCEpochInfo. A TC more than Epoch*3 rounds behind
+// max(relayRound, headRound) cannot advance the node's round and matches the
+// 3-epoch reach of gapNumberInWindow.
+func (x *XDPoS_v2) tcRoundInWindow(chain consensus.ChainReader, round types.Round) bool {
+	if x.config == nil || x.config.Epoch == 0 || x.config.Epoch > math.MaxUint64/3 {
+		return true
+	}
+	refRound := types.Round(x.relayRound.Load())
+	if x.config.V2 != nil && x.config.V2.SwitchBlock != nil {
+		if header := chain.CurrentHeader(); header != nil && header.Number != nil {
+			if headRound, err := x.GetRoundNumber(header); err == nil && headRound > refRound {
+				refRound = headRound
+			}
+		}
+	}
+	window := types.Round(x.config.Epoch * 3)
+	if refRound <= window {
+		return true
+	}
+	return round >= refRound-window
 }
 
 // gapNumberInWindow bounds a peer-supplied gap before verifyTC,
@@ -296,6 +330,11 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 	if !x.gapNumberInWindow(chain, timeoutCert.GapNumber) {
 		log.Debug("[verifyTC] Disqualified TC, gap number is not a gap block within reach of the head", "tcGapNumber", timeoutCert.GapNumber, "tcRound", timeoutCert.Round)
 		return errGapNumberOutOfWindow
+	}
+	// Bound the peer-controlled round before getTCEpochInfo walks back through historical epochs
+	if !x.tcRoundInWindow(chain, timeoutCert.Round) {
+		log.Debug("[verifyTC] Disqualified TC, round is too far behind current round", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber)
+		return errTCRoundOutOfWindow
 	}
 
 	snap, err := x.getSnapshot(chain, timeoutCert.GapNumber, true)
@@ -448,6 +487,10 @@ func (x *XDPoS_v2) OnCountdownTimeout(time time.Time, chain interface{}) error {
 	// above can be stale by now: the engine may have shut down while this
 	// callback was waiting for the lock.
 	if x.quitClosed() {
+		return nil
+	}
+	// A rewind to or below the v2 switch block leaves the timer running with no highestQC to send.
+	if !x.isInitilised {
 		return nil
 	}
 

@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"math/big"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -58,7 +59,7 @@ func runGasEvents(t *testing.T, code map[common.Address][]byte, target common.Ad
 	if v2Only {
 		hooks.OnGasChangeV2 = func(old, new tracing.Gas, reason tracing.GasChangeReason) {
 			events = append(events, gasEvent{
-				old: old.Regular, new: new.Regular,
+				old: old.Execution, new: new.Execution,
 				oldState: old.State, newState: new.State,
 				reason: reason,
 			})
@@ -159,7 +160,7 @@ func runGasSite(t *testing.T, v2Only bool, fn func(evm *EVM, statedb StateDB)) [
 	if v2Only {
 		hooks.OnGasChangeV2 = func(old, new tracing.Gas, reason tracing.GasChangeReason) {
 			events = append(events, gasEvent{
-				old: old.Regular, new: new.Regular,
+				old: old.Execution, new: new.Execution,
 				oldState: old.State, newState: new.State,
 				reason: reason,
 			})
@@ -279,7 +280,7 @@ func zeroState(events []gasEvent) []gasEvent {
 func TestGasTracingV2CarriesStateDimension(t *testing.T) {
 	caller := common.HexToAddress("0xaaaa")
 	callee := common.HexToAddress("0xcccc")
-	budget := GasBudget{RegularGas: 100_000, StateGas: 7}
+	budget := GasBudget{ExecutionGas: 100_000, StateGas: 7}
 	initcode := []byte{byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(RETURN)}
 	failing := []gasEvent{
 		evs(0, 100_000, 0, 7, tracing.GasChangeCallInitialBalance),
@@ -357,14 +358,14 @@ func TestGasTracingV2CarriesStateDimension(t *testing.T) {
 // TestGasTracingV2OpcodeStateCharge pins that an opcode paying state gas
 // reports the reservoir movement. The old side is the budget before the
 // charge, so the event exposes the debit; reconstructing the result from the
-// regular cost would repeat the post-charge reservoir on both sides and hide
+// execution cost would repeat the post-charge reservoir on both sides and hide
 // it.
 func TestGasTracingV2OpcodeStateCharge(t *testing.T) {
 	var events []gasEvent
 	hooks := &tracing.Hooks{
 		OnGasChangeV2: func(old, new tracing.Gas, reason tracing.GasChangeReason) {
 			events = append(events, gasEvent{
-				old: old.Regular, new: new.Regular,
+				old: old.Execution, new: new.Execution,
 				oldState: old.State, newState: new.State,
 				reason: reason,
 			})
@@ -406,6 +407,96 @@ func TestGasTracingV2OpcodeStateCharge(t *testing.T) {
 		t.Errorf("reason mismatch: have %v, want %v", sstore.reason, tracing.GasChangeCallOpCode)
 	}
 	if sstore.new >= sstore.old {
-		t.Errorf("regular dimension did not move: %d -> %d", sstore.old, sstore.new)
+		t.Errorf("execution dimension did not move: %d -> %d", sstore.old, sstore.new)
+	}
+}
+
+// TestCaptureTopFrameHaltSkipsUnchangedTracingBalances pins that the synthetic
+// top-frame halt compares the tracing balances, not the internal usage
+// counters: a rejection whose two dimensions end where they started emits no
+// zero-value failed-execution event, but still enters and exits once.
+func TestCaptureTopFrameHaltSkipsUnchangedTracingBalances(t *testing.T) {
+	statedb := newCallGasTestStateDB(t)
+	evm := newCallGasTestEVM(t, statedb, params.Rules{IsEIP150: true, IsEIP158: true})
+	var (
+		events        []gasEvent
+		enters, exits int
+	)
+	evm.Config.Tracer = &tracing.Hooks{
+		OnEnter: func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) { enters++ },
+		OnExit:  func(int, []byte, uint64, error, bool) { exits++ },
+		OnGasChangeV2: func(old, next tracing.Gas, reason tracing.GasChangeReason) {
+			events = append(events, gasEvent{
+				old: old.Execution, new: next.Execution,
+				oldState: old.State, newState: next.State,
+				reason: reason,
+			})
+		},
+	}
+	entry := NewGasBudget(100_000, 7)
+	exit := entry
+	exit.UsedExecutionGas = 5
+	exit.UsedStateGas = 3
+	evm.CaptureTopFrameHalt(CALL, common.Address{}, common.HexToAddress("0xdead"), nil, entry, exit, new(big.Int), ErrOutOfGas)
+
+	want := []gasEvent{
+		evs(0, 100_000, 0, 7, tracing.GasChangeCallInitialBalance),
+		evs(100_000, 0, 7, 0, tracing.GasChangeCallLeftOverReturned),
+	}
+	checkGasEvents(t, "halt", events, want)
+	if enters != 1 || exits != 1 {
+		t.Errorf("trace frames: %d enter, %d exit; want one balanced top-level frame", enters, exits)
+	}
+}
+
+// TestCaptureTopFrameHaltSplitsStateRollback pins that a halt reports the state
+// reservoir rollback separately from the execution gas it burns: the
+// failed-execution event never moves the state dimension, in either direction.
+func TestCaptureTopFrameHaltSplitsStateRollback(t *testing.T) {
+	tests := []struct {
+		name        string
+		entry, exit GasBudget
+		want        []gasEvent
+	}{
+		{
+			name:  "state refill",
+			entry: NewGasBudget(100_000, 7),
+			exit:  GasBudget{StateGas: 9},
+			want: []gasEvent{
+				evs(0, 100_000, 0, 7, tracing.GasChangeCallInitialBalance),
+				evs(100_000, 100_000, 7, 9, tracing.GasChangeRefundRevertedState),
+				evs(100_000, 0, 9, 9, tracing.GasChangeCallFailedExecution),
+				evs(0, 0, 9, 0, tracing.GasChangeCallLeftOverReturned),
+			},
+		},
+		{
+			name:  "reversed state refund",
+			entry: NewGasBudget(100_000, 9),
+			exit:  GasBudget{StateGas: 7},
+			want: []gasEvent{
+				evs(0, 100_000, 0, 9, tracing.GasChangeCallInitialBalance),
+				evs(100_000, 100_000, 9, 7, tracing.GasChangeRefundRevertedState),
+				evs(100_000, 0, 7, 7, tracing.GasChangeCallFailedExecution),
+				evs(0, 0, 7, 0, tracing.GasChangeCallLeftOverReturned),
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			statedb := newCallGasTestStateDB(t)
+			evm := newCallGasTestEVM(t, statedb, params.Rules{IsEIP150: true, IsEIP158: true})
+			var events []gasEvent
+			evm.Config.Tracer = &tracing.Hooks{
+				OnGasChangeV2: func(old, next tracing.Gas, reason tracing.GasChangeReason) {
+					events = append(events, gasEvent{
+						old: old.Execution, new: next.Execution,
+						oldState: old.State, newState: next.State,
+						reason: reason,
+					})
+				},
+			}
+			evm.CaptureTopFrameHalt(CALL, common.Address{}, common.HexToAddress("0xdead"), nil, tt.entry, tt.exit, new(big.Int), ErrOutOfGas)
+			checkGasEvents(t, "halt", events, tt.want)
+		})
 	}
 }

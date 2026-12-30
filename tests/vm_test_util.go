@@ -123,7 +123,7 @@ func (t *VMTest) exec(statedb *state.StateDB, vmconfig vm.Config) ([]byte, uint6
 	evm := t.newEVM(statedb, vmconfig)
 	e := t.json.Exec
 	ret, leftOverGas, err := evm.Call(e.Caller, e.Address, e.Data, vm.NewGasBudget(e.GasLimit, 0), uint256.MustFromBig(e.Value))
-	return ret, leftOverGas.RegularGas, err
+	return ret, leftOverGas.ExecutionGas, err
 }
 
 func (t *VMTest) newEVM(statedb *state.StateDB, vmconfig vm.Config) *vm.EVM {

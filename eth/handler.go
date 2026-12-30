@@ -118,6 +118,8 @@ type handler struct {
 	snapSync  uint32 // Flag whether snap sync is enabled (gets disabled if we already have blocks)
 	acceptTxs uint32 // Flag whether we're considered synchronised (enables transaction processing)
 
+	fastSyncRefused atomic.Bool // Unpinned XDPoS fast sync was refused; snap-head recovery must not undo it
+
 	txpool      txPool
 	orderpool   orderPool
 	lendingpool lendingPool
@@ -475,7 +477,11 @@ func (pm *handler) Start(maxPeers int) {
 	pm.bftDispatch.start(pm.quitSync)
 
 	// start sync handlers
-	go pm.syncer()
+	pm.wg.Add(1)
+	go func() {
+		defer pm.wg.Done()
+		pm.syncer()
+	}()
 
 	go pm.syncStatusLogger()
 	go pm.txsyncLoop64() // TODO(karalabe): Legacy initial tx echange, drop with eth/64.

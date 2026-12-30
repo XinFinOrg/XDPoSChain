@@ -20,7 +20,11 @@ import "net"
 
 // TCPPipe creates an in process full duplex pipe based on a localhost TCP socket.
 func TCPPipe() (net.Conn, net.Conn, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	return tcpPipe(net.Listen, net.Dial)
+}
+
+func tcpPipe(listen func(network, address string) (net.Listener, error), dial func(network, address string) (net.Conn, error)) (net.Conn, net.Conn, error) {
+	l, err := listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -34,9 +38,12 @@ func TCPPipe() (net.Conn, net.Conn, error) {
 		aerr <- err
 	}()
 
-	dconn, err := net.Dial("tcp", l.Addr().String())
+	dconn, err := dial("tcp", l.Addr().String())
 	if err != nil {
-		<-aerr
+		l.Close()
+		if <-aerr == nil && aconn != nil {
+			aconn.Close()
+		}
 		return nil, nil, err
 	}
 	if err := <-aerr; err != nil {

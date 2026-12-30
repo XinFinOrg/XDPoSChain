@@ -181,8 +181,14 @@ func testLargerThanRequestedNodeDataIsProcessed(t *testing.T, protocol uint) {
 	if peer.padded.Load() == 0 {
 		t.Fatal("precondition failed: no NodeData response was padded")
 	}
-	if n, junk := unexpectedNodeData(tester), uint64(peer.junk.Load()); n != junk {
-		t.Errorf("unexpected blob count mismatch: have %d, want %d (the injected junk)", n, junk)
+	// FastSync starts state sync at the head root and restarts it at the
+	// pivot root, so a response served to the cancelled sync can be dropped
+	// without reaching process(): peer.junk can exceed the counted unexpected
+	// blobs. A late response from that sync can also be matched to the new
+	// sync, counting blobs the new sync did not request as unexpected. Only
+	// require that processed extra blobs are counted.
+	if n := unexpectedNodeData(tester); n == 0 {
+		t.Errorf("no unrequested blobs were counted as unexpected (%d injected junk blobs)", peer.junk.Load())
 	}
 	if tester.downloader.peers.Peer("peer") == nil {
 		t.Error("peer sending a larger-than-requested NodeData response was dropped")
