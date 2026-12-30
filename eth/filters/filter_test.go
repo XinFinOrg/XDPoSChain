@@ -401,7 +401,7 @@ func TestFilters(t *testing.T) {
 // TestRangeLimit tests range limit.
 func TestRangeLimit(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
-	_, sys := newTestFilterSystem(t, db, Config{})
+	_, sys := newTestFilterSystem(t, db, Config{RangeLimit: 5})
 	defer db.Close()
 
 	gspec := &core.Genesis{
@@ -440,5 +440,60 @@ func TestRangeLimit(t *testing.T) {
 		}
 	} else {
 		t.Fatalf("expected rpc error, got %v", err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		begin, end int64
+	}{
+		{"from after head to latest", 11, rpc.LatestBlockNumber.Int64()},
+		{"latest to earlier block", rpc.LatestBlockNumber.Int64(), 2},
+		{"latest to genesis", rpc.LatestBlockNumber.Int64(), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filter := sys.NewRangeFilter(tc.begin, tc.end, nil, nil, 5)
+			logs, err := filter.Logs(context.Background())
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(logs) != 0 {
+				t.Fatalf("expected no logs, got %d", len(logs))
+			}
+		})
+	}
+
+	api := NewFilterAPI(sys, false)
+	for _, tc := range []struct {
+		name string
+		crit FilterCriteria
+	}{
+		{"getLogs from after head to latest", FilterCriteria{FromBlock: big.NewInt(11), ToBlock: big.NewInt(rpc.LatestBlockNumber.Int64())}},
+		{"getLogs latest to genesis", FilterCriteria{FromBlock: big.NewInt(rpc.LatestBlockNumber.Int64()), ToBlock: big.NewInt(0)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs, err := api.GetLogs(context.Background(), tc.crit)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(logs) != 0 {
+				t.Fatalf("expected no logs, got %d", len(logs))
+			}
+		})
+	}
+
+	id, err := api.NewFilter(FilterCriteria{
+		FromBlock: big.NewInt(11),
+		ToBlock:   big.NewInt(rpc.LatestBlockNumber.Int64()),
+	})
+	if err != nil {
+		t.Fatalf("failed to create filter: %v", err)
+	}
+	defer api.UninstallFilter(id)
+	logs, err := api.GetFilterLogs(context.Background(), id)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(logs) != 0 {
+		t.Fatalf("expected no logs, got %d", len(logs))
 	}
 }
