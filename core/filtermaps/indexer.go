@@ -112,7 +112,6 @@ func (f *FilterMaps) indexerLoop() {
 // issue without reindexing.
 func (f *FilterMaps) disableForError(op string, err error) {
 	log.Error("Log index "+op+" failed, reverting to unindexed mode", "error", err)
-	f.disabled = true
 	close(f.disabledCh)
 }
 

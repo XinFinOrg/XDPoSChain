@@ -859,6 +859,44 @@ func TestMatcherSyncIndexReturnsOnStop(t *testing.T) {
 	}
 }
 
+func TestDisabledMatcherSyncBeforeStart(t *testing.T) {
+	ts := newTestSetup(t)
+	defer ts.close()
+	ts.chain.addBlocks(1, 1, 1, 1, false)
+	head := ts.chain.CurrentBlock()
+	view := NewChainView(ts.chain, head.Number.Uint64(), ts.chain.GetCanonicalHash(head.Number.Uint64()))
+	fm, err := NewFilterMaps(ts.db, view, 0, 0, ts.params, Config{Disabled: true})
+	if err != nil {
+		t.Fatalf("NewFilterMaps: %v", err)
+	}
+	defer fm.Stop()
+	mb := fm.NewMatcherBackend()
+	defer mb.Close()
+
+	done := make(chan matcherSyncResult, 1)
+	go func() {
+		sr, err := mb.SyncLogIndex(context.Background())
+		done <- matcherSyncResult{sr: sr, err: err}
+	}()
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("SyncLogIndex error: %v", res.err)
+		}
+		if !res.sr.ValidBlocks.IsEmpty() || !res.sr.IndexedBlocks.IsEmpty() || res.sr.IndexedView != nil {
+			t.Fatalf("unexpected disabled index coverage: %+v", res.sr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SyncLogIndex blocked on an unstarted disabled index")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := mb.SyncLogIndex(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SyncLogIndex error = %v, want %v", err, context.Canceled)
+	}
+}
+
 // TestMatcherReceiptErrorPropagatesWhenBlockValid checks that a receipts lookup
 // error for a candidate block that is still valid under the index state is
 // returned rather than being treated as an unverified log.

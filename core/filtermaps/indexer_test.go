@@ -832,9 +832,8 @@ func (tc *testChain) removeBlock(hash common.Hash) {
 func (tc *testChain) setTargetHead() {
 	head := tc.CurrentBlock()
 	if tc.ts.fm != nil {
-		// Do not read fm.disabled here: the indexer writes it without
-		// synchronization. SetTarget is safe while disabled because the queued
-		// target is never consumed.
+		// SetTarget is safe while disabled because the queued target is never
+		// consumed.
 		tc.ts.fm.SetTarget(NewChainView(tc, head.Number.Uint64(), head.Hash()), tc.ts.historyCutoff.Load(), 0)
 	}
 }
