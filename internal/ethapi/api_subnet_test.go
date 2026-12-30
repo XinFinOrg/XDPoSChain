@@ -263,6 +263,7 @@ func TestCheckpointPenalties(t *testing.T) {
 		cfg.TIPProportionalRewardBlock = nil
 		cfg.TIPEpochHalvingBlock = nil
 		cfg.TIPUpgradePenaltyBlock = nil
+		cfg.TIPValidatorOrderBlock = big.NewInt(0)
 		cfg.XDPoS.V2.SwitchBlock = big.NewInt(0)
 		cfg.XDPoS.V2.AllConfigs = map[uint64]*params.V2Config{0: cfg.XDPoS.V2.Config(0)}
 		cfg.XDPoS.V2.BuildConfigIndex()

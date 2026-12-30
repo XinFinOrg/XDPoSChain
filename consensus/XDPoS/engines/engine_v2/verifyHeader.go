@@ -28,7 +28,7 @@ import (
 // the fork on non-subnet chains the lists are compared as sets, the rule those
 // headers were accepted under, so a full sync replays them unchanged.
 func validatorsMatch(config *params.ChainConfig, number *big.Int, expected, actual []common.Address) bool {
-	if config.IsTIPValidatorOrder(number) || config.IsSubnet() {
+	if config != nil && (config.IsTIPValidatorOrder(number) || config.IsSubnet()) {
 		return slices.Equal(expected, actual)
 	}
 	return utils.CompareSignersLists(expected, actual)
@@ -300,9 +300,9 @@ func (x *XDPoS_v2) VerifyEpochSwitchMasternodes(chain consensus.ChainReader, hea
 func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, header *types.Header, parents []*types.Header, round types.Round) ([]common.Address, error) {
 	if x.config.IsSubnet {
 		// On a subnet, penalties live in the gap block snapshot rather than the
-		// epoch switch header, so the stored/derived gap snapshot already holds
-		// both candidates and penalties without reading block bodies.
-		snap, err := x.subnetGapSnapshotForEpochSwitch(chain, header.Number.Uint64(), header.ParentHash, parents)
+		// epoch switch header; derive=false reads only cached/stored snapshots
+		// so reduced verification never opens state or runs HookPenalty.
+		snap, err := x.subnetGapSnapshotForEpochSwitch(chain, header.Number.Uint64(), header.ParentHash, parents, false)
 		if err != nil {
 			return nil, err
 		}

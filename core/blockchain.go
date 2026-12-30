@@ -1276,6 +1276,18 @@ func (bc *BlockChain) FastSyncCommitHead(hash common.Hash) error {
 	return nil
 }
 
+// BuildPivotGapSnapshot derives the V2 gap snapshot of a fast-sync pivot block
+// from its synced state and the locally stored ancestors below the pivot. On a
+// subnet, computing penalties from the pinned history 1..P-1 avoids trusting an
+// unpinned P+1 header above the pivot.
+func (bc *BlockChain) BuildPivotGapSnapshot(statedb *state.StateDB, header *types.Header) (*engine_v2.SnapshotV2, error) {
+	engine, ok := bc.engine.(*XDPoS.XDPoS)
+	if !ok || engine.EngineV2 == nil {
+		return nil, fmt.Errorf("cannot build pivot gap snapshot: consensus engine is not XDPoS v2")
+	}
+	return engine.EngineV2.BuildGapSnapshot(newAncestryReader(bc, header), statedb, header)
+}
+
 // TrustFastSyncPivot records a pivot whose hash the downloader has checked
 // against the operator-supplied value. Epoch-switch headers at or below it
 // are authenticated by that hash chain.
@@ -1323,13 +1335,13 @@ func (bc *BlockChain) guardUnanchoredEpochSwitches(blocks types.Blocks) error {
 		if !isSwitch {
 			continue
 		}
-		if batch == nil {
-			batch = make(map[common.Hash]*types.Header, len(blocks))
-			for _, b := range blocks {
-				batch[b.Hash()] = b.Header()
-			}
-		}
 		if !bc.chainConfig.IsSubnet() {
+			if batch == nil {
+				batch = make(map[common.Hash]*types.Header, len(blocks))
+				for _, b := range blocks {
+					batch[b.Hash()] = b.Header()
+				}
+			}
 			if gapNumber, ok := bc.chainConfig.XDPoS.GapBlockNumber(header.Number.Uint64()); ok {
 				offCanonical, err := bc.gapOffCanonical(header, gapNumber, batch)
 				if err != nil {

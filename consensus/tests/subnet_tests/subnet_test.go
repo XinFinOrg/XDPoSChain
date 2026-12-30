@@ -626,4 +626,124 @@ func TestSubnetReducedVerifyEpochSwitchWithPenalties(t *testing.T) {
 	if err := h.engine.VerifyHeader(h.bc, reordered.Header(), false); !errors.Is(err, utils.ErrValidatorsNotLegit) {
 		t.Fatalf("fullVerify=false with reordered validators = %v, want %v", err, utils.ErrValidatorsNotLegit)
 	}
+
+	// On a cold engine without a stored gap snapshot or HookPenalty (e.g.
+	// readonly/unwired engine), reduced verify must fall back to header.Validators
+	// instead of trying to derive a snapshot via HookPenalty and failing closed.
+	unwired, err := XDPoS.New(h.config, rawdb.NewMemoryDatabase())
+	if err != nil {
+		t.Fatalf("XDPoS.New failed: %v", err)
+	}
+	defer unwired.Close()
+	if err := unwired.VerifyHeader(h.bc, good.Header(), false); err != nil {
+		t.Fatalf("fullVerify=false with unwired HookPenalty and no stored snapshot = %v, want nil", err)
+	}
+}
+
+// TestSubnetFastSyncPivotGapSnapshotAndEpochSwitchGuards exercises the merged
+// fast-sync guards on a real subnet chain:
+//  1. BuildPivotGapSnapshot derives a subnet gap pivot's snapshot from local
+//     pinned history 1..P-1, rejecting a forged P+1 header with fabricated penalties.
+//  2. VerifyFastSyncEpochSwitch verifies penalized epoch switches, rejects
+//     permuted validator order as a non-local verdict, and ignores non-switches.
+//  3. CheckEpochSwitchMasternodes / TrustFastSyncPivot enforces the pinned pivot
+//     boundary on canonical vs side-chain switches when the gap snapshot is absent.
+func TestSubnetFastSyncPivotGapSnapshotAndEpochSwitchGuards(t *testing.T) {
+	// 5 candidates, cap 4. Node 1 goes offline from block 1 so gap block
+	// (2*testEpoch - testGap) penalizes node 1 for epoch 2.
+	h := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
+	offline := h.nodes[1].addr
+	h.offline[offline] = true
+
+	gapNum := uint64(2*testEpoch - testGap)
+	h.extend(gapNum, nil)
+	gapHeader := h.bc.GetHeaderByNumber(gapNum)
+
+	// 1. BuildPivotGapSnapshot computes penalties from 1..gapNum-1 (ignoring any
+	//    unpinned gap+1 header). A forged gap+1 claiming no penalties must fail
+	//    full verification against the derived snapshot, while honest gap+1 passes.
+	statedb, err := h.bc.StateAt(gapHeader.Root)
+	if err != nil {
+		t.Fatalf("StateAt(gap %d): %v", gapNum, err)
+	}
+	snap, err := h.bc.BuildPivotGapSnapshot(statedb, gapHeader)
+	if err != nil {
+		t.Fatalf("BuildPivotGapSnapshot(%d): %v", gapNum, err)
+	}
+	if !slices.Equal(snap.NextEpochPenalties, []common.Address{offline}) {
+		t.Fatalf("BuildPivotGapSnapshot penalties = %v, want [%v]", snap.NextEpochPenalties, offline)
+	}
+	forgedGapPlusOne := h.buildBlock(h.head(), blockOpts{mutate: func(hd *types.Header) {
+		hd.Penalties = nil
+	}})
+	if err := h.engine.VerifyHeader(h.bc, forgedGapPlusOne.Header(), true); !errors.Is(err, utils.ErrPenaltiesNotLegit) {
+		t.Fatalf("VerifyHeader(forged gap+1) = %v, want %v", err, utils.ErrPenaltiesNotLegit)
+	}
+	honestGapPlusOne := h.buildBlock(h.head(), blockOpts{})
+	if err := h.engine.VerifyHeader(h.bc, honestGapPlusOne.Header(), true); err != nil {
+		t.Fatalf("VerifyHeader(honest gap+1) = %v, want nil", err)
+	}
+	h.insert(honestGapPlusOne)
+
+	// 2. Advance past epoch switch 2 and test VerifyFastSyncEpochSwitch.
+	h.extend(2*testEpoch+1, nil)
+	switchHeader := h.bc.GetHeaderByNumber(2 * testEpoch)
+	nonSwitchHeader := h.bc.GetHeaderByNumber(2*testEpoch + 1)
+
+	if isSwitch, err := h.bc.VerifyFastSyncEpochSwitch(nonSwitchHeader); isSwitch || err != nil {
+		t.Fatalf("VerifyFastSyncEpochSwitch(non-switch) = (%v, %v), want (false, nil)", isSwitch, err)
+	}
+	if isSwitch, err := h.bc.VerifyFastSyncEpochSwitch(switchHeader); !isSwitch || err != nil {
+		t.Fatalf("VerifyFastSyncEpochSwitch(honest switch) = (%v, %v), want (true, nil)", isSwitch, err)
+	}
+	permutedSwitch := h.buildBlock(h.bc.GetBlockByNumber(2*testEpoch-1), blockOpts{mutate: func(hd *types.Header) {
+		addrs := common.ExtractAddressFromBytes(hd.Validators)
+		addrs[2], addrs[3] = addrs[3], addrs[2]
+		hd.Validators = types.PackAddresses(addrs)
+	}})
+	isSwitch, err := h.bc.VerifyFastSyncEpochSwitch(permutedSwitch.Header())
+	if !isSwitch || !errors.Is(err, utils.ErrValidatorsNotLegit) {
+		t.Fatalf("VerifyFastSyncEpochSwitch(permuted) = (%v, %v), want (true, %v)", isSwitch, err, utils.ErrValidatorsNotLegit)
+	}
+	if h.bc.IsLocalInsertError(err) {
+		t.Fatalf("VerifyFastSyncEpochSwitch(permuted) classified %v as local insert error", err)
+	}
+
+	// 3. CheckEpochSwitchMasternodes + TrustFastSyncPivot on a subnet with no
+	//    stored gap snapshot (headerOnlyReader): unanchored fails, anchored
+	//    canonical switch passes, and a side switch at the same height is refused.
+	if err := h.engine.EngineV2.CheckEpochSwitchMasternodes(h.bc, switchHeader); err != nil {
+		t.Fatalf("CheckEpochSwitchMasternodes(honest) = %v, want nil", err)
+	}
+	if err := h.engine.EngineV2.CheckEpochSwitchMasternodes(h.bc, permutedSwitch.Header()); !errors.Is(err, utils.ErrValidatorsNotLegit) {
+		t.Fatalf("CheckEpochSwitchMasternodes(permuted) = %v, want %v", err, utils.ErrValidatorsNotLegit)
+	}
+
+	coldDB := rawdb.NewMemoryDatabase()
+	// Copy canonical hashes for epoch switch and pivot into coldDB so
+	// HeaderOnFastSyncAnchor can verify canonical membership on coldEngine.
+	for n := uint64(0); n <= nonSwitchHeader.Number.Uint64(); n++ {
+		hdr := h.bc.GetHeaderByNumber(n)
+		rawdb.WriteCanonicalHash(coldDB, hdr.Hash(), n)
+	}
+	coldEngine, err := XDPoS.New(h.config, coldDB)
+	if err != nil {
+		t.Fatalf("XDPoS.New(cold) failed: %v", err)
+	}
+	defer coldEngine.Close()
+
+	if err := coldEngine.EngineV2.CheckEpochSwitchMasternodes(headerOnlyReader{h.bc}, switchHeader); !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+		t.Fatalf("unanchored CheckEpochSwitchMasternodes = %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
+	}
+	if err := coldEngine.EngineV2.TrustFastSyncPivot(nonSwitchHeader); err != nil {
+		t.Fatalf("TrustFastSyncPivot: %v", err)
+	}
+	if err := coldEngine.EngineV2.CheckEpochSwitchMasternodes(headerOnlyReader{h.bc}, switchHeader); err != nil {
+		t.Fatalf("anchored canonical CheckEpochSwitchMasternodes = %v, want nil", err)
+	}
+	// A side switch at the same height (different hash than canonical) must stay refused.
+	sideSwitch := h.buildBlock(h.bc.GetBlockByNumber(2*testEpoch-1), blockOpts{round: h.round[switchHeader.Hash()] + 4})
+	if err := coldEngine.EngineV2.CheckEpochSwitchMasternodes(headerOnlyReader{h.bc}, sideSwitch.Header()); !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+		t.Fatalf("anchored side-chain CheckEpochSwitchMasternodes = %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
+	}
 }

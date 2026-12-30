@@ -401,9 +401,9 @@ func TestFastSyncPivotOnV2GapBlockEmptyCandidatesAborts(t *testing.T) {
 }
 
 // TestGeneratePivotGapSnapshotSubnet verifies that when fast sync lands on a
-// subnet V2 gap block pivot P, generatePivotGapSnapshot reads NextEpochPenalties
-// from P+1 whether P+1 arrives in afterP or only in the downloaded header chain,
-// and fails cleanly if P+1 is unavailable.
+// subnet V2 gap block pivot P, generatePivotGapSnapshot derives P's snapshot
+// from P's synced state and pinned local history via BuildPivotGapSnapshot
+// rather than trusting an unpinned P+1 header, and fails cleanly on builder error.
 func TestGeneratePivotGapSnapshotSubnet(t *testing.T) {
 	t.Parallel()
 
@@ -418,7 +418,8 @@ func TestGeneratePivotGapSnapshotSubnet(t *testing.T) {
 		subnetStorage[common.BigToHash(capLoc)] = common.BigToHash(big.NewInt(int64(len(testMasternodes)-i) * 1000))
 	}
 
-	penalties := []common.Address{testMasternodes[2]}
+	localPenalties := []common.Address{testMasternodes[2]}
+	forgedPenalties := []common.Address{testMasternodes[0], testMasternodes[1]}
 
 	setup := func(t *testing.T) (*downloadTester, *types.Header, *types.Header) {
 		t.Helper()
@@ -450,19 +451,29 @@ func TestGeneratePivotGapSnapshotSubnet(t *testing.T) {
 			Root:       genesis.Root(),
 			Subnet:     true,
 		}
-		nextHeader := &types.Header{
+		forgedNext := &types.Header{
 			ParentHash: pivotHeader.Hash(),
 			Number:     big.NewInt(451),
-			Penalties:  types.PackAddresses(penalties),
+			Penalties:  types.PackAddresses(forgedPenalties),
 			Subnet:     true,
 		}
-		tester.ownHashes = append(tester.ownHashes, pivotHeader.Hash())
+		tester.ownHashes = append(tester.ownHashes, pivotHeader.Hash(), forgedNext.Hash())
 		tester.ownHeaders[pivotHeader.Hash()] = pivotHeader
-		return tester, pivotHeader, nextHeader
+		tester.ownHeaders[forgedNext.Hash()] = forgedNext
+		return tester, pivotHeader, forgedNext
 	}
 
-	assertSubnetSnap := func(t *testing.T, tester *downloadTester, pivotHeader *types.Header) {
-		t.Helper()
+	t.Run("derives_from_local_history_ignoring_unpinned_next_header", func(t *testing.T) {
+		t.Parallel()
+		tester, pivotHeader, _ := setup(t)
+		defer tester.terminate()
+
+		tester.buildPivotGapSnapshot = func(statedb *state.StateDB, header *types.Header) (*engine_v2.SnapshotV2, error) {
+			return engine_v2.BuildSubnetSnapshotFromState(statedb, header.Number.Uint64(), header.Hash(), localPenalties)
+		}
+		if err := tester.downloader.generatePivotGapSnapshot(pivotHeader); err != nil {
+			t.Fatalf("generatePivotGapSnapshot failed: %v", err)
+		}
 		blob, err := rawdb.ReadXdposV2Snapshot(tester.downloader.stateDB, pivotHeader.Hash())
 		if err != nil || len(blob) == 0 {
 			t.Fatalf("subnet gap pivot snapshot not stored: %v", err)
@@ -474,43 +485,25 @@ func TestGeneratePivotGapSnapshotSubnet(t *testing.T) {
 		if !slices.Equal(snap.NextEpochCandidates, testMasternodes) {
 			t.Errorf("candidates = %v, want %v", snap.NextEpochCandidates, testMasternodes)
 		}
-		if !slices.Equal(snap.NextEpochPenalties, penalties) {
-			t.Errorf("penalties = %v, want %v", snap.NextEpochPenalties, penalties)
+		if !slices.Equal(snap.NextEpochPenalties, localPenalties) {
+			t.Errorf("penalties = %v, want %v (must ignore forged P+1 %v)", snap.NextEpochPenalties, localPenalties, forgedPenalties)
 		}
-	}
-
-	t.Run("from_afterP", func(t *testing.T) {
-		t.Parallel()
-		tester, pivotHeader, nextHeader := setup(t)
-		defer tester.terminate()
-
-		afterP := []*fetchResult{{Header: nextHeader}}
-		if err := tester.downloader.generatePivotGapSnapshot(pivotHeader, afterP); err != nil {
-			t.Fatalf("generatePivotGapSnapshot(afterP) failed: %v", err)
-		}
-		assertSubnetSnap(t, tester, pivotHeader)
 	})
 
-	t.Run("from_header_chain", func(t *testing.T) {
-		t.Parallel()
-		tester, pivotHeader, nextHeader := setup(t)
-		defer tester.terminate()
-
-		tester.ownHashes = append(tester.ownHashes, nextHeader.Hash())
-		tester.ownHeaders[nextHeader.Hash()] = nextHeader
-		if err := tester.downloader.generatePivotGapSnapshot(pivotHeader, nil); err != nil {
-			t.Fatalf("generatePivotGapSnapshot(header chain) failed: %v", err)
-		}
-		assertSubnetSnap(t, tester, pivotHeader)
-	})
-
-	t.Run("missing_next_header_errors", func(t *testing.T) {
+	t.Run("builder_error_aborts_without_storing", func(t *testing.T) {
 		t.Parallel()
 		tester, pivotHeader, _ := setup(t)
 		defer tester.terminate()
 
-		if err := tester.downloader.generatePivotGapSnapshot(pivotHeader, nil); err == nil {
-			t.Fatal("expected error when subnet P+1 header is unavailable")
+		wantErr := errors.New("missing local history below pivot")
+		tester.buildPivotGapSnapshot = func(_ *state.StateDB, _ *types.Header) (*engine_v2.SnapshotV2, error) {
+			return nil, wantErr
+		}
+		if err := tester.downloader.generatePivotGapSnapshot(pivotHeader); !errors.Is(err, wantErr) {
+			t.Fatalf("generatePivotGapSnapshot error = %v, want %v", err, wantErr)
+		}
+		if has, err := rawdb.HasXdposV2Snapshot(tester.downloader.stateDB, pivotHeader.Hash()); err != nil || has {
+			t.Fatalf("snapshot for pivot 450: has=%v err=%v, want not stored", has, err)
 		}
 	})
 }

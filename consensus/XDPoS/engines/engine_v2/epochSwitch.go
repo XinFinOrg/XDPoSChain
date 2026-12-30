@@ -90,7 +90,7 @@ func (x *XDPoS_v2) getEpochSwitchInfoInternal(chain consensus.ChainReader, heade
 			// with the candidates and kept in the gap block snapshot, read below.
 			penalties = []common.Address{}
 			var snap *SnapshotV2
-			snap, snapErr = x.subnetGapSnapshotForEpochSwitch(chain, h.Number.Uint64(), h.ParentHash, headers)
+			snap, snapErr = x.subnetGapSnapshotForEpochSwitch(chain, h.Number.Uint64(), h.ParentHash, headers, true)
 			if snapErr != nil {
 				// While syncing, snapshots for old blocks may not be built yet, so
 				// subnet penalties can't be derived — expected and benign during

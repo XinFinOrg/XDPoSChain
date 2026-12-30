@@ -1730,7 +1730,7 @@ func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.He
 		if switchHeader == nil {
 			return nil, fmt.Errorf("cannot derive the standby pool of epoch switch block %d: %w", number, consensus.ErrUnknownAncestor)
 		}
-		snap, err = x.subnetGapSnapshotForEpochSwitch(chain, number, switchHeader.ParentHash, nil)
+		snap, err = x.subnetGapSnapshotForEpochSwitch(chain, number, switchHeader.ParentHash, nil, true)
 	} else {
 		snap, err = x.getSnapshot(chain, number, false)
 	}
@@ -1828,11 +1828,12 @@ func (x *XDPoS_v2) GetPreviousPenaltyByHash(chain consensus.ChainReader, hash co
 		}
 		targetNumber := targetEpoch * x.config.Epoch
 		var targetHeader *types.Header
-		// Prefer direct canonical lookup when the current epoch switch is canonical;
+		// Prefer direct canonical lookup only when the database canonical index
+		// matches switchHash (not merely a shadowing verifyChainReader);
 		// otherwise walk parent links so fork queries stay on their own branch.
 		switchNum := currentEpochSwitchInfo.EpochSwitchBlockInfo.Number.Uint64()
 		switchHash := currentEpochSwitchInfo.EpochSwitchBlockInfo.Hash
-		if canon := chain.GetHeaderByNumber(switchNum); canon != nil && canon.Hash() == switchHash {
+		if rawdb.ReadCanonicalHash(x.db, switchNum) == switchHash {
 			targetHeader = chain.GetHeaderByNumber(targetNumber)
 		} else {
 			curHash := switchHash
@@ -1853,6 +1854,9 @@ func (x *XDPoS_v2) GetPreviousPenaltyByHash(chain consensus.ChainReader, hash co
 		penalties, err := x.GetPenalties(chain, targetHeader)
 		if err != nil {
 			log.Error("[GetPreviousPenaltyByHash] failed to get subnet snapshot penalties", "targetEpoch", targetEpoch, "targetNumber", targetNumber, "err", err)
+			if errors.Is(err, consensus.ErrUnknownAncestor) {
+				return nil, fmt.Errorf("%w: subnet snapshot penalties for epoch %d (block %d): %w", consensus.ErrMissingHistoryBlock, targetEpoch, targetNumber, err)
+			}
 			return nil, fmt.Errorf("subnet snapshot penalties for epoch %d (block %d): %w", targetEpoch, targetNumber, err)
 		}
 		return penalties, nil

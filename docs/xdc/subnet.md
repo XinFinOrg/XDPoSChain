@@ -221,12 +221,15 @@ masternode account unlocked as for any XDPoS network.
   the gap block is processed and its snapshot stored: the import keeps the
   blocks before it, reports the local `ErrGapSnapshotUnavailable` condition, and
   resumes on the next import.
-- **Fast sync** takes the penalties of a gap block snapshot from the block
-  after it rather than recomputing them, since it has not imported the bodies of
-  that epoch yet. Full sync recomputes them.
-- **Only full verification checks the published fields.** Like the epoch switch
-  masternodes, `nextValidators` and `penalties` are compared with the local
-  snapshot only when a header is fully verified.
+- **Fast sync** takes the penalties of gap blocks strictly below the pivot from
+  the hash-bound block after each gap block; when the pivot itself is a gap
+  block, it computes the penalties from the committed blocks below the pivot so
+  an unpinned `P+1` header is never trusted. Full sync always recomputes them.
+- **Only full verification checks the published gap+1 fields.** `nextValidators`
+  and `penalties` on a `gap+1` block are compared with the local gap snapshot
+  only when a header is fully verified (whereas epoch switch `validators` are
+  also checked during reduced verification whenever the gap snapshot is already
+  stored).
 - **The penalty constants are fixed**: one block per epoch segment,
   MergeSignRange 15 and RangeReturnSigner 150, as in the other subnet clients.
   The `minimumMinerBlockPerEpoch`, `limitPenaltyEpoch` and `minimumSigningTx` v2

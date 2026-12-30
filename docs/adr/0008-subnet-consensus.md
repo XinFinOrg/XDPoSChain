@@ -36,9 +36,8 @@ and the epoch switch info. A separate engine package would have duplicated
 some 5000 lines that change upstream every week. Mainnet code paths are
 unchanged when the flag is off, which the existing engine tests check.
 
-**The masternode rules are the XDPoS ones.** Where the Go XDC-Subnet client and
-Nethermind's subnet engine disagree, this client keeps the behaviour of XDPoS
-mainnet:
+**Masternode rules align with Nethermind and XDPoS v2.** Where legacy
+XDC-Subnet and Nethermind's subnet engine disagree:
 
 - the epoch switch `validators` are compared with the computed masternodes in
   exact order (`slices.Equal`): `checkSubnetConfig` requires
@@ -91,8 +90,8 @@ header verification reader now opens through the chain it wraps.
   a gap block and the block after it stops at the latter with the local
   `ErrGapSnapshotUnavailable`, keeps the blocks before it, and resumes on the
   next import.
-- The subnet fields of the block after a gap block are only compared with the
-  local snapshot on a full verification, like the epoch switch masternodes.
+- The subnet fields (`nextValidators` and `penalties`) of the block after a gap
+  block are only compared with the local gap snapshot on full verification.
 - The penalty constants (one block, MergeSignRange 15, RangeReturnSigner 150)
   are fixed on a subnet, as in the other subnet clients.
 - The block after a gap block publishes all next-epoch candidates and penalties
