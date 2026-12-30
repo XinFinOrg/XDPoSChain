@@ -566,7 +566,7 @@ var (
 		TIPEpochHalvingBlock:        nil,
 		TIPProportionalRewardBlock:  big.NewInt(50000),
 		TIPFoundationWalletBlock:    big.NewInt(2178900),
-		TIPValidatorOrderBlock:      nil,
+		TIPValidatorOrderBlock:      big.NewInt(2178900),
 		TIPRandomizeDisableBlock:    nil,
 		TIPSignTxRulesBlock:         nil,
 		TRC21IssuerSMC:              common.HexToAddress("0x8c0faeb5C6bEd2129b8674F262Fd45c4e9468bee"),

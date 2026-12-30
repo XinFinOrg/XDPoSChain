@@ -66,7 +66,7 @@ func newMuxTracer(ctx *tracers.Context, cfg json.RawMessage, chainConfig *params
 			OnFault:         t.OnFault,
 			OnGasChangeV2:   t.OnGasChangeV2,
 			OnBalanceChange: t.OnBalanceChange,
-			OnNonceChange:   t.OnNonceChange,
+			OnNonceChangeV2: t.OnNonceChangeV2,
 			OnCodeChange:    t.OnCodeChange,
 			OnStorageChange: t.OnStorageChange,
 			OnLog:           t.OnLog,
@@ -97,7 +97,7 @@ func (t *muxTracer) OnGasChangeV2(old, new tracing.Gas, reason tracing.GasChange
 		if t.OnGasChangeV2 != nil {
 			t.OnGasChangeV2(old, new, reason)
 		} else if t.OnGasChange != nil {
-			t.OnGasChange(old.Regular, new.Regular, reason)
+			t.OnGasChange(old.Execution, new.Execution, reason)
 		}
 	}
 }
@@ -142,9 +142,11 @@ func (t *muxTracer) OnBalanceChange(a common.Address, prev, new *big.Int, reason
 	}
 }
 
-func (t *muxTracer) OnNonceChange(a common.Address, prev, new uint64) {
+func (t *muxTracer) OnNonceChangeV2(a common.Address, prev, new uint64, reason tracing.NonceChangeReason) {
 	for _, t := range t.tracers {
-		if t.OnNonceChange != nil {
+		if t.OnNonceChangeV2 != nil {
+			t.OnNonceChangeV2(a, prev, new, reason)
+		} else if t.OnNonceChange != nil {
 			t.OnNonceChange(a, prev, new)
 		}
 	}

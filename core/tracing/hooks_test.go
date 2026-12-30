@@ -48,7 +48,7 @@ func TestHooksEmitGasChange(t *testing.T) {
 		v2Calls++
 		v2Old, v2New = old, new
 	}
-	old, new := Gas{Regular: 10, State: 1}, Gas{Regular: 5, State: 2}
+	old, new := Gas{Execution: 10, State: 1}, Gas{Execution: 5, State: 2}
 
 	both := &Hooks{OnGasChange: v1, OnGasChangeV2: v2}
 	both.EmitGasChange(old, new, GasChangeCallOpCode)

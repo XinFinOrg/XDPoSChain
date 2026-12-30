@@ -55,6 +55,12 @@ var (
 	// fastTrieProgressKey tracks the number of trie entries imported during fast sync.
 	fastTrieProgressKey = []byte("TrieSync")
 
+	// fastSyncEpochAnchorKey tracks the pivot of a fast sync whose hash the
+	// operator pinned: 8-byte block number, then the 32-byte header hash.
+	// Epoch-switch headers at or below that pivot are authenticated by the hash
+	// chain rather than by a gap snapshot fast sync never downloaded.
+	fastSyncEpochAnchorKey = []byte("FastSyncEpochAnchor")
+
 	// badBlockKey tracks the list of bad blocks seen by local
 	badBlockKey = []byte("InvalidBlock")
 
@@ -114,6 +120,10 @@ var (
 	// has voted in. It is outside xdposV1Prefix and xdposV2Prefix on purpose,
 	// so snapshot prefix scans never see it.
 	xdposV2HighestVotedRoundKey = []byte("XDPoSV2HighestVotedRound")
+
+	// rejectedEpochSwitchPrefix + number (uint64 big endian) + hash records an epoch-switch
+	// header the full check rejected during fast sync. Outside xdposV1Prefix like the key above.
+	rejectedEpochSwitchPrefix = []byte("XDPoSRejectedEpochSwitch")
 
 	randomizeKey         = []byte("randomizeKey")
 	sectionHeadKeyPrefix = []byte("shead")
@@ -312,6 +322,11 @@ func xdposV1Key(hash common.Hash) []byte {
 // xdposV2Key = xdposV2Prefix + hash
 func xdposV2Key(hash common.Hash) []byte {
 	return append(xdposV2Prefix, hash.Bytes()...)
+}
+
+// rejectedEpochSwitchKey = rejectedEpochSwitchPrefix + num (uint64 big endian) + hash
+func rejectedEpochSwitchKey(number uint64, hash common.Hash) []byte {
+	return append(append(rejectedEpochSwitchPrefix, encodeBlockNumber(number)...), hash.Bytes()...)
 }
 
 // sectionHeadKey = sectionHeadKeyPrefix + section (uint64 big endian)

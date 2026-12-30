@@ -51,10 +51,8 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 			// handle genesis block differently as follows
 			masternodes := common.ExtractAddressFromBytes(h.Extra[32 : len(h.Extra)-65])
 			penalties := []common.Address{}
-			standbynodes := []common.Address{}
 			epochSwitchInfo := &types.EpochSwitchInfo{
 				Penalties:      penalties,
-				Standbynodes:   standbynodes,
 				Masternodes:    masternodes,
 				MasternodesLen: len(masternodes),
 				EpochSwitchBlockInfo: &types.BlockInfo{
@@ -76,24 +74,9 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 		}
 
 		penalties := common.ExtractAddressFromBytes(h.Penalties)
-		standbynodes := []common.Address{}
-		snap, err := x.getSnapshot(chain, h.Number.Uint64(), false)
-		if err != nil {
-			// While syncing, snapshots for old blocks may not be built yet, so
-			// standbynodes can't be derived — expected and benign, log at Debug.
-			// At a synced head a missing snapshot is unexpected, so Warn instead.
-			if x.HookSyncing != nil && x.HookSyncing() {
-				log.Debug("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes, fast syncing", "err", err)
-			} else {
-				log.Warn("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes", "err", err)
-			}
-		} else {
-			standbynodes = standbynodesFromSnapshot(snap, masternodes, penalties)
-		}
 
 		epochSwitchInfo := &types.EpochSwitchInfo{
 			Penalties:      penalties,
-			Standbynodes:   standbynodes,
 			Masternodes:    masternodes,
 			MasternodesLen: len(masternodes),
 			EpochSwitchBlockInfo: &types.BlockInfo{

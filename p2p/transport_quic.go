@@ -31,7 +31,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 	"github.com/XinFinOrg/XDPoSChain/p2p/netutil"
-	"github.com/XinFinOrg/XDPoSChain/p2p/quic"
+	p2pquic "github.com/XinFinOrg/XDPoSChain/p2p/quic"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
 )
 
@@ -46,7 +46,7 @@ var errQUICPathChanged = errors.New("quic: remote address changed")
 type quicTransport struct {
 	rmu, wmu sync.Mutex
 	wbuf     bytes.Buffer
-	conn     *quic.Conn
+	conn     *p2pquic.Conn
 	protos   []Protocol // protocols this connection may run
 
 	// admitted is the remote IP the server authorized for this connection.
@@ -54,7 +54,7 @@ type quicTransport struct {
 	admitted netip.Addr
 }
 
-func newQUICTransport(conn *quic.Conn, protos []Protocol, admitted netip.Addr) transport {
+func newQUICTransport(conn *p2pquic.Conn, protos []Protocol, admitted netip.Addr) transport {
 	return &quicTransport{conn: conn, protos: protos, admitted: admitted}
 }
 
@@ -147,6 +147,9 @@ func (q *quicTransport) close(err error) {
 }
 
 func (q *quicTransport) doEncHandshake(prv *ecdsa.PrivateKey) (*enode.Node, error) {
+	if err := q.conn.WaitSession(); err != nil {
+		return nil, err
+	}
 	if err := q.checkPath(); err != nil {
 		return nil, err
 	}
@@ -220,7 +223,7 @@ func signBrowser(r *enr.Record, id enode.ID) (*enode.Node, error) {
 
 // browserNodeFromConn creates the node of a browser peer from its random ID
 // and admitted IP.
-func browserNodeFromConn(conn *quic.Conn, ip netip.Addr) (*enode.Node, error) {
+func browserNodeFromConn(conn *p2pquic.Conn, ip netip.Addr) (*enode.Node, error) {
 	var r enr.Record
 	if ip.Is4() {
 		r.Set(enr.IPv4Addr(ip))

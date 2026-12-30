@@ -1,8 +1,10 @@
 package eth
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"runtime"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/eth/downloader"
 	ethproto "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
+	"github.com/XinFinOrg/XDPoSChain/log"
 )
 
 func noop() error { return nil }
@@ -794,6 +797,65 @@ func TestHandlerStopWaitsForBFTJobs(t *testing.T) {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Stop did not return after the BFT job finished")
+	}
+}
+
+// blockingLogHandler blocks Handle on the record with message msg without
+// serializing other records, unlike TerminalHandler.
+type blockingLogHandler struct {
+	msg     string
+	blocked chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *blockingLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *blockingLogHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == h.msg {
+		h.once.Do(func() { close(h.blocked) })
+		<-h.release
+	}
+	return nil
+}
+
+func (h *blockingLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *blockingLogHandler) WithGroup(string) slog.Handler      { return h }
+
+// TestHandlerStopWaitsForBFTLoop checks that Stop returns only after the BFT
+// loop has finished logging its exit.
+func TestHandlerStopWaitsForBFTLoop(t *testing.T) {
+	prev := log.Root()
+	defer log.SetDefault(prev)
+
+	handler := &blockingLogHandler{msg: "BFT Loop Close", blocked: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseLogs := func() { releaseOnce.Do(func() { close(handler.release) }) }
+	defer releaseLogs()
+	log.SetDefault(log.NewLogger(handler))
+
+	pm, _ := newTestHandlerMust(t, downloader.FullSync, 0, nil, nil)
+	stopped := make(chan struct{})
+	go func() {
+		pm.Stop()
+		close(stopped)
+	}()
+
+	select {
+	case <-handler.blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("BFT loop did not log its exit")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned before the BFT loop finished its exit log")
+	case <-time.After(50 * time.Millisecond):
+	}
+	releaseLogs()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return after the BFT loop exited")
 	}
 }
 

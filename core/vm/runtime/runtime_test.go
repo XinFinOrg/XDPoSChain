@@ -65,7 +65,7 @@ func TestSlotNumBlockContext(t *testing.T) {
 // TestAmsterdamRuntimeGasIncludesStateReservoir pins that the runtime helpers
 // fold the leftover state-gas reservoir into the receipt and the returned gas.
 // A 0->x->0 SSTORE refunds its state charge into the reservoir, so the state
-// dimension nets to zero and the scalar result is only the regular cost.
+// dimension nets to zero and the scalar result is only the execution cost.
 func TestAmsterdamRuntimeGasIncludesStateReservoir(t *testing.T) {
 	const gasLimit = 1_000_000
 	// 4 PUSH1 (3 gas each) + cold slot creation (SSTORE_RESET_GAS) + warm
@@ -236,10 +236,10 @@ func TestRuntimePreAmsterdamKeepsLegacySstoreOriginal(t *testing.T) {
 	}
 }
 
-// TestAmsterdamRuntimeCapsRegularGas pins that the runtime helpers cap the
+// TestAmsterdamRuntimeCapsExecutionGas pins that the runtime helpers cap the
 // execution-gas budget at MaxTxGas under Amsterdam and move the excess into
 // the state reservoir, mirroring the transaction-level split.
-func TestAmsterdamRuntimeCapsRegularGas(t *testing.T) {
+func TestAmsterdamRuntimeCapsExecutionGas(t *testing.T) {
 	const gasLimit = params.MaxTxGas + 1_000_000
 	// GAS; MSTORE(0, gas); RETURN(0, 32)
 	code := []byte{
@@ -247,7 +247,7 @@ func TestAmsterdamRuntimeCapsRegularGas(t *testing.T) {
 		byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
 		byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
 	}
-	// GAS deducts its own cost before pushing the remaining regular gas.
+	// GAS deducts its own cost before pushing the remaining execution gas.
 	wantGas := params.MaxTxGas - vm.GasQuickStep
 	// GAS + 3 PUSH1 + MSTORE (base gas and one word of memory).
 	execUsed := vm.GasQuickStep + 3*vm.GasFastestStep + vm.GasFastestStep + params.MemoryGas
@@ -313,7 +313,7 @@ func TestAmsterdamRuntimeCapsRegularGas(t *testing.T) {
 		}
 		check(t, ret)
 		// The excess above MaxTxGas lives in the state reservoir, so the
-		// helper must hand it back on top of the regular leftover.
+		// helper must hand it back on top of the execution leftover.
 		if *gasUsed != execUsed {
 			t.Errorf("Call receipt gas = %d, want %d", *gasUsed, execUsed)
 		}
@@ -329,7 +329,7 @@ func TestAmsterdamRuntimeCapsRegularGas(t *testing.T) {
 		}
 		check(t, ret)
 		// The receipt also carries the creation charge and code deposit: the
-		// initcode returns 32 bytes, charged one hash word in regular gas and
+		// initcode returns 32 bytes, charged one hash word in execution gas and
 		// the code bytes in state gas.
 		creation := uint64(params.AccountCreationSize * params.CostPerStateByte)
 		deposit := uint64(len(ret))*params.CostPerStateByte + uint64((len(ret)+31)/32)*params.Keccak256WordGas
@@ -665,7 +665,7 @@ func TestAmsterdamRuntimeCallChargesRecipient(t *testing.T) {
 		if _, gasLeft, err := Call(empty, nil, cfg); !errors.Is(err, vm.ErrOutOfGas) {
 			t.Fatalf("Call error = %v, want %v", err, vm.ErrOutOfGas)
 		} else if gasLeft != 0 {
-			t.Errorf("gas left = %d, want 0 (the halt burns the regular dimension)", gasLeft)
+			t.Errorf("gas left = %d, want 0 (the halt burns the execution dimension)", gasLeft)
 		}
 		if enters != 1 || exits != 1 {
 			t.Errorf("trace frames: %d enter, %d exit; want one balanced top-level frame", enters, exits)
@@ -1043,7 +1043,7 @@ func TestAmsterdamRuntimeExecutePrecompileSkipsDelegationCharge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("callTopFrame: %v", err)
 	}
-	if used := cfg.GasLimit - (gasLeft.RegularGas + gasLeft.StateGas); used != params.IdentityBaseGas {
+	if used := cfg.GasLimit - (gasLeft.ExecutionGas + gasLeft.StateGas); used != params.IdentityBaseGas {
 		t.Errorf("gas used = %d, want %d (the precompile cost only)", used, params.IdentityBaseGas)
 	}
 	if statedb.AddressInAccessList(target) {
@@ -1608,8 +1608,8 @@ func TestAmsterdamRuntimeCreateRejectedRestoresEntryGas(t *testing.T) {
 			if receipt.Status != types.ReceiptStatusFailed || receipt.GasUsed != 0 {
 				t.Errorf("receipt = %+v, want failed with gas used 0", receipt)
 			}
-			entry := tracing.Gas{Regular: gasLimit}
-			charged := tracing.Gas{Regular: gasLimit - creation}
+			entry := tracing.Gas{Execution: gasLimit}
+			charged := tracing.Gas{Execution: gasLimit - creation}
 			if want := []gasDelta{{entry, charged}}; !slices.Equal(runtimeChanges, want) {
 				t.Errorf("runtime gas changes = %v, want %v", runtimeChanges, want)
 			}

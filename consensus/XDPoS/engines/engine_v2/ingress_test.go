@@ -1,6 +1,7 @@
 package engine_v2
 
 import (
+	"context"
 	"math/big"
 	"runtime"
 	"sync/atomic"
@@ -151,14 +152,58 @@ func offCurveSignature(t *testing.T, msg common.Hash) types.Signature {
 	return nil
 }
 
+// TestRecoverUniqueSigners_StopsFeedingAfterError checks that a bad signature
+// stops the feeder and the worker pool instead of draining the rest of a
+// certificate larger than NumCPU, and that the canceled feeder does not block.
+func TestRecoverUniqueSigners_StopsFeedingAfterError(t *testing.T) {
+	msg := common.HexToHash("0xabc5")
+	k, _ := crypto.GenerateKey()
+	good := signMsg(t, k, msg)
+	sigs := make([]types.Signature, max(64, 4*runtime.NumCPU()))
+	for i := range sigs {
+		sigs[i] = good
+	}
+	sigs[0] = make(types.Signature, 65)
+
+	// The feeder and the workers race on the cancellation, so repeat a few
+	// times to exercise both the sender and receiver cancellation paths.
+	for range 16 {
+		var calls atomic.Int64
+		recoverFn := func(ctx context.Context, hash common.Hash, sig types.Signature) (common.Address, error) {
+			calls.Add(1)
+			if utils.CheckSignatureFormat(sig) != nil {
+				return recoverSigner(hash, sig)
+			}
+			// Hold the in-flight recoveries until the bad signature cancels
+			// the context, so none of them starts a second one.
+			<-ctx.Done()
+			return recoverSigner(hash, sig)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := recoverUniqueSigners(msg, sigs, recoverFn)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			assert.ErrorIs(t, err, utils.ErrUnrecoverableSignature)
+		case <-time.After(10 * time.Second):
+			t.Fatal("recoverUniqueSigners blocked after a bad signature")
+		}
+		assert.LessOrEqual(t, calls.Load(), int64(min(runtime.NumCPU(), len(sigs))), "processed %d signatures after a bad one", calls.Load())
+	}
+}
+
 // TestRecoverUniqueSigners_BoundsGoroutines checks that recovering a large
-// certificate runs on at most NumCPU goroutines, not one per signature: a
-// peer's syncInfo can carry thousands of them.
+// certificate keeps the worker pool bounded by NumCPU instead of spawning one
+// goroutine per signature: a peer's syncInfo can carry thousands of them.
 func TestRecoverUniqueSigners_BoundsGoroutines(t *testing.T) {
 	msg := common.HexToHash("0xabc4")
 	k, _ := crypto.GenerateKey()
 	sig := signMsg(t, k, msg)
-	sigs := make([]types.Signature, 5000)
+	numCPU := runtime.NumCPU()
+	sigs := make([]types.Signature, max(5000, 32*numCPU))
 	for i := range sigs {
 		sigs[i] = sig
 	}
@@ -188,10 +233,11 @@ func TestRecoverUniqueSigners_BoundsGoroutines(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, unique, 1)
 	assert.Len(t, dups, len(sigs)-1)
-	// errgroup frees a slot just before the goroutine holding it exits, so
-	// the sampler can see a few more than NumCPU at once. One goroutine per
-	// signature would show thousands.
-	if grown, limit := int(peak.Load())-base-1, 8*runtime.NumCPU(); grown > limit {
+	// The worker pool keeps concurrent recoveries at NumCPU, but sampling
+	// runtime.NumGoroutine() can briefly overcount goroutines that are being
+	// scheduled or recycled, so allow a margin below the fixture size; one
+	// goroutine per signature would show the whole fixture.
+	if grown, limit := int(peak.Load())-base-1, max(128, 8*numCPU); grown > limit {
 		t.Fatalf("peak goroutines grew by %d for %d signatures, want at most %d", grown, len(sigs), limit)
 	}
 }
