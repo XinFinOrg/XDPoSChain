@@ -720,6 +720,23 @@ func listenUnhandled(t *testing.T, packets [][]byte) (*UDPv4, <-chan ReadPacket)
 	return udp, unhandled
 }
 
+// nextUnhandled returns the next forwarded packet. It fails the test if none
+// arrives in time or the channel is closed.
+func nextUnhandled(t *testing.T, unhandled <-chan ReadPacket) ReadPacket {
+	t.Helper()
+
+	select {
+	case p, ok := <-unhandled:
+		if !ok {
+			t.Fatal("unhandled channel closed too early")
+		}
+		return p
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for an unhandled packet")
+	}
+	return ReadPacket{}
+}
+
 // This test checks that packets waiting on the Unhandled channel keep their
 // content when readLoop reads the next packet into its buffer.
 func TestUDPv4_unhandledPacketCopy(t *testing.T) {
@@ -729,13 +746,17 @@ func TestUDPv4_unhandledPacketCopy(t *testing.T) {
 	udp, unhandled := listenUnhandled(t, packets)
 
 	// Let both packets queue up before looking at the first one.
+	deadline := time.Now().Add(5 * time.Second)
 	for len(unhandled) < len(packets) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out with %d of %d packets forwarded", len(unhandled), len(packets))
+		}
 		time.Sleep(time.Millisecond)
 	}
 	udp.Close()
 
 	for i, want := range packets {
-		if got := <-unhandled; !bytes.Equal(got.Data, want) {
+		if got := nextUnhandled(t, unhandled); !bytes.Equal(got.Data, want) {
 			t.Errorf("packet %d: got %q, want %q", i, got.Data, want)
 		}
 	}
@@ -754,8 +775,8 @@ func TestUDPv4_unhandledPacketConcurrentRead(t *testing.T) {
 	_, unhandled := listenUnhandled(t, packets)
 
 	for i, want := range packets {
-		if got := <-unhandled; !bytes.Equal(got.Data, want) {
-			t.Fatalf("packet %d: got %x..., want %x...", i, got.Data[:4], want[:4])
+		if got := nextUnhandled(t, unhandled); !bytes.Equal(got.Data, want) {
+			t.Fatalf("packet %d: got %.4x..., want %.4x...", i, got.Data, want)
 		}
 	}
 }
