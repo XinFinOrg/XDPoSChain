@@ -1281,6 +1281,9 @@ func (bc *BlockChain) FastSyncCommitHead(hash common.Hash) error {
 // subnet, computing penalties from the pinned history 1..P-1 avoids trusting an
 // unpinned P+1 header above the pivot.
 func (bc *BlockChain) BuildPivotGapSnapshot(statedb *state.StateDB, header *types.Header) (*engine_v2.SnapshotV2, error) {
+	if statedb == nil || header == nil || header.Number == nil {
+		return nil, fmt.Errorf("cannot build pivot gap snapshot: missing state or header")
+	}
 	engine, ok := bc.engine.(*XDPoS.XDPoS)
 	if !ok || engine.EngineV2 == nil {
 		return nil, fmt.Errorf("cannot build pivot gap snapshot: consensus engine is not XDPoS v2")

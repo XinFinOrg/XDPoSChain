@@ -27,8 +27,8 @@ import (
 // which round and would diverge from Nethermind's XdcSubnetSealValidator. Below
 // the fork on non-subnet chains the lists are compared as sets, the rule those
 // headers were accepted under, so a full sync replays them unchanged.
-func validatorsMatch(config *params.ChainConfig, number *big.Int, expected, actual []common.Address) bool {
-	if config != nil && (config.IsTIPValidatorOrder(number) || config.IsSubnet()) {
+func (x *XDPoS_v2) validatorsMatch(config *params.ChainConfig, number *big.Int, expected, actual []common.Address) bool {
+	if (x != nil && x.config != nil && x.config.IsSubnet) || (config != nil && (config.IsTIPValidatorOrder(number) || config.IsSubnet())) {
 		return slices.Equal(expected, actual)
 	}
 	return utils.CompareSignersLists(expected, actual)
@@ -254,7 +254,7 @@ func (x *XDPoS_v2) VerifyEpochSwitchMasternodes(chain consensus.ChainReader, hea
 		return nil, err
 	}
 	validatorsAddress := common.ExtractAddressFromBytes(header.Validators)
-	if !validatorsMatch(chain.Config(), header.Number, localMasterNodes, validatorsAddress) {
+	if !x.validatorsMatch(chain.Config(), header.Number, localMasterNodes, validatorsAddress) {
 		for i, addr := range localMasterNodes {
 			log.Warn("[verifyHeader] localMasterNodes", "i", i, "addr", addr.Hex())
 		}
@@ -308,7 +308,7 @@ func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, head
 		}
 		maxMasternodes := x.config.V2.Config(uint64(round)).MaxMasternodes
 		expected := subnetMasternodes(snap.NextEpochCandidates, snap.NextEpochPenalties, maxMasternodes)
-		if !validatorsMatch(chain.Config(), header.Number, expected, common.ExtractAddressFromBytes(header.Validators)) {
+		if !x.validatorsMatch(chain.Config(), header.Number, expected, common.ExtractAddressFromBytes(header.Validators)) {
 			return nil, utils.ErrValidatorsNotLegit
 		}
 		return expected, nil
@@ -331,7 +331,7 @@ func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, head
 	if maxMasternodes := x.config.V2.Config(uint64(round)).MaxMasternodes; len(expected) > maxMasternodes {
 		expected = expected[:maxMasternodes]
 	}
-	if !validatorsMatch(chain.Config(), header.Number, expected, common.ExtractAddressFromBytes(header.Validators)) {
+	if !x.validatorsMatch(chain.Config(), header.Number, expected, common.ExtractAddressFromBytes(header.Validators)) {
 		return nil, utils.ErrValidatorsNotLegit
 	}
 	return expected, nil

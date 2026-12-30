@@ -1693,7 +1693,7 @@ func (x *XDPoS_v2) GetMasternodesErr(chain consensus.ChainReader, header *types.
 // On a subnet, penalties live in the epoch's gap snapshot; a snapshot-read
 // failure is returned as an error rather than masked as an empty penalty list.
 func (x *XDPoS_v2) GetPenalties(chain consensus.ChainReader, header *types.Header) ([]common.Address, error) {
-	epochSwitchInfo, snapErr, err := x.getEpochSwitchInfoInternal(chain, []*types.Header{header}, header.Hash())
+	epochSwitchInfo, snapErr, err := x.getEpochSwitchInfoInternal(chain, []*types.Header{header}, header.Hash(), true)
 	if err != nil {
 		log.Error("[GetPenalties] Adaptor v2 getEpochSwitchInfo has error", "err", err)
 		return nil, err
@@ -1710,7 +1710,7 @@ func (x *XDPoS_v2) GetPenalties(chain consensus.ChainReader, header *types.Heade
 // protectors and observers from it, and paying no one would diverge from the
 // network's state root.
 func (x *XDPoS_v2) GetStandbynodes(chain consensus.ChainReader, header *types.Header) ([]common.Address, error) {
-	epochSwitchInfo, snapErr, err := x.getEpochSwitchInfoInternal(chain, []*types.Header{header}, header.Hash())
+	epochSwitchInfo, snapErr, err := x.getEpochSwitchInfoInternal(chain, []*types.Header{header}, header.Hash(), true)
 	if err != nil {
 		return nil, err
 	}
@@ -1800,7 +1800,7 @@ func (x *XDPoS_v2) GetMasternodesByHash(chain consensus.ChainReader, hash common
 // with every header it read present, keeps the empty list it always had: that answer is part
 // of the blocks already on chain.
 func (x *XDPoS_v2) GetPreviousPenaltyByHash(chain consensus.ChainReader, hash common.Hash, limit int) ([]common.Address, error) {
-	currentEpochSwitchInfo, snapErr, err := x.getEpochSwitchInfoInternal(chain, nil, hash)
+	currentEpochSwitchInfo, snapErr, err := x.getEpochSwitchInfoInternal(chain, nil, hash, true)
 	if errors.Is(err, errEpochSwitchHeaderNotFound) {
 		// hash is a block of this node's own chain, so a header the walk cannot read is
 		// missing history rather than a fault of the block under verification.
@@ -1811,6 +1811,9 @@ func (x *XDPoS_v2) GetPreviousPenaltyByHash(chain consensus.ChainReader, hash co
 	}
 	if limit == 0 {
 		if x.config.IsSubnet && snapErr != nil {
+			if errors.Is(snapErr, consensus.ErrUnknownAncestor) {
+				return nil, fmt.Errorf("%w: subnet snapshot penalties of %s: %w", consensus.ErrMissingHistoryBlock, hash.Hex(), snapErr)
+			}
 			return nil, fmt.Errorf("subnet snapshot penalties of %s: %w", hash.Hex(), snapErr)
 		}
 		return currentEpochSwitchInfo.Penalties, nil
