@@ -183,29 +183,45 @@ func TestSubnetHeaderVerification(t *testing.T) {
 		t.Fatalf("gap+1 with reordered candidates: %v", err)
 	}
 
-	// The epoch switch masternodes are compared as a set too, as on mainnet,
-	// and the leader check uses the validated header.Validators order for both
-	// fullVerify=true and fullVerify=false.
+	// Epoch switch masternodes must match the computed candidate order exactly
+	// (TIPValidatorOrderBlock = 0), matching Nethermind's XdcSubnetSealValidator.
+	// Any permutation is rejected on both full and reduced verification, including
+	// when a non-leader places itself at leaderIndex and seals the header.
 	h.extend(testEpoch-1, nil)
 	reorderedWrongLeader := h.buildBlock(h.head(), blockOpts{mutate: func(hd *types.Header) {
 		addrs := common.ExtractAddressFromBytes(hd.Validators)
 		addrs[0], addrs[1] = addrs[1], addrs[0]
 		hd.Validators = types.PackAddresses(addrs)
 	}})
-	expect("epoch switch with reordered validators and stale leader", reorderedWrongLeader, utils.ErrNotItsTurn)
-	if err := h.engine.VerifyHeader(h.bc, reorderedWrongLeader.Header(), false); !errors.Is(err, utils.ErrNotItsTurn) {
-		t.Fatalf("fullVerify=false on reordered wrong leader: got %v, want %v", err, utils.ErrNotItsTurn)
+	expect("epoch switch with reordered validators (0,1 swap)", reorderedWrongLeader, utils.ErrValidatorsNotLegit)
+	if err := h.engine.VerifyHeader(h.bc, reorderedWrongLeader.Header(), false); !errors.Is(err, utils.ErrValidatorsNotLegit) {
+		t.Fatalf("fullVerify=false on reordered (0,1 swap): got %v, want %v", err, utils.ErrValidatorsNotLegit)
 	}
 	reorderedSwitch := h.buildBlock(h.head(), blockOpts{mutate: func(hd *types.Header) {
 		addrs := common.ExtractAddressFromBytes(hd.Validators)
 		addrs[2], addrs[3] = addrs[3], addrs[2]
 		hd.Validators = types.PackAddresses(addrs)
 	}})
-	if err := verify(reorderedSwitch); err != nil {
-		t.Fatalf("epoch switch with reordered validators (fullVerify=true): %v", err)
+	expect("epoch switch with reordered validators (2,3 swap)", reorderedSwitch, utils.ErrValidatorsNotLegit)
+	if err := h.engine.VerifyHeader(h.bc, reorderedSwitch.Header(), false); !errors.Is(err, utils.ErrValidatorsNotLegit) {
+		t.Fatalf("fullVerify=false on reordered (2,3 swap): got %v, want %v", err, utils.ErrValidatorsNotLegit)
 	}
-	if err := h.engine.VerifyHeader(h.bc, reorderedSwitch.Header(), false); err != nil {
-		t.Fatalf("epoch switch with reordered validators (fullVerify=false): %v", err)
+	// Adversarial case: a non-leader swaps itself into leaderIndex and seals
+	// the epoch switch with its own key.
+	selfPromoted := h.buildBlock(h.head(), blockOpts{})
+	selfHdr := selfPromoted.Header()
+	addrs := common.ExtractAddressFromBytes(selfHdr.Validators)
+	round := h.round[selfPromoted.Hash()]
+	leaderIdx := int(uint64(round) % testEpoch % uint64(len(addrs)))
+	otherIdx := (leaderIdx + 1) % len(addrs)
+	nonLeader := h.byAddr[addrs[otherIdx]]
+	addrs[leaderIdx], addrs[otherIdx] = addrs[otherIdx], addrs[leaderIdx]
+	selfHdr.Validators = types.PackAddresses(addrs)
+	selfHdr.Coinbase = nonLeader.addr
+	h.seal(selfHdr, nonLeader.key)
+	expect("epoch switch with non-leader self-promotion", types.NewBlockWithHeader(selfHdr), utils.ErrValidatorsNotLegit)
+	if err := h.engine.VerifyHeader(h.bc, selfHdr, false); !errors.Is(err, utils.ErrValidatorsNotLegit) {
+		t.Fatalf("fullVerify=false on non-leader self-promotion: got %v, want %v", err, utils.ErrValidatorsNotLegit)
 	}
 	expect("epoch switch missing a masternode", h.buildBlock(h.head(), blockOpts{mutate: func(hd *types.Header) {
 		hd.Validators = types.PackAddresses(candidates[:3])
@@ -572,5 +588,42 @@ func TestSubnetGetStandbynodes(t *testing.T) {
 	defer coldEngine.Close()
 	if _, err := coldEngine.EngineV2.GetStandbynodes(headerOnlyReader{h.bc}, head); !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
 		t.Fatalf("GetStandbynodes with missing snapshot = %v, want %v (gap %d)", err, consensus.ErrGapSnapshotUnavailable, gapHeader.Number)
+	}
+}
+
+// TestSubnetReducedVerifyEpochSwitchWithPenalties verifies that reduced header
+// verification (fullVerify=false) on a subnet derives the expected epoch-switch
+// masternode list from the gap snapshot's NextEpochCandidates minus
+// NextEpochPenalties in exact order, rather than reading header.Penalties.
+func TestSubnetReducedVerifyEpochSwitchWithPenalties(t *testing.T) {
+	// 5 candidates, cap 4. Node 1 goes offline so epoch 2 penalizes node 1 and
+	// promotes node 4 -> expected masternodes [0, 2, 3, 4].
+	h := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
+	h.offline[h.nodes[1].addr] = true
+	h.extend(2*testEpoch-1, nil)
+
+	good := h.buildBlock(h.head(), blockOpts{})
+	if err := h.engine.VerifyHeader(h.bc, good.Header(), false); err != nil {
+		t.Fatalf("fullVerify=false rejected honest penalized epoch switch: %v", err)
+	}
+
+	// Including the penalized node instead of promoted node 4 must be rejected.
+	withPenalized := h.buildBlock(h.head(), blockOpts{mutate: func(hd *types.Header) {
+		hd.Validators = types.PackAddresses([]common.Address{
+			h.nodes[0].addr, h.nodes[1].addr, h.nodes[2].addr, h.nodes[3].addr,
+		})
+	}})
+	if err := h.engine.VerifyHeader(h.bc, withPenalized.Header(), false); !errors.Is(err, utils.ErrValidatorsNotLegit) {
+		t.Fatalf("fullVerify=false with penalized node = %v, want %v", err, utils.ErrValidatorsNotLegit)
+	}
+
+	// Permuting the valid masternode order must also be rejected on reduced verify.
+	reordered := h.buildBlock(h.head(), blockOpts{mutate: func(hd *types.Header) {
+		addrs := common.ExtractAddressFromBytes(hd.Validators)
+		addrs[2], addrs[3] = addrs[3], addrs[2]
+		hd.Validators = types.PackAddresses(addrs)
+	}})
+	if err := h.engine.VerifyHeader(h.bc, reordered.Header(), false); !errors.Is(err, utils.ErrValidatorsNotLegit) {
+		t.Fatalf("fullVerify=false with reordered validators = %v, want %v", err, utils.ErrValidatorsNotLegit)
 	}
 }

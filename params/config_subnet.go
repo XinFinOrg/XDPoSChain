@@ -44,6 +44,9 @@ func (c *ChainConfig) IsSubnet() bool {
 //     be neither hashed nor sent to peers.
 //   - The masternode reward is the flat legacy one: no halving
 //     (TIPNoHalvingMNRewardBlock is 0) and none of the tiered reward forks.
+//   - Epoch-switch validator lists match in exact order from genesis
+//     (TIPValidatorOrderBlock is 0), matching Nethermind's XdcSubnetSealValidator
+//     and preventing a proposer from permuting the next epoch's leader schedule.
 //   - Every v2 config caps the masternodes (maxMasternodes > 0), which the
 //     subnet applies to its candidates at each epoch switch.
 func (c *ChainConfig) checkSubnetConfig() error {
@@ -80,6 +83,9 @@ func (c *ChainConfig) checkSubnetConfig() error {
 	}
 	if c.TIPNoHalvingMNRewardBlock == nil || c.TIPNoHalvingMNRewardBlock.Sign() != 0 {
 		return fmt.Errorf("%w: TIPNoHalvingMNRewardBlock must be 0, the subnet reward does not halve", ErrInvalidSubnetConfig)
+	}
+	if c.TIPValidatorOrderBlock == nil || c.TIPValidatorOrderBlock.Sign() != 0 {
+		return fmt.Errorf("%w: TIPValidatorOrderBlock must be 0, the subnet enforces exact epoch-switch validator order", ErrInvalidSubnetConfig)
 	}
 	for _, fork := range []struct {
 		name  string

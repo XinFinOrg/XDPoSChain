@@ -94,6 +94,7 @@ func subnetTestConfig(maxMasternodes int) *params.ChainConfig {
 	cfg.TIPEpochHalvingBlock = nil
 	cfg.TIPUpgradePenaltyBlock = nil
 	cfg.TIPNoHalvingMNRewardBlock = big.NewInt(0)
+	cfg.TIPValidatorOrderBlock = big.NewInt(0)
 
 	v2cfg := params.LocalnetV2Configs[0].Clone()
 	v2cfg.MaxMasternodes = maxMasternodes

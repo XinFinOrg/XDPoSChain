@@ -438,6 +438,7 @@ func TestGeneratePivotGapSnapshotSubnet(t *testing.T) {
 		cfg.XDPoS.Gap = 450
 		cfg.XDPoS.IsSubnet = true
 		cfg.XDPoS.V2.SwitchBlock = big.NewInt(0)
+		cfg.TIPValidatorOrderBlock = big.NewInt(0)
 		tester.configOverride = cfg
 
 		// Seed the synced pivot state trie into the tester's stateDB.

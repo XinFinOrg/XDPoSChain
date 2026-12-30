@@ -37,6 +37,7 @@ func validSubnetConfig() *ChainConfig {
 	cfg.TIPProportionalRewardBlock = nil
 	cfg.TIPEpochHalvingBlock = nil
 	cfg.TIPNoHalvingMNRewardBlock = big.NewInt(0)
+	cfg.TIPValidatorOrderBlock = big.NewInt(0)
 	cfg.XDPoS.IsSubnet = true
 	return cfg
 }
@@ -61,6 +62,8 @@ func TestSubnetConfigValidation(t *testing.T) {
 		{"amsterdam", func(c *ChainConfig) { c.AmsterdamBlock = big.NewInt(0) }},
 		{"halving reward", func(c *ChainConfig) { c.TIPNoHalvingMNRewardBlock = nil }},
 		{"late no-halving", func(c *ChainConfig) { c.TIPNoHalvingMNRewardBlock = big.NewInt(10) }},
+		{"validator order unset", func(c *ChainConfig) { c.TIPValidatorOrderBlock = nil }},
+		{"late validator order", func(c *ChainConfig) { c.TIPValidatorOrderBlock = big.NewInt(10) }},
 		{"fixed reward", func(c *ChainConfig) { c.TIPFixedRewardBlock = big.NewInt(0) }},
 		{"proportional reward", func(c *ChainConfig) { c.TIPProportionalRewardBlock = big.NewInt(0) }},
 		{"epoch halving", func(c *ChainConfig) { c.TIPEpochHalvingBlock = big.NewInt(0) }},

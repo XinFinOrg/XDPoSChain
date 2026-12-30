@@ -26,7 +26,7 @@ is the fraction of masternodes that must sign) and the same leader rotation,
 | Penalties computed | at the epoch switch | at the gap block, stored in its snapshot |
 | Penalties published | `penalties` of the epoch switch header | `penalties` of the block after the gap block |
 | Next-epoch candidates published | nowhere | `nextValidators` of the block after the gap block |
-| Epoch switch `validators` | candidates minus penalties, compared as a set | candidates minus penalties, compared as a set |
+| Epoch switch `validators` | candidates minus penalties, exact order from `tipValidatorOrderBlock` | candidates minus penalties, exact order (`tipValidatorOrderBlock` = 0) |
 | Header layout | legacy | subnet (see below) |
 | EIP-1559 | optional | off |
 | Reward | per fork schedule | flat, no halving, masternodes of the epoch switch header |
@@ -43,8 +43,9 @@ With `E = epoch` and `G = gap`:
 - **Epoch switch** `n % E == 0`. `validators` holds the masternodes of the new
   epoch: the snapshot candidates of gap block `n - G` without its penalties, in
   candidate order, capped at `maxMasternodes`. Peers compare the list with
-  their own as a set, as on mainnet; the order written in the header then
-  decides the leader of each round of the epoch.
+  their own in exact order (`tipValidatorOrderBlock` is 0), matching
+  Nethermind's subnet engine, and that order decides the leader of each round
+  of the epoch.
 
 **Penalties.** At gap block `g`, the node walks back from `g - 1` to the
 previous gap block (block 1 for the first epochs), counting the blocks each
@@ -92,6 +93,8 @@ addresses), the config check enforces:
 - `tipNoHalvingMNRewardBlock` is 0 and the tiered reward forks
   (`tipFixedRewardBlock`, `tipProportionalRewardBlock`, `tipEpochHalvingBlock`)
   are unset;
+- `tipValidatorOrderBlock` is 0, so epoch-switch `validators` are checked in
+  exact order from genesis;
 - every v2 config has a positive `maxMasternodes`.
 
 `networkName` and `denom` are optional and only reported by
@@ -109,7 +112,7 @@ from the subnet genesis tool):
   "shanghaiBlock": 0,
   "eip1559Block": null, "cancunBlock": null, "pragueBlock": null, "osakaBlock": null,
   "tip2019Block": 0, "tipSigningBlock": 0, "tipIncreaseMasternodesBlock": 0,
-  "tipNoHalvingMNRewardBlock": 0, "tipTRC21FeeBlock": 0, "gas50xBlock": 0,
+  "tipNoHalvingMNRewardBlock": 0, "tipValidatorOrderBlock": 0, "tipTRC21FeeBlock": 0, "gas50xBlock": 0,
   "trc21IssuerSMC": "0x8c0faeb5C6bEd2129b8674F262Fd45c4e9468bee",
   "xdcxListingSMC": "0xDE34dD0f536170993E8CFF639DdFfCF1A85D3E53",
   "relayerRegistrationSMC": "0x16c63b79f9C8784168103C0b74E6A59EC2de4a02",
@@ -234,11 +237,10 @@ masternode account unlocked as for any XDPoS network.
 - **Equal stakes.** Equal-stake candidates are ordered by the XDPoS sort, the
   frozen pre-1.19 `sort.Slice`, which XDC-Subnet and Nethermind (`XdcSort`) use
   too, so every client derives the same masternode order.
-- **Nethermind's order check.** Nethermind's subnet engine requires the epoch
-  switch `validators` in exactly the computed order, while this client, like
-  XDPoS mainnet and XDC-Subnet, compares them as a set. Blocks from honest
-  producers pass both; a block listing the masternodes in another order would
-  be accepted by this client and rejected by Nethermind nodes.
+- **Validator order check.** Both this client (with `tipValidatorOrderBlock: 0`)
+  and Nethermind's subnet engine require the epoch switch `validators` in
+  exactly the computed candidate order, so a proposer cannot permute the next
+  epoch's leader schedule or split a mixed Go/Nethermind subnet.
 - **Masternode cap.** Set `maxMasternodes` to 108 to match XDC-Subnet, which
   ignores the config and always caps at 108.
 - **Nodes and threshold.** A quorum certificate needs

@@ -18,6 +18,7 @@ package subnet_tests
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"slices"
 	"testing"
@@ -26,6 +27,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/core"
+	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
@@ -307,6 +309,19 @@ func TestSubnetRPCCandidatesAndHistoricalPenalties(t *testing.T) {
 	if prev0, err := h.engine.EngineV2.GetPreviousPenaltyByHash(h.bc, headHash, 3); err != nil || len(prev0) != 0 {
 		t.Fatalf("GetPreviousPenaltyByHash(limit=3 -> epoch 0) = %v, err=%v, want empty", prev0, err)
 	}
+	// Missing subnet gap snapshot on limit=0 must return an error, not empty penalties.
+	coldEngine, err := XDPoS.New(h.config, rawdb.NewMemoryDatabase())
+	if err != nil {
+		t.Fatalf("XDPoS.New failed: %v", err)
+	}
+	defer coldEngine.Close()
+	if _, err := coldEngine.EngineV2.GetPreviousPenaltyByHash(headerOnlyReader{h.bc}, headHash, 0); !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+		t.Fatalf("GetPreviousPenaltyByHash(limit=0, missing snapshot) = %v, want %v", err, consensus.ErrGapSnapshotUnavailable)
+	}
+	// Missing target epoch switch header must surface ErrMissingHistoryBlock.
+	if _, err := h.engine.EngineV2.GetPreviousPenaltyByHash(missingNumberReader{h.bc, 2 * testEpoch}, headHash, 1); !errors.Is(err, consensus.ErrMissingHistoryBlock) {
+		t.Fatalf("GetPreviousPenaltyByHash(limit=1, missing target) = %v, want %v", err, consensus.ErrMissingHistoryBlock)
+	}
 
 	// 2. Wire a minimal ethapi.BlockChainAPI backed by our real subnet chain.
 	api := ethapi.NewBlockChainAPI(&subnetAPIBackend{bc: h.bc, engine: h.engine}, h.bc)
@@ -391,4 +406,16 @@ func (b *subnetAPIBackend) StateAndHeaderByNumber(_ context.Context, num rpc.Blo
 	}
 	st, err := b.bc.StateAt(hdr.Root)
 	return st, hdr, err
+}
+
+type missingNumberReader struct {
+	consensus.ChainReader
+	missing uint64
+}
+
+func (r missingNumberReader) GetHeaderByNumber(number uint64) *types.Header {
+	if number == r.missing {
+		return nil
+	}
+	return r.ChainReader.GetHeaderByNumber(number)
 }

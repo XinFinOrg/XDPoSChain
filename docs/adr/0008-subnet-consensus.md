@@ -26,7 +26,8 @@ digest and the compatibility check cover it, so a stored chain cannot change
 it. Subnet configs are not backfilled from the built-in networks.
 `params.checkSubnetConfig` rejects the configs the rules cannot run on: v2 not
 from genesis, `gap < 2` or `epoch - gap < 2`, EIP-1559 or post-Shanghai forks
-on, halving or tiered rewards, no masternode cap.
+on, halving or tiered rewards, `tipValidatorOrderBlock` not 0, no masternode
+cap.
 
 **The subnet rules branch inside `engine_v2`.** They live in
 `engine_v2/subnet.go` and are reached from a few branch points: epoch
@@ -39,13 +40,13 @@ unchanged when the flag is off, which the existing engine tests check.
 Nethermind's subnet engine disagree, this client keeps the behaviour of XDPoS
 mainnet:
 
-- the epoch switch `validators` are compared with the computed masternodes as
-  a set (`utils.CompareSignersLists`), as on mainnet, in XDC-Subnet and in
-  Nethermind's mainnet engine. Nethermind's subnet engine alone requires the
-  exact order (`SequenceEqual` in `XdcSubnetSealValidator`), with no recorded
-  reason. Honest producers all write the candidate order, so both checks
-  accept their blocks, but a reordered list would be accepted here and
-  rejected by Nethermind until it switches to `ListsAreEqual`;
+- the epoch switch `validators` are compared with the computed masternodes in
+  exact order (`slices.Equal`): `checkSubnetConfig` requires
+  `TIPValidatorOrderBlock` to be 0 and `validatorsMatch` enforces exact order
+  on subnets from genesis. This matches Nethermind's `XdcSubnetSealValidator`
+  (`SequenceEqual`) and prevents a proposer (or a non-leader placing itself at
+  the current leader index) from choosing the next epoch's leader schedule or
+  splitting a mixed Go/Nethermind subnet;
 - the masternode cap is the v2 config's `maxMasternodes`, as on mainnet and in
   Nethermind (XDC-Subnet hardcodes 108, which is what the generator's genesis
   should set).

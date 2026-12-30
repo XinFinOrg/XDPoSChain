@@ -20,13 +20,15 @@ import (
 )
 
 // validatorsMatch reports whether an epoch-switch header's validator list
-// matches the list this node derives. From TIPValidatorOrderBlock on, the order
-// has to match too: it is the next epoch's leader schedule, so a permutation of
-// the right set would let the proposer choose who leads which round. Below the
-// fork the lists are compared as sets, the rule those headers were accepted
-// under, so a full sync replays them unchanged.
+// matches the list this node derives. From TIPValidatorOrderBlock on (and
+// always on subnets, whose config check also requires TIPValidatorOrderBlock
+// to be 0), the order has to match too: it is the next epoch's leader schedule,
+// so a permutation of the right set would let the proposer choose who leads
+// which round and would diverge from Nethermind's XdcSubnetSealValidator. Below
+// the fork on non-subnet chains the lists are compared as sets, the rule those
+// headers were accepted under, so a full sync replays them unchanged.
 func validatorsMatch(config *params.ChainConfig, number *big.Int, expected, actual []common.Address) bool {
-	if config.IsTIPValidatorOrder(number) {
+	if config.IsTIPValidatorOrder(number) || config.IsSubnet() {
 		return slices.Equal(expected, actual)
 	}
 	return utils.CompareSignersLists(expected, actual)
@@ -273,9 +275,6 @@ func (x *XDPoS_v2) VerifyEpochSwitchMasternodes(chain consensus.ChainReader, hea
 		}
 		return nil, utils.ErrPenaltiesNotLegit
 	}
-	if x.config.IsSubnet {
-		return validatorsAddress, nil
-	}
 	return localMasterNodes, nil
 }
 
@@ -309,11 +308,10 @@ func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, head
 		}
 		maxMasternodes := x.config.V2.Config(uint64(round)).MaxMasternodes
 		expected := subnetMasternodes(snap.NextEpochCandidates, snap.NextEpochPenalties, maxMasternodes)
-		validatorsAddress := common.ExtractAddressFromBytes(header.Validators)
-		if !validatorsMatch(chain.Config(), header.Number, expected, validatorsAddress) {
+		if !validatorsMatch(chain.Config(), header.Number, expected, common.ExtractAddressFromBytes(header.Validators)) {
 			return nil, utils.ErrValidatorsNotLegit
 		}
-		return validatorsAddress, nil
+		return expected, nil
 	}
 	penalties := common.ExtractAddressFromBytes(header.Penalties)
 	// calcMasternodes never assigns penalties to the first v2 block.
