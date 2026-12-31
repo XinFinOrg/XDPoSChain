@@ -602,6 +602,9 @@ func TestServerSetupConn(t *testing.T) {
 			if !errors.Is(test.tt.closeErr, test.wantCloseErr) {
 				t.Errorf("test %d: close error mismatch: got %q, want %q", i, test.tt.closeErr, test.wantCloseErr)
 			}
+			if test.tt.encHandshakeErr != nil && !errors.Is(test.tt.closeErr, errEncHandshakeError) {
+				t.Errorf("test %d: close error %q does not wrap %q", i, test.tt.closeErr, errEncHandshakeError)
+			}
 			if test.tt.calls != test.wantCalls {
 				t.Errorf("test %d: calls mismatch: got %q, want %q", i, test.tt.calls, test.wantCalls)
 			}

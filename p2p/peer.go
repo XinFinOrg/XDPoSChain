@@ -39,6 +39,12 @@ import (
 
 var (
 	ErrShuttingDown = errors.New("shutting down")
+
+	// peerLiveTick is overridden in tests to drive the one-minute liveness timer.
+	peerLiveTick = func() (<-chan time.Time, func()) {
+		t := time.NewTimer(time.Minute)
+		return t.C, func() { t.Stop() }
+	}
 )
 
 const (
@@ -251,6 +257,8 @@ func (p *Peer) run() (remoteRequested bool, err error, selectedReason DiscReason
 	if !p.rw.isBrowser() {
 		p.wg.Go(p.pingLoop)
 	}
+	live1min, stopLive1Min := peerLiveTick()
+	defer stopLive1Min()
 
 	// Start all protocol handlers.
 	writeStart <- struct{}{}
@@ -277,6 +285,12 @@ loop:
 		case err = <-p.disc:
 			selectedReason = discReasonForError(err)
 			break loop
+		case <-live1min:
+			if p.Inbound() {
+				serve1MinSuccessMeter.Mark(1)
+			} else {
+				dial1MinSuccessMeter.Mark(1)
+			}
 		}
 	}
 	close(p.closed)
