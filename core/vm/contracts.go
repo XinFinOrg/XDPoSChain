@@ -264,7 +264,7 @@ func ActivePrecompiles(rules params.Rules) []common.Address {
 // - the returned bytes,
 // - the remaining gas budget,
 // - any error that occurred
-func RunPrecompiledContract(evm *EVM, p PrecompiledContract, input []byte, gas GasBudget, logger *tracing.Hooks) (ret []byte, remainingGas GasBudget, err error) {
+func RunPrecompiledContract(evm *EVM, p PrecompiledContract, address common.Address, input []byte, gas GasBudget, logger *tracing.Hooks) (ret []byte, remainingGas GasBudget, err error) {
 	if evm != nil {
 		if evm.chainConfig.IsTIPXDCXReceiver(evm.Context.BlockNumber) {
 			switch p := p.(type) {
@@ -283,6 +283,11 @@ func RunPrecompiledContract(evm *EVM, p PrecompiledContract, input []byte, gas G
 	}
 	if logger.HasGasHook() {
 		logger.EmitGasChange(prior.AsTracing(), gas.AsTracing(), tracing.GasChangeCallPrecompiledContract)
+	}
+	// Touch the precompile for block-level accessList recording once Amsterdam
+	// fork is activated.
+	if evm != nil && evm.chainRules.IsAmsterdam {
+		evm.StateDB.Touch(address)
 	}
 	output, err := p.Run(input)
 	return output, gas, err

@@ -171,7 +171,7 @@ func (eth *Ethereum) StateAtBlock(ctx context.Context, block *types.Block, reexe
 		if current = eth.blockchain.GetBlockByNumber(next); current == nil {
 			return nil, nil, fmt.Errorf("block #%d not found", next)
 		}
-		_, _, _, err := eth.blockchain.Processor().Process(current, statedb, nil, vm.Config{}, nil)
+		_, _, _, _, err := eth.blockchain.Processor().Process(current, statedb, nil, vm.Config{}, nil)
 		if err != nil {
 			return nil, nil, fmt.Errorf("processing block %d failed: %v", current.NumberU64(), err)
 		}
@@ -270,7 +270,7 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 		//
 		// The replay finalises the pending state once per transaction itself, the way block
 		// processing does, so there is nothing left to commit here.
-		statedb.SetTxContext(tx.Hash(), idx)
+		statedb.SetTxContext(tx.Hash(), idx, uint32(idx+1))
 		if err := core.ApplyTransactionForReplay(msg, core.NewGasPool(tx.Gas()), block.Number(), tx, evm, balance); err != nil {
 			// An EVM this replay cannot use is a problem of this caller, not of the
 			// transaction: report it as it is instead of blaming the transaction.

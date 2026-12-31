@@ -856,6 +856,9 @@ func (g *Genesis) toBlockWithRoot(root common.Hash) *types.Block {
 			head.BaseFee = params.BaseFeeForBlock(g.Config, common.Big0)
 		}
 	}
+	if g.Config != nil && g.Config.IsAmsterdam(common.Big0) {
+		head.BlockAccessListHash = &types.EmptyBlockAccessListHash
+	}
 	return types.NewBlock(head, nil, nil, trie.NewStackTrie(nil))
 }
 

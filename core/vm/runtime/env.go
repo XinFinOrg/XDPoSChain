@@ -19,6 +19,7 @@ package runtime
 import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core"
+	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
@@ -60,6 +61,12 @@ func newInvocationStateDB(db vm.StateDB) *invocationStateDB {
 		slots:   make(map[storageSlot]invocationSlot),
 		priced:  make(map[storageSlot]common.Hash),
 	}
+}
+
+// AccessListState exposes the wrapped StateDB to state.NewTracerView.
+func (db *invocationStateDB) AccessListState() *state.StateDB {
+	s, _ := db.StateDB.(*state.StateDB)
+	return s
 }
 
 // ResetInvocationState starts a new invocation storage-original scope.

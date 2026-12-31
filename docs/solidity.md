@@ -54,6 +54,20 @@ Amsterdam installs the deterministic deployment factory (the keyless CREATE2 fac
 
 No network schedules Amsterdam yet. Mainnet and testnet already carry this runtime code at the standard address from their historical keyless deployment, with a nonzero nonce, so deployment tooling can use it there today and the Amsterdam install is a no-op on both; a chain that activates Amsterdam without the account gets it from the first Amsterdam-active block instead. CREATE2 calls through the factory produce the same addresses as on other EVM chains. The caveats in note 7 above still apply: Amsterdam is not a sound compiler target until EIP-8037 and EIP-8038 land.
 
+## Amsterdam / EIP-7928
+
+Amsterdam blocks carry an EIP-7928 block-level access list. The list is validated against the header `blockAccessListHash` field and its item count is bounded by the block gas limit (`params.BALItemCost`). The header JSON output uses the key `blockAccessListHash` when the field is present; headers of chains that have not scheduled Amsterdam are unchanged and do not carry the field. When Amsterdam is active at genesis, including `--dev`, the genesis header carries the empty-list hash but no attached list, and reading genesis returns no list because nil lists are not written to the database. Fast sync writes bodies and receipts without computing or storing access lists, so historical Amsterdam blocks imported by fast sync may have no stored list.
+
+Local deviations from upstream go-ethereum:
+
+- The XDC block-level hooks run at block access index 0 and are recorded in the list: the TIPSigning account removal, the Multicall3 and EIP-7997 factory installs, and the EIP-2935 history update. The EIP-7997 factory install is therefore part of the block access list.
+- Sign transactions to the block signers address do not enter the EVM; their explicit sender nonce change is recorded in the list.
+- The list stays in the key-value database; this fork has no chain freezer. No wire exchange of lists (EIP-8159), BAL-based snap sync (EIP-8189) or RPC endpoint that serves a list is implemented yet.
+- JSON-encoded access lists reject a `blockAccessIndex` above 32 bits instead of truncating it, and validation rejects nil storage keys instead of dereferencing them; `Block.BlockAccessListHash` returns a copy of the header field.
+- The ordinary transaction path calls the coinbase owner lookup before `BeginBlockAccessList`, so `GetOwner` is excluded from the list. Reads served from the process-local TRC21 fee-capacity cache and validation reads on throwaway state copies are not recorded either, because recording a cache-dependent read would make the list depend on cache state and validation reads are not part of the state transition.
+
+No public network schedules Amsterdam yet, so the header field is absent on every public network today; only the built-in `--dev` configuration and the default simulated backend created by `simulated.New` (which uses `params.AllEthashProtocolChanges`) activate Amsterdam at genesis. Compiler guidance is unchanged: keep targeting `cancun` or `prague` as described in note 7 until the remaining Amsterdam pieces land.
+
 ## Special variables
 
 ### block.prevrandao

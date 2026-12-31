@@ -29,6 +29,30 @@ import (
 	"github.com/holiman/uint256"
 )
 
+// TestTracerViewSuppressesAccessListThroughInvocationStateDB pins that the
+// runtime state adapter exposes its underlying StateDB so tracer reads do not
+// extend the block access list.
+func TestTracerViewSuppressesAccessListThroughInvocationStateDB(t *testing.T) {
+	config := params.TestChainConfig.Clone()
+	config.AmsterdamBlock = big.NewInt(0)
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	if err != nil {
+		t.Fatalf("failed to create state: %v", err)
+	}
+	evm := NewEnv(&Config{ChainConfig: config, BlockNumber: big.NewInt(1), State: statedb})
+	rules := config.Rules(big.NewInt(1))
+	statedb.Prepare(rules, common.Address{}, common.Address{}, nil, nil, nil)
+	view := evm.GetVMContext().StateDB
+	view.GetBalance(common.HexToAddress("0x00000000000000000000000000000000000000aa"))
+	list := statedb.Finalise(true)
+	if list == nil {
+		t.Fatal("access list missing after Amsterdam Prepare")
+	}
+	if len(list.Accounts) != 0 {
+		t.Fatalf("tracer read recorded %d accounts in access list", len(list.Accounts))
+	}
+}
+
 // TestInvocationStateDBRefundIgnoresCallbackWrite pins that an embedder
 // callback writing cfg.State directly does not turn a later SSTORE into a
 // state-gas refund the invocation never paid.

@@ -533,6 +533,63 @@ func TestApplyMessageEIP2780Intrinsic(t *testing.T) {
 	}
 }
 
+func TestApplyMessageZeroFeeCoinbaseTouch(t *testing.T) {
+	t.Parallel()
+
+	coinbase := common.HexToAddress("0x00000000000000000000000000000000000000c0")
+	key := common.HexToHash("0x01")
+	value := common.HexToHash("0x02")
+
+	for _, tt := range []struct {
+		name        string
+		amsterdam   *big.Int
+		wantStorage common.Hash
+	}{
+		{"pre-amsterdam keeps storage", nil, value},
+		{"amsterdam touches coinbase", big.NewInt(0), common.Hash{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			config := params.TestChainConfig.Clone()
+			config.AmsterdamBlock = tt.amsterdam
+			config.TIPTRC21FeeBlock = nil
+
+			db := rawdb.NewMemoryDatabase()
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(db))
+			if err != nil {
+				t.Fatalf("failed to open state: %v", err)
+			}
+			statedb.SetState(coinbase, key, value)
+			root, err := statedb.Commit(0, false)
+			if err != nil {
+				t.Fatalf("failed to commit state: %v", err)
+			}
+			if err := statedb.Database().TrieDB().Commit(root, false); err != nil {
+				t.Fatalf("failed to commit trie: %v", err)
+			}
+			statedb, err = state.New(root, state.NewDatabase(db))
+			if err != nil {
+				t.Fatalf("failed to reopen state: %v", err)
+			}
+			msg := newTestMessage()
+			statedb.SetBalance(msg.From, big.NewInt(1_000_000), 0)
+			header := &types.Header{
+				Number:     common.Big1,
+				Difficulty: new(big.Int),
+				GasLimit:   8_000_000,
+				BaseFee:    new(big.Int),
+			}
+			evm := vm.NewEVM(NewEVMBlockContext(header, nil, &coinbase), statedb, nil, config, vm.Config{NoBaseFee: true})
+			if _, err := ApplyMessage(evm, msg, NewGasPool(msg.GasLimit), coinbase); err != nil {
+				t.Fatalf("apply message: %v", err)
+			}
+			statedb.Finalise(true)
+			if got := statedb.GetState(coinbase, key); got != tt.wantStorage {
+				t.Fatalf("coinbase storage = %x, want %x", got, tt.wantStorage)
+			}
+		})
+	}
+}
+
 // TestPreCheckGasCapAcrossAmsterdam checks the transaction gas limit cap on both
 // sides of Amsterdam: before it the EIP-7825 cap applies, from Amsterdam on the
 // EIP-8037 total cap replaces it.

@@ -147,16 +147,17 @@ func newVerifyHeaderSideBranchFixture(t *testing.T) (*XDPoS_v2, *verifyHeaderTes
 			t.Fatalf("encode extra: %v", err)
 		}
 		h := &types.Header{
-			ParentHash: parent.Hash(),
-			UncleHash:  utils.UncleHash,
-			Coinbase:   addrs[leaderIdx],
-			Difficulty: big.NewInt(1),
-			Number:     new(big.Int).Add(parent.Number, big.NewInt(1)),
-			GasLimit:   parent.GasLimit,
-			BaseFee:    eip1559.CalcBaseFee(cfg, parent),
-			Time:       parent.Time + uint64(cfg.XDPoS.V2.Config(uint64(round)).MinePeriod),
-			Extra:      extra,
-			Nonce:      types.BlockNonce{},
+			ParentHash:          parent.Hash(),
+			UncleHash:           utils.UncleHash,
+			Coinbase:            addrs[leaderIdx],
+			Difficulty:          big.NewInt(1),
+			Number:              new(big.Int).Add(parent.Number, big.NewInt(1)),
+			GasLimit:            parent.GasLimit,
+			BaseFee:             eip1559.CalcBaseFee(cfg, parent),
+			Time:                parent.Time + uint64(cfg.XDPoS.V2.Config(uint64(round)).MinePeriod),
+			Extra:               extra,
+			Nonce:               types.BlockNonce{},
+			BlockAccessListHash: &types.EmptyBlockAccessListHash,
 		}
 		if epochSwitch {
 			h.Validators = valBytes

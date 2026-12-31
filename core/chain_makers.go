@@ -27,6 +27,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/core/types/bal"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/params"
@@ -54,6 +55,11 @@ type BlockGen struct {
 
 	config *params.ChainConfig
 	engine consensus.Engine
+	bal    *bal.ConstructionBlockAccessList
+
+	feeCapacity    map[common.Address]*big.Int
+	balanceUpdated map[common.Address]*big.Int
+	totalFeeUsed   *big.Int
 }
 
 // SetCoinbase sets the coinbase of the generated block.
@@ -85,20 +91,30 @@ func (b *BlockGen) addTx(bc *BlockChain, vmConfig vm.Config, tx *types.Transacti
 	if b.gasPool == nil {
 		b.SetCoinbase(common.Address{})
 	}
-	feeCapacity := b.statedb.GetTRC21FeeCapacityFromState()
-	b.statedb.SetTxContext(tx.Hash(), len(b.txs))
+	if b.feeCapacity == nil {
+		b.feeCapacity = b.statedb.GetTRC21FeeCapacityFromState()
+		b.balanceUpdated = make(map[common.Address]*big.Int)
+		b.totalFeeUsed = new(big.Int)
+	}
+	txIdx := len(b.txs)
+	b.statedb.SetTxContext(tx.Hash(), txIdx, uint32(txIdx+1))
 	blockContext := NewEVMBlockContext(b.header, bc, &b.header.Coinbase)
 	evm := vm.NewEVM(blockContext, b.statedb, nil, b.config, vmConfig)
-	receipt, gas, tokenFeeUsed, err := ApplyTransaction(feeCapacity, evm, b.gasPool, b.statedb, b.header, tx)
+	receipt, gas, tokenFeeUsed, txBal, err := ApplyTransaction(b.feeCapacity, evm, b.gasPool, b.statedb, b.header, tx)
 	if err != nil {
 		panic(err)
+	}
+	if b.bal != nil {
+		b.bal.Merge(txBal)
 	}
 	b.header.GasUsed = b.gasPool.Used()
 	b.txs = append(b.txs, tx)
 	b.receipts = append(b.receipts, receipt)
 	if tokenFeeUsed {
 		fee := params.GetGasFee(b.header.Number.Uint64(), gas, b.config)
-		b.statedb.UpdateTRC21Fee(map[common.Address]*big.Int{*tx.To(): new(big.Int).Sub(feeCapacity[*tx.To()], fee)}, fee)
+		b.feeCapacity[*tx.To()] = new(big.Int).Sub(b.feeCapacity[*tx.To()], fee)
+		b.balanceUpdated[*tx.To()] = b.feeCapacity[*tx.To()]
+		b.totalFeeUsed.Add(b.totalFeeUsed, fee)
 	}
 }
 
@@ -224,6 +240,9 @@ func GenerateChain(config *params.ChainConfig, parent *types.Block, engine conse
 	genblock := func(i int, parent *types.Block, statedb *state.StateDB) (*types.Block, types.Receipts) {
 		b := &BlockGen{i: i, parent: parent, chain: blocks, statedb: statedb, config: config, engine: engine}
 		b.header = makeHeader(chainReader, parent, statedb, b.engine)
+		if config.IsAmsterdam(b.header.Number) {
+			b.bal = bal.NewConstructionBlockAccessList()
+		}
 
 		// Mutate the state and block according to any hard-fork specs
 		if daoBlock := config.DAOForkBlock; daoBlock != nil {
@@ -245,7 +264,7 @@ func GenerateChain(config *params.ChainConfig, parent *types.Block, engine conse
 		// Apply the block level hooks.
 		blockContext := NewEVMBlockContext(b.header, chainReader, &b.header.Coinbase)
 		evm := vm.NewEVM(blockContext, statedb, nil, config, vm.Config{})
-		ApplyBlockLevelHooks(b.header.ParentHash, evm)
+		b.bal.Merge(ApplyBlockLevelHooks(b.header.ParentHash, evm))
 
 		// Execute any user modifications to the block
 		if gen != nil {
@@ -253,11 +272,26 @@ func GenerateChain(config *params.ChainConfig, parent *types.Block, engine conse
 		}
 
 		if b.engine != nil {
+			if len(b.balanceUpdated) > 0 {
+				if b.bal != nil {
+					statedb.Prepare(config.Rules(b.header.Number), common.Address{}, common.Address{}, nil, nil, nil)
+					statedb.SetTxContext(common.Hash{}, 0, uint32(len(b.txs)+1))
+				}
+				statedb.UpdateTRC21Fee(b.balanceUpdated, b.totalFeeUsed)
+				if b.bal != nil {
+					b.bal.Merge(statedb.Finalise(true))
+				}
+			}
+			if b.bal != nil {
+				statedb.Prepare(config.Rules(b.header.Number), common.Address{}, common.Address{}, nil, nil, nil)
+				statedb.SetTxContext(common.Hash{}, 0, uint32(len(b.txs)+1))
+			}
 			// Finalize and seal the block
-			block, err := b.engine.Finalize(chainReader, b.header, statedb, parentState, b.txs, b.uncles, b.receipts)
+			block, err := b.engine.Finalize(chainReader, b.header, statedb, parentState, b.txs, b.uncles, b.receipts, b.bal)
 			if err != nil {
 				panic(fmt.Sprintf("finalize error: %v", err))
 			}
+			block = WithBlockAccessList(block, b.bal)
 			// Write state changes to db
 			root, err := statedb.Commit(b.header.Number.Uint64(), config.IsEIP158(b.header.Number))
 			if err != nil {

@@ -790,11 +790,16 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 			if rules.IsEIP1559 {
 				effectiveTip = new(big.Int).Sub(msg.GasPrice, st.evm.Context.BaseFee)
 			}
-			if st.evm.Config.NoBaseFee && msg.GasFeeCap.Sign() == 0 && msg.GasTipCap.Sign() == 0 {
+			zeroFee := st.evm.Config.NoBaseFee && msg.GasFeeCap.Sign() == 0 && msg.GasTipCap.Sign() == 0
+			if zeroFee && !rules.IsAmsterdam {
 				// Skip fee payment when NoBaseFee is set and the fee fields
 				// are 0. This avoids a negative effectiveTip being applied to
 				// the coinbase when simulating calls.
 			} else {
+				if zeroFee {
+					// Zero the tip so the coinbase is still touched for BAL recording.
+					effectiveTip = new(big.Int)
+				}
 				fee := new(big.Int).SetUint64(gasUsed)
 				fee.Mul(fee, effectiveTip)
 				st.state.AddBalance(st.evm.Context.Coinbase, fee, tracing.BalanceIncreaseRewardTransactionFee)

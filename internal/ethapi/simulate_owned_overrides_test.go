@@ -74,7 +74,7 @@ func TestHistoryStorageWrittenSlots(t *testing.T) {
 			GasLimit:    30_000_000,
 			BaseFee:     big.NewInt(0),
 		}, statedb, nil, config, vm.Config{})
-		core.ProcessParentBlockHash(common.BigToHash(big.NewInt(0xabc)), evm)
+		core.ProcessParentBlockHash(common.BigToHash(big.NewInt(0xabc)), evm, nil)
 
 		written := make(map[uint64]bool)
 		for ring := uint64(0); ring < params.HistoryServeWindow; ring++ {

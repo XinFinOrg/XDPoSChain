@@ -35,6 +35,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/core/types/bal"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
@@ -148,12 +149,12 @@ func testBlockChainImport(chain types.Blocks, blockchain *BlockChain) error {
 		if err != nil {
 			return err
 		}
-		receipts, _, usedGas, err := blockchain.Processor().Process(block, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
+		receipts, _, usedGas, blockAccessList, err := blockchain.Processor().Process(block, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
 		if err != nil {
 			blockchain.reportBlock(block, receipts, err)
 			return err
 		}
-		err = blockchain.validator.ValidateState(block, statedb, receipts, usedGas)
+		err = blockchain.validator.ValidateState(block, statedb, receipts, usedGas, blockAccessList)
 		if err != nil {
 			blockchain.reportBlock(block, receipts, err)
 			return err
@@ -3373,7 +3374,7 @@ type countingProcessor struct {
 	calls atomic.Int32
 }
 
-func (p *countingProcessor) ProcessBlockNoValidator(block *CalculatedBlock, statedb *state.StateDB, tradingState *tradingstate.TradingStateDB, cfg vm.Config, balanceFee map[common.Address]*big.Int) (types.Receipts, []*types.Log, uint64, error) {
+func (p *countingProcessor) ProcessBlockNoValidator(block *CalculatedBlock, statedb *state.StateDB, tradingState *tradingstate.TradingStateDB, cfg vm.Config, balanceFee map[common.Address]*big.Int) (types.Receipts, []*types.Log, uint64, *bal.BlockAccessList, error) {
 	p.calls.Add(1)
 	return p.Processor.ProcessBlockNoValidator(block, statedb, tradingState, cfg, balanceFee)
 }
@@ -3390,7 +3391,7 @@ type blockingProcessor struct {
 	release chan struct{}
 }
 
-func (p *blockingProcessor) ProcessBlockNoValidator(block *CalculatedBlock, statedb *state.StateDB, tradingState *tradingstate.TradingStateDB, cfg vm.Config, balanceFee map[common.Address]*big.Int) (types.Receipts, []*types.Log, uint64, error) {
+func (p *blockingProcessor) ProcessBlockNoValidator(block *CalculatedBlock, statedb *state.StateDB, tradingState *tradingstate.TradingStateDB, cfg vm.Config, balanceFee map[common.Address]*big.Int) (types.Receipts, []*types.Log, uint64, *bal.BlockAccessList, error) {
 	close(p.entered)
 	<-p.release
 	return p.Processor.ProcessBlockNoValidator(block, statedb, tradingState, cfg, balanceFee)
@@ -3446,8 +3447,8 @@ type failingProcessor struct {
 	err error
 }
 
-func (p *failingProcessor) ProcessBlockNoValidator(block *CalculatedBlock, statedb *state.StateDB, tradingState *tradingstate.TradingStateDB, cfg vm.Config, balanceFee map[common.Address]*big.Int) (types.Receipts, []*types.Log, uint64, error) {
-	return nil, nil, 0, p.err
+func (p *failingProcessor) ProcessBlockNoValidator(block *CalculatedBlock, statedb *state.StateDB, tradingState *tradingstate.TradingStateDB, cfg vm.Config, balanceFee map[common.Address]*big.Int) (types.Receipts, []*types.Log, uint64, *bal.BlockAccessList, error) {
+	return nil, nil, 0, nil, p.err
 }
 
 // TestPrepareBlockRetriesAfterAFailedExecution covers failures raised inside the execution,
@@ -3913,7 +3914,7 @@ func TestAnAbortedCalculationStopsAtTheNextTransaction(t *testing.T) {
 			calculating.stop.Store(true)
 		},
 	}}
-	receipts, _, _, err := processor.ProcessBlockNoValidator(calculating, statedb, nil, cfg, nil)
+	receipts, _, _, _, err := processor.ProcessBlockNoValidator(calculating, statedb, nil, cfg, nil)
 	if !errors.Is(err, ErrStopPreparingBlock) {
 		t.Fatalf("the aborted calculation reported %v, want %v", err, ErrStopPreparingBlock)
 	}

@@ -39,6 +39,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/core/types/bal"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/eth/downloader"
@@ -336,7 +337,7 @@ func (testEngine) VerifySeal(consensus.ChainReader, *types.Header) error { retur
 
 func (testEngine) Prepare(consensus.ChainReader, *types.Header) error { return nil }
 
-func (testEngine) Finalize(consensus.ChainReader, *types.Header, vm.StateDB, *state.StateDB, []*types.Transaction, []*types.Header, []*types.Receipt) (*types.Block, error) {
+func (testEngine) Finalize(consensus.ChainReader, *types.Header, vm.StateDB, *state.StateDB, []*types.Transaction, []*types.Header, []*types.Receipt, *bal.ConstructionBlockAccessList) (*types.Block, error) {
 	return nil, nil
 }
 

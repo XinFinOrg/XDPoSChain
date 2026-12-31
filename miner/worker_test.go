@@ -28,12 +28,15 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/consensus/ethash"
+	"github.com/XinFinOrg/XDPoSChain/consensus/misc/eip1559"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
+	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool/legacypool"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/core/types/bal"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/event"
@@ -1616,4 +1619,785 @@ func TestWorkerCommitTransactionsRestoresGasOfFailedTx(t *testing.T) {
 		}
 		commitFailedThenTransfer(t, worker, chain, map[common.Address]*big.Int{}, other, failing, rich, transfer)
 	})
+}
+
+// TestWorkerRejectedTxDoesNotPolluteBlockAccessList checks that a transaction
+// rejected at execution does not leave an open access-list scope whose reads
+// leak into the mined block's access list and make the block fail on import.
+func TestWorkerRejectedTxDoesNotPolluteBlockAccessList(t *testing.T) {
+	richKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	if err != nil {
+		t.Fatalf("failed to create test key: %v", err)
+	}
+	rich := crypto.PubkeyToAddress(richKey.PublicKey)
+	poorKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to create poor key: %v", err)
+	}
+	poor := crypto.PubkeyToAddress(poorKey.PublicKey)
+	recipient := common.HexToAddress("0x00000000000000000000000000000000000000dd")
+
+	chainConfig := params.TestChainConfig.Clone()
+	genesis := &core.Genesis{
+		Config:     chainConfig,
+		Alloc:      types.GenesisAlloc{rich: {Balance: big.NewInt(params.Ether)}},
+		Difficulty: big.NewInt(1),
+		GasLimit:   params.XDCGenesisGasLimit,
+		BaseFee:    big.NewInt(params.InitialBaseFee),
+	}
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, genesis, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	parent := chain.GetBlockByNumber(0)
+	header := &types.Header{
+		ParentHash: parent.Hash(),
+		Number:     big.NewInt(1),
+		Time:       parent.Time() + 1,
+		GasLimit:   params.XDCGenesisGasLimit,
+	}
+	header.Difficulty = engine.CalcDifficulty(chain, header.Time, parent.Header())
+	header.BaseFee = eip1559.CalcBaseFee(chainConfig, header)
+	worker := &worker{
+		config:      &Config{GasCeil: params.XDCGenesisGasLimit, GasPrice: big.NewInt(1)},
+		chainConfig: chainConfig,
+		engine:      engine,
+		chain:       chain,
+		mux:         new(event.TypeMux),
+	}
+	if err := worker.makeCurrent(parent, header); err != nil {
+		t.Fatalf("failed to create current work: %v", err)
+	}
+	work := worker.current
+	if work.bal == nil {
+		t.Fatal("expected Amsterdam block access list")
+	}
+	work.bal.Merge(core.ApplyBlockLevelHooks(header.ParentHash, work.evm))
+
+	signer := types.LatestSigner(chainConfig)
+	rejected, err := types.SignTx(types.NewTransaction(0, recipient, big.NewInt(1), 21_000, new(big.Int).Set(header.BaseFee), nil), signer, poorKey)
+	if err != nil {
+		t.Fatalf("failed to sign rejected tx: %v", err)
+	}
+	lazy := &txpool.LazyTransaction{
+		Hash: rejected.Hash(), Tx: rejected, Time: time.Now(),
+		GasFeeCap: uint256.MustFromBig(header.BaseFee), GasTipCap: uint256.MustFromBig(header.BaseFee), Gas: rejected.Gas(),
+	}
+	txs, specialTxs := newTransactionsByPriceAndNonce(work.signer, map[common.Address][]*txpool.LazyTransaction{
+		poor: {lazy},
+	}, nil, header.BaseFee)
+	if got := txs.Peek(); got == nil || got.Hash != rejected.Hash() {
+		t.Fatalf("candidate transaction was filtered before execution: %v", got)
+	}
+	work.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, txs, specialTxs, chain, &event.Feed{})
+	if work.tcount != 0 {
+		t.Fatalf("packed %d transactions, want 0", work.tcount)
+	}
+
+	work.state.Prepare(work.config.Rules(header.Number), common.Address{}, common.Address{}, nil, nil, nil)
+	work.state.SetTxContext(common.Hash{}, 0, uint32(work.tcount+1))
+	block, err := engine.Finalize(chain, header, work.state, work.parentState, work.txs, nil, work.receipts, work.terminalBal)
+	if err != nil {
+		t.Fatalf("finalize failed: %v", err)
+	}
+	block = core.WithBlockAccessList(block, work.accessList())
+	if _, err := chain.InsertChain(types.Blocks{block}); err != nil {
+		t.Fatalf("importing mined block failed: %v", err)
+	}
+}
+
+// TestWorkerMergedBlockAccessListBudgetCountsDistinctItems checks that the
+// transaction budget uses the merged access list item count rather than the
+// sum of per-transaction counts, so repeated reads of the same accounts do not
+// consume the budget multiple times.
+func TestWorkerMergedBlockAccessListBudgetCountsDistinctItems(t *testing.T) {
+	const txCount = 8
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to create test key: %v", err)
+	}
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	recipient := common.HexToAddress("0x00000000000000000000000000000000000000ee")
+	chainConfig := params.TestChainConfig.Clone()
+	genesis := &core.Genesis{
+		Config:     chainConfig,
+		Alloc:      types.GenesisAlloc{sender: {Balance: new(big.Int).Mul(big.NewInt(100), big.NewInt(params.Ether))}},
+		Difficulty: big.NewInt(1),
+		GasLimit:   1_000_000,
+		BaseFee:    big.NewInt(params.InitialBaseFee),
+	}
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, genesis, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	parent := chain.GetBlockByNumber(0)
+	if parent == nil {
+		t.Fatal("expected genesis block")
+	}
+	header := &types.Header{
+		ParentHash: parent.Hash(),
+		Number:     big.NewInt(1),
+		Time:       parent.Time() + 1,
+		GasLimit:   1_000_000,
+	}
+	header.Difficulty = engine.CalcDifficulty(chain, header.Time, parent.Header())
+	header.BaseFee = eip1559.CalcBaseFee(chainConfig, header)
+	signer := types.LatestSigner(chainConfig)
+	gasPrice := new(big.Int).Add(header.BaseFee, big.NewInt(1))
+	txs := make(map[common.Address][]*txpool.LazyTransaction, 1)
+	for i := 0; i < txCount; i++ {
+		tx, err := types.SignTx(types.NewTransaction(uint64(i), recipient, big.NewInt(1), params.TxGas, gasPrice, nil), signer, key)
+		if err != nil {
+			t.Fatalf("failed to sign transaction %d: %v", i, err)
+		}
+		fee := uint256.MustFromBig(tx.GasPrice())
+		txs[sender] = append(txs[sender], &txpool.LazyTransaction{
+			Hash: tx.Hash(), Tx: tx, Time: time.Now(), GasFeeCap: fee, GasTipCap: fee, Gas: tx.Gas(),
+		})
+	}
+	newWorker := func() *worker {
+		h := *header
+		worker := &worker{
+			config:      &Config{GasCeil: header.GasLimit, GasPrice: big.NewInt(1)},
+			chainConfig: chainConfig,
+			engine:      engine,
+			chain:       chain,
+			mux:         new(event.TypeMux),
+		}
+		if err := worker.makeCurrent(parent, &h); err != nil {
+			t.Fatalf("failed to create current work: %v", err)
+		}
+		work := worker.current
+		if work.bal == nil {
+			t.Fatal("expected Amsterdam block access list")
+		}
+		work.bal.Merge(core.ApplyBlockLevelHooks(header.ParentHash, work.evm))
+		return worker
+	}
+	commit := func(worker *worker) {
+		copied := make(map[common.Address][]*txpool.LazyTransaction, len(txs))
+		for from, list := range txs {
+			copied[from] = append([]*txpool.LazyTransaction(nil), list...)
+		}
+		txset, specialTxs := newTransactionsByPriceAndNonce(worker.current.signer, copied, nil, header.BaseFee)
+		worker.current.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, txset, specialTxs, chain, &event.Feed{})
+	}
+
+	unrestricted := newWorker()
+	commit(unrestricted)
+	if unrestricted.current.tcount != txCount {
+		t.Fatalf("unrestricted run packed %d transactions, want %d", unrestricted.current.tcount, txCount)
+	}
+	merged := unrestricted.current.bal.ItemCount()
+	limit := header.GasLimit / params.BALItemCost
+	if limit <= merged+10 {
+		t.Fatalf("block access list limit %d is too small for merged count %d", limit, merged)
+	}
+
+	worker := newWorker()
+	worker.current.balItemReserve = limit - (merged + 10)
+	commit(worker)
+	if worker.current.tcount != txCount {
+		t.Fatalf("budgeted run packed %d transactions, want %d", worker.current.tcount, txCount)
+	}
+	if worker.current.balItems != worker.current.bal.ItemCount() {
+		t.Fatalf("balItems = %d, want merged item count %d", worker.current.balItems, worker.current.bal.ItemCount())
+	}
+}
+
+// TestWorkerRejectedRipemdTouchDoesNotPolluteNextTransaction checks that a
+// transaction rejected after reverting leaves no stale RIPEMD160 touch marker
+// for the next transaction's Finalise to pick up.
+func TestWorkerRejectedRipemdTouchDoesNotPolluteNextTransaction(t *testing.T) {
+	rejectedKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to create rejected sender key: %v", err)
+	}
+	transferKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to create transfer sender key: %v", err)
+	}
+	rejectedSender := crypto.PubkeyToAddress(rejectedKey.PublicKey)
+	transferSender := crypto.PubkeyToAddress(transferKey.PublicKey)
+	contract := common.HexToAddress("0x00000000000000000000000000000000000000cc")
+	recipient := common.HexToAddress("0x00000000000000000000000000000000000000dd")
+	ripemd := common.BytesToAddress([]byte{0x03})
+	// CALL 0x03 with zero value and empty input, then CALL 0x04 the same way.
+	code := common.FromHex("0x6000600060006000600060035af1506000600060006000600060045af15000")
+	chainConfig := params.TestChainConfig.Clone()
+	genesis := &core.Genesis{
+		Config: chainConfig,
+		Alloc: types.GenesisAlloc{
+			rejectedSender: {Balance: big.NewInt(params.Ether)},
+			transferSender: {Balance: big.NewInt(params.Ether)},
+			contract:       {Code: code},
+			ripemd:         {},
+		},
+		Difficulty: big.NewInt(1),
+		GasLimit:   params.XDCGenesisGasLimit,
+		BaseFee:    big.NewInt(params.InitialBaseFee),
+	}
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, genesis, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	parent := chain.GetBlockByNumber(0)
+	if parent == nil {
+		t.Fatal("expected genesis block")
+	}
+	header := &types.Header{
+		ParentHash: parent.Hash(),
+		Number:     big.NewInt(1),
+		Time:       parent.Time() + 1,
+		GasLimit:   params.XDCGenesisGasLimit,
+	}
+	header.Difficulty = engine.CalcDifficulty(chain, header.Time, parent.Header())
+	header.BaseFee = eip1559.CalcBaseFee(chainConfig, header)
+	worker := &worker{
+		config:      &Config{GasCeil: params.XDCGenesisGasLimit, GasPrice: big.NewInt(1)},
+		chainConfig: chainConfig,
+		engine:      engine,
+		chain:       chain,
+		mux:         new(event.TypeMux),
+	}
+	if err := worker.makeCurrent(parent, header); err != nil {
+		t.Fatalf("failed to create current work: %v", err)
+	}
+	work := worker.current
+	if work.bal == nil {
+		t.Fatal("expected Amsterdam block access list")
+	}
+	work.bal.Merge(core.ApplyBlockLevelHooks(header.ParentHash, work.evm))
+
+	signer := types.LatestSigner(chainConfig)
+	rejected, err := types.SignTx(types.NewTransaction(0, contract, new(big.Int), 200_000, new(big.Int).Add(header.BaseFee, big.NewInt(2)), nil), signer, rejectedKey)
+	if err != nil {
+		t.Fatalf("failed to sign rejected transaction: %v", err)
+	}
+	transfer, err := types.SignTx(types.NewTransaction(0, recipient, big.NewInt(1), params.TxGas, new(big.Int).Add(header.BaseFee, big.NewInt(1)), nil), signer, transferKey)
+	if err != nil {
+		t.Fatalf("failed to sign transfer: %v", err)
+	}
+	lazy := func(tx *types.Transaction) *txpool.LazyTransaction {
+		fee := uint256.MustFromBig(tx.GasPrice())
+		return &txpool.LazyTransaction{Hash: tx.Hash(), Tx: tx, Time: time.Now(), GasFeeCap: fee, GasTipCap: fee, Gas: tx.Gas()}
+	}
+	txs, specialTxs := newTransactionsByPriceAndNonce(work.signer, map[common.Address][]*txpool.LazyTransaction{
+		rejectedSender: {lazy(rejected)},
+		transferSender: {lazy(transfer)},
+	}, nil, header.BaseFee)
+	limit := header.GasLimit / params.BALItemCost
+	work.balItemReserve = limit - (work.bal.ItemCount() + 3)
+	work.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, txs, specialTxs, chain, &event.Feed{})
+	if work.tcount != 1 || len(work.txs) != 1 || work.txs[0].Hash() != transfer.Hash() {
+		var packed common.Hash
+		if len(work.txs) > 0 {
+			packed = work.txs[0].Hash()
+		}
+		t.Fatalf("packed %d transactions (packed %s, rejected %s, transfer %s), want only the transfer behind the rejected call", work.tcount, packed, rejected.Hash(), transfer.Hash())
+	}
+	if err := worker.finalizeWork(work, nil); err != nil {
+		t.Fatalf("failed to finalize work: %v", err)
+	}
+	if _, err := chain.InsertChain(types.Blocks{work.Block}); err != nil {
+		t.Fatalf("importing mined block failed: %v", err)
+	}
+}
+
+// TestWorkerSkipsSponsoredTxOverSharedBlockAccessListBudget checks that a failed
+// TRC21-sponsored transaction whose execution and fee-payment scopes fit the
+// remaining access-list budget separately but exceed it together is skipped
+// without changing state, the gas pool or the access list.
+func TestWorkerSkipsSponsoredTxOverSharedBlockAccessListBudget(t *testing.T) {
+	const (
+		gasLimit = 1_000_000
+		txGas    = 100_000
+		minFee   = 10
+		tokenBal = 1000
+	)
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to create key: %v", err)
+	}
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	token := common.HexToAddress("0x00000000000000000000000000000000000000cc")
+	issuer := common.HexToAddress("0x00000000000000000000000000000000000000dd")
+	senderBalanceSlot := common.BigToHash(state.GetLocMappingAtKey(sender.Hash(), state.SlotTRC21Token["balances"]))
+
+	chainConfig := params.TestChainConfig.Clone()
+	genesis := &core.Genesis{
+		Config: chainConfig,
+		Alloc: types.GenesisAlloc{
+			sender: {Balance: big.NewInt(params.Ether)},
+			token: {
+				Code: []byte{0x60, 0x00, 0x60, 0x00, 0xfd},
+				Storage: map[common.Hash]common.Hash{
+					senderBalanceSlot: common.BigToHash(big.NewInt(tokenBal)),
+					state.GetLocSimpleVariable(state.SlotTRC21Token["minFee"]): common.BigToHash(big.NewInt(minFee)),
+					state.GetLocSimpleVariable(state.SlotTRC21Token["issuer"]): common.BytesToHash(issuer.Bytes()),
+				},
+			},
+		},
+		Difficulty: big.NewInt(1),
+		GasLimit:   params.XDCGenesisGasLimit,
+		BaseFee:    big.NewInt(params.InitialBaseFee),
+	}
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, genesis, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+	parent := chain.GetBlockByNumber(0)
+	if parent == nil {
+		t.Fatal("expected genesis block")
+	}
+	template := &types.Header{
+		ParentHash: parent.Hash(),
+		Difficulty: big.NewInt(1),
+		Number:     big.NewInt(1),
+		Time:       parent.Time() + 1,
+		GasLimit:   gasLimit,
+	}
+	template.Difficulty = engine.CalcDifficulty(chain, template.Time, parent.Header())
+	template.BaseFee = eip1559.CalcBaseFee(chainConfig, template)
+
+	tx, err := types.SignTx(types.NewTransaction(0, token, big.NewInt(0), txGas, template.BaseFee, nil), types.LatestSigner(chainConfig), key)
+	if err != nil {
+		t.Fatalf("failed to sign sponsored tx: %v", err)
+	}
+	feeCapacity := map[common.Address]*big.Int{token: big.NewInt(1_000_000_000_000_000_000)}
+	newWorker := func() *worker {
+		header := *template
+		worker := &worker{
+			config:      &Config{GasCeil: gasLimit, GasPrice: big.NewInt(1)},
+			chainConfig: chainConfig,
+			engine:      engine,
+			chain:       chain,
+			mux:         new(event.TypeMux),
+		}
+		if err := worker.makeCurrent(parent, &header); err != nil {
+			t.Fatalf("failed to create current work: %v", err)
+		}
+		return worker
+	}
+	commit := func(worker *worker) {
+		lazy := &txpool.LazyTransaction{
+			Hash:      tx.Hash(),
+			Tx:        tx,
+			Time:      time.Now(),
+			GasFeeCap: uint256.MustFromBig(tx.GasFeeCap()),
+			GasTipCap: uint256.MustFromBig(tx.GasTipCap()),
+			Gas:       tx.Gas(),
+		}
+		txs, specialTxs := newTransactionsByPriceAndNonce(worker.current.signer, map[common.Address][]*txpool.LazyTransaction{
+			sender: {lazy},
+		}, feeCapacity, worker.current.header.BaseFee)
+		worker.current.commitTransactions(new(event.TypeMux), feeCapacity, txs, specialTxs, chain, &event.Feed{})
+	}
+
+	unrestricted := newWorker()
+	commit(unrestricted)
+	if unrestricted.current.tcount != 1 {
+		t.Fatalf("unrestricted run packed %d transactions, want 1", unrestricted.current.tcount)
+	}
+	total := unrestricted.current.bal.ItemCount()
+	if total < 2 {
+		t.Fatalf("unrestricted run recorded %d access-list items, want at least 2", total)
+	}
+
+	worker := newWorker()
+	work := worker.current
+	limit := work.header.GasLimit / params.BALItemCost
+	if limit <= total {
+		t.Fatalf("block access-list limit %d must exceed the unrestricted item count %d", limit, total)
+	}
+	// Leave one item less than both scopes together: each scope fits on its
+	// own, but the combined list exceeds the remaining budget.
+	work.balItemReserve = limit - (total - 1)
+
+	stateBefore := work.state.Copy()
+	rootBefore := stateBefore.IntermediateRoot(true)
+	gasBefore := *work.gasPool.Snapshot()
+	balBefore := work.bal.ToEncodingObj().Hash()
+	commit(worker)
+
+	if work.tcount != 0 || len(work.txs) != 0 || len(work.receipts) != 0 || work.header.GasUsed != 0 {
+		t.Fatalf("over-budget sponsored tx was not skipped cleanly: tcount %d txs %d receipts %d gasUsed %d",
+			work.tcount, len(work.txs), len(work.receipts), work.header.GasUsed)
+	}
+	if *work.gasPool.Snapshot() != gasBefore {
+		t.Fatalf("gas pool changed after skipped tx: %+v, want %+v", *work.gasPool.Snapshot(), gasBefore)
+	}
+	if got := work.bal.ToEncodingObj().Hash(); got != balBefore {
+		t.Fatalf("access list changed after skipped tx: hash %x, want %x", got, balBefore)
+	}
+	stateAfter := work.state.Copy()
+	if got := stateAfter.IntermediateRoot(true); got != rootBefore {
+		t.Fatalf("state root changed after skipped tx: %x, want %x", got, rootBefore)
+	}
+}
+
+// TestWorkerSkipsTransactionsOverBlockAccessListItemLimit checks that signing
+// transactions that fit gas and size budgets but push the block access list
+// past its item limit are skipped without polluting state or the access list.
+func TestWorkerSkipsTransactionsOverBlockAccessListItemLimit(t *testing.T) {
+	const gasLimit = 40_000 // 20 BAL items at params.BALItemCost
+	keys := make([]*ecdsa.PrivateKey, 32)
+	alloc := make(types.GenesisAlloc, len(keys))
+	for i := range keys {
+		key, err := crypto.GenerateKey()
+		if err != nil {
+			t.Fatalf("failed to create key %d: %v", i, err)
+		}
+		keys[i] = key
+		alloc[crypto.PubkeyToAddress(key.PublicKey)] = types.Account{Balance: big.NewInt(params.Ether)}
+	}
+	chainConfig := params.TestChainConfig.Clone()
+	genesis := &core.Genesis{
+		Config:     chainConfig,
+		Alloc:      alloc,
+		Difficulty: big.NewInt(1),
+		GasLimit:   gasLimit,
+		BaseFee:    big.NewInt(params.InitialBaseFee),
+	}
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, genesis, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	parent := chain.GetBlockByNumber(0)
+	header := &types.Header{
+		ParentHash: parent.Hash(),
+		Number:     big.NewInt(1),
+		Time:       parent.Time() + 1,
+		GasLimit:   gasLimit,
+		Coinbase:   crypto.PubkeyToAddress(keys[0].PublicKey),
+	}
+	header.Difficulty = engine.CalcDifficulty(chain, header.Time, parent.Header())
+	header.BaseFee = eip1559.CalcBaseFee(chainConfig, header)
+	worker := &worker{
+		config:      &Config{GasCeil: gasLimit, GasPrice: big.NewInt(1)},
+		chainConfig: chainConfig,
+		engine:      engine,
+		chain:       chain,
+		mux:         new(event.TypeMux),
+	}
+	if err := worker.makeCurrent(parent, header); err != nil {
+		t.Fatalf("failed to create current work: %v", err)
+	}
+	work := worker.current
+	if work.bal == nil {
+		t.Fatal("expected Amsterdam block access list")
+	}
+	work.bal.Merge(core.ApplyBlockLevelHooks(header.ParentHash, work.evm))
+
+	data := make([]byte, 68)
+	specialTxs := make(types.Transactions, 0, len(keys))
+	for _, key := range keys {
+		tx, err := types.SignTx(types.NewTransaction(0, common.BlockSignersBinary, big.NewInt(0), 200_000, big.NewInt(0), data), types.HomesteadSigner{}, key)
+		if err != nil {
+			t.Fatalf("failed to sign transaction: %v", err)
+		}
+		specialTxs = append(specialTxs, tx)
+	}
+	work.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, nil, specialTxs, chain, &event.Feed{})
+	if work.tcount == 0 || work.tcount >= len(keys) {
+		t.Fatalf("packed %d scheduling transactions, want between 1 and %d", work.tcount, len(keys)-1)
+	}
+	if got := len(work.txs); got != work.tcount {
+		t.Fatalf("committed %d transactions, want %d", got, work.tcount)
+	}
+	packed := make(map[common.Address]bool, len(work.txs))
+	for _, tx := range work.txs {
+		from, _ := types.Sender(work.signer, tx)
+		packed[from] = true
+	}
+	for _, key := range keys {
+		addr := crypto.PubkeyToAddress(key.PublicKey)
+		if packed[addr] {
+			continue
+		}
+		if _, ok := work.bal.Accounts[addr]; ok {
+			t.Fatalf("rejected sender %s leaked into the block access list", addr.Hex())
+		}
+		if nonce := work.state.GetNonce(addr); nonce != 0 {
+			t.Fatalf("rejected sender %s nonce = %d, want 0", addr.Hex(), nonce)
+		}
+	}
+	if err := worker.finalizeWork(work, nil); err != nil {
+		t.Fatalf("failed to finalize work: %v", err)
+	}
+	if work.Block.AccessList() == nil {
+		t.Fatal("expected block access list")
+	}
+	if err := work.Block.AccessList().ValidateSize(work.Block.GasLimit()); err != nil {
+		t.Fatalf("produced block exceeds BAL size limit: %v", err)
+	}
+	if _, err := chain.InsertChain(types.Blocks{work.Block}); err != nil {
+		t.Fatalf("importing mined block failed: %v", err)
+	}
+}
+
+// TestFinalizeWorkRejectsOverLimitAccessList checks that a completed access
+// list over the block item limit is rejected before it reaches the sealer.
+func TestFinalizeWorkRejectsOverLimitAccessList(t *testing.T) {
+	const gasLimit = 10_000 // 5 BAL items
+	chainConfig := params.TestChainConfig.Clone()
+	genesis := &core.Genesis{
+		Config:     chainConfig,
+		Alloc:      types.GenesisAlloc{},
+		Difficulty: big.NewInt(1),
+		GasLimit:   gasLimit,
+		BaseFee:    big.NewInt(params.InitialBaseFee),
+	}
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, genesis, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+	parent := chain.GetBlockByNumber(0)
+	header := &types.Header{
+		ParentHash: parent.Hash(),
+		Number:     big.NewInt(1),
+		Time:       parent.Time() + 1,
+		GasLimit:   gasLimit,
+	}
+	header.Difficulty = engine.CalcDifficulty(chain, header.Time, parent.Header())
+	header.BaseFee = eip1559.CalcBaseFee(chainConfig, header)
+	worker := &worker{
+		config:      &Config{GasCeil: gasLimit, GasPrice: big.NewInt(1)},
+		chainConfig: chainConfig,
+		engine:      engine,
+		chain:       chain,
+	}
+	if err := worker.makeCurrent(parent, header); err != nil {
+		t.Fatalf("failed to create current work: %v", err)
+	}
+	for i := byte(1); i <= 8; i++ {
+		worker.current.bal.AccountRead(common.BytesToAddress([]byte{i}))
+	}
+	if err := worker.finalizeWork(worker.current, nil); err == nil {
+		t.Fatal("finalizeWork accepted an access list over the item limit")
+	}
+	if worker.current.Block != nil {
+		t.Fatal("finalizeWork set a block despite the over-limit access list")
+	}
+	reserve := worker.balItemReserve.Load()
+	if reserve == 0 {
+		t.Fatal("finalizeWork did not raise item headroom after rejecting the list")
+	}
+	if err := worker.finalizeWork(worker.current, nil); err == nil {
+		t.Fatal("finalizeWork accepted an access list over the item limit on retry")
+	}
+	if got := worker.balItemReserve.Load(); got != reserve {
+		t.Fatalf("retrying finalizeWork added the overage again: reserve %d, want %d", got, reserve)
+	}
+}
+
+// TestWorkAccessListMovesTerminalEntriesToFinalIndex checks that post-transaction
+// entries accumulated across pending batches are all re-indexed to the final
+// transaction index when the work is read.
+func TestWorkAccessListMovesTerminalEntriesToFinalIndex(t *testing.T) {
+	t.Parallel()
+
+	issuer := common.HexToAddress("0x0000000000000000000000000000000000000001")
+	slot := common.HexToHash("0x01")
+	slotOnlyOld := common.HexToHash("0x02")
+	work := &Work{
+		bal:         bal.NewConstructionBlockAccessList(),
+		terminalBal: bal.NewConstructionBlockAccessList(),
+		tcount:      1,
+	}
+	work.bal.BalanceChange(1, issuer, uint256.NewInt(9))
+	work.terminalBal.BalanceChange(2, issuer, uint256.NewInt(1))
+	work.terminalBal.StorageWrite(2, issuer, slot, common.HexToHash("0x1"))
+	work.terminalBal.StorageWrite(2, issuer, slotOnlyOld, common.HexToHash("0x3"))
+
+	work.tcount = 3
+	work.terminalBal.BalanceChange(4, issuer, uint256.NewInt(2))
+	work.terminalBal.StorageWrite(4, issuer, slot, common.HexToHash("0x2"))
+
+	list := work.accessList()
+	if list == nil {
+		t.Fatal("access list is nil")
+	}
+	acc := list.Accounts[issuer]
+	if acc == nil {
+		t.Fatal("issuer missing from access list")
+	}
+	if got, ok := acc.BalanceChanges[1]; !ok || got.Uint64() != 9 {
+		t.Fatalf("transaction balance change at index 1 = %v (present %v), want 9", got, ok)
+	}
+	if len(acc.BalanceChanges) != 2 || acc.BalanceChanges[4] == nil || acc.BalanceChanges[4].Uint64() != 2 {
+		t.Fatalf("terminal balance changes were not collapsed to index 4: %v", acc.BalanceChanges)
+	}
+	if len(acc.StorageWrites[slot]) != 1 || acc.StorageWrites[slot][4] != common.HexToHash("0x2") {
+		t.Fatalf("terminal storage writes were not collapsed to index 4: %v", acc.StorageWrites[slot])
+	}
+	if len(acc.StorageWrites[slotOnlyOld]) != 1 || acc.StorageWrites[slotOnlyOld][4] != common.HexToHash("0x3") {
+		t.Fatalf("earlier terminal storage write was not moved to index 4: %v", acc.StorageWrites[slotOnlyOld])
+	}
+	if len(work.bal.Accounts[issuer].BalanceChanges) != 1 {
+		t.Fatalf("transaction list was polluted with terminal entries: %v", work.bal.Accounts[issuer].BalanceChanges)
+	}
+}
+
+// TestWorkerPendingBatchRebuildsTerminalAccessList checks that a pending batch
+// added after an Ethash finalization rebuilds the terminal phase from the
+// pre-terminal state, so the pending access list reports the same balance as
+// the pending state without crediting the block reward twice.
+func TestWorkerPendingBatchRebuildsTerminalAccessList(t *testing.T) {
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	if err != nil {
+		t.Fatalf("failed to create test key: %v", err)
+	}
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	rewardRecipient := common.HexToAddress("0x00000000000000000000000000000000000000c0")
+	dest := common.HexToAddress("0x00000000000000000000000000000000000000dd")
+
+	chainConfig := params.TestChainConfig.Clone()
+	genesis := &core.Genesis{
+		Config:     chainConfig,
+		Alloc:      types.GenesisAlloc{from: {Balance: big.NewInt(params.Ether)}},
+		Difficulty: big.NewInt(1),
+		GasLimit:   params.XDCGenesisGasLimit,
+		BaseFee:    big.NewInt(params.InitialBaseFee),
+	}
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(rawdb.NewMemoryDatabase(), nil, genesis, engine, vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	defer chain.Stop()
+
+	parent := chain.GetBlockByNumber(0)
+	header := &types.Header{
+		ParentHash: parent.Hash(),
+		Number:     big.NewInt(1),
+		Time:       parent.Time() + 1,
+		GasLimit:   params.XDCGenesisGasLimit,
+		Coinbase:   rewardRecipient,
+	}
+	header.Difficulty = engine.CalcDifficulty(chain, header.Time, parent.Header())
+	header.BaseFee = eip1559.CalcBaseFee(chainConfig, header)
+	worker := &worker{
+		config:       &Config{GasCeil: params.XDCGenesisGasLimit, GasPrice: big.NewInt(1)},
+		chainConfig:  chainConfig,
+		engine:       engine,
+		mux:          new(event.TypeMux),
+		txsCh:        make(chan core.NewTxsEvent, 1),
+		chainHeadSub: newBlockingSubscription(),
+		chainSideSub: newBlockingSubscription(),
+		chain:        chain,
+	}
+	if err := worker.makeCurrent(parent, header); err != nil {
+		t.Fatalf("failed to create current work: %v", err)
+	}
+	work := worker.current
+	if work.bal == nil {
+		t.Fatal("expected Amsterdam block access list")
+	}
+	work.bal.Merge(core.ApplyBlockLevelHooks(header.ParentHash, work.evm))
+
+	signer := types.LatestSigner(chainConfig)
+	baseFee := new(big.Int).Set(header.BaseFee)
+	signTx := func(nonce uint64, to common.Address) *types.Transaction {
+		tx, err := types.SignTx(types.NewTransaction(nonce, to, big.NewInt(5), 1_000_000, new(big.Int).Set(baseFee), nil), signer, key)
+		if err != nil {
+			t.Fatalf("failed to sign tx %d: %v", nonce, err)
+		}
+		return tx
+	}
+	lazyTx := func(tx *types.Transaction) *txpool.LazyTransaction {
+		return &txpool.LazyTransaction{
+			Hash: tx.Hash(), Tx: tx, Time: time.Now(),
+			GasFeeCap: uint256.MustFromBig(baseFee), GasTipCap: uint256.MustFromBig(baseFee), Gas: tx.Gas(),
+		}
+	}
+	first := signTx(0, dest)
+	txs, specialTxs := newTransactionsByPriceAndNonce(work.signer, map[common.Address][]*txpool.LazyTransaction{
+		from: {lazyTx(first)},
+	}, nil, header.BaseFee)
+	work.commitTransactions(new(event.TypeMux), map[common.Address]*big.Int{}, txs, specialTxs, chain, &event.Feed{})
+	if work.tcount != 1 {
+		t.Fatalf("packed %d transactions in first batch, want 1", work.tcount)
+	}
+	if err := worker.finalizeWork(work, nil); err != nil {
+		t.Fatalf("failed to finalize first batch: %v", err)
+	}
+	balanceAfterReward := new(big.Int).Set(work.state.GetBalance(rewardRecipient))
+
+	done := make(chan struct{})
+	go func() {
+		worker.update()
+		close(done)
+	}()
+	second := signTx(1, rewardRecipient)
+	worker.txsCh <- core.NewTxsEvent{Txs: []*types.Transaction{second}}
+
+	var (
+		pendingBlock *types.Block
+		pendingState *state.StateDB
+	)
+	deadline := time.Now().Add(time.Second)
+	for {
+		pendingBlock, pendingState = worker.pending()
+		if pendingBlock != nil && pendingState != nil && len(pendingBlock.Transactions()) == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			worker.chainHeadSub.Unsubscribe()
+			<-done
+			t.Fatal("worker.update did not produce the two-transaction pending snapshot in time")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	worker.chainHeadSub.Unsubscribe()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("worker.update did not return after unsubscribe")
+	}
+
+	_, receipts := worker.pendingBlockAndReceipts()
+	if len(receipts) != 2 || receipts[0].Status != types.ReceiptStatusSuccessful || receipts[1].Status != types.ReceiptStatusSuccessful {
+		t.Fatalf("pending receipts = %d, want two successful receipts", len(receipts))
+	}
+	if got, want := pendingBlock.Transactions()[1].Hash(), second.Hash(); got != want {
+		t.Fatalf("second pending transaction hash = %s, want %s", got, want)
+	}
+	wantBalance := new(big.Int).Add(balanceAfterReward, big.NewInt(5))
+	if got := pendingState.GetBalance(rewardRecipient); got.Cmp(wantBalance) != 0 {
+		t.Fatalf("pending reward recipient balance = %v, want %v", got, wantBalance)
+	}
+	list := pendingBlock.AccessList()
+	if list == nil {
+		t.Fatal("pending block has no access list")
+	}
+	var finalBalance *uint256.Int
+	for _, acc := range *list {
+		if acc.Address != rewardRecipient {
+			continue
+		}
+		if len(acc.BalanceChanges) > 0 {
+			last := acc.BalanceChanges[len(acc.BalanceChanges)-1]
+			finalBalance = last.PostBalance
+		}
+	}
+	if finalBalance == nil || finalBalance.ToBig().Cmp(pendingState.GetBalance(rewardRecipient)) != 0 {
+		t.Fatalf("pending BAL final balance = %v, want %v", finalBalance, pendingState.GetBalance(rewardRecipient))
+	}
 }

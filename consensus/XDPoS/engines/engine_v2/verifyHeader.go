@@ -46,6 +46,9 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 	if header.Number == nil {
 		return utils.ErrUnknownBlock
 	}
+	if err := misc.VerifyBlockAccessListHash(chain.Config(), header); err != nil {
+		return err
+	}
 
 	if len(header.Validator) == 0 {
 		// This should never happen, if it does, then it means the peer is sending us invalid data.

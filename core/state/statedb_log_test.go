@@ -34,7 +34,7 @@ func TestAddLogSnapshotRevert(t *testing.T) {
 		t.Fatalf("failed to create state: %v", err)
 	}
 	txHash := common.HexToHash("0x01")
-	sdb.SetTxContext(txHash, 0)
+	sdb.SetTxContext(txHash, 0, 1)
 
 	snap := sdb.Snapshot()
 	sdb.AddLog(&types.Log{Address: common.HexToAddress("0xaa")})

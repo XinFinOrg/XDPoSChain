@@ -279,3 +279,60 @@ func makeBenchBlock() *Block {
 	}
 	return NewBlock(header, &Body{Transactions: txs, Uncles: uncles}, receipts, blocktest.NewHasher())
 }
+
+func hashNoValidatorTestHeader() *Header {
+	return &Header{
+		ParentHash:  common.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111"),
+		UncleHash:   EmptyUncleHash,
+		Coinbase:    common.HexToAddress("0x2222222222222222222222222222222222222222"),
+		Root:        common.HexToHash("0x3333333333333333333333333333333333333333333333333333333333333333"),
+		TxHash:      EmptyTxsHash,
+		ReceiptHash: EmptyReceiptsHash,
+		Difficulty:  big.NewInt(10),
+		Number:      big.NewInt(42),
+		GasLimit:    10000000,
+		GasUsed:     21000,
+		Time:        1700000000,
+		Extra:       []byte{0x01, 0x02, 0x03},
+		MixDigest:   common.HexToHash("0x4444444444444444444444444444444444444444444444444444444444444444"),
+		Nonce:       BlockNonce{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08},
+		Validators:  []byte{0xaa, 0xbb},
+		Penalties:   []byte{0xcc},
+		BaseFee:     big.NewInt(1000000000),
+	}
+}
+
+func TestHashNoValidatorPreAmsterdamUnchanged(t *testing.T) {
+	want := common.HexToHash("0x0cd3ffba4f86170f2f0d760ceae5b607aff7b641e96df1afbd838bcebdd36eba")
+	h := hashNoValidatorTestHeader()
+	if got := h.HashNoValidator(); got != want {
+		t.Fatalf("HashNoValidator = %s, want %s", got, want)
+	}
+	// The pre-existing pre-Amsterdam BaseFee collision is kept for compatibility
+	// with the reward-store filenames and cache keys built from this hash.
+	other := hashNoValidatorTestHeader()
+	other.BaseFee = big.NewInt(2000000000)
+	if got, want := other.HashNoValidator(), h.HashNoValidator(); got != want {
+		t.Fatalf("pre-Amsterdam BaseFee changed HashNoValidator: got %s, want %s", got, want)
+	}
+}
+
+func TestHashNoValidatorAmsterdamIncludesBaseFee(t *testing.T) {
+	balHash := common.HexToHash("0x5555555555555555555555555555555555555555555555555555555555555555")
+	h := hashNoValidatorTestHeader()
+	h.BlockAccessListHash = &balHash
+
+	other := hashNoValidatorTestHeader()
+	other.BlockAccessListHash = &balHash
+	other.BaseFee = big.NewInt(2000000000)
+	if h.HashNoValidator() == other.HashNoValidator() {
+		t.Fatal("post-Amsterdam HashNoValidator collides for different BaseFee")
+	}
+
+	otherBal := common.HexToHash("0x6666666666666666666666666666666666666666666666666666666666666666")
+	other = hashNoValidatorTestHeader()
+	other.BlockAccessListHash = &otherBal
+	if h.HashNoValidator() == other.HashNoValidator() {
+		t.Fatal("post-Amsterdam HashNoValidator collides for different BlockAccessListHash")
+	}
+}
