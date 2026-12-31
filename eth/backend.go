@@ -610,6 +610,14 @@ func CreateConsensusEngine(stack *node.Node, chainConfig *params.ChainConfig, db
 	return ethash.NewFaker(), nil
 }
 
+func filterSystemConfig(cfg *ethconfig.Config) filters.Config {
+	return filters.Config{
+		LogCacheSize:  cfg.FilterLogCacheSize,
+		LogQueryLimit: cfg.LogQueryLimit,
+		RangeLimit:    cfg.RangeLimit,
+	}
+}
+
 // APIs return the collection of RPC services the ethereum package offers.
 // NOTE, some of these services probably need to be moved to somewhere else.
 func (e *Ethereum) APIs() []rpc.API {
@@ -631,7 +639,7 @@ func (e *Ethereum) APIs() []rpc.API {
 			Service:   downloader.NewDownloaderAPI(e.handler.downloader, e.eventMux),
 		}, {
 			Namespace: "eth",
-			Service:   filters.NewFilterAPI(filters.NewFilterSystem(e.APIBackend, filters.Config{LogCacheSize: e.config.FilterLogCacheSize}), false),
+			Service:   filters.NewFilterAPI(filters.NewFilterSystem(e.APIBackend, filterSystemConfig(e.config)), false),
 		}, {
 			Namespace: "admin",
 			Service:   NewAdminAPI(e),
