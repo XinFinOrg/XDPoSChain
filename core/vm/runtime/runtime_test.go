@@ -342,6 +342,147 @@ func TestAmsterdamRuntimeCapsExecutionGas(t *testing.T) {
 	})
 }
 
+// TestRuntimeForwardsTopFrameGasDebit pins that Execute, Call and Create emit
+// GasChangeTxGasForwarded before entering the top frame, so the later leftover
+// refund has a matching debit.
+func TestRuntimeForwardsTopFrameGasDebit(t *testing.T) {
+	type gasEvent struct {
+		old, next tracing.Gas
+		reason    tracing.GasChangeReason
+	}
+	check := func(t *testing.T, events []gasEvent) {
+		t.Helper()
+		for i, event := range events {
+			if event.reason != tracing.GasChangeTxGasForwarded {
+				continue
+			}
+			if event.old == (tracing.Gas{}) || event.next != (tracing.Gas{}) {
+				t.Fatalf("forwarded gas event = %+v, want nonzero balance to zero", event)
+			}
+			if i+1 >= len(events) || events[i+1].reason != tracing.GasChangeCallInitialBalance {
+				t.Fatalf("forwarded gas event not followed by initial balance: %+v", events)
+			}
+			if events[i+1].old != (tracing.Gas{}) || events[i+1].next != event.old {
+				t.Fatalf("initial balance event = %+v, want zero to forwarded %v", events[i+1], event.old)
+			}
+			return
+		}
+		t.Fatalf("missing GasChangeTxGasForwarded event: %+v", events)
+	}
+	newConfig := func(t *testing.T, events *[]gasEvent) *Config {
+		t.Helper()
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		if err != nil {
+			t.Fatalf("failed to create state: %v", err)
+		}
+		return &Config{
+			ChainConfig: params.TestChainConfig,
+			BlockNumber: big.NewInt(1),
+			Origin:      common.BytesToAddress([]byte("origin")),
+			GasLimit:    500_000,
+			State:       statedb,
+			EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+				OnGasChangeV2: func(old, next tracing.Gas, reason tracing.GasChangeReason) {
+					*events = append(*events, gasEvent{old: old, next: next, reason: reason})
+				},
+			}},
+		}
+	}
+	t.Run("execute", func(t *testing.T) {
+		var events []gasEvent
+		cfg := newConfig(t, &events)
+		if _, _, err := Execute([]byte{byte(vm.STOP)}, nil, cfg); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		check(t, events)
+	})
+	t.Run("call", func(t *testing.T) {
+		var events []gasEvent
+		cfg := newConfig(t, &events)
+		address := common.BytesToAddress([]byte("contract"))
+		cfg.State.SetCode(address, []byte{byte(vm.STOP)})
+		if _, _, err := Call(address, nil, cfg); err != nil {
+			t.Fatalf("Call: %v", err)
+		}
+		check(t, events)
+	})
+	t.Run("create", func(t *testing.T) {
+		var events []gasEvent
+		cfg := newConfig(t, &events)
+		if _, _, _, err := Create([]byte{byte(vm.STOP)}, cfg); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		check(t, events)
+	})
+}
+
+// TestRuntimeSkipsZeroForwardedGasDebit pins that Execute, Call and Create
+// emit no zero-to-zero GasChangeTxGasForwarded event when Amsterdam
+// pre-execution charges consume the entire gas limit.
+func TestRuntimeSkipsZeroForwardedGasDebit(t *testing.T) {
+	type gasEvent struct {
+		old, next tracing.Gas
+		reason    tracing.GasChangeReason
+	}
+	const creation = uint64(params.AccountCreationSize * params.CostPerStateByte)
+	newConfig := func(t *testing.T, events *[]gasEvent) *Config {
+		t.Helper()
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		if err != nil {
+			t.Fatalf("failed to create state: %v", err)
+		}
+		origin := common.BytesToAddress([]byte("origin"))
+		statedb.SetBalance(origin, big.NewInt(1), 0)
+		return &Config{
+			ChainConfig: params.TestChainConfig,
+			BlockNumber: big.NewInt(1),
+			Origin:      origin,
+			GasLimit:    creation,
+			Value:       big.NewInt(1),
+			State:       statedb,
+			EVMConfig: vm.Config{Tracer: &tracing.Hooks{
+				OnGasChangeV2: func(old, next tracing.Gas, reason tracing.GasChangeReason) {
+					*events = append(*events, gasEvent{old: old, next: next, reason: reason})
+				},
+			}},
+		}
+	}
+	check := func(t *testing.T, events []gasEvent) {
+		t.Helper()
+		for _, event := range events {
+			if event.reason == tracing.GasChangeTxGasForwarded {
+				t.Fatalf("zero-budget run emitted forwarded debit: %+v", events)
+			}
+		}
+	}
+	t.Run("execute", func(t *testing.T) {
+		var events []gasEvent
+		cfg := newConfig(t, &events)
+		if _, _, err := Execute(nil, nil, cfg); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		check(t, events)
+	})
+	t.Run("call", func(t *testing.T) {
+		var events []gasEvent
+		cfg := newConfig(t, &events)
+		address := common.BytesToAddress([]byte("contract"))
+		if _, _, err := Call(address, nil, cfg); err != nil {
+			t.Fatalf("Call: %v", err)
+		}
+		check(t, events)
+	})
+	t.Run("create", func(t *testing.T) {
+		var events []gasEvent
+		cfg := newConfig(t, &events)
+		cfg.Value = new(big.Int)
+		if _, _, _, err := Create([]byte{byte(vm.STOP)}, cfg); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		check(t, events)
+	})
+}
+
 // TestAmsterdamRuntimeCreateSettledFailure pins that runtime.Create reports a
 // settled Amsterdam frame failure to OnTxEnd with a nil error, matching Call
 // and Execute, while pre-execution rejections stay transaction-level errors.

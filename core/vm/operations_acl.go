@@ -173,10 +173,9 @@ func makeCallVariantGasCallEIP2929(oldCalculator gasFunc, addressPosition int) g
 		if warmAccess || err != nil {
 			return gasCost, err
 		}
-		// Return the cold charge as part of the cost so the tracer sees it once
+		// The charges above use GasChangeIgnored: they sit inside the interpreter's
+		// opcode event, which reports the opcode's whole budget movement exactly once.
 		contract.Gas.ExecutionGas += coldCost
-		// Undo the UsedExecutionGas increment from the direct charge above, since
-		// this gas will be re-charged via the returned cost.
 		contract.Gas.UsedExecutionGas -= coldCost
 
 		gas := gasCost.ExecutionGas
@@ -321,10 +320,9 @@ func makeCallVariantGasCallEIP7702(intrinsicFunc intrinsicGasFunc) gasFunc {
 		if err != nil {
 			return GasCosts{}, err
 		}
-		// Return the charges as part of the cost so the tracer sees them once
+		// The charges above use GasChangeIgnored: they sit inside the interpreter's
+		// opcode event, which reports the opcode's whole budget movement exactly once.
 		contract.Gas.ExecutionGas += eip2929Cost + eip7702Cost + intrinsicCost
-		// Undo the UsedExecutionGas increments from the direct charges,
-		// since this gas will be re-charged via the returned cost.
 		contract.Gas.UsedExecutionGas -= eip2929Cost
 		contract.Gas.UsedExecutionGas -= eip7702Cost
 		contract.Gas.UsedExecutionGas -= intrinsicCost
@@ -404,7 +402,7 @@ func makeCallVariantGasCallEIP8037(executionFunc executionGasFunc, stateGasFunc 
 			return GasCosts{}, err
 		}
 		if stateGas > 0 {
-			if _, ok := contract.Gas.ChargeState(stateGas); !ok {
+			if !contract.chargeState(stateGas, evm.Config.Tracer, tracing.GasChangeIgnored) {
 				return GasCosts{}, ErrOutOfGas
 			}
 		}
@@ -414,6 +412,9 @@ func makeCallVariantGasCallEIP8037(executionFunc executionGasFunc, stateGasFunc 
 		if err != nil {
 			return GasCosts{}, err
 		}
+
+		// The charges above use GasChangeIgnored: they sit inside the interpreter's
+		// opcode event, which reports the opcode's whole budget movement exactly once.
 
 		// Aggregate total cost.
 		var (

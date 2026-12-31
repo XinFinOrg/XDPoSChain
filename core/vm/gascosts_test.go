@@ -110,7 +110,7 @@ func TestGasBudget(t *testing.T) {
 	// Absorb reclaims the unused execution gas and the child reservoir.
 	caller := GasBudget{ExecutionGas: 100, UsedExecutionGas: 40}
 	leftover := GasBudget{ExecutionGas: 25, StateGas: 7, UsedExecutionGas: 15, UsedStateGas: 3}
-	caller.Absorb(leftover)
+	caller.Absorb(leftover, nil)
 	if caller.ExecutionGas != 125 || caller.StateGas != 7 {
 		t.Errorf("Absorb balance: have %v", caller)
 	}
@@ -160,7 +160,7 @@ func TestAbsorbRepaysSpillBeforeReservoir(t *testing.T) {
 
 	child := NewGasBudget(0, 0)
 	child.RefundState(200) // a child refund hands 200 state gas back to the caller
-	b.Absorb(child)
+	b.Absorb(child, nil)
 
 	if b.Spilled != 0 {
 		t.Fatalf("spilled = %d, want 0 (repaid from the child refund)", b.Spilled)
@@ -188,7 +188,7 @@ func TestAbsorbTransactionKeepsReservoir(t *testing.T) {
 
 	child := b.ForwardAll()
 	child = child.ExitHalt() // top-level INVALID: the reservoir survives
-	b.AbsorbTransaction(child)
+	b.AbsorbTransaction(child, nil)
 
 	if b.ExecutionGas != 0 || b.StateGas != 150 || b.Spilled != 150 {
 		t.Fatalf("absorbed: execution=%d state=%d spilled=%d, want 0/150/150",
@@ -220,7 +220,7 @@ func TestRefundStateExact(t *testing.T) {
 
 	child := b.ForwardAll()
 	child = child.ExitHalt() // the precompile halts: execution gas burnt, reservoir kept
-	b.AbsorbTransaction(child)
+	b.AbsorbTransaction(child, nil)
 	if b.Spilled != auth || b.StateGas != auth-creation || b.UsedStateGas != int64(creation) {
 		t.Fatalf("after halt: spilled=%d state=%d used=%d, want %d/%d/%d",
 			b.Spilled, b.StateGas, b.UsedStateGas, auth, auth-creation, creation)

@@ -204,8 +204,13 @@ func callTopFrame(cfg *Config, vmenv *vm.EVM, rules params.Rules, address common
 			cfg.State.AddAddressToAccessList(target)
 		}
 	}
-	ret, result, err := vmenv.Call(cfg.Origin, address, input, initialGas.ForwardAll(), value)
-	initialGas.AbsorbTransaction(result)
+	forwarded := initialGas
+	budget := initialGas.ForwardAll()
+	if tracer.HasGasHook() && !forwarded.IsZero() {
+		tracer.EmitGasChange(forwarded.AsTracing(), tracing.Gas{}, tracing.GasChangeTxGasForwarded)
+	}
+	ret, result, err := vmenv.Call(cfg.Origin, address, input, budget, value)
+	initialGas.AbsorbTransaction(result, tracer)
 
 	vm.SettleTopFrameCall(rules, tracer, &initialGas, charge, cfg.State, address, err)
 	err, hookErr := topFrameErrors(cfg, rules, err)
@@ -296,13 +301,18 @@ func Create(input []byte, cfg *Config) ([]byte, common.Address, uint64, error) {
 			cfg.EVMConfig.Tracer.EmitGasChange(prior.AsTracing(), initialGas.AsTracing(), tracing.GasChangeTxRuntimeGas)
 		}
 	}
+	forwarded := initialGas
+	budget := initialGas.ForwardAll()
+	if cfg.EVMConfig.Tracer.HasGasHook() && !forwarded.IsZero() {
+		cfg.EVMConfig.Tracer.EmitGasChange(forwarded.AsTracing(), tracing.Gas{}, tracing.GasChangeTxGasForwarded)
+	}
 	code, address, result, creation, err := vmenv.Create(
 		cfg.Origin,
 		input,
-		initialGas.ForwardAll(),
+		budget,
 		value,
 	)
-	initialGas.AbsorbTransaction(result)
+	initialGas.AbsorbTransaction(result, cfg.EVMConfig.Tracer)
 	if rules.IsAmsterdam && creationCharged {
 		prior := initialGas
 		if err == vm.ErrInsufficientBalance || err == vm.ErrNonceUintOverflow {

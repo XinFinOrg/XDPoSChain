@@ -674,15 +674,18 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 			return nil, err
 		}
 		// Execute the transaction's creation.
-		ret, _, result, creation, vmerr = st.evm.Create(msg.From, msg.Data, st.gasRemaining.ForwardAll(), value)
-		st.gasRemaining.AbsorbTransaction(result)
+		prior := st.gasRemaining
+		child := st.gasRemaining.ForwardAll()
+		st.traceBudgetChange(prior, tracing.GasChangeTxGasForwarded)
+		ret, _, result, creation, vmerr = st.evm.Create(msg.From, msg.Data, child, value)
+		st.gasRemaining.AbsorbTransaction(result, st.evm.Config.Tracer)
 
 		// If the contract creation failed, or the destination was pre-existing,
 		// refund the account-creation state gas pre-charged in IntrinsicGas.
-		// Like upstream #35173, the tx-level refund emits no gas-change event:
-		// there is no Contract frame here, unlike the opcode refund paths.
 		if rules.IsAmsterdam && !creation {
+			prior = st.gasRemaining
 			st.gasRemaining.RefundStateToReservoir(params.AccountCreationSize * st.evm.Context.CostPerStateByte)
+			st.traceBudgetChange(prior, tracing.GasChangeTxRefundAccountCreation)
 		}
 	} else {
 		// Increment the nonce for the next transaction.
@@ -747,8 +750,11 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 			}
 			// Execute the transaction's call.
 			to := st.to()
-			ret, result, vmerr = st.evm.Call(msg.From, to, msg.Data, st.gasRemaining.ForwardAll(), value)
-			st.gasRemaining.AbsorbTransaction(result)
+			prior := st.gasRemaining
+			child := st.gasRemaining.ForwardAll()
+			st.traceBudgetChange(prior, tracing.GasChangeTxGasForwarded)
+			ret, result, vmerr = st.evm.Call(msg.From, to, msg.Data, child, value)
+			st.gasRemaining.AbsorbTransaction(result, st.evm.Config.Tracer)
 			vm.SettleTopFrameCall(rules, st.evm.Config.Tracer, &st.gasRemaining, charge, st.state, to, vmerr)
 		}
 	}
@@ -982,6 +988,16 @@ func (st *stateTransition) applyAuthorizations(rules params.Rules, auths []types
 	preDelegated := make(map[common.Address]bool)
 	for _, auth := range auths {
 		st.applyAuthorization(rules, &auth, preDelegated)
+	}
+}
+
+// traceBudgetChange reports a change to the transaction's own gas budget. These
+// happen outside any EVM frame, which emits no events of its own for them.
+func (st *stateTransition) traceBudgetChange(prior vm.GasBudget, reason tracing.GasChangeReason) {
+	if st.evm.Config.Tracer.HasGasHook() {
+		if pt, rt := prior.AsTracing(), st.gasRemaining.AsTracing(); pt != rt {
+			st.evm.Config.Tracer.EmitGasChange(pt, rt, reason)
+		}
 	}
 }
 
