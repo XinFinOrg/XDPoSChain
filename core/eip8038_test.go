@@ -14,13 +14,9 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
 
-// Transaction-level tests for EIP-8038. The per-authorization intrinsic gas
-// pre-charges ACCOUNT_WRITE (execution) on top of the per-authorization base.
-// applyAuthorization refunds that ACCOUNT_WRITE to the refund counter in the
-// cases where no new account leaf is written: an invalid authorization, or an
-// authority account that already exists. These white-box tests invoke
-// applyAuthorization directly and read the raw refund counter, so they observe
-// the refund before the EIP-3529 cap is applied.
+// Transaction-level tests for EIP-8038. These white-box tests invoke
+// applyAuthorization directly and observe the EIP-2780 runtime authorization
+// charges in both gas dimensions.
 
 package core
 
@@ -53,8 +49,8 @@ func newAuthTestState(t *testing.T, alloc types.GenesisAlloc) *state.StateDB {
 	return sdb
 }
 
-// newAuthTestTransition builds a minimal stateTransition with a state reservoir,
-// suitable for calling applyAuthorization directly.
+// newAuthTestTransition builds a minimal stateTransition with a runtime gas
+// budget, suitable for calling applyAuthorization directly.
 func newAuthTestTransition(t *testing.T, sdb *state.StateDB) *stateTransition {
 	t.Helper()
 	blockContext := vm.BlockContext{
@@ -66,7 +62,7 @@ func newAuthTestTransition(t *testing.T, sdb *state.StateDB) *stateTransition {
 	}
 	evm := vm.NewEVM(blockContext, sdb, nil, eip8037CreateConfig(), vm.Config{NoBaseFee: true})
 	st := newStateTransition(evm, &Message{}, NewGasPool(30_000_000))
-	st.gasRemaining = vm.NewGasBudget(0, 1_000_000) // reservoir for state-gas refills
+	st.gasRemaining = vm.NewGasBudget(1_000_000, 1_000_000)
 	return st
 }
 
@@ -113,86 +109,117 @@ func TestEIP8038Params(t *testing.T) {
 	}
 }
 
-// A net-new delegation on a fresh authority writes a new account leaf, so the
-// intrinsic ACCOUNT_WRITE stands (no refund).
-func TestAuthAccountWriteNetNewNoRefund(t *testing.T) {
+// A net-new delegation on a fresh, cold authority is charged ACCOUNT_WRITE in
+// execution gas (the authority's cold access is paid unconditionally at the
+// intrinsic phase, not here), plus the account leaf and the indicator bytes in
+// state gas.
+func TestAuthRuntimeChargeNetNew(t *testing.T) {
 	const keyHex = "0202020202020202020202020202020202020202020202020202002020202020"
 	auth, _ := eip8038SignAuth(t, keyHex, common.HexToAddress("0xde1e8a7e"), 0)
 	st := newAuthTestTransition(t, newAuthTestState(t, nil))
-	if err := st.applyAuthorization(eip8037CreateConfig().Rules(common.Big1), &auth, map[common.Address]bool{}); err != nil {
+	if err := st.applyAuthorization(eip8037CreateConfig().Rules(common.Big1), &auth, map[common.Address]*authTracking{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := st.state.GetRefund(); got != 0 {
-		t.Fatalf("refund = %d, want 0 (net-new account write)", got)
+	if want := params.AccountWriteAmsterdam; st.gasRemaining.UsedExecutionGas != want {
+		t.Fatalf("execution charged = %d, want %d", st.gasRemaining.UsedExecutionGas, want)
+	}
+	if want := int64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte; st.gasRemaining.UsedStateGas != want {
+		t.Fatalf("state charged = %d, want %d", st.gasRemaining.UsedStateGas, want)
 	}
 }
 
-// A pre-existing authority writes no new account leaf, so the intrinsic
-// ACCOUNT_WRITE is refunded.
-func TestAuthAccountWriteExistsRefund(t *testing.T) {
+// A pre-existing authority writes no new account leaf, but its first write in
+// the transaction still carries ACCOUNT_WRITE; the authority's cold access is
+// paid at the intrinsic phase, so only the net-new indicator bytes are charged
+// as state gas here.
+func TestAuthRuntimeChargeExistingAccount(t *testing.T) {
 	const keyHex = "0202020202020202020202020202020202020202020202020202002020202020"
 	auth, authority := eip8038SignAuth(t, keyHex, common.HexToAddress("0xde1e8a7e"), 0)
 	st := newAuthTestTransition(t, newAuthTestState(t, types.GenesisAlloc{
 		authority: {Balance: big.NewInt(1)},
 	}))
-	if err := st.applyAuthorization(eip8037CreateConfig().Rules(common.Big1), &auth, map[common.Address]bool{}); err != nil {
+	if err := st.applyAuthorization(eip8037CreateConfig().Rules(common.Big1), &auth, map[common.Address]*authTracking{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := st.state.GetRefund(); got != params.AccountWriteAmsterdam {
-		t.Fatalf("refund = %d, want %d (account already exists)", got, params.AccountWriteAmsterdam)
+	if want := params.AccountWriteAmsterdam; st.gasRemaining.UsedExecutionGas != want {
+		t.Fatalf("execution charged = %d, want %d", st.gasRemaining.UsedExecutionGas, want)
+	}
+	if want := int64(params.AuthorizationCreationSize) * params.CostPerStateByte; st.gasRemaining.UsedStateGas != want {
+		t.Fatalf("state charged = %d, want %d", st.gasRemaining.UsedStateGas, want)
 	}
 }
 
-// An EIP-161-empty authority still counts as a creation on this chain (see the
-// XDC cancellation-fee deviation), so its ACCOUNT_WRITE is not refunded.
-func TestAuthAccountWriteEmptyNoRefund(t *testing.T) {
+// No cold surcharge is ever charged at runtime -- the authority access is
+// priced at the intrinsic phase -- so an authority already warmed by the access
+// list or an earlier authorization pays only the first-write surcharge.
+func TestAuthRuntimeChargeWarmAuthority(t *testing.T) {
 	const keyHex = "0202020202020202020202020202020202020202020202020202002020202020"
 	auth, authority := eip8038SignAuth(t, keyHex, common.HexToAddress("0xde1e8a7e"), 0)
-	st := newAuthTestTransition(t, newAuthTestState(t, nil))
-	st.state.CreateAccount(authority)
-	if err := st.applyAuthorization(eip8037CreateConfig().Rules(common.Big1), &auth, map[common.Address]bool{}); err != nil {
+	st := newAuthTestTransition(t, newAuthTestState(t, types.GenesisAlloc{
+		authority: {Balance: big.NewInt(1)},
+	}))
+	st.state.AddAddressToAccessList(authority)
+	if err := st.applyAuthorization(eip8037CreateConfig().Rules(common.Big1), &auth, map[common.Address]*authTracking{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := st.state.GetRefund(); got != 0 {
-		t.Fatalf("refund = %d, want 0 (empty authority counts as creation)", got)
+	if want := params.AccountWriteAmsterdam; st.gasRemaining.UsedExecutionGas != want {
+		t.Fatalf("execution charged = %d, want %d (warm authority)", st.gasRemaining.UsedExecutionGas, want)
+	}
+	if want := int64(params.AuthorizationCreationSize) * params.CostPerStateByte; st.gasRemaining.UsedStateGas != want {
+		t.Fatalf("state charged = %d, want %d", st.gasRemaining.UsedStateGas, want)
 	}
 }
 
-// An invalid authorization is skipped without writing any account leaf, so its
-// intrinsic ACCOUNT_WRITE is refunded.
-func TestAuthAccountWriteInvalidRefund(t *testing.T) {
+// An invalid authorization is skipped without any runtime charge.
+func TestAuthRuntimeInvalidNoCharge(t *testing.T) {
 	k, _ := crypto.HexToECDSA("0202020202020202020202020202020202020202020202020202002020202020")
 	bad, _ := types.SignSetCode(k, types.SetCodeAuthorization{
 		ChainID: *uint256.NewInt(999), Address: common.HexToAddress("0xde1e8a7e"), Nonce: 0, // wrong chain id
 	})
 	st := newAuthTestTransition(t, newAuthTestState(t, nil))
-	if err := st.applyAuthorization(eip8037CreateConfig().Rules(common.Big1), &bad, map[common.Address]bool{}); err == nil {
+	if err := st.applyAuthorization(eip8037CreateConfig().Rules(common.Big1), &bad, map[common.Address]*authTracking{}); err == nil {
 		t.Fatal("expected invalid-authorization error")
 	}
-	if got := st.state.GetRefund(); got != params.AccountWriteAmsterdam {
-		t.Fatalf("refund = %d, want %d (invalid authorization)", got, params.AccountWriteAmsterdam)
+	if st.gasRemaining.UsedExecutionGas != 0 || st.gasRemaining.UsedStateGas != 0 {
+		t.Fatalf("charged = <%d,%d>, want <0,0> (invalid authorization)",
+			st.gasRemaining.UsedExecutionGas, st.gasRemaining.UsedStateGas)
 	}
 }
 
-// The same authority across two authorizations writes its account leaf only
-// once: the first auth pays ACCOUNT_WRITE, the second (which now sees the
-// account as existing) is refunded.
-func TestAuthAccountWriteDuplicateOnce(t *testing.T) {
+// The same authority across two authorizations is charged once: the first auth
+// materializes the account and installs the indicator, so the second incurs no
+// further charge.
+func TestAuthRuntimeDuplicateAuthorityOnce(t *testing.T) {
 	const keyHex = "0202020202020202020202020202020202020202020202020202002020202020"
 	a0, _ := eip8038SignAuth(t, keyHex, common.HexToAddress("0xde1e8a7e"), 0)
 	a1, _ := eip8038SignAuth(t, keyHex, common.HexToAddress("0xde1e8a7e"), 1)
 	st := newAuthTestTransition(t, newAuthTestState(t, nil))
-	delegates := map[common.Address]bool{}
-	if err := st.applyAuthorization(eip8037CreateConfig().Rules(common.Big1), &a0, delegates); err != nil {
+	authorities := map[common.Address]*authTracking{}
+	if err := st.applyAuthorization(eip8037CreateConfig().Rules(common.Big1), &a0, authorities); err != nil {
 		t.Fatal(err)
 	}
-	if got := st.state.GetRefund(); got != 0 {
-		t.Fatalf("refund after first auth = %d, want 0", got)
-	}
-	if err := st.applyAuthorization(eip8037CreateConfig().Rules(common.Big1), &a1, delegates); err != nil {
+	if err := st.applyAuthorization(eip8037CreateConfig().Rules(common.Big1), &a1, authorities); err != nil {
 		t.Fatal(err)
 	}
-	if got := st.state.GetRefund(); got != params.AccountWriteAmsterdam {
-		t.Fatalf("refund after duplicate auth = %d, want %d", got, params.AccountWriteAmsterdam)
+	if want := params.AccountWriteAmsterdam; st.gasRemaining.UsedExecutionGas != want {
+		t.Fatalf("execution charged = %d, want %d (once)", st.gasRemaining.UsedExecutionGas, want)
+	}
+	if want := int64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte; st.gasRemaining.UsedStateGas != want {
+		t.Fatalf("state charged = %d, want %d (once)", st.gasRemaining.UsedStateGas, want)
+	}
+}
+
+// A budget that cannot cover the runtime charge aborts authorization
+// processing with ErrOutOfGasRuntime, without mutating the authority.
+func TestAuthRuntimeOutOfGas(t *testing.T) {
+	const keyHex = "0202020202020202020202020202020202020202020202020202002020202020"
+	auth, authority := eip8038SignAuth(t, keyHex, common.HexToAddress("0xde1e8a7e"), 0)
+	st := newAuthTestTransition(t, newAuthTestState(t, nil))
+	st.gasRemaining = vm.NewGasBudget(10_000, 0) // covers neither leaf nor indicator
+	if err := st.applyAuthorization(eip8037CreateConfig().Rules(common.Big1), &auth, map[common.Address]*authTracking{}); err != ErrOutOfGasRuntime {
+		t.Fatalf("err = %v, want ErrOutOfGasRuntime", err)
+	}
+	if st.state.GetNonce(authority) != 0 || len(st.state.GetCode(authority)) != 0 {
+		t.Fatal("authority mutated despite out-of-gas runtime charge")
 	}
 }

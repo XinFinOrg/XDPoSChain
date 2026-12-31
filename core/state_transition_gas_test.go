@@ -27,9 +27,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
-	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/params"
-	"github.com/holiman/uint256"
 )
 
 // txGasEvent is one transaction-level gas change as a tracer observes it: the
@@ -228,24 +226,13 @@ func TestTxGasChangeStream(t *testing.T) {
 
 // TestTxGasChangeStreamStateLeftover pins that settlement reports the scalar
 // leftover total in the execution slot for both V1 and V2, including when it
-// comes entirely from state gas. A wrong-chain-ID authorization refunds its
-// state-gas prepayment into the reservoir, and the top-level halt burns only
-// execution gas, so the leftover returned to the sender is state gas.
+// comes entirely from the state reservoir. The top-level halt burns only the
+// execution dimension, so the preserved state reservoir is returned to the
+// sender as the scalar leftover.
 func TestTxGasChangeStreamStateLeftover(t *testing.T) {
 	config := eip8037CreateConfig()
-	authKey, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
-	auth, err := types.SignSetCode(authKey, types.SetCodeAuthorization{
-		ChainID: *uint256.NewInt(config.ChainID.Uint64() + 1),
-		Address: common.HexToAddress("0x00000000000000000000000000000000000000d1"),
-		Nonce:   0,
-	})
-	if err != nil {
-		t.Fatalf("failed to sign authorization: %v", err)
-	}
 	halt := common.HexToAddress("0x00000000000000000000000000000000000000d2")
+	const reservoir = uint64(500_000)
 	run := func(v2Only bool) []txGasEvent {
 		statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
 		if err != nil {
@@ -279,22 +266,18 @@ func TestTxGasChangeStreamStateLeftover(t *testing.T) {
 		author := common.Address{}
 		evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, config, vm.Config{NoBaseFee: true, Tracer: hooks})
 
-		const gasLimit = 1_000_000
+		gasLimit := params.MaxTxGas + reservoir
 		msg := newTestMessage()
 		msg.To = &halt
 		msg.GasLimit = gasLimit
-		msg.SetCodeAuthorizations = []types.SetCodeAuthorization{auth}
 		if _, err := ApplyMessage(evm, msg, NewGasPool(gasLimit), common.Address{}); err != nil {
 			t.Fatalf("apply: %v", err)
 		}
 		return events
 	}
-	// The invalid authorization refunds both its state prepayment and the
-	// ACCOUNT_WRITE surcharge charged at the intrinsic phase.
-	leftover := uint64(params.AccountCreationSize+params.AuthorizationCreationSize)*params.CostPerStateByte + params.AccountWriteAmsterdam
 	want := []txGasEvent{
-		txev(leftover-params.AccountWriteAmsterdam, leftover, tracing.GasChangeTxRefunds),
-		txev(leftover, 0, tracing.GasChangeTxLeftOverReturned),
+		txev(reservoir, reservoir, tracing.GasChangeTxRefunds),
+		txev(reservoir, 0, tracing.GasChangeTxLeftOverReturned),
 	}
 	checkTxGasEvents(t, "V2 settlement", run(true), want)
 	checkTxGasEvents(t, "V1 settlement", run(false), want)

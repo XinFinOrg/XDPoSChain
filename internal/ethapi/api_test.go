@@ -8563,3 +8563,63 @@ func TestXDPoSOnlyRPCsRejectMissingXDPoSConfig(t *testing.T) {
 		t.Fatalf("GetCheckpointFromEpoch with XDPoS config: have (%d, %d, %v), want (900, 2, nil)", block, epoch, err)
 	}
 }
+
+// TestEstimateGasAmsterdam checks that eth_estimateGas returns the EIP-2780
+// minimum gas for plain transfers under Amsterdam: 21,000 for a value transfer
+// to an existing account, 15,000 for a zero-value call and 12,000 for a
+// self-transfer.
+func TestEstimateGasAmsterdam(t *testing.T) {
+	t.Parallel()
+
+	from := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	to := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	genesis := &core.Genesis{
+		Config: params.MergedTestChainConfig,
+		Alloc: types.GenesisAlloc{
+			from: {Balance: big.NewInt(params.Ether)},
+			to:   {Balance: big.NewInt(params.Ether)},
+		},
+	}
+	db := rawdb.NewMemoryDatabase()
+	block := genesis.MustCommit(db)
+	stateDB, err := state.New(block.Root(), state.NewDatabase(db))
+	require.NoError(t, err)
+
+	backend := &estimateBackendMock{
+		backendMock: newBackendMock(),
+		stateDB:     stateDB,
+		header:      block.Header(),
+		engine:      ethash.NewFaker(),
+	}
+	backend.config.AmsterdamBlock = big.NewInt(0)
+	api := NewBlockChainAPI(backend, nil)
+
+	tests := []struct {
+		name string
+		call TransactionArgs
+		want uint64
+	}{
+		{
+			name: "value transfer to existing account",
+			call: TransactionArgs{From: &from, To: &to, Value: (*hexutil.Big)(big.NewInt(1000))},
+			want: 21000,
+		},
+		{
+			name: "zero-value call",
+			call: TransactionArgs{From: &from, To: &to},
+			want: 15000,
+		},
+		{
+			name: "self transfer",
+			call: TransactionArgs{From: &from, To: &from, Value: (*hexutil.Big)(big.NewInt(1000))},
+			want: 12000,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := api.EstimateGas(context.Background(), tt.call, nil, nil, nil)
+			require.NoError(t, err)
+			require.EqualValues(t, tt.want, got)
+		})
+	}
+}

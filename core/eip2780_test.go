@@ -259,13 +259,14 @@ func TestCallRecipientOOGRejectsAuthorizations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to sign authorization: %v", err)
 	}
-	// The intrinsic charge spends every unit of execution gas on the auth state
-	// prepayment. After the auth refund the recipient is delegated, but its
-	// cold delegation-target access can no longer be paid.
+	// The runtime authorization charge consumes the whole post-intrinsic
+	// budget. The recipient is now delegated, but its cold delegation-target
+	// access can no longer be paid, so the pre-execution phase rolls back.
+	const extra = 1_000
 	var (
-		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.AccountWriteAmsterdam + params.TxAuthTupleRegularGas
+		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxAuthTupleRegularGas
 		authState          = uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
-		gas                = intrinsicExecution + authState
+		gas                = intrinsicExecution + params.AccountWriteAmsterdam + authState + extra
 	)
 	msg := newTestMessage()
 	msg.To = &authority
@@ -294,9 +295,7 @@ func TestCallRecipientOOGRejectsAuthorizations(t *testing.T) {
 			}
 		},
 	}
-	res, gp, statedb := applyEIP2780Message(t, func(db *state.StateDB) {
-		db.SetBalance(authority, big.NewInt(1), 0)
-	}, msg, tracer)
+	res, gp, statedb := applyEIP2780Message(t, nil, msg, tracer)
 	if !errors.Is(res.Err, vm.ErrOutOfGas) {
 		t.Fatalf("execution error = %v, want %v", res.Err, vm.ErrOutOfGas)
 	}
@@ -322,8 +321,8 @@ func TestCallRecipientOOGRejectsAuthorizations(t *testing.T) {
 	// The halt reports the whole entry-to-exit movement, including the state
 	// reservoir change; GasChangeRefundRevertedState is for frame reverts.
 	wantHalt := txGasEvent{
-		oldState: uint64(params.AccountCreationSize * params.CostPerStateByte),
-		reason:   tracing.GasChangeCallFailedExecution,
+		old:    extra,
+		reason: tracing.GasChangeCallFailedExecution,
 	}
 	if rollbacks != 0 {
 		t.Fatalf("frame-revert refund events = %d, want none", rollbacks)
@@ -624,7 +623,7 @@ func TestCallRecipientFailedCallRefundsCreation(t *testing.T) {
 				reason: reason,
 			}
 			switch reason {
-			case tracing.GasChangeTxRefundAccountCreation:
+			case tracing.GasChangeRefundAccountCreation:
 				refunds = append(refunds, event)
 			case tracing.GasChangeCallFailedExecution:
 				drains = append(drains, event)
@@ -653,7 +652,7 @@ func TestCallRecipientFailedCallRefundsCreation(t *testing.T) {
 	}
 	// The whole charge spilled into execution gas, so the refund refills it and
 	// the halt drain then burns it.
-	if want := (txGasEvent{new: creation, reason: tracing.GasChangeTxRefundAccountCreation}); len(refunds) != 1 || refunds[0] != want {
+	if want := (txGasEvent{new: creation, reason: tracing.GasChangeRefundAccountCreation}); len(refunds) != 1 || refunds[0] != want {
 		t.Fatalf("account-creation refund events = %v, want [%+v]", refunds, want)
 	}
 	wantDrains := []txGasEvent{
@@ -662,94 +661,6 @@ func TestCallRecipientFailedCallRefundsCreation(t *testing.T) {
 	}
 	if !slices.Equal(drains, wantDrains) {
 		t.Fatalf("failed-execution events = %v, want %v", drains, wantDrains)
-	}
-}
-
-// TestCallRecipientFailedCallKeepsAuthorizationRefund pins that reversing the
-// account-creation charge after a failed call restores exactly the debits that
-// charge made. The wrong-chain-ID authorization refund already banked in the
-// reservoir must not be repaid into execution gas and burnt by the halt drain.
-func TestCallRecipientFailedCallKeepsAuthorizationRefund(t *testing.T) {
-	config := eip8037CreateConfig()
-
-	authKey, err := crypto.GenerateKey()
-	if err != nil {
-		t.Fatalf("failed to generate authority key: %v", err)
-	}
-	auth, err := types.SignSetCode(authKey, types.SetCodeAuthorization{
-		ChainID: *uint256.NewInt(config.ChainID.Uint64() + 1),
-		Address: common.HexToAddress("0x00000000000000000000000000000000000000d1"),
-		Nonce:   0,
-	})
-	if err != nil {
-		t.Fatalf("failed to sign authorization: %v", err)
-	}
-	// The intrinsic auth state prepayment spills into execution gas, the
-	// wrong-chain-ID authorization refunds it into the reservoir, and the
-	// account-creation charge then comes entirely from that reservoir. The
-	// precompile halts because 1,000 execution gas cannot pay its 3,000 cost.
-	var (
-		ecrecover          = common.BytesToAddress([]byte{1})
-		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxValueCost2780 + params.AccountWriteAmsterdam + params.TxAuthTupleRegularGas
-		authRefund         = uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
-		gas                = intrinsicExecution + authRefund + 1_000
-	)
-	msg := newTestMessage()
-	msg.To = &ecrecover
-	msg.Value = big.NewInt(1)
-	msg.GasLimit = gas
-	msg.SetCodeAuthorizations = []types.SetCodeAuthorization{auth}
-
-	var events []txGasEvent
-	tracer := &tracing.Hooks{
-		OnGasChangeV2: func(prior, next tracing.Gas, reason tracing.GasChangeReason) {
-			switch reason {
-			case tracing.GasChangeRefundAuthorization, tracing.GasChangeTxRuntimeGas:
-				events = append(events, txGasEvent{
-					old: prior.Execution, new: next.Execution,
-					oldState: prior.State, newState: next.State,
-					reason: reason,
-				})
-			}
-		},
-	}
-	res, gp, statedb := applyEIP2780Message(t, nil, msg, tracer)
-	if !errors.Is(res.Err, vm.ErrOutOfGas) {
-		t.Fatalf("execution error = %v, want %v", res.Err, vm.ErrOutOfGas)
-	}
-	if gp.cumulativeState != 0 {
-		t.Errorf("state gas = %d, want 0 (creation undone, auth refund kept)", gp.cumulativeState)
-	}
-	// The ACCOUNT_WRITE surcharge is refunded through the EIP-3529 refund
-	// counter, so the receipt is lower than the pre-refund execution charge by
-	// the capped refund while the block pool keeps the pre-refund figure.
-	wantExec := gas - authRefund
-	wantRefund := min(wantExec/params.RefundQuotientEIP3529, params.AccountWriteAmsterdam)
-	if gp.cumulativeExecution != wantExec || res.UsedGas != wantExec-wantRefund {
-		t.Errorf("execution gas = %d, receipt = %d, want %d/%d", gp.cumulativeExecution, res.UsedGas, wantExec, wantExec-wantRefund)
-	}
-	if !statedb.Empty(ecrecover) {
-		t.Errorf("recipient has state after the failed call")
-	}
-	// The intrinsic prepayment spilled into execution gas, so the reservoir was
-	// empty when the authorization refund arrived. The credit must precede the
-	// recipient charge that spends it, and the charge must start from the
-	// reservoir the credit produced.
-	creation := uint64(params.AccountCreationSize) * params.CostPerStateByte
-	want := []txGasEvent{
-		{
-			old: 1_000, new: 1_000,
-			newState: authRefund,
-			reason:   tracing.GasChangeRefundAuthorization,
-		},
-		{
-			old: 1_000, new: 1_000,
-			oldState: authRefund, newState: authRefund - creation,
-			reason: tracing.GasChangeTxRuntimeGas,
-		},
-	}
-	if !slices.Equal(events, want) {
-		t.Fatalf("gas events = %v, want %v", events, want)
 	}
 }
 
@@ -775,9 +686,9 @@ func TestCallRecipientOOGReversesAuthorizationHooks(t *testing.T) {
 		t.Fatalf("failed to sign authorization: %v", err)
 	}
 	var (
-		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.AccountWriteAmsterdam + params.TxAuthTupleRegularGas
+		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxAuthTupleRegularGas
 		authState          = uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
-		gas                = intrinsicExecution + authState
+		gas                = intrinsicExecution + params.AccountWriteAmsterdam + authState
 	)
 	msg := newTestMessage()
 	msg.To = &authority
@@ -814,9 +725,7 @@ func TestCallRecipientOOGReversesAuthorizationHooks(t *testing.T) {
 					}
 				},
 			}
-			res, gp, statedb := applyEIP2780MessageState(t, func(db *state.StateDB) {
-				db.SetBalance(authority, big.NewInt(1), 0)
-			}, msg, tracer, tt.hooked)
+			res, gp, statedb := applyEIP2780MessageState(t, nil, msg, tracer, tt.hooked)
 			if !errors.Is(res.Err, vm.ErrOutOfGas) {
 				t.Fatalf("execution error = %v, want %v", res.Err, vm.ErrOutOfGas)
 			}
@@ -859,12 +768,11 @@ func TestCallRecipientOOGReversesAuthorizationHooks(t *testing.T) {
 	}
 }
 
-// TestCallRecipientHaltKeepsAuthorizationRefund pins that a top-level halt
-// keeps an authorization refund: the halt burns only the execution dimension and
-// the ACCOUNT_WRITE surcharge is refunded to the refund counter, so a
-// 1,000,000-gas transaction with one wrong-chain-ID authorization settles
-// 772,210 gas instead of the full limit.
-func TestCallRecipientHaltKeepsAuthorizationRefund(t *testing.T) {
+// TestCallRecipientHaltIgnoresInvalidAuthorization pins that a wrong-chain-ID
+// authorization incurs no runtime charge: the intrinsic per-authorization base
+// is paid, but the top-level halt burns the execution dimension without any
+// state charge or refund.
+func TestCallRecipientHaltIgnoresInvalidAuthorization(t *testing.T) {
 	const gas = 1_000_000
 	config := eip8037CreateConfig()
 
@@ -894,16 +802,14 @@ func TestCallRecipientHaltKeepsAuthorizationRefund(t *testing.T) {
 	if !errors.As(res.Err, &invalid) {
 		t.Fatalf("execution error = %v, want an invalid-opcode halt", res.Err)
 	}
-	// The wrong chain ID refunds the whole per-auth state prepayment.
-	authRefund := uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
 	if gp.cumulativeState != 0 {
 		t.Errorf("state gas = %d, want 0", gp.cumulativeState)
 	}
-	if gp.cumulativeExecution != gas-authRefund {
-		t.Errorf("execution gas = %d, want %d (the refund survives the halt)", gp.cumulativeExecution, gas-authRefund)
+	if gp.cumulativeExecution != gas {
+		t.Errorf("execution gas = %d, want %d (the halt burns the execution dimension)", gp.cumulativeExecution, gas)
 	}
-	if res.UsedGas != gas-authRefund-params.AccountWriteAmsterdam {
-		t.Errorf("receipt gas = %d, want %d", res.UsedGas, gas-authRefund-params.AccountWriteAmsterdam)
+	if res.UsedGas != gas {
+		t.Errorf("receipt gas = %d, want %d", res.UsedGas, gas)
 	}
 }
 
@@ -938,8 +844,8 @@ func TestCallRecipientWarmDelegation(t *testing.T) {
 }
 
 // TestAuthorizationEmptyAuthorityPaysCreation pins that an EIP-161-empty
-// authority is created by the authorization, so its account-creation state
-// prepay is not refunded like a funded authority's.
+// authority is created by the authorization, so its account-creation state gas
+// is charged at runtime unlike a funded authority's.
 func TestAuthorizationEmptyAuthorityPaysCreation(t *testing.T) {
 	config := eip8037CreateConfig()
 
@@ -1007,13 +913,15 @@ func TestCallHaltKeepsAuthorizationIndicator(t *testing.T) {
 	if !errors.As(res.Err, &invalid) {
 		t.Fatalf("execution error = %v, want an invalid-opcode halt", res.Err)
 	}
-	creation := uint64(params.AccountCreationSize) * params.CostPerStateByte
 	indicator := uint64(params.AuthorizationCreationSize) * params.CostPerStateByte
 	if gp.cumulativeState != indicator {
 		t.Errorf("state gas = %d, want %d (only the indicator)", gp.cumulativeState, indicator)
 	}
-	if want := uint64(gas) - creation - params.AccountWriteAmsterdam; res.UsedGas != want {
-		t.Errorf("receipt gas = %d, want %d", res.UsedGas, want)
+	if want := uint64(gas) - indicator; gp.cumulativeExecution != want {
+		t.Errorf("execution gas = %d, want %d (the halt burns the execution dimension)", gp.cumulativeExecution, want)
+	}
+	if res.UsedGas != gas {
+		t.Errorf("receipt gas = %d, want %d", res.UsedGas, gas)
 	}
 	if code := statedb.GetCode(authority); !bytes.Equal(code, types.AddressToDelegation(auth.Address)) {
 		t.Errorf("authority code = %x, want the delegation kept", code)

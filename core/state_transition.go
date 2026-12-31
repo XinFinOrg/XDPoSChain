@@ -18,6 +18,7 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -65,28 +66,24 @@ func (result *ExecutionResult) Revert() []byte {
 // EIP-2028 calldata pricing and the EIP-3860 initcode word cost follow this
 // chain's own schedule, the Prague and EIP-1559 forks respectively, where
 // upstream gates them on Istanbul and Shanghai.
-func IntrinsicGas(data []byte, accessList types.AccessList, authList []types.SetCodeAuthorization, from common.Address, to *common.Address, value *uint256.Int, rules params.Rules, costPerStateByte uint64) (vm.GasCosts, error) {
+func IntrinsicGas(data []byte, accessList types.AccessList, authList []types.SetCodeAuthorization, from common.Address, to *common.Address, value *uint256.Int, rules params.Rules) (uint64, error) {
 	isContractCreation := to == nil
 
 	// Set the starting gas for the raw transaction
-	var gas vm.GasCosts
+	var gas uint64
 	if rules.IsAmsterdam {
-		gas.ExecutionGas = intrinsicBaseGasEIP2780(from, to, value)
-		if isContractCreation {
-			gas.StateGas = params.AccountCreationSize * costPerStateByte
-		}
+		gas = intrinsicBaseGasEIP2780(from, to, value)
 	} else if isContractCreation && rules.IsHomestead {
-		gas.ExecutionGas = params.TxGasContractCreation
+		gas = params.TxGasContractCreation
 	} else {
-		gas.ExecutionGas = params.TxGas
+		gas = params.TxGas
 	}
 	// Add gas for authorizations
 	if authList != nil {
 		if rules.IsAmsterdam {
-			gas.ExecutionGas += uint64(len(authList)) * (params.AccountWriteAmsterdam + params.TxAuthTupleRegularGas)
-			gas.StateGas += uint64(len(authList)) * (params.AuthorizationCreationSize + params.AccountCreationSize) * costPerStateByte
+			gas += uint64(len(authList)) * params.TxAuthTupleRegularGas
 		} else {
-			gas.ExecutionGas += uint64(len(authList)) * params.CallNewAccountGas
+			gas += uint64(len(authList)) * params.CallNewAccountGas
 		}
 	}
 	dataLen := uint64(len(data))
@@ -101,22 +98,22 @@ func IntrinsicGas(data []byte, accessList types.AccessList, authList []types.Set
 		}
 
 		// Make sure we don't exceed uint64 for all data combinations
-		if (math.MaxUint64-gas.ExecutionGas)/nonZeroGas < nz {
-			return vm.GasCosts{}, ErrGasUintOverflow
+		if (math.MaxUint64-gas)/nonZeroGas < nz {
+			return 0, ErrGasUintOverflow
 		}
-		gas.ExecutionGas += nz * nonZeroGas
+		gas += nz * nonZeroGas
 
-		if (math.MaxUint64-gas.ExecutionGas)/params.TxDataZeroGas < z {
-			return vm.GasCosts{}, ErrGasUintOverflow
+		if (math.MaxUint64-gas)/params.TxDataZeroGas < z {
+			return 0, ErrGasUintOverflow
 		}
-		gas.ExecutionGas += z * params.TxDataZeroGas
+		gas += z * params.TxDataZeroGas
 
 		if isContractCreation && rules.IsEIP1559 {
 			lenWords := toWordSize(dataLen)
-			if (math.MaxUint64-gas.ExecutionGas)/params.InitCodeWordGas < lenWords {
-				return vm.GasCosts{}, ErrGasUintOverflow
+			if (math.MaxUint64-gas)/params.InitCodeWordGas < lenWords {
+				return 0, ErrGasUintOverflow
 			}
-			gas.ExecutionGas += lenWords * params.InitCodeWordGas
+			gas += lenWords * params.InitCodeWordGas
 		}
 	}
 	if accessList != nil {
@@ -130,14 +127,14 @@ func IntrinsicGas(data []byte, accessList types.AccessList, authList []types.Set
 			addressCost = params.TxAccessListAddressGasAmsterdam
 			storageKeyCost = params.TxAccessListStorageKeyGasAmsterdam
 		}
-		if (math.MaxUint64-gas.ExecutionGas)/addressCost < addresses {
-			return vm.GasCosts{}, ErrGasUintOverflow
+		if (math.MaxUint64-gas)/addressCost < addresses {
+			return 0, ErrGasUintOverflow
 		}
-		gas.ExecutionGas += addresses * addressCost
-		if (math.MaxUint64-gas.ExecutionGas)/storageKeyCost < storageKeys {
-			return vm.GasCosts{}, ErrGasUintOverflow
+		gas += addresses * addressCost
+		if (math.MaxUint64-gas)/storageKeyCost < storageKeys {
+			return 0, ErrGasUintOverflow
 		}
-		gas.ExecutionGas += storageKeys * storageKeyCost
+		gas += storageKeys * storageKeyCost
 
 		// EIP-7981: access list data is charged in addition to the base charge.
 		if rules.IsAmsterdam {
@@ -145,14 +142,14 @@ func IntrinsicGas(data []byte, accessList types.AccessList, authList []types.Set
 				addressCost    = common.AddressLength * params.TxCostFloorPerToken7976 * params.TxTokenPerNonZeroByte
 				storageKeyCost = common.HashLength * params.TxCostFloorPerToken7976 * params.TxTokenPerNonZeroByte
 			)
-			if (math.MaxUint64-gas.ExecutionGas)/addressCost < addresses {
-				return vm.GasCosts{}, ErrGasUintOverflow
+			if (math.MaxUint64-gas)/addressCost < addresses {
+				return 0, ErrGasUintOverflow
 			}
-			gas.ExecutionGas += addresses * addressCost
-			if (math.MaxUint64-gas.ExecutionGas)/storageKeyCost < storageKeys {
-				return vm.GasCosts{}, ErrGasUintOverflow
+			gas += addresses * addressCost
+			if (math.MaxUint64-gas)/storageKeyCost < storageKeys {
+				return 0, ErrGasUintOverflow
 			}
-			gas.ExecutionGas += storageKeys * storageKeyCost
+			gas += storageKeys * storageKeyCost
 		}
 	}
 	return gas, nil
@@ -577,6 +574,12 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 			return fmt.Errorf("%w (sender %v)", ErrEmptyAuthList, msg.From)
 		}
 	}
+	// Check whether the init code size has been exceeded (EIP-3860).
+	if msg.To == nil {
+		if err := vm.CheckMaxInitCodeSize(&rules, uint64(len(msg.Data))); err != nil {
+			return err
+		}
+	}
 	return st.buyGas()
 }
 
@@ -609,8 +612,6 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 	}
 
 	// Charge intrinsic gas (with overflow detection inside IntrinsicGas).
-	// Under Amsterdam the cost is two-dimensional and Charge debits both
-	// execution and state in one step.
 	var (
 		msg              = st.msg
 		contractCreation = msg.To == nil
@@ -622,13 +623,13 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 		return nil, fmt.Errorf("%w: address %v", types.ErrUint256Overflow, msg.From.Hex())
 	}
 
-	cost, err := IntrinsicGas(msg.Data, msg.AccessList, msg.SetCodeAuthorizations, msg.From, msg.To, value, rules, st.evm.Context.CostPerStateByte)
+	intrinsicGas, err := IntrinsicGas(msg.Data, msg.AccessList, msg.SetCodeAuthorizations, msg.From, msg.To, value, rules)
 	if err != nil {
 		return nil, err
 	}
-	prior, sufficient := st.gasRemaining.Charge(cost)
+	prior, sufficient := st.gasRemaining.Charge(vm.GasCosts{ExecutionGas: intrinsicGas})
 	if !sufficient {
-		return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.gasRemaining.ExecutionGas, cost.ExecutionGas+cost.StateGas)
+		return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.gasRemaining.ExecutionGas, intrinsicGas)
 	}
 	if st.evm.Config.Tracer.HasGasHook() {
 		st.evm.Config.Tracer.EmitGasChange(prior.AsTracing(), st.gasRemaining.AsTracing(), tracing.GasChangeTxIntrinsicGas)
@@ -648,8 +649,8 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 		}
 		// In Amsterdam, the transaction gas limit is allowed to exceed
 		// params.MaxTxGas, but the calldata floor cost is capped by it.
-		if rules.IsAmsterdam && !msg.skipExecutionGasCap && max(cost.ExecutionGas, floorDataGas) > params.MaxTxGas {
-			return nil, fmt.Errorf("%w: execution intrinsic cost %v, floor: %v", ErrFloorDataGas, cost.ExecutionGas, floorDataGas)
+		if rules.IsAmsterdam && !msg.skipExecutionGasCap && max(intrinsicGas, floorDataGas) > params.MaxTxGas {
+			return nil, fmt.Errorf("%w: intrinsic cost %v, floor: %v", ErrFloorDataGas, intrinsicGas, floorDataGas)
 		}
 	}
 
@@ -670,100 +671,13 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 
 	// Execute the top-most frame
 	var (
-		ret      []byte
-		vmerr    error // vm errors do not effect consensus and are therefore not assigned to err
-		result   vm.GasBudget
-		creation bool
+		ret   []byte
+		vmerr error // vm errors do not effect consensus and are therefore not assigned to err
 	)
 	if contractCreation {
-		// Check whether the init code size has been exceeded.
-		if err := vm.CheckMaxInitCodeSize(&rules, uint64(len(msg.Data))); err != nil {
-			return nil, err
-		}
-		// Execute the transaction's creation.
-		prior := st.gasRemaining
-		child := st.gasRemaining.ForwardAll()
-		st.traceBudgetChange(prior, tracing.GasChangeTxGasForwarded)
-		ret, _, result, creation, vmerr = st.evm.Create(msg.From, msg.Data, child, value)
-		st.gasRemaining.AbsorbTransaction(result, st.evm.Config.Tracer)
-
-		// If the contract creation failed, or the destination was pre-existing,
-		// refund the account-creation state gas pre-charged in IntrinsicGas.
-		if rules.IsAmsterdam && !creation {
-			prior = st.gasRemaining
-			st.gasRemaining.RefundStateToReservoir(params.AccountCreationSize * st.evm.Context.CostPerStateByte)
-			st.traceBudgetChange(prior, tracing.GasChangeTxRefundAccountCreation)
-		}
+		ret, vmerr = st.executeCreate(rules, value)
 	} else {
-		// Increment the nonce for the next transaction.
-		st.state.SetNonce(msg.From, st.state.GetNonce(msg.From)+1, tracing.NonceChangeEoACall)
-
-		// Snapshot before authorizations so an uncovered recipient charge can roll them back.
-		var preExecSnapshot int
-		if rules.IsAmsterdam {
-			preExecSnapshot = st.state.Snapshot()
-		}
-
-		// Apply EIP-7702 authorizations.
-		authPrior := st.gasRemaining
-		st.applyAuthorizations(rules, msg.SetCodeAuthorizations)
-		// Report the authorization refund before the recipient charge it funds.
-		if rules.IsAmsterdam && st.evm.Config.Tracer.HasGasHook() {
-			if prior, next := authPrior.AsTracing(), st.gasRemaining.AsTracing(); prior != next {
-				st.evm.Config.Tracer.EmitGasChange(prior, next, tracing.GasChangeRefundAuthorization)
-			}
-		}
-
-		// EIP-2780: charge the transaction recipient before entering the frame.
-		var (
-			charge       vm.CallRecipientCharge
-			executeCall  = true
-			recipient    = *msg.To
-			isPrecompile bool
-			target       common.Address
-			delegated    bool
-		)
-		if rules.IsAmsterdam {
-			isPrecompile = st.evm.IsPrecompile(recipient)
-			if rules.IsPrague && !isPrecompile {
-				target, delegated = types.ParseDelegation(st.state.GetCode(recipient))
-			}
-			var covered bool
-			charge, covered = vm.ChargeCallRecipient(rules, st.evm.Config.Tracer, &st.gasRemaining, vm.CallRecipientFacts{
-				CreateAccount:    !value.IsZero() && st.state.Empty(recipient),
-				CostPerStateByte: st.evm.Context.CostPerStateByte,
-				IsPrecompile:     isPrecompile,
-				Delegated:        delegated,
-				WarmTarget:       delegated && st.state.AddressInAccessList(target),
-			})
-			if !covered {
-				st.state.RevertToSnapshot(preExecSnapshot)
-				st.revertAuthChanges()
-				vmerr = vm.ErrOutOfGas
-				vm.HaltTopFrame(st.evm, &st.gasRemaining, vm.CALL, msg.From, recipient, msg.Data, value.ToBig(), vmerr)
-				executeCall = false
-			}
-		}
-		if executeCall {
-			// Warm the recipient's final delegation target after the pre-execution phase.
-			if rules.IsAmsterdam && rules.IsPrague {
-				if delegated {
-					st.state.AddAddressToAccessList(target)
-				}
-			} else if !rules.IsAmsterdam || !st.evm.IsPrecompile(recipient) {
-				if addr, ok := types.ParseDelegation(st.state.GetCode(recipient)); ok {
-					st.state.AddAddressToAccessList(addr)
-				}
-			}
-			// Execute the transaction's call.
-			to := st.to()
-			prior := st.gasRemaining
-			child := st.gasRemaining.ForwardAll()
-			st.traceBudgetChange(prior, tracing.GasChangeTxGasForwarded)
-			ret, result, vmerr = st.evm.Call(msg.From, to, msg.Data, child, value)
-			st.gasRemaining.AbsorbTransaction(result, st.evm.Config.Tracer)
-			vm.SettleTopFrameCall(rules, st.evm.Config.Tracer, &st.gasRemaining, charge, st.state, to, vmerr)
-		}
+		ret, vmerr = st.executeCall(rules, value)
 	}
 
 	// Settle down the gas usage and refund the ETH back if any remaining
@@ -798,14 +712,14 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 				effectiveTip = new(big.Int).Sub(msg.GasPrice, st.evm.Context.BaseFee)
 			}
 			if st.evm.Config.NoBaseFee && msg.GasFeeCap.Sign() == 0 && msg.GasTipCap.Sign() == 0 {
-				// Skip fee payment when NoBaseFee is set and the fee fields
-				// are 0. This avoids a negative effectiveTip being applied to
-				// the coinbase when simulating calls.
-			} else {
-				fee := new(big.Int).SetUint64(gasUsed)
-				fee.Mul(fee, effectiveTip)
-				st.state.AddBalance(st.evm.Context.Coinbase, fee, tracing.BalanceIncreaseRewardTransactionFee)
+				// Zero the tip when NoBaseFee is set and the fee fields are 0.
+				// This avoids a negative effectiveTip when simulating calls,
+				// while the coinbase is still accessed like in a real block.
+				effectiveTip = new(big.Int)
 			}
+			fee := new(big.Int).SetUint64(gasUsed)
+			fee.Mul(fee, effectiveTip)
+			st.state.AddBalance(st.evm.Context.Coinbase, fee, tracing.BalanceIncreaseRewardTransactionFee)
 		}
 	}
 
@@ -815,6 +729,144 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 		Err:        vmerr,
 		ReturnData: ret,
 	}, nil
+}
+
+// executeCreate runs the top-level frame of a contract-creation transaction
+// and returns the EVM return data and the frame-level execution error.
+func (st *stateTransition) executeCreate(rules params.Rules, value *uint256.Int) ([]byte, error) {
+	msg := st.msg
+
+	var chargedCreation bool
+	if rules.IsAmsterdam {
+		nonce := st.state.GetNonce(msg.From)
+		addr := crypto.CreateAddress(msg.From, nonce)
+		if nonce != math.MaxUint64 && st.state.Empty(addr) {
+			if !st.chargeRuntimeGas(vm.GasCosts{StateGas: params.AccountCreationSize * st.evm.Context.CostPerStateByte}) {
+				// The nonce increment normally performed inside evm.Create
+				// must still happen for the included transaction.
+				st.state.SetNonce(msg.From, nonce+1, tracing.NonceChangeContractCreator)
+				vm.HaltTopFrame(st.evm, &st.gasRemaining, vm.CREATE, msg.From, addr, msg.Data, value.ToBig(), vm.ErrOutOfGas)
+				return nil, vm.ErrOutOfGas
+			}
+			chargedCreation = true
+		}
+	}
+	// The first frame is entered with the gas remaining after the runtime charges.
+	prior := st.gasRemaining
+	child := st.gasRemaining.ForwardAll()
+	st.traceBudgetChange(prior, tracing.GasChangeTxGasForwarded)
+
+	ret, _, result, vmerr := st.evm.Create(msg.From, msg.Data, child, value)
+	st.gasRemaining.Absorb(result, st.evm.Config.Tracer)
+
+	// If the contract creation failed (e.g. the initcode reverted or halted),
+	// refill the account-creation state gas charged at runtime.
+	if rules.IsAmsterdam && chargedCreation && vmerr != nil {
+		prior = st.gasRemaining
+		st.gasRemaining.RefundState(params.AccountCreationSize * st.evm.Context.CostPerStateByte)
+		st.traceBudgetChange(prior, tracing.GasChangeRefundAccountCreation)
+	}
+	// If the top-most frame halted, drain the leftover execution gas rather
+	// than returning it to the sender. The frame exit itself already burned
+	// its gas left, but the refill above repays the execution gas the charge
+	// originally borrowed, and on a halt that repayment must be burned as
+	// well. The state dimension is left untouched.
+	if rules.IsAmsterdam && vmerr != nil && vmerr != vm.ErrExecutionReverted && vmerr != vm.ErrNonceUintOverflow && vmerr != vm.ErrInsufficientBalance {
+		prior = st.gasRemaining
+		st.gasRemaining.DrainExecution()
+		st.traceBudgetChange(prior, tracing.GasChangeCallFailedExecution)
+	}
+	return ret, vmerr
+}
+
+// executeCall runs the top-level frame of a message-call transaction and
+// returns the EVM return data and the frame-level execution error.
+func (st *stateTransition) executeCall(rules params.Rules, value *uint256.Int) ([]byte, error) {
+	msg := st.msg
+
+	// Increment the nonce for the next transaction.
+	st.state.SetNonce(msg.From, st.state.GetNonce(msg.From)+1, tracing.NonceChangeEoACall)
+
+	var (
+		recipient             = *msg.To
+		isPrecompile          bool
+		target                common.Address
+		delegated             bool
+		chargedCreation       bool
+		budgetBeforeRecipient vm.GasBudget
+	)
+	if rules.IsAmsterdam {
+		snapshot := st.state.Snapshot()
+		if !st.applyAuthorizations(rules, msg.SetCodeAuthorizations) {
+			st.state.RevertToSnapshot(snapshot)
+			st.revertAuthChanges()
+			vm.HaltTopFrame(st.evm, &st.gasRemaining, vm.CALL, msg.From, recipient, msg.Data, value.ToBig(), vm.ErrOutOfGas)
+			return nil, vm.ErrOutOfGas
+		}
+		isPrecompile = st.evm.IsPrecompile(recipient)
+		if rules.IsPrague && !isPrecompile {
+			target, delegated = types.ParseDelegation(st.state.GetCode(recipient))
+		}
+		budgetBeforeRecipient = st.gasRemaining
+		var ok bool
+		chargedCreation, ok = st.chargeCallRecipientEIP2780(rules, value, recipient, isPrecompile, target, delegated)
+		if !ok {
+			st.state.RevertToSnapshot(snapshot)
+			st.revertAuthChanges()
+			vm.HaltTopFrame(st.evm, &st.gasRemaining, vm.CALL, msg.From, recipient, msg.Data, value.ToBig(), vm.ErrOutOfGas)
+			return nil, vm.ErrOutOfGas
+		}
+	} else {
+		// Apply EIP-7702 authorizations.
+		st.applyAuthorizations(rules, msg.SetCodeAuthorizations)
+	}
+
+	// Warm the recipient's final delegation target after the pre-execution phase.
+	if rules.IsAmsterdam && rules.IsPrague {
+		if delegated {
+			st.state.AddAddressToAccessList(target)
+		}
+	} else if !rules.IsAmsterdam || !isPrecompile {
+		if addr, ok := types.ParseDelegation(st.state.GetCode(recipient)); ok {
+			st.state.AddAddressToAccessList(addr)
+		}
+	}
+
+	// Execute the transaction's call.
+	to := st.to()
+	prior := st.gasRemaining
+	child := st.gasRemaining.ForwardAll()
+	st.traceBudgetChange(prior, tracing.GasChangeTxGasForwarded)
+
+	ret, result, vmerr := st.evm.Call(msg.From, to, msg.Data, child, value)
+	st.gasRemaining.Absorb(result, st.evm.Config.Tracer)
+	if rules.IsAmsterdam && vmerr == vm.ErrInsufficientBalance {
+		prior = st.gasRemaining
+		st.gasRemaining = budgetBeforeRecipient
+		st.traceBudgetChange(prior, tracing.GasChangeTxRecipientRefund)
+	} else {
+		vm.SettleTopFrameCall(rules, st.evm.Config.Tracer, &st.gasRemaining, st.state, to, value, chargedCreation, st.evm.Context.CostPerStateByte, vmerr)
+	}
+	return ret, vmerr
+}
+
+// chargeRuntimeGas deducts an EIP-2780 runtime charge from the transaction's
+// gas budget and reports whether the budget covered it.
+func (st *stateTransition) chargeRuntimeGas(cost vm.GasCosts) bool {
+	return vm.ChargeRuntimeGas(&st.gasRemaining, st.evm.Config.Tracer, cost)
+}
+
+// chargeCallRecipientEIP2780 applies the EIP-2780 runtime charges for the
+// top-level recipient of a message-call transaction, before the first frame is
+// entered.
+func (st *stateTransition) chargeCallRecipientEIP2780(rules params.Rules, value *uint256.Int, recipient common.Address, isPrecompile bool, target common.Address, delegated bool) (creationCharged bool, ok bool) {
+	return vm.ChargeCallRecipient(rules, st.evm.Config.Tracer, &st.gasRemaining, vm.CallRecipientFacts{
+		CreateAccount:    !value.IsZero() && st.state.Empty(recipient),
+		CostPerStateByte: st.evm.Context.CostPerStateByte,
+		IsPrecompile:     isPrecompile,
+		Delegated:        delegated,
+		WarmTarget:       delegated && st.state.AddressInAccessList(target),
+	})
 }
 
 // validateAuthorization validates an EIP-7702 authorization against the state.
@@ -848,24 +900,17 @@ func (st *stateTransition) validateAuthorization(auth *types.SetCodeAuthorizatio
 	return authority, nil
 }
 
-// applyAuthorization applies an EIP-7702 code delegation to the state and,
-// under EIP-8037, reconciles the per-authorization intrinsic state-gas pre-
-// charge so that, per authority:
-//
-//   - the account portion (AccountCreationSize × CPSB) is charged at most
-//     once, and is retained when the authority is EIP-161-empty at application
-//     time, even if the account existed before the transaction
-//
-//   - the delegation-indicator portion (AuthorizationCreationSize × CPSB) is
-//     charged at most once, and only when the authority ends the tx delegated
-//     having started it undelegated.
-func (st *stateTransition) applyAuthorization(rules params.Rules, auth *types.SetCodeAuthorization, delegates map[common.Address]bool) error {
+// authTracking tracks the charges already paid for an authority by earlier
+// authorizations in the same transaction.
+type authTracking struct {
+	written         bool // first-write ACCOUNT_WRITE surcharge paid
+	authBaseCovered bool // indicator exists at tx start, or paid earlier
+}
+
+// applyAuthorization applies an EIP-7702 code delegation to the state.
+func (st *stateTransition) applyAuthorization(rules params.Rules, auth *types.SetCodeAuthorization, authorities map[common.Address]*authTracking) error {
 	authority, err := st.validateAuthorization(auth)
 	if err != nil {
-		if rules.IsAmsterdam {
-			st.gasRemaining.RefundStateToReservoir((params.AccountCreationSize + params.AuthorizationCreationSize) * st.evm.Context.CostPerStateByte)
-			st.state.AddRefund(params.AccountWriteAmsterdam)
-		}
 		return err
 	}
 	prevCode := st.state.GetCode(authority)
@@ -876,33 +921,42 @@ func (st *stateTransition) applyAuthorization(rules params.Rules, auth *types.Se
 			st.state.AddRefund(params.CallNewAccountGas - params.TxAuthTupleGas)
 		}
 	} else {
-		// An EIP-161-empty authority is created by the authorization, so only a
-		// non-empty one skips the account-creation state charge and the
-		// ACCOUNT_WRITE surcharge.
-		if !st.state.Empty(authority) {
-			st.gasRemaining.RefundStateToReservoir(params.AccountCreationSize * st.evm.Context.CostPerStateByte)
-			st.state.AddRefund(params.AccountWriteAmsterdam)
-		}
-		authBase := params.AuthorizationCreationSize * st.evm.Context.CostPerStateByte
+		// EIP-2780: charge the state-dependent authorization costs at runtime.
+		// The authority's cold access was already charged unconditionally at the
+		// intrinsic phase, so only state-dependent costs remain here.
+		var cost vm.GasCosts
 
-		preDelegated, ok := delegates[authority]
-		if !ok {
-			preDelegated = curDelegated
-			delegates[authority] = preDelegated
+		track := authorities[authority]
+		if track == nil {
+			track = &authTracking{authBaseCovered: curDelegated}
+			authorities[authority] = track
 		}
-		if auth.Address == (common.Address{}) {
-			// Clearing writes no indicator, refill this auth's state charge.
-			st.gasRemaining.RefundStateToReservoir(authBase)
-
-			// The indicator was created by an earlier auth within the same
-			// transaction, refill the state charge as it's no longer justified.
-			if curDelegated && !preDelegated {
-				st.gasRemaining.RefundStateToReservoir(authBase)
-			}
-		} else if curDelegated || preDelegated {
-			// The 23-byte slot is already occupied, overwriting it writes no
-			// new bytes, refill the state charge.
-			st.gasRemaining.RefundStateToReservoir(authBase)
+		// Every valid authorization writes the authority account: the nonce
+		// bump, and possibly the delegation indicator. The first write to an
+		// account within the transaction carries the first-write surcharge.
+		// The sender, authorities written by preceding valid authorizations
+		// and (only on a value-bearing transaction) tx.to have already paid.
+		hasValue := st.msg.Value != nil && st.msg.Value.Sign() != 0
+		var recipient common.Address
+		if st.msg.To != nil {
+			recipient = *st.msg.To
+		}
+		if !track.written && authority != st.msg.From && (authority != recipient || !hasValue) {
+			cost.ExecutionGas += params.AccountWriteAmsterdam
+			track.written = true
+		}
+		// Durable state growth of the new account.
+		if st.state.Empty(authority) {
+			cost.StateGas += params.AccountCreationSize * st.evm.Context.CostPerStateByte
+		}
+		// Charge the net-new indicator bytes at most once per authority;
+		// clearing within the same transaction refunds nothing.
+		if auth.Address != (common.Address{}) && !track.authBaseCovered {
+			cost.StateGas += params.AuthorizationCreationSize * st.evm.Context.CostPerStateByte
+			track.authBaseCovered = true
+		}
+		if !st.chargeRuntimeGas(cost) {
+			return ErrOutOfGasRuntime
 		}
 	}
 
@@ -993,12 +1047,17 @@ func (st *stateTransition) revertAuthChanges() {
 	st.pendingAuthChanges = nil
 }
 
-// applyAuthorizations applies the EIP-7702 authorizations of a transaction.
-func (st *stateTransition) applyAuthorizations(rules params.Rules, auths []types.SetCodeAuthorization) {
-	preDelegated := make(map[common.Address]bool)
+// applyAuthorizations applies the EIP-7702 code delegations to the state. It
+// reports whether the transaction budget covered all runtime authorization
+// charges.
+func (st *stateTransition) applyAuthorizations(rules params.Rules, auths []types.SetCodeAuthorization) bool {
+	authorities := make(map[common.Address]*authTracking)
 	for _, auth := range auths {
-		st.applyAuthorization(rules, &auth, preDelegated)
+		if err := st.applyAuthorization(rules, &auth, authorities); errors.Is(err, ErrOutOfGasRuntime) {
+			return false
+		}
 	}
+	return true
 }
 
 // traceBudgetChange reports a change to the transaction's own gas budget. These
@@ -1037,7 +1096,7 @@ func (st *stateTransition) settleGas(rules params.Rules, floorDataGas uint64) (g
 
 	// EIP-8037:
 	// tx_gas_used_before_refund = tx.gas - tx_output.gas_left - tx_output.state_gas_reservoir
-	// tx_state_gas = intrinsic_state_gas + tx_output.execution_state_gas_used
+	// tx_state_gas = tx_output.execution_state_gas_used
 	// tx_execution_gas = tx_gas_used_before_refund - tx_state_gas
 	gasLeft := st.gasRemaining.ExecutionGas + st.gasRemaining.StateGas
 	gasUsedBeforeRefund := st.msg.GasLimit - gasLeft

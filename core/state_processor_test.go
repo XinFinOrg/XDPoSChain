@@ -186,11 +186,11 @@ func TestStateProcessorErrors(t *testing.T) {
 		tooBigNumber.Add(tooBigNumber, common.Big1)
 		maxInitCodeSize := params.MaxInitCodeSize
 		tooBigInitCode := make([]byte, maxInitCodeSize+1)
-		tooBigInitCodeIntrinsicGas, err := IntrinsicGas(tooBigInitCode, nil, nil, common.Address{}, nil, nil, rules, params.CostPerStateByte)
+		tooBigInitCodeIntrinsicGas, err := IntrinsicGas(tooBigInitCode, nil, nil, common.Address{}, nil, nil, rules)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tooBigInitCodeRequiredGas := tooBigInitCodeIntrinsicGas.ExecutionGas + tooBigInitCodeIntrinsicGas.StateGas
+		tooBigInitCodeRequiredGas := tooBigInitCodeIntrinsicGas
 		if rules.IsPrague {
 			tooBigInitCodeFloorGas, err := FloorDataGas(rules, common.Address{}, nil, nil, tooBigInitCode, nil)
 			if err != nil {

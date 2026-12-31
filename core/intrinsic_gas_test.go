@@ -118,11 +118,11 @@ func TestIntrinsicGasCalldataPricing(t *testing.T) {
 			if tt.contractCreation {
 				to = nil
 			}
-			got, err := IntrinsicGas(tt.data, nil, nil, testSender, to, nil, rules, params.CostPerStateByte)
+			got, err := IntrinsicGas(tt.data, nil, nil, testSender, to, nil, rules)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got.ExecutionGas != tt.want {
+			if got != tt.want {
 				t.Fatalf("intrinsic gas = %d, want %d (IsPrague=%v)", got, tt.want, rules.IsPrague)
 			}
 		})
@@ -175,11 +175,11 @@ func TestIntrinsicGasAccessListAmsterdam(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := IntrinsicGas(tt.data, tt.accessList, nil, from, &to, nil, tt.rules, params.CostPerStateByte)
+			got, err := IntrinsicGas(tt.data, tt.accessList, nil, from, &to, nil, tt.rules)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got.ExecutionGas != tt.want {
+			if got != tt.want {
 				t.Fatalf("intrinsic gas = %d, want %d", got, tt.want)
 			}
 		})
@@ -206,11 +206,11 @@ func TestAccessListTokenPrice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	intrinsicBase, err := IntrinsicGas(nil, nil, nil, common.Address{}, nil, nil, amsterdam, params.CostPerStateByte)
+	intrinsicBase, err := IntrinsicGas(nil, nil, nil, common.Address{}, nil, nil, amsterdam)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	berlinBase, err := IntrinsicGas(nil, nil, nil, common.Address{}, nil, nil, berlin, params.CostPerStateByte)
+	berlinBase, err := IntrinsicGas(nil, nil, nil, common.Address{}, nil, nil, berlin)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -228,11 +228,11 @@ func TestAccessListTokenPrice(t *testing.T) {
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			berlinGas, err := IntrinsicGas(nil, tt.accessList, nil, common.Address{}, nil, nil, berlin, params.CostPerStateByte)
+			berlinGas, err := IntrinsicGas(nil, tt.accessList, nil, common.Address{}, nil, nil, berlin)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			amsterdamGas, err := IntrinsicGas(nil, tt.accessList, nil, common.Address{}, nil, nil, amsterdam, params.CostPerStateByte)
+			amsterdamGas, err := IntrinsicGas(nil, tt.accessList, nil, common.Address{}, nil, nil, amsterdam)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -247,7 +247,7 @@ func TestAccessListTokenPrice(t *testing.T) {
 			storageKeys := uint64(tt.accessList.StorageKeys())
 			berlinBaseCharge := addresses*params.TxAccessListAddressGas + storageKeys*params.TxAccessListStorageKeyGas
 			amsterdamBaseCharge := addresses*params.TxAccessListAddressGasAmsterdam + storageKeys*params.TxAccessListStorageKeyGasAmsterdam
-			charge := (amsterdamGas.ExecutionGas - berlinGas.ExecutionGas) - (intrinsicBase.ExecutionGas - berlinBase.ExecutionGas) - (amsterdamBaseCharge - berlinBaseCharge)
+			charge := (amsterdamGas - berlinGas) - (intrinsicBase - berlinBase) - (amsterdamBaseCharge - berlinBaseCharge)
 			if want := floor - floorBase; charge != want {
 				t.Fatalf("access list token charge = %d in intrinsic gas, %d in floor data gas", charge, want)
 			}
@@ -319,11 +319,11 @@ func TestIntrinsicGasEIP2780(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := IntrinsicGas(nil, nil, nil, from, tt.to, tt.value, rules, params.CostPerStateByte)
+			got, err := IntrinsicGas(nil, nil, nil, from, tt.to, tt.value, rules)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got.ExecutionGas != tt.want {
+			if got != tt.want {
 				t.Fatalf("intrinsic gas = %d, want %d", got, tt.want)
 			}
 		})
@@ -331,8 +331,8 @@ func TestIntrinsicGasEIP2780(t *testing.T) {
 }
 
 // TestIntrinsicGasAuthExecutionGas pins the EIP-8037/EIP-8038 authorization
-// tuple cost: ACCOUNT_WRITE (9,000) plus the 7,816 base, plus the 143-byte
-// state prepayment.
+// tuple cost: the state-independent 7,816 base is charged at the intrinsic
+// phase while ACCOUNT_WRITE and the state-dependent charges are runtime costs.
 func TestIntrinsicGasAuthExecutionGas(t *testing.T) {
 	t.Parallel()
 
@@ -346,15 +346,12 @@ func TestIntrinsicGasAuthExecutionGas(t *testing.T) {
 	if params.TxAuthTupleRegularGas != 7_816 || params.AccountWriteAmsterdam != 9_000 {
 		t.Fatalf("auth execution gas = %d + %d, want 7816 + 9000", params.TxAuthTupleRegularGas, params.AccountWriteAmsterdam)
 	}
-	got, err := IntrinsicGas(nil, nil, auths, from, &to, noVal, rules, params.CostPerStateByte)
+	got, err := IntrinsicGas(nil, nil, auths, from, &to, noVal, rules)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if want := params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.AccountWriteAmsterdam + params.TxAuthTupleRegularGas; got.ExecutionGas != want {
-		t.Fatalf("execution gas = %d, want %d", got.ExecutionGas, want)
-	}
-	if want := uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte; got.StateGas != want {
-		t.Fatalf("state gas = %d, want %d", got.StateGas, want)
+	if want := params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxAuthTupleRegularGas; got != want {
+		t.Fatalf("intrinsic gas = %d, want %d", got, want)
 	}
 }
 
@@ -392,12 +389,12 @@ func TestFloorDataGasEIP2780(t *testing.T) {
 			if want := tt.base + dataCost; floor != want {
 				t.Fatalf("floor = %d, want %d", floor, want)
 			}
-			intrinsic, err := IntrinsicGas(data, nil, nil, from, tt.to, tt.value, rules, params.CostPerStateByte)
+			intrinsic, err := IntrinsicGas(data, nil, nil, from, tt.to, tt.value, rules)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if floor < intrinsic.ExecutionGas {
-				t.Fatalf("floor %d undercuts intrinsic gas %d", floor, intrinsic.ExecutionGas)
+			if floor < intrinsic {
+				t.Fatalf("floor %d undercuts intrinsic gas %d", floor, intrinsic)
 			}
 		})
 	}

@@ -1312,7 +1312,7 @@ func TestAmsterdamRuntimeCallReportsCreationRefund(t *testing.T) {
 		State:       statedb,
 		EVMConfig: vm.Config{Tracer: &tracing.Hooks{
 			OnGasChangeV2: func(prior, next tracing.Gas, reason tracing.GasChangeReason) {
-				if reason == tracing.GasChangeTxRefundAccountCreation {
+				if reason == tracing.GasChangeRefundAccountCreation {
 					refunds = append(refunds, struct{ old, next tracing.Gas }{prior, next})
 				}
 			},
@@ -1357,7 +1357,7 @@ func TestAmsterdamRuntimeCreateReportsCreationRefund(t *testing.T) {
 			State:       statedb,
 			EVMConfig: vm.Config{Tracer: &tracing.Hooks{
 				OnGasChangeV2: func(prior, next tracing.Gas, reason tracing.GasChangeReason) {
-					if reason == tracing.GasChangeTxRefundAccountCreation {
+					if reason == tracing.GasChangeRefundAccountCreation {
 						*refunds = append(*refunds, gasDelta{prior, next})
 					}
 				},
@@ -1730,7 +1730,7 @@ func TestAmsterdamRuntimeCreateRejectedRestoresEntryGas(t *testing.T) {
 								rejected = true
 								tt.reject(statedb)
 							}
-						case tracing.GasChangeTxRefundAccountCreation:
+						case tracing.GasChangeRefundAccountCreation:
 							refunds = append(refunds, gasDelta{prior, next})
 						}
 					},

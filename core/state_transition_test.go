@@ -480,19 +480,23 @@ func TestApplyMessageEIP2780Intrinsic(t *testing.T) {
 		return res, statedb, err
 	}
 	for _, tt := range []struct {
-		name  string
-		to    *common.Address
-		value *big.Int
-		setup func(*state.StateDB)
+		name           string
+		to             *common.Address
+		value          *big.Int
+		setup          func(*state.StateDB)
+		runtimeState   uint64
+		wantRuntimeErr error
 	}{
-		{"zero-value call", &testReceiver, new(big.Int), nil},
+		{"zero-value call", &testReceiver, new(big.Int), nil, 0, nil},
 		// The recipient exists, so the transaction-level account-creation
 		// charge does not apply and the intrinsic base stays the threshold.
 		{"value transfer", &testReceiver, big.NewInt(1), func(db *state.StateDB) {
 			db.SetNonce(testReceiver, 1, 0)
-		}},
-		{"self-transfer", &testSender, big.NewInt(1), nil},
-		{"contract creation", nil, new(big.Int), nil},
+		}, 0, nil},
+		{"self-transfer", &testSender, big.NewInt(1), nil, 0, nil},
+		// Contract creation needs the runtime account-creation state gas on top
+		// of the intrinsic base; the intrinsic limit alone halts the top frame.
+		{"contract creation", nil, new(big.Int), nil, params.AccountCreationSize * params.CostPerStateByte, vm.ErrOutOfGas},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			msg := newTestMessage()
@@ -504,24 +508,32 @@ func TestApplyMessageEIP2780Intrinsic(t *testing.T) {
 			if overflow {
 				t.Fatalf("value overflows uint256")
 			}
-			intrinsic, err := IntrinsicGas(msg.Data, msg.AccessList, msg.SetCodeAuthorizations, msg.From, msg.To, value, rules, params.CostPerStateByte)
+			intrinsic, err := IntrinsicGas(msg.Data, msg.AccessList, msg.SetCodeAuthorizations, msg.From, msg.To, value, rules)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			// At the intrinsic limit the message is valid. Account creation for
-			// contract deployment is part of the intrinsic state gas; a plain
-			// value transfer to an existing recipient adds nothing on top.
-			successGas := intrinsic.ExecutionGas + intrinsic.StateGas
-			if res, _, err := apply(t, msg, successGas-1, tt.setup); res != nil || !errors.Is(err, ErrIntrinsicGas) {
+			if res, _, err := apply(t, msg, intrinsic-1, tt.setup); res != nil || !errors.Is(err, ErrIntrinsicGas) {
 				t.Fatalf("below intrinsic: result=%v err=%v, want ErrIntrinsicGas", res, err)
 			}
-			res, statedb, err := apply(t, msg, successGas, tt.setup)
+			res, statedb, err := apply(t, msg, intrinsic, tt.setup)
 			if err != nil || res == nil {
 				t.Fatalf("at intrinsic: result=%v err=%v", res, err)
 			}
-			if res.Err != nil {
+			if tt.wantRuntimeErr != nil {
+				if !errors.Is(res.Err, tt.wantRuntimeErr) {
+					t.Fatalf("at intrinsic: execution error %v, want %v", res.Err, tt.wantRuntimeErr)
+				}
+				if res.UsedGas != intrinsic {
+					t.Fatalf("at intrinsic: used gas = %d, want %d", res.UsedGas, intrinsic)
+				}
+				res, statedb, err = apply(t, msg, intrinsic+tt.runtimeState, tt.setup)
+				if err != nil || res == nil || res.Err != nil {
+					t.Fatalf("with runtime state gas: result=%v err=%v", res, err)
+				}
+			} else if res.Err != nil {
 				t.Fatalf("at intrinsic: execution error %v", res.Err)
 			}
+			successGas := intrinsic + tt.runtimeState
 			if res.UsedGas != successGas {
 				t.Fatalf("used gas = %d, want %d", res.UsedGas, successGas)
 			}

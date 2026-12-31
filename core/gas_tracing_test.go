@@ -30,11 +30,9 @@
 // is printed on its own. The chain property stays visible either way: each
 // line starts where the previous line at the same depth ended.
 //
-// XDC-specific adaptation: a top-level creation transaction pre-charges the
-// account-creation state gas in its two-dimensional intrinsic charge, and the
-// prepay authorization model refunds state gas with local reasons
-// (GasChangeRefundAuthorization, GasChangeTxRefundAccountCreation). Halt-before-
-// frame examples use the local recipient charge failure and top-frame halt path.
+// XDC-specific adaptation: the EIP-2780 runtime charges are emitted from the
+// transaction boundary with GasChangeTxRuntimeGas. Halt-before-frame examples
+// use the local recipient charge failure and top-frame halt path.
 
 package core
 
@@ -138,6 +136,8 @@ func traceReasonName(r tracing.GasChangeReason) string {
 		return "TxDataFloor"
 	case tracing.GasChangeRefundAccountCreation:
 		return "RefundAccountCreation"
+	case tracing.GasChangeAccountCreation:
+		return "AccountCreation"
 	case tracing.GasChangeTxRuntimeGas:
 		return "TxRuntimeGas"
 	case tracing.GasChangeRefundRevertedState:
@@ -146,12 +146,8 @@ func traceReasonName(r tracing.GasChangeReason) string {
 		return "TxGasForwarded"
 	case tracing.GasChangeStateGasRepaid:
 		return "StateGasRepaid"
-	case tracing.GasChangeRefundAuthorization:
-		return "RefundAuthorization"
 	case tracing.GasChangeTxRecipientRefund:
 		return "TxRecipientRefund"
-	case tracing.GasChangeTxRefundAccountCreation:
-		return "TxRefundAccountCreation"
 	case tracing.GasChangeIgnored:
 		return "Ignored"
 	default:
@@ -455,14 +451,15 @@ func Example_crossFrameRefill() {
 	// d0 TxLeftOverReturned     <375815,0> -> <0,0>
 }
 
-// A contract creation: the transaction pays the account creation as part of its
-// two-dimensional intrinsic charge, hands its gas to the init frame, and the
-// init frame pays the code deposit in both dimensions.
+// A contract creation: the transaction charges the account creation at runtime
+// once the destination is known, hands its gas to the init frame, and the init
+// frame pays the code deposit in both dimensions.
 func Example_create() {
 	runTraced(nil, traceCreateMsg(400_000, deploy3))
 	// Output:
 	// d0 TxInitialBalance       <0,0> -> <400000,0>
-	// d0 TxIntrinsicGas         <400000,0> -> <192330,0>
+	// d0 TxIntrinsicGas         <400000,0> -> <375930,0>
+	// d0 TxRuntimeGas           <375930,0> -> <192330,0>
 	// d0 TxGasForwarded         <192330,0> -> <0,0>
 	// d0 enter CREATE gas=<192330,0>
 	// d1 CallInitialBalance     <0,0> -> <192330,0>
@@ -477,13 +474,13 @@ func Example_create() {
 }
 
 // A failed creation refunds both the state gas charged inside the init frame
-// (on revert) and the account-creation state gas pre-paid in the transaction's
-// intrinsic charge.
+// (on revert) and the account-creation state gas charged at runtime before it.
 func Example_createFailed() {
 	runTraced(nil, traceCreateMsg(400_000, concat(setSlot0, opRevert)))
 	// Output:
 	// d0 TxInitialBalance       <0,0> -> <400000,0>
-	// d0 TxIntrinsicGas         <400000,0> -> <192274,0>
+	// d0 TxIntrinsicGas         <400000,0> -> <375874,0>
+	// d0 TxRuntimeGas           <375874,0> -> <192274,0>
 	// d0 TxGasForwarded         <192274,0> -> <0,0>
 	// d0 enter CREATE gas=<192274,0>
 	// d1 CallInitialBalance     <0,0> -> <192274,0>
@@ -492,43 +489,43 @@ func Example_createFailed() {
 	// d1 CallLeftOverReturned   <180162,0> -> <0,0>
 	// d0 exit gasLeft=<180162,0>
 	// d0 CallLeftOverRefunded   <0,0> -> <180162,0>
-	// d0 TxRefundAccountCreation <180162,0> -> <180162,183600>
+	// d0 RefundAccountCreation  <180162,0> -> <363762,0>
 	// d0 TxRefunds              <363762,0> -> <363762,0>
 	// d0 TxLeftOverReturned     <363762,0> -> <0,0>
 	// tx failed: execution reverted
 }
 
-// A runtime recipient charge that the prepaid authorization refund cannot fund
-// halts before the call frame is entered. The authorization state is rolled
-// back, and the synthetic top-level frame reports the whole entry-to-exit burn
-// in CallFailedExecution rather than returning a leftover.
+// A runtime authorization charge leaves too little execution gas for the
+// top-level delegation-target access, so the transaction halts before the call
+// frame is entered and the applied authorization is rolled back.
 func Example_haltedBeforeFrame() {
 	authority, auth := traceAuth("0101010101010101010101010101010101010101010101010101010101010101", "0x00000000000000000000000000000000000000d1")
 	const (
-		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.AccountWriteAmsterdam + params.TxAuthTupleRegularGas
-		authState          = uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
+		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxAuthTupleRegularGas
+		indicatorState     = uint64(params.AuthorizationCreationSize) * params.CostPerStateByte
+		extra              = 1_000
 	)
 	msg := newTestMessage()
 	msg.To = &authority
-	msg.GasLimit = intrinsicExecution + authState
+	msg.GasLimit = intrinsicExecution + params.AccountWriteAmsterdam + indicatorState + extra
 	msg.SetCodeAuthorizations = []types.SetCodeAuthorization{auth}
 	runTraced(map[common.Address]traceAccount{authority: {balance: big.NewInt(1)}}, msg)
 	// Output:
-	// d0 TxInitialBalance       <0,0> -> <250606,0>
-	// d0 TxIntrinsicGas         <250606,0> -> <0,0>
-	// d0 RefundAuthorization    <0,0> -> <0,183600>
-	// d0 TxGasForwarded         <0,183600> -> <0,0>
-	// d0 enter CALL gas=<0,183600>
-	// d1 CallInitialBalance     <0,0> -> <0,183600>
-	// d1 CallFailedExecution    <0,183600> -> <0,0>
+	// d0 TxInitialBalance       <0,0> -> <68006,0>
+	// d0 TxIntrinsicGas         <68006,0> -> <45190,0>
+	// d0 TxRuntimeGas           <45190,0> -> <1000,0>
+	// d0 TxGasForwarded         <1000,0> -> <0,0>
+	// d0 enter CALL gas=<1000,0>
+	// d1 CallInitialBalance     <0,0> -> <1000,0>
+	// d1 CallFailedExecution    <1000,0> -> <0,0>
 	// d0 exit gasLeft=<0,0>
 	// d0 TxRefunds              <0,0> -> <0,0>
 	// tx failed: out of gas
 }
 
-// An authorization for an already existing authority credits the prepaid
-// account-creation state gas into the transaction's reservoir, then the called
-// contract halts inside its frame.
+// An authorization for an already existing authority charges ACCOUNT_WRITE and
+// the indicator bytes at runtime, then the called contract halts inside its
+// frame.
 func Example_authorizedThenHalted() {
 	authority, auth := traceAuth("0202020202020202020202020202020202020202020202020202002020202020", "0xde1e8a7e")
 	msg := traceCallMsg(traceCallee, 0, 400_000, nil)
@@ -539,17 +536,14 @@ func Example_authorizedThenHalted() {
 	}, msg)
 	// Output:
 	// d0 TxInitialBalance       <0,0> -> <400000,0>
-	// d0 TxIntrinsicGas         <400000,0> -> <149394,0>
-	// d0 RefundAuthorization    <149394,0> -> <149394,183600>
-	// d0 TxGasForwarded         <149394,183600> -> <0,0>
-	// d0 enter CALL gas=<149394,183600>
-	// d1 CallInitialBalance     <0,0> -> <149394,183600>
-	// d1 CallOpCode x1          <149394,183600> -> <149394,183600>
-	// d1 CallFailedExecution    <149394,183600> -> <0,183600>
-	// d1 CallLeftOverReturned   <0,183600> -> <0,0>
-	// d0 exit gasLeft=<0,183600>
-	// d0 CallLeftOverRefunded   <0,0> -> <0,183600>
-	// d0 TxRefunds              <183600,0> -> <192600,0>
-	// d0 TxLeftOverReturned     <192600,0> -> <0,0>
+	// d0 TxIntrinsicGas         <400000,0> -> <377184,0>
+	// d0 TxRuntimeGas           <377184,0> -> <332994,0>
+	// d0 TxGasForwarded         <332994,0> -> <0,0>
+	// d0 enter CALL gas=<332994,0>
+	// d1 CallInitialBalance     <0,0> -> <332994,0>
+	// d1 CallOpCode x1          <332994,0> -> <332994,0>
+	// d1 CallFailedExecution    <332994,0> -> <0,0>
+	// d0 exit gasLeft=<0,0>
+	// d0 TxRefunds              <0,0> -> <0,0>
 	// tx failed: invalid opcode: INVALID
 }
