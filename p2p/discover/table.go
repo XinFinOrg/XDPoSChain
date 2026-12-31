@@ -24,8 +24,10 @@ package discover
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"sort"
 	"sync"
@@ -70,10 +72,15 @@ type Table struct {
 	ips          netutil.DistinctNetSet
 	revalidation tableRevalidation
 
-	db  *enode.DB // database of known nodes
-	net transport
-	cfg Config
-	log log.Logger
+	db        *enode.DB // database of known nodes
+	net       transport
+	cfg       Config
+	log       log.Logger
+	dnsLookup func(ctx context.Context, network, name string) ([]netip.Addr, error)
+	dnsFailed map[string]bool // hostnames whose bootnode lookup already logged a failure
+	genSeq    uint64          // last allocated endpoint generation
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	// loop channels
 	refreshReq      chan chan struct{}
@@ -126,6 +133,8 @@ func newTable(t transport, db *enode.DB, cfg Config) (*Table, error) {
 		db:              db,
 		cfg:             cfg,
 		log:             cfg.Log,
+		dnsLookup:       net.DefaultResolver.LookupNetIP,
+		dnsFailed:       make(map[string]bool),
 		refreshReq:      make(chan chan struct{}),
 		revalResponseCh: make(chan revalidationResponse),
 		addNodeCh:       make(chan addNodeOp),
@@ -136,6 +145,7 @@ func newTable(t transport, db *enode.DB, cfg Config) (*Table, error) {
 		closed:          make(chan struct{}),
 		ips:             netutil.DistinctNetSet{Subnet: tableSubnet, Limit: tableIPLimit},
 	}
+	tab.ctx, tab.cancel = context.WithCancel(context.Background())
 	for i := range tab.buckets {
 		tab.buckets[i] = &bucket{
 			index: i,
@@ -147,9 +157,10 @@ func newTable(t transport, db *enode.DB, cfg Config) (*Table, error) {
 
 	// initial table content
 	if err := tab.setFallbackNodes(cfg.Bootnodes); err != nil {
+		tab.cancel()
 		return nil, err
 	}
-	tab.loadSeedNodes()
+	tab.loadSeedNodes(false)
 
 	return tab, nil
 }
@@ -195,6 +206,7 @@ func (tab *Table) getNode(id enode.ID) *enode.Node {
 
 // close terminates the network listener and flushes the node database.
 func (tab *Table) close() {
+	tab.cancel() // stop bootnode DNS lookups started by a refresh
 	close(tab.closeReq)
 	<-tab.closed
 }
@@ -205,6 +217,15 @@ func (tab *Table) close() {
 func (tab *Table) setFallbackNodes(nodes []*enode.Node) error {
 	nursery := make([]*enode.Node, 0, len(nodes))
 	for _, n := range nodes {
+		if n.Hostname() != "" && !n.IPAddr().IsValid() {
+			// Hostname bootnodes are resolved when the table refreshes, so
+			// startup does not depend on DNS availability.
+			if err := validateHostnameBootnode(n); err != nil {
+				return fmt.Errorf("bad bootstrap node %q: %v", n, err)
+			}
+			nursery = append(nursery, n)
+			continue
+		}
 		if err := n.ValidateComplete(); err != nil {
 			return fmt.Errorf("bad bootstrap node %q: %v", n, err)
 		}
@@ -216,6 +237,117 @@ func (tab *Table) setFallbackNodes(nodes []*enode.Node) error {
 	}
 	tab.nursery = nursery
 	return nil
+}
+
+func validateHostnameBootnode(n *enode.Node) error {
+	if n.UDP() == 0 {
+		return errors.New("missing UDP port")
+	}
+	var key enode.Secp256k1
+	return n.Load(&key)
+}
+
+// logBootnodeDNSFailure logs a bootnode DNS failure at Warn the first time a
+// hostname fails and at Debug on later refreshes, until it resolves again.
+func (tab *Table) logBootnodeDNSFailure(n *enode.Node, msg string, attrs ...any) {
+	level := log.LevelWarn
+	if tab.dnsFailed[n.Hostname()] {
+		level = log.LevelDebug
+	}
+	tab.dnsFailed[n.Hostname()] = true
+	tab.log.Log(level, msg, append([]any{"id", n.ID(), "name", n.Hostname()}, attrs...)...)
+}
+
+// resolveBootnodeHostnames resolves hostname bootnodes concurrently under one
+// shared context, so a slow lookup cannot prevent later hostnames from making
+// progress. Results are applied in configuration order.
+func (tab *Table) resolveBootnodeHostnames(ctx context.Context, nodes []*enode.Node) []*enode.Node {
+	lookup := tab.dnsLookup
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupNetIP
+	}
+	type lookupResult struct {
+		ips []netip.Addr
+		err error
+	}
+	results := make([]lookupResult, len(nodes))
+	var wg sync.WaitGroup
+	for i, n := range nodes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i].ips, results[i].err = lookup(ctx, "ip", n.Hostname())
+		}()
+	}
+	wg.Wait()
+	var resolved []*enode.Node
+	for i, n := range nodes {
+		if node := tab.selectBootnodeAddress(n, results[i].ips, results[i].err); node != nil {
+			resolved = append(resolved, node)
+		}
+	}
+	return resolved
+}
+
+// selectBootnodeAddress picks the first usable IPv4/IPv6 answer for a hostname
+// bootnode and returns a resolved routing copy whose preferred endpoint follows
+// resolver order.
+func (tab *Table) selectBootnodeAddress(n *enode.Node, ips []netip.Addr, err error) *enode.Node {
+	if err != nil {
+		tab.logBootnodeDNSFailure(n, "Bootstrap node DNS lookup failed", "err", err)
+		return nil
+	}
+	var ip4, ip6, preferred netip.Addr
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.Zone() != "" {
+			continue
+		}
+		if tab.cfg.NetRestrict != nil && !tab.cfg.NetRestrict.Contains(net.IP(ip.AsSlice())) {
+			continue
+		}
+		if !preferred.IsValid() {
+			preferred = ip
+		}
+		if ip.Is4() && !ip4.IsValid() {
+			ip4 = ip
+		}
+		if ip.Is6() && !ip6.IsValid() {
+			ip6 = ip
+		}
+	}
+	if !ip4.IsValid() && !ip6.IsValid() {
+		tab.logBootnodeDNSFailure(n, "Bootstrap node DNS lookup returned no usable address")
+		return nil
+	}
+	resolved, err := n.WithIPs(ip4, ip6)
+	if err != nil {
+		tab.logBootnodeDNSFailure(n, "Bootstrap node DNS result is invalid", "err", err)
+		return nil
+	}
+	candidates := []netip.Addr{preferred}
+	if preferred.Is4() {
+		if ip6.IsValid() {
+			candidates = append(candidates, ip6)
+		}
+	} else if ip4.IsValid() {
+		candidates = append(candidates, ip4)
+	}
+	var validateErr error
+	for _, ip := range candidates {
+		candidate := resolved.WithPreferredIP(ip)
+		if validateErr = candidate.ValidateComplete(); validateErr == nil {
+			resolved = candidate
+			break
+		}
+	}
+	if validateErr != nil {
+		tab.logBootnodeDNSFailure(n, "Bootstrap node DNS result is invalid", "err", validateErr)
+		return nil
+	}
+	delete(tab.dnsFailed, n.Hostname())
+	tab.log.Debug("Resolved bootstrap node hostname", "id", n.ID(), "name", n.Hostname(), "ip", resolved.IP())
+	return resolved
 }
 
 // isInitDone returns whether the table's initial seeding procedure has completed.
@@ -259,6 +391,7 @@ func (tab *Table) findnodeByID(target enode.ID, nresults int, preferLive bool) *
 	for _, b := range &tab.buckets {
 		for _, n := range b.entries {
 			cp := *n
+			cp.fromTable = true
 			nodes.push(&cp, nresults)
 			if preferLive && n.isValidatedLive {
 				liveNodes.push(&cp, nresults)
@@ -284,7 +417,7 @@ func (tab *Table) appendLiveNodes(dist uint, result []*enode.Node) []*enode.Node
 
 	tab.mutex.Lock()
 	for _, n := range tab.bucketAtDistance(int(dist)).entries {
-		if n.isValidatedLive {
+		if n.isValidatedLive && !isDNSRoutingCopy(n.Node) {
 			result = append(result, n.Node)
 		}
 	}
@@ -295,6 +428,14 @@ func (tab *Table) appendLiveNodes(dist uint, result []*enode.Node) []*enode.Node
 		result[i], result[j] = result[j], result[i]
 	})
 	return result
+}
+
+// isDNSRoutingCopy reports whether n is a hostname-derived copy of a node record.
+// Node.WithIPs re-signs such copies with the null scheme, so peers using the
+// default v4 scheme cannot verify them, and the node database does not store the
+// hostname. These copies must therefore neither be advertised nor persisted.
+func isDNSRoutingCopy(n *enode.Node) bool {
+	return n.Hostname() != "" && n.Record().IdentityScheme() != "v4"
 }
 
 // len returns the number of nodes in the table.
@@ -449,40 +590,122 @@ func (tab *Table) doRefresh(done chan struct{}) {
 	}
 }
 
+type seedNode struct {
+	node     *node
+	fallback *node
+}
+
 // loadSeedNodes inserts seed nodes directly. It must only be called before the table
 // loop starts: insertion touches the revalidation queues, which the loop reads and
 // reschedules without holding tab.mutex.
-func (tab *Table) loadSeedNodes() {
-	for _, seed := range tab.seedNodes() {
+func (tab *Table) loadSeedNodes(resolveHostnames bool) {
+	for _, seed := range tab.seedNodes(resolveHostnames) {
 		tab.mutex.Lock()
-		added := tab.handleAddNode(addNodeOp{node: seed, isInbound: false})
+		added := tab.handleAddSeedNode(seed)
 		tab.mutex.Unlock()
-		if added {
-			tab.nodeFeed.Send(seed.Node)
+		if added != nil {
+			tab.nodeFeed.Send(added.Node)
 		}
 	}
+}
+
+// handleAddSeedNode adds a seed node and, when a resolved DNS replacement is
+// rejected, retries the database candidate it would replace. The caller must
+// hold tab.mutex. It returns the node newly added to a bucket, if any.
+func (tab *Table) handleAddSeedNode(seed seedNode) *node {
+	if tab.handleAddNode(addNodeOp{node: seed.node, isInbound: false}) {
+		return seed.node
+	}
+	if seed.fallback == nil || tab.hasNodeID(seed.node) {
+		return nil
+	}
+	if tab.handleAddNode(addNodeOp{node: seed.fallback, isInbound: false}) {
+		tab.log.Debug("DNS bootnode rejected, using database seed", "id", seed.node.ID(), "ip", seed.fallback.IP())
+		return seed.fallback
+	}
+	return nil
+}
+
+// hasNodeID reports whether a node with the given ID is present in the node's bucket.
+// The caller must hold tab.mutex.
+func (tab *Table) hasNodeID(n *node) bool {
+	b := tab.bucket(n.ID())
+	match := func(e *node) bool {
+		return e.ID() == n.ID()
+	}
+	return slices.ContainsFunc(b.entries, match) || slices.ContainsFunc(b.replacements, match)
 }
 
 // refreshSeedNodes inserts seed nodes while the table loop is running. Insertion is
 // routed through the loop so that revalidation queue updates happen on the loop
 // goroutine, which also reads and reschedules the queues in tableRevalidation.run.
 func (tab *Table) refreshSeedNodes() {
-	for _, seed := range tab.seedNodes() {
-		tab.addFoundNode(seed) // the loop reports added nodes on nodeFeed
+	for _, seed := range tab.seedNodes(true) {
+		if tab.addFoundNode(seed.node) {
+			continue
+		}
+		if seed.fallback == nil {
+			continue
+		}
+		tab.mutex.Lock()
+		admitted := tab.hasNodeID(seed.node)
+		tab.mutex.Unlock()
+		if !admitted && tab.addFoundNode(seed.fallback) {
+			tab.log.Debug("DNS bootnode rejected, using database seed", "id", seed.node.ID(), "ip", seed.fallback.IP())
+		}
 	}
 }
 
 // seedNodes returns the seed nodes from the node database and the nursery.
-func (tab *Table) seedNodes() []*node {
-	seeds := wrapNodes(tab.db.QuerySeeds(seedCount, seedMaxAge))
-	seeds = append(seeds, wrapNodes(tab.nursery)...)
-	for _, seed := range seeds {
-		if tab.log.Enabled(context.Background(), log.LevelTrace) {
-			age := time.Since(tab.db.LastPongReceived(seed.ID(), seed.IP()))
-			tab.log.Trace("Found seed node in database", "id", seed.ID(), "addr", seed.addr(), "age", age)
+func (tab *Table) seedNodes(resolveHostnames bool) []seedNode {
+	dbSeeds := wrapNodes(tab.db.QuerySeeds(seedCount, seedMaxAge))
+	var seeds []seedNode
+	var hostnameNodes []*enode.Node
+	for _, n := range tab.nursery {
+		if n.Hostname() != "" && !n.IPAddr().IsValid() {
+			if resolveHostnames {
+				hostnameNodes = append(hostnameNodes, n)
+			}
+			continue
+		}
+		seeds = append(seeds, seedNode{node: wrapNode(n)})
+	}
+	if len(hostnameNodes) > 0 && tab.ctx.Err() == nil {
+		// One deadline for all bootnode lookups, so N unresolvable names cannot
+		// delay the refresh by the per-lookup timeout each.
+		ctx, cancel := context.WithTimeout(tab.ctx, 5*time.Second)
+		defer cancel()
+		resolvedNodes := tab.resolveBootnodeHostnames(ctx, hostnameNodes)
+		if len(resolvedNodes) > 0 {
+			resolved := make(map[enode.ID]struct{}, len(resolvedNodes))
+			for _, n := range resolvedNodes {
+				resolved[n.ID()] = struct{}{}
+			}
+			fallbacks := make(map[enode.ID]*node, len(resolvedNodes))
+			dbSeeds = slices.DeleteFunc(dbSeeds, func(n *node) bool {
+				_, ok := resolved[n.ID()]
+				if ok {
+					fallbacks[n.ID()] = n
+				}
+				return ok
+			})
+			for _, n := range resolvedNodes {
+				seeds = append(seeds, seedNode{node: wrapNode(n), fallback: fallbacks[n.ID()]})
+			}
 		}
 	}
-	return seeds
+	result := make([]seedNode, 0, len(dbSeeds)+len(seeds))
+	for _, n := range dbSeeds {
+		result = append(result, seedNode{node: n})
+	}
+	result = append(result, seeds...)
+	for _, seed := range result {
+		if tab.log.Enabled(context.Background(), log.LevelTrace) {
+			age := time.Since(tab.db.LastPongReceived(seed.node.ID(), seed.node.IP()))
+			tab.log.Trace("Found seed node in database", "id", seed.node.ID(), "addr", seed.node.addr(), "age", age)
+		}
+	}
+	return result
 }
 
 func (tab *Table) nextRefreshTime() time.Duration {
@@ -537,6 +760,13 @@ func (tab *Table) removeIP(b *bucket, ip net.IP) {
 	b.ips.Remove(ip)
 }
 
+// allocateEndpointGen returns an endpoint generation unique to one node incarnation.
+// The caller must hold tab.mutex.
+func (tab *Table) allocateEndpointGen() uint64 {
+	tab.genSeq++
+	return tab.genSeq
+}
+
 // handleAddNode adds the node in the request to the table, if there is space.
 // The caller must hold tab.mutex.
 func (tab *Table) handleAddNode(req addNodeOp) bool {
@@ -555,6 +785,7 @@ func (tab *Table) handleAddNode(req addNodeOp) bool {
 		// Already in bucket.
 		return false
 	}
+	req.node.endpointGen = tab.allocateEndpointGen()
 	if len(b.entries) >= bucketSize {
 		// Bucket full, maybe add as replacement.
 		tab.addReplacement(b, req.node)
@@ -574,8 +805,18 @@ func (tab *Table) handleAddNode(req addNodeOp) bool {
 
 // addReplacement adds n to the replacement cache of bucket b.
 func (tab *Table) addReplacement(b *bucket, n *node) {
-	if contains(b.replacements, n.ID()) {
-		// TODO: update ENR
+	if i := slices.IndexFunc(b.replacements, func(e *node) bool { return e.ID() == n.ID() }); i != -1 {
+		old := b.replacements[i]
+		if !isDNSRoutingCopy(old.Node) || !isDNSRoutingCopy(n.Node) || old.IPAddr() == n.IPAddr() {
+			return
+		}
+		tab.removeIP(b, old.IP())
+		if !tab.addIP(b, n.IP()) {
+			tab.addIP(b, old.IP())
+			return
+		}
+		old.Node = n.Node
+		old.endpointGen = n.endpointGen
 		return
 	}
 	if !tab.addIP(b, n.IP()) {
@@ -657,8 +898,13 @@ func (tab *Table) bumpInBucket(b *bucket, newRecord *enode.Node, isInbound bool)
 	// For inbound updates (from the node itself) we accept any change, even if it sets
 	// back the sequence number. For found nodes (!isInbound), seq has to advance. Note
 	// this check also ensures found discv4 nodes (which always have seq=0) can't be
-	// updated.
-	if newRecord.Seq() <= n.Seq() && !isInbound {
+	// updated. A DNS routing copy may refresh another routing copy, an unvalidated
+	// entry (such as a stale seed loaded from the node database), or an unsigned
+	// sequence-zero record, such as the one an inbound v4 ping installs; validated
+	// records with a sequence number or a v4 signature keep precedence.
+	refreshable := isDNSRoutingCopy(n.Node) || (!n.isValidatedLive && n.livenessChecks == 0) || (n.Seq() == 0 && n.Node.Record().IdentityScheme() != "v4")
+	hostnameRefresh := isDNSRoutingCopy(newRecord) && refreshable && newRecord.IPAddr() != n.IPAddr()
+	if newRecord.Seq() <= n.Seq() && !isInbound && !hostnameRefresh {
 		return n, false
 	}
 
@@ -676,6 +922,9 @@ func (tab *Table) bumpInBucket(b *bucket, newRecord *enode.Node, isInbound bool)
 
 	// Apply update.
 	n.Node = newRecord
+	if hostnameRefresh {
+		n.livenessChecks = 0
+	}
 	if ipchanged || portchanged {
 		// Ensure node is revalidated quickly for endpoint changes.
 		tab.revalidation.nodeEndpointChanged(tab, n)
@@ -705,7 +954,10 @@ func (tab *Table) handleTrackRequest(op trackRequestOp) {
 		i := slices.IndexFunc(b.entries, func(n *node) bool { return n.ID() == op.node.ID() })
 		if i != -1 {
 			n := b.entries[i]
-			if n.IPAddr() == op.node.IPAddr() && n.UDP() == op.node.UDP() {
+			// endpointGen only means something for copies taken from the table; nodes built
+			// from FINDNODE replies always carry zero and fall back to the endpoint check.
+			sameEndpoint := n.IPAddr() == op.node.IPAddr() && n.UDP() == op.node.UDP()
+			if sameEndpoint && (!op.node.fromTable || n.endpointGen == op.node.endpointGen) {
 				tab.deleteInBucket(b, op.node.ID())
 			}
 		}

@@ -179,6 +179,14 @@ func (c *crawler) runIterator(done chan<- enode.Iterator, it enode.Iterator) {
 // updateNode updates the info about the given node, and returns a status
 // about what changed
 func (c *crawler) updateNode(n *enode.Node) int {
+	if n.Hostname() != "" && !n.IPAddr().IsValid() {
+		resolved, err := resolveNodeHostname(n)
+		if err != nil {
+			log.Debug("Skipping node with unresolved hostname", "id", n.ID(), "name", n.Hostname(), "err", err)
+			return nodeSkipIncompat // preserve the existing input record untouched
+		}
+		n = resolved
+	}
 	c.mu.RLock()
 	node, ok := c.output[n.ID()]
 	c.mu.RUnlock()

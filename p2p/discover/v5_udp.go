@@ -423,6 +423,11 @@ func (t *UDPv5) ping(n *enode.Node) (uint64, error) {
 
 // RequestENR requests n's record.
 func (t *UDPv5) RequestENR(n *enode.Node) (*enode.Node, error) {
+	if !n.IPAddr().IsValid() || n.IPAddr().IsUnspecified() {
+		// A node without a usable address must not be contacted directly, e.g. a
+		// hostname node whose DNS lookup failed.
+		return nil, errNoAddress
+	}
 	nodes, err := t.findnode(n, []uint{0})
 	if err != nil {
 		return nil, err

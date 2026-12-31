@@ -40,6 +40,8 @@ type node struct {
 	addedToBucket   time.Time // time it was added in the actual bucket
 	livenessChecks  uint      // how often liveness was checked
 	isValidatedLive bool      // true if existence of node is considered validated right now
+	endpointGen     uint64    // incremented on IP/port change to discard stale revalidation results
+	fromTable       bool      // true if copied from a table entry, i.e. endpointGen is meaningful
 }
 
 func wrapNode(n *enode.Node) *node {

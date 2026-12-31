@@ -165,3 +165,39 @@ func TestRevalidation_staleEndpointResponse(t *testing.T) {
 		t.Fatalf("node liveness checks changed after stale endpoint response: %d", node.livenessChecks)
 	}
 }
+
+// This test checks that a record update that keeps the endpoint while a
+// revalidation request is in flight does not discard the response.
+func TestRevalidation_sameEndpointRecordUpdate(t *testing.T) {
+	var (
+		clock     mclock.Simulated
+		transport = newPingRecorder()
+		tab, db   = newInactiveTestTable(transport, Config{Clock: &clock})
+		tr        = &tab.revalidation
+	)
+	defer db.Close()
+
+	node := nodeAtDistance(tab.self().ID(), 255, net.IP{77, 88, 99, 1})
+	tab.handleAddNode(addNodeOp{node: node})
+	node.livenessChecks = 1
+	resp := revalidationResponse{n: node, node: node.Node, endpointGen: node.endpointGen, didRespond: true}
+
+	// Replace the record with a new pointer that keeps the same endpoint.
+	record := node.Record()
+	record.Set(enr.WithEntry("metadata", "updated"))
+	nodev2 := enode.SignNull(record, node.ID())
+	tab.mutex.Lock()
+	tab.bumpInBucket(tab.bucket(node.ID()), nodev2, true)
+	tab.mutex.Unlock()
+	if node.Node == resp.node || node.IPAddr() != nodev2.IPAddr() || node.UDP() != nodev2.UDP() {
+		t.Fatalf("record update did not replace the node with the same endpoint: %v", node.Node)
+	}
+
+	tr.handleResponse(tab, resp)
+	if !node.isValidatedLive || node.livenessChecks != 2 {
+		t.Fatalf("same-endpoint update discarded the revalidation result: live %t checks %d", node.isValidatedLive, node.livenessChecks)
+	}
+	if !tr.slow.contains(node.ID()) {
+		t.Fatal("node not moved to slow revalidation list")
+	}
+}
