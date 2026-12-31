@@ -83,16 +83,14 @@ func TestEstimateCapsHiAtMaxTxGasOnOsaka(t *testing.T) {
 		State:  stateDB,
 	}
 	msg := &core.Message{
-		From:                  from,
-		To:                    &to,
-		Nonce:                 0,
-		Value:                 new(big.Int),
-		GasLimit:              header.GasLimit,
-		GasPrice:              new(big.Int),
-		GasFeeCap:             new(big.Int),
-		GasTipCap:             new(big.Int),
-		SkipNonceChecks:       false,
-		SkipTransactionChecks: false,
+		From:      from,
+		To:        &to,
+		Nonce:     0,
+		Value:     new(big.Int),
+		GasLimit:  header.GasLimit,
+		GasPrice:  new(big.Int),
+		GasFeeCap: new(big.Int),
+		GasTipCap: new(big.Int),
 	}
 
 	estimate, _, err := Estimate(context.Background(), msg, opts, 0)
@@ -278,14 +276,16 @@ func TestEstimateAboveTotalCap(t *testing.T) {
 			header.GasLimit = 8_000_000
 
 			msg := &core.Message{
-				From:                  from,
-				To:                    &to,
-				GasLimit:              gas,
-				GasPrice:              new(big.Int),
-				GasFeeCap:             new(big.Int),
-				GasTipCap:             new(big.Int),
-				Value:                 new(big.Int),
-				SkipTransactionChecks: tt.skip,
+				From:      from,
+				To:        &to,
+				GasLimit:  gas,
+				GasPrice:  new(big.Int),
+				GasFeeCap: new(big.Int),
+				GasTipCap: new(big.Int),
+				Value:     new(big.Int),
+			}
+			if tt.skip {
+				msg.SkipEOACheck().SkipGasLimitCapCheck()
 			}
 			opts := &Options{
 				Config: amsterdam,
@@ -393,15 +393,15 @@ func TestEstimateUnboundedHighTerminates(t *testing.T) {
 			// Zero fee fields keep the balance and base fee recaps from lowering the
 			// high bound; the estimation then starts its binary search at MaxUint64.
 			msg := &core.Message{
-				From:                  from,
-				To:                    &to,
-				GasLimit:              math.MaxUint64,
-				GasPrice:              new(big.Int),
-				GasFeeCap:             new(big.Int),
-				GasTipCap:             new(big.Int),
-				Value:                 new(big.Int),
-				SkipTransactionChecks: true,
+				From:      from,
+				To:        &to,
+				GasLimit:  math.MaxUint64,
+				GasPrice:  new(big.Int),
+				GasFeeCap: new(big.Int),
+				GasTipCap: new(big.Int),
+				Value:     new(big.Int),
 			}
+			msg.SkipEOACheck().SkipGasLimitCapCheck()
 			opts := &Options{
 				Config: tt.config,
 				Chain:  &testChainContext{engine: ethash.NewFaker()},

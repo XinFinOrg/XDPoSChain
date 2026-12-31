@@ -756,6 +756,46 @@ func TestPendingAndCallContract(t *testing.T) {
 	}
 }
 
+// TestCallContractExecutionGasCapAmsterdam checks that after Amsterdam the
+// simulated reads lift the execution gas cap while EstimateGas keeps it.
+func TestCallContractExecutionGasCapAmsterdam(t *testing.T) {
+	t.Parallel()
+	const (
+		threshold = 20_000_000
+		gasLimit  = 30_000_000
+	)
+	config := params.MergedTestChainConfig.Clone()
+	config.AmsterdamBlock = new(big.Int)
+	contract := common.HexToAddress("0xc0de")
+	code := common.FromHex("0x5a6301312d0081106011575f5260205ff35b5f5ffd")
+	sim := New(types.GenesisAlloc{
+		testAddr: {Balance: big.NewInt(params.Ether)},
+		contract: {Code: code},
+	}, 60_000_000, config)
+	defer sim.Close()
+	ctx := context.Background()
+	call := ethereum.CallMsg{From: testAddr, To: &contract, Gas: gasLimit}
+	check := func(name string, res []byte, err error) {
+		if err != nil || len(res) != 32 {
+			t.Fatalf("%s: res=%x err=%v", name, res, err)
+		}
+		if gas := new(big.Int).SetBytes(res).Uint64(); gas < threshold {
+			t.Fatalf("%s: gas left = %d, want >= %d", name, gas, threshold)
+		}
+	}
+	blockHash := sim.blockchain.CurrentBlock().Hash()
+	res, err := sim.CallContract(ctx, call, nil)
+	check("CallContract", res, err)
+	res, err = sim.CallContractAtHash(ctx, call, blockHash)
+	check("CallContractAtHash", res, err)
+	res, err = sim.PendingCallContract(ctx, call)
+	check("PendingCallContract", res, err)
+	_, err = sim.EstimateGas(ctx, ethereum.CallMsg{From: testAddr, To: &contract, GasPrice: big.NewInt(0)})
+	if err == nil || !strings.Contains(err.Error(), "execution reverted") {
+		t.Fatalf("EstimateGas error = %v, want execution reverted", err)
+	}
+}
+
 // TestPendingCallContractWithZeroTRC21Issuer tests pending call contract with zero trc 21 issuer.
 func TestPendingCallContractWithZeroTRC21Issuer(t *testing.T) {
 	t.Parallel()

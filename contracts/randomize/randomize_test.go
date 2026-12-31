@@ -206,8 +206,9 @@ func TestBuildTxSecretRandomizeAmsterdam(t *testing.T) {
 	createMsg := &core.Message{
 		From: sender, Nonce: 0, Value: new(big.Int), GasLimit: 20_000_000,
 		GasPrice: new(big.Int), GasFeeCap: new(big.Int), GasTipCap: new(big.Int),
-		Data: bin, SkipNonceChecks: true, SkipTransactionChecks: true,
+		Data: bin,
 	}
+	createMsg.SkipNonceCheck().SkipEOACheck().SkipGasLimitCapCheck()
 	res, err := core.ApplyMessage(newEVM(), createMsg, core.NewGasPool(createMsg.GasLimit), author)
 	if err != nil || res.Err != nil {
 		t.Fatalf("deploy failed: err=%v vmerr=%v", err, res.Err)
@@ -223,8 +224,9 @@ func TestBuildTxSecretRandomizeAmsterdam(t *testing.T) {
 	msg := &core.Message{
 		From: sender, To: &randomizeAddr, Nonce: 1, Value: new(big.Int), GasLimit: tx.Gas(),
 		GasPrice: new(big.Int), GasFeeCap: new(big.Int), GasTipCap: new(big.Int),
-		Data: tx.Data(), SkipNonceChecks: true, SkipTransactionChecks: true,
+		Data: tx.Data(),
 	}
+	msg.SkipNonceCheck().SkipEOACheck().SkipGasLimitCapCheck()
 	res, err = core.ApplyMessage(newEVM(), msg, core.NewGasPool(msg.GasLimit), author)
 	if err != nil {
 		t.Fatalf("apply setSecret: %v", err)

@@ -42,17 +42,16 @@ var (
 // fee fields are zero but not nil: the && chain only short-circuits when
 // NoBaseFee is false, so the bit lengths are still evaluated when it is set.
 func newTestMessage() *Message {
-	return &Message{
-		From:                  testSender,
-		To:                    &testReceiver,
-		GasLimit:              100000,
-		GasPrice:              new(big.Int),
-		GasFeeCap:             new(big.Int),
-		GasTipCap:             new(big.Int),
-		Value:                 new(big.Int),
-		SkipNonceChecks:       true,
-		SkipTransactionChecks: true,
+	msg := &Message{
+		From:      testSender,
+		To:        &testReceiver,
+		GasLimit:  100000,
+		GasPrice:  new(big.Int),
+		GasFeeCap: new(big.Int),
+		GasTipCap: new(big.Int),
+		Value:     new(big.Int),
 	}
+	return msg.SkipNonceCheck().SkipEOACheck().SkipGasLimitCapCheck()
 }
 
 // TestPreCheckRejectsTransactionTypesBeforeTheirFork checks both sides of each
@@ -548,16 +547,20 @@ func TestPreCheckGasCapAcrossAmsterdam(t *testing.T) {
 	osaka.AmsterdamBlock = nil
 
 	for _, tt := range []struct {
-		name   string
-		config *params.ChainConfig
-		gas    uint64
-		want   error
+		name       string
+		config     *params.ChainConfig
+		gas        uint64
+		skipEOA    bool
+		skipGasCap bool
+		want       error
 	}{
-		{"osaka at cap", osaka, params.MaxTxGas, nil},
-		{"osaka above cap", osaka, params.MaxTxGas + 1, ErrGasLimitTooHigh},
-		{"amsterdam above osaka cap", amsterdam, params.MaxTxGas + 1, nil},
-		{"amsterdam at total cap", amsterdam, 1<<32 - 1, nil},
-		{"amsterdam above total cap", amsterdam, 1 << 32, ErrGasLimitTooHigh},
+		{"osaka at cap", osaka, params.MaxTxGas, false, false, nil},
+		{"osaka above cap", osaka, params.MaxTxGas + 1, false, false, ErrGasLimitTooHigh},
+		{"amsterdam above osaka cap", amsterdam, params.MaxTxGas + 1, false, false, nil},
+		{"amsterdam at total cap", amsterdam, 1<<32 - 1, false, false, nil},
+		{"amsterdam above total cap", amsterdam, 1 << 32, false, false, ErrGasLimitTooHigh},
+		{"amsterdam above total cap with skipped EOA", amsterdam, 1 << 32, true, false, ErrGasLimitTooHigh},
+		{"amsterdam above total cap with skipped gas cap", amsterdam, 1 << 32, false, true, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
@@ -567,7 +570,8 @@ func TestPreCheckGasCapAcrossAmsterdam(t *testing.T) {
 			evm := vm.NewEVM(vm.BlockContext{BlockNumber: block}, statedb, nil, tt.config, vm.Config{NoBaseFee: true})
 			msg := newTestMessage()
 			msg.GasLimit = tt.gas
-			msg.SkipTransactionChecks = false
+			msg.skipEOACheck = tt.skipEOA
+			msg.skipGasLimitCapCheck = tt.skipGasCap
 			st := newStateTransition(evm, msg, NewGasPool(tt.gas))
 
 			err = st.preCheck(tt.config.Rules(block))
@@ -622,12 +626,6 @@ func TestAmsterdamFloorCappedByExecutionBudget(t *testing.T) {
 
 	config := params.TestChainConfig.Clone()
 	config.AmsterdamBlock = big.NewInt(0)
-
-	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
-	if err != nil {
-		t.Fatalf("failed to open state: %v", err)
-	}
-	statedb.SetBalance(testSender, big.NewInt(1_000_000), 0)
 	header := &types.Header{
 		Number:     common.Big1,
 		Difficulty: new(big.Int),
@@ -635,15 +633,47 @@ func TestAmsterdamFloorCappedByExecutionBudget(t *testing.T) {
 		BaseFee:    new(big.Int),
 	}
 	author := common.Address{}
-	evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, config, vm.Config{NoBaseFee: true})
 
-	// 270,000 non-zero bytes give a 15,000 + 270,000*4*16 = 17,295,000 floor,
-	// above MaxTxGas but below MaxTxTotalGas.
-	msg := newTestMessage()
-	msg.Data = bytes.Repeat([]byte{0xff}, 270_000)
-	msg.GasLimit = 20_000_000
-	if _, err := ApplyMessage(evm, msg, NewGasPool(msg.GasLimit), common.Address{}); !errors.Is(err, ErrFloorDataGas) {
-		t.Fatalf("error = %v, want %v", err, ErrFloorDataGas)
+	for _, tt := range []struct {
+		name          string
+		gasLimit      uint64
+		skipExecution bool
+		want          error
+	}{
+		// 270,000 non-zero bytes give a 15,000 + 270,000*4*16 = 17,295,000 floor,
+		// above MaxTxGas but below MaxTxTotalGas.
+		{"floor above execution cap", 20_000_000, false, ErrFloorDataGas},
+		{"gas limit below floor", 17_000_000, true, ErrFloorDataGas},
+		{"execution cap skipped", 20_000_000, true, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+			if err != nil {
+				t.Fatalf("failed to open state: %v", err)
+			}
+			statedb.SetBalance(testSender, big.NewInt(1_000_000), 0)
+			evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, config, vm.Config{NoBaseFee: true})
+
+			msg := newTestMessage()
+			msg.Data = bytes.Repeat([]byte{0xff}, 270_000)
+			msg.GasLimit = tt.gasLimit
+			if tt.skipExecution {
+				msg.SkipExecutionGasCapCheck()
+			}
+			res, err := ApplyMessage(evm, msg, NewGasPool(msg.GasLimit), common.Address{})
+			if tt.want != nil {
+				if !errors.Is(err, tt.want) {
+					t.Fatalf("error = %v, want %v", err, tt.want)
+				}
+				return
+			}
+			if err != nil || res == nil {
+				t.Fatalf("apply: result=%v err=%v", res, err)
+			}
+			if res.Err != nil {
+				t.Fatalf("execution error: %v", res.Err)
+			}
+		})
 	}
 }
 
