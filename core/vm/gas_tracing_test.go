@@ -556,7 +556,7 @@ func TestGasTracingV2FrameHooks(t *testing.T) {
 			v2ExitGas = gasLeft
 		},
 		OnOpcode: func(uint64, byte, uint64, uint64, tracing.OpContext, []byte, int, error) { v1Opcodes++ },
-		OnOpcodeV2: func(uint64, byte, tracing.Gas, tracing.Gas, tracing.OpContext, []byte, int, error) {
+		OnOpcodeV2: func(uint64, byte, tracing.Gas, tracing.OpCost, tracing.OpContext, []byte, int, error) {
 			v2Opcodes++
 		},
 	}
@@ -587,9 +587,9 @@ func TestGasTracingV2FrameHooks(t *testing.T) {
 	faultState.SetCode(target, []byte{0xfe})
 	faultEVM := newCallGasTestEVM(t, faultState, params.Rules{IsEIP150: true, IsEIP158: true})
 	faultEVM.Config.Tracer = &tracing.Hooks{
-		OnOpcodeV2: func(uint64, byte, tracing.Gas, tracing.Gas, tracing.OpContext, []byte, int, error) {},
+		OnOpcodeV2: func(uint64, byte, tracing.Gas, tracing.OpCost, tracing.OpContext, []byte, int, error) {},
 		OnFault:    func(uint64, byte, uint64, uint64, tracing.OpContext, int, error) { v1Faults++ },
-		OnFaultV2:  func(uint64, byte, tracing.Gas, tracing.Gas, tracing.OpContext, int, error) { v2Faults++ },
+		OnFaultV2:  func(uint64, byte, tracing.Gas, tracing.OpCost, tracing.OpContext, int, error) { v2Faults++ },
 	}
 	var invalid *ErrInvalidOpCode
 	if _, _, err := faultEVM.Call(common.Address{}, target, nil, NewGasBudget(100_000, 0), new(uint256.Int)); !errors.As(err, &invalid) {

@@ -737,6 +737,7 @@ func (evm *EVM) GetVMContext() *tracing.VMContext {
 		Random:      evm.Context.Random,
 		BaseFee:     evm.Context.BaseFee,
 		StateDB:     evm.StateDB,
+		Rules:       evm.chainRules,
 
 		// Keep GasPrice in the tracer context for XDPoS-specific execution pricing.
 		GasPrice: evm.TxContext.GasPrice,

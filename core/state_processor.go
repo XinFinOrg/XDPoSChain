@@ -865,9 +865,7 @@ func ProcessParentBlockHash(prevHash common.Hash, evm *vm.EVM) {
 
 	if tracer := evm.Config.Tracer; tracer != nil {
 		onSystemCallStart(tracer, evm.GetVMContext())
-		if tracer.OnSystemCallEnd != nil {
-			defer tracer.OnSystemCallEnd()
-		}
+		defer tracer.EmitSystemCallEnd()
 	}
 
 	gasLimit, gasBudget := systemCallGasBudget(evm)
@@ -897,9 +895,5 @@ func historyStorageKey(number uint64) common.Hash {
 }
 
 func onSystemCallStart(tracer *tracing.Hooks, ctx *tracing.VMContext) {
-	if tracer.OnSystemCallStartV2 != nil {
-		tracer.OnSystemCallStartV2(ctx)
-	} else if tracer.OnSystemCallStart != nil {
-		tracer.OnSystemCallStart()
-	}
+	tracer.EmitSystemCallStart(ctx)
 }

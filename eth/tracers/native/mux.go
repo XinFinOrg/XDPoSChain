@@ -77,13 +77,13 @@ func newMuxTracer(ctx *tracers.Context, cfg json.RawMessage, chainConfig *params
 	}, nil
 }
 
-func (t *muxTracer) OnOpcodeV2(pc uint64, op byte, gas, cost tracing.Gas, scope tracing.OpContext, rData []byte, depth int, err error) {
+func (t *muxTracer) OnOpcodeV2(pc uint64, op byte, gas tracing.Gas, cost tracing.OpCost, scope tracing.OpContext, rData []byte, depth int, err error) {
 	for _, t := range t.tracers {
 		t.EmitOpcode(pc, op, gas, cost, scope, rData, depth, err)
 	}
 }
 
-func (t *muxTracer) OnFaultV2(pc uint64, op byte, gas, cost tracing.Gas, scope tracing.OpContext, depth int, err error) {
+func (t *muxTracer) OnFaultV2(pc uint64, op byte, gas tracing.Gas, cost tracing.OpCost, scope tracing.OpContext, depth int, err error) {
 	for _, t := range t.tracers {
 		t.EmitFault(pc, op, gas, cost, scope, depth, err)
 	}

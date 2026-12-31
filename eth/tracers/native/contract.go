@@ -50,12 +50,12 @@ func NewContractTracer(ctx *tracers.Context, cfg json.RawMessage, _ *params.Chai
 	}
 	return &tracers.Tracer{
 		Hooks: &tracing.Hooks{
-			OnTxStart: t.OnTxStart,
-			OnTxEnd:   t.OnTxEnd,
-			OnEnter:   t.OnEnter,
-			OnExit:    t.OnExit,
-			OnOpcode:  t.OnOpcode,
-			OnFault:   t.OnFault,
+			OnTxStart:  t.OnTxStart,
+			OnTxEnd:    t.OnTxEnd,
+			OnEnterV2:  t.OnEnter,
+			OnExitV2:   t.OnExit,
+			OnOpcodeV2: t.OnOpcode,
+			OnFaultV2:  t.OnFault,
 		},
 		GetResult: t.GetResult,
 		Stop:      t.Stop,
@@ -67,7 +67,7 @@ func (*contractTracer) OnTxStart(env *tracing.VMContext, tx *types.Transaction, 
 
 func (*contractTracer) OnTxEnd(receipt *types.Receipt, err error) {}
 
-func (t *contractTracer) OnOpcode(pc uint64, opcode byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
+func (t *contractTracer) OnOpcode(pc uint64, opcode byte, gas tracing.Gas, cost tracing.OpCost, scope tracing.OpContext, rData []byte, depth int, err error) {
 	// Skip if tracing was interrupted
 	if atomic.LoadUint32(&t.interrupt) > 0 {
 		return
@@ -84,17 +84,17 @@ func (t *contractTracer) OnOpcode(pc uint64, opcode byte, gas, cost uint64, scop
 	}
 }
 
-func (t *contractTracer) OnFault(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, depth int, err error) {
+func (t *contractTracer) OnFault(pc uint64, op byte, gas tracing.Gas, cost tracing.OpCost, scope tracing.OpContext, depth int, err error) {
 }
 
-func (t *contractTracer) OnEnter(depth int, typ byte, from common.Address, to common.Address, input []byte, gas uint64, value *big.Int) {
+func (t *contractTracer) OnEnter(depth int, typ byte, from common.Address, to common.Address, input []byte, gas tracing.Gas, value *big.Int) {
 	create := vm.OpCode(typ) == vm.CREATE
 	if create && t.config.OpCode == "" {
 		t.Addrs[addrToHex(to)] = ""
 	}
 }
 
-func (t *contractTracer) OnExit(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
+func (t *contractTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
 }
 
 func (t *contractTracer) GetResult() (json.RawMessage, error) {

@@ -51,7 +51,7 @@ func TestCallFlatStop(t *testing.T) {
 
 	tracer.OnTxStart(&tracing.VMContext{}, tx, common.Address{})
 
-	tracer.OnEnter(0, byte(vm.CALL), common.Address{}, common.Address{}, nil, 0, big.NewInt(0))
+	tracer.OnEnterV2(0, byte(vm.CALL), common.Address{}, common.Address{}, nil, tracing.Gas{}, big.NewInt(0))
 
 	// stop before the transaction is finished
 	tracer.Stop(stopError)
@@ -125,8 +125,8 @@ func TestFlatCallTracerKeepsRealFrame(t *testing.T) {
 	require.True(t, tx.IsNonEVMTx(), "premise: the call tracer flags this transaction as non-EVM")
 
 	tracer.OnTxStart(&tracing.VMContext{BlockNumber: common.Big1}, tx, from)
-	tracer.OnEnter(0, byte(vm.CALL), from, to, nil, params.TxGas, big.NewInt(0))
-	tracer.OnExit(0, nil, params.TxGas, nil, false)
+	tracer.OnEnterV2(0, byte(vm.CALL), from, to, nil, tracing.Gas{Execution: params.TxGas}, big.NewInt(0))
+	tracer.OnExitV2(0, nil, tracing.Gas{}, nil, false)
 	tracer.OnTxEnd(&types.Receipt{GasUsed: params.TxGas}, nil)
 
 	res, err := tracer.GetResult()
@@ -159,12 +159,12 @@ func TestFlatCallTracerUnbalancedCallstack(t *testing.T) {
 	// Two frames, neither of them closed: an execution timeout interrupts the tracer in
 	// the middle of a nested call, and flatCallTracer swallows the remaining callbacks
 	// once the interrupt flag is set, so both frames stay on the callstack.
-	tracer.OnEnter(0, byte(vm.CALL), from, to, nil, params.TxGas, big.NewInt(0))
-	tracer.OnEnter(1, byte(vm.CALL), from, to, nil, params.TxGas, big.NewInt(0))
+	tracer.OnEnterV2(0, byte(vm.CALL), from, to, nil, tracing.Gas{Execution: params.TxGas}, big.NewInt(0))
+	tracer.OnEnterV2(1, byte(vm.CALL), from, to, nil, tracing.Gas{Execution: params.TxGas}, big.NewInt(0))
 	stopError := errors.New("execution timeout")
 	tracer.Stop(stopError)
-	tracer.OnExit(1, nil, params.TxGas, nil, false)
-	tracer.OnExit(0, nil, params.TxGas, nil, false)
+	tracer.OnExitV2(1, nil, tracing.Gas{}, nil, false)
+	tracer.OnExitV2(0, nil, tracing.Gas{}, nil, false)
 	tracer.OnTxEnd(&types.Receipt{GasUsed: params.TxGas}, nil)
 
 	res, err := tracer.GetResult()
