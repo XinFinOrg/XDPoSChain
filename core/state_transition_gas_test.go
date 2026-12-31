@@ -155,12 +155,12 @@ func TestTxGasChangeStream(t *testing.T) {
 					txev(0, 85_000, tracing.GasChangeCallInitialBalance),
 					txev(85_000, 84_997, tracing.GasChangeCallOpCode),
 					txev(84_997, 84_994, tracing.GasChangeCallOpCode),
-					txev(84_994, 79_994, tracing.GasChangeCallOpCode),
-					txev(79_994, 79_994, tracing.GasChangeCallOpCode),
-					txev(79_994, 0, tracing.GasChangeCallLeftOverReturned),
-					txev(0, 79_994, tracing.GasChangeCallLeftOverRefunded),
-					txev(79_994, 83_995, tracing.GasChangeTxRefunds),
-					txev(83_995, 0, tracing.GasChangeTxLeftOverReturned),
+					txev(84_994, 72_894, tracing.GasChangeCallOpCode),
+					txev(72_894, 72_894, tracing.GasChangeCallOpCode),
+					txev(72_894, 0, tracing.GasChangeCallLeftOverReturned),
+					txev(0, 72_894, tracing.GasChangeCallLeftOverRefunded),
+					txev(72_894, 78_315, tracing.GasChangeTxRefunds),
+					txev(78_315, 0, tracing.GasChangeTxLeftOverReturned),
 				},
 			},
 		},
@@ -289,10 +289,12 @@ func TestTxGasChangeStreamStateLeftover(t *testing.T) {
 		}
 		return events
 	}
-	authRefund := uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
+	// The invalid authorization refunds both its state prepayment and the
+	// ACCOUNT_WRITE surcharge charged at the intrinsic phase.
+	leftover := uint64(params.AccountCreationSize+params.AuthorizationCreationSize)*params.CostPerStateByte + params.AccountWriteAmsterdam
 	want := []txGasEvent{
-		txev(authRefund, authRefund, tracing.GasChangeTxRefunds),
-		txev(authRefund, 0, tracing.GasChangeTxLeftOverReturned),
+		txev(leftover-params.AccountWriteAmsterdam, leftover, tracing.GasChangeTxRefunds),
+		txev(leftover, 0, tracing.GasChangeTxLeftOverReturned),
 	}
 	checkTxGasEvents(t, "V2 settlement", run(true), want)
 	checkTxGasEvents(t, "V1 settlement", run(false), want)
@@ -353,11 +355,11 @@ func TestGasPoolReceiptGasSplit(t *testing.T) {
 				}
 				return
 			}
-			if result.UsedGas != 16_005 {
-				t.Fatalf("receipt gas mismatch: have %d, want %d", result.UsedGas, 16_005)
+			if result.UsedGas != 21_685 {
+				t.Fatalf("receipt gas mismatch: have %d, want %d", result.UsedGas, 21_685)
 			}
-			if gp.Used() != 20_006 {
-				t.Fatalf("block gas mismatch: have %d, want %d", gp.Used(), 20_006)
+			if gp.Used() != 27_106 {
+				t.Fatalf("block gas mismatch: have %d, want %d", gp.Used(), 27_106)
 			}
 		})
 	}
@@ -404,11 +406,11 @@ func TestSStoreRefillBlockGasUsed(t *testing.T) {
 	if gp.cumulativeState != 0 {
 		t.Fatalf("state gas = %d, want 0 (refilled)", gp.cumulativeState)
 	}
-	if result.UsedGas != 17_312 {
-		t.Fatalf("receipt gas mismatch: have %d, want %d", result.UsedGas, 17_312)
+	if result.UsedGas != 21_770 {
+		t.Fatalf("receipt gas mismatch: have %d, want %d", result.UsedGas, 21_770)
 	}
-	if gp.Used() != 20_112 {
-		t.Fatalf("block gas mismatch: have %d, want %d", gp.Used(), 20_112)
+	if gp.Used() != 27_212 {
+		t.Fatalf("block gas mismatch: have %d, want %d", gp.Used(), 27_212)
 	}
 	if gp.CumulativeUsed() != result.UsedGas {
 		t.Fatalf("receipt gas mismatch: pool has %d, result has %d", gp.CumulativeUsed(), result.UsedGas)

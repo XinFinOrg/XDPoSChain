@@ -3343,9 +3343,10 @@ func TestProcessAmsterdamBlockGasSplit(t *testing.T) {
 		contract  = common.HexToAddress("0x3333333333333333333333333333333333333333")
 		clearSlot = []byte{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.SSTORE), byte(vm.STOP)}
 		gasPrice  = big.NewInt(20_000_000_000)
-		// Amsterdam intrinsic gas 15,000 plus a 5,006 slot clear; the capped
-		// refund leaves 16,005 on the receipt.
-		grossRefund, netRefund = uint64(20_006), uint64(16_005)
+		// Amsterdam intrinsic gas 15,000 plus a 12,106 slot clear (cold
+		// access + STORAGE_WRITE); the capped refund leaves 21,685 on the
+		// receipt.
+		grossRefund, netRefund = uint64(27_106), uint64(21_685)
 		grossPlain             = uint64(12_000) // recipient is the warm sender
 	)
 	config := params.TestChainConfig.Clone()

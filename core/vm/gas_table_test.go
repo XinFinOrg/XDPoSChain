@@ -184,17 +184,17 @@ var createGasTests = []struct {
 	// legacy create(0, 0, 0xc000) without 3860 used
 	{"0x61C00060006000f0" + "600052" + "60206000F3", false, 41237, 41237},
 	// legacy create(0, 0, 0xc000) _with_ 3860
-	{"0x61C00060006000f0" + "600052" + "60206000F3", true, 204909, 204909},
+	{"0x61C00060006000f0" + "600052" + "60206000F3", true, 207909, 207909},
 	// create2(0, 0, 0xc001, 0) without 3860
 	{"0x600061C00160006000f5" + "600052" + "60206000F3", false, 50471, 50471},
 	// create2(0, 0, 0x20001, 0) (too large), with 3860
 	{"0x60006202000160006000f5" + "600052" + "60206000F3", true, 32012, createGasSearchCeiling},
 	// create2(0, 0, 0xc000, 0)
 	// This case is trying to deploy code at (within) the Osaka limit
-	{"0x600061C00060006000f5" + "600052" + "60206000F3", true, 214128, 214128},
+	{"0x600061C00060006000f5" + "600052" + "60206000F3", true, 217128, 217128},
 	// create2(0, 0, 0x10001, 0)
 	// This case exceeds the Osaka initcode limit but stays within the Amsterdam one
-	{"0x60006201000160006000f5" + "600052" + "60206000F3", true, 223363, 223363},
+	{"0x60006201000160006000f5" + "600052" + "60206000F3", true, 226363, 226363},
 	// create2(0, 0, 0x20001, 0)
 	// This case is trying to deploy code exceeding the Amsterdam limit
 	{"0x60006202000160006000f5" + "600052" + "60206000F3", true, 32024, createGasSearchCeiling}}
@@ -564,13 +564,13 @@ func TestCallVariantGasEIP7702(t *testing.T) {
 	}
 }
 
-// TestCallVariantGasEIP8037 pins the Amsterdam wrapper's temporary charges and
+// TestCallVariantGas8038 pins the Amsterdam wrapper's temporary charges and
 // the state-gas cost returned to the interpreter.
-func TestCallVariantGasEIP8037(t *testing.T) {
+func TestCallVariantGas8038(t *testing.T) {
 	var (
 		emptyAddr = common.HexToAddress("0xaa")
 		oneWei    = uint256.NewInt(1)
-		coldCost  = params.ColdAccountAccessCostEIP2929 - params.WarmStorageReadCostEIP2929
+		coldCost  = params.ColdAccountAccessAmsterdam - params.WarmAccountAccessAmsterdam
 		stateGas  = uint64(params.AccountCreationSize * params.CostPerStateByte)
 		rules     = params.Rules{IsEIP150: true, IsEIP158: true, IsAmsterdam: true}
 		huge      = uint64(1) << 40
@@ -582,8 +582,8 @@ func TestCallVariantGasEIP8037(t *testing.T) {
 		wantCallGas uint64
 	}{
 		{"no reservoir", 0, 0, 0},
-		// 63/64 of the 404900 execution gas left after the 83600 state-gas spill.
-		{"partial reservoir", 100_000, huge, 398574},
+		// 63/64 of the 402200 execution gas left after the 83600 state-gas spill.
+		{"partial reservoir", 100_000, huge, 395916},
 		{"covered reservoir", 200_000, 0, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -596,12 +596,12 @@ func TestCallVariantGasEIP8037(t *testing.T) {
 			stack := callGasTestStack(tt.requested, emptyAddr, oneWei)
 			defer returnStack(stack)
 
-			got, err := gasCallEIP8037(evm, contract, stack, NewMemory(), 0)
+			got, err := gasCall8038(evm, contract, stack, NewMemory(), 0)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			wantCost := GasCosts{
-				ExecutionGas: coldCost + params.CallValueTransferGas + tt.wantCallGas,
+				ExecutionGas: coldCost + params.CallValueTransferAmsterdam + tt.wantCallGas,
 				StateGas:     stateGas,
 			}
 			if got != wantCost {
@@ -618,9 +618,9 @@ func TestCallVariantGasEIP8037(t *testing.T) {
 			}
 			spill := stateGas - min(stateGas, tt.reservoir)
 			wantBudget := GasBudget{
-				ExecutionGas:     initial.ExecutionGas - coldCost - params.CallValueTransferGas - spill - tt.wantCallGas,
+				ExecutionGas:     initial.ExecutionGas - coldCost - params.CallValueTransferAmsterdam - spill - tt.wantCallGas,
 				StateGas:         initial.StateGas - (stateGas - spill),
-				UsedExecutionGas: coldCost + params.CallValueTransferGas + tt.wantCallGas,
+				UsedExecutionGas: coldCost + params.CallValueTransferAmsterdam + tt.wantCallGas,
 				UsedStateGas:     int64(stateGas),
 				Spilled:          spill,
 			}
@@ -634,12 +634,12 @@ func TestCallVariantGasEIP8037(t *testing.T) {
 		evm := newCallGasTestEVM(t, statedb, rules)
 
 		// One unit short of the value-transfer charge after the cold access debit.
-		initial := NewGasBudget(coldCost+params.CallValueTransferGas-1, 0)
+		initial := NewGasBudget(coldCost+params.CallValueTransferAmsterdam-1, 0)
 		contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), initial, nil)
 		stack := callGasTestStack(0, emptyAddr, oneWei)
 		defer returnStack(stack)
 
-		if _, err := gasCallEIP8037(evm, contract, stack, NewMemory(), 0); !errors.Is(err, ErrOutOfGas) {
+		if _, err := gasCall8038(evm, contract, stack, NewMemory(), 0); !errors.Is(err, ErrOutOfGas) {
 			t.Fatalf("error mismatch: have %v, want %v", err, ErrOutOfGas)
 		}
 		if contract.Gas != initial {

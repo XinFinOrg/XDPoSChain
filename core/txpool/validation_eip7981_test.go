@@ -30,10 +30,10 @@ import (
 )
 
 // TestValidateTransactionAccessListAmsterdam checks that the pool prices the
-// EIP-7981 access list data under Amsterdam: on top of the EIP-2930 charge, one
-// address and one storage key add (20+32)*4*16 = 3328 gas. With enough
-// calldata the floor is the binding cost and it has to price the access list
-// the same way.
+// EIP-7981 access list data under Amsterdam: on top of the EIP-8038 access-list
+// charge (2,900 + 2,000), one address and one storage key add
+// (20+32)*4*16 = 3328 gas. With enough calldata the floor is the binding cost
+// and it has to price the access list the same way.
 func TestValidateTransactionAccessListAmsterdam(t *testing.T) {
 	t.Parallel()
 
@@ -47,14 +47,17 @@ func TestValidateTransactionAccessListAmsterdam(t *testing.T) {
 			Address:     common.HexToAddress("0x1111111111111111111111111111111111111111"),
 			StorageKeys: []common.Hash{common.HexToHash("0xaa")},
 		}}
-		berlinGas = params.TxGas + params.TxAccessListAddressGas + params.TxAccessListStorageKeyGas
-		// EIP-7981 adds (20 + 32) bytes * 4 tokens * 16 gas.
-		amsterdamGas = berlinGas + (common.AddressLength+common.HashLength)*params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976
-		// 100 non-zero calldata bytes put the floor above the intrinsic cost,
+		berlinGas     = params.TxGas + params.TxAccessListAddressGas + params.TxAccessListStorageKeyGas
+		amsterdamBase = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxValueCost2780
+		// EIP-7981 adds (20 + 32) bytes * 4 tokens * 16 gas on top of the
+		// EIP-8038 access-list prices.
+		accessListDataGas = (common.AddressLength + common.HashLength) * params.TxTokenPerNonZeroByte * params.TxCostFloorPerToken7976
+		amsterdamGas      = amsterdamBase + params.TxAccessListAddressGasAmsterdam + params.TxAccessListStorageKeyGasAmsterdam + accessListDataGas
+		// 200 non-zero calldata bytes put the floor above the intrinsic cost,
 		// so the access-list tokens in the floor have to be priced.
-		data      = bytes.Repeat([]byte{0xff}, 100)
+		data      = bytes.Repeat([]byte{0xff}, 200)
 		dataGas   = amsterdamGas + uint64(len(data))*params.TxDataNonZeroGasEIP2028
-		dataFloor = params.TxGas + (uint64(len(data))+uint64(common.AddressLength+common.HashLength))*params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976
+		dataFloor = amsterdamBase + (uint64(len(data))+uint64(common.AddressLength+common.HashLength))*params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976
 	)
 	amsterdam := params.TestChainConfig.Clone()
 	prague := params.TestChainConfig.Clone()

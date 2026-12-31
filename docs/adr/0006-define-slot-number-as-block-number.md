@@ -34,7 +34,7 @@ The slot number of a block is its block number. One block occupies one slot, and
 - The slot number is a `uint64`, so a block number beyond that range truncates — the same limit `NewEVMBlockContext` applies to a header number.
 - The block hash, the genesis, the two sealing hashes and the RPC header outputs are untouched, so there is nothing to validate on import and no historical block changes.
 - If XDC ever defines slots independently of block numbers, a header field becomes unavoidable. This ADR records why none exists today.
-- Amsterdam is still not a sound compiler target: EIP-8037 and EIP-8038 are absent, so gas metering and state access pricing stay at their Osaka values. `docs/solidity.md` keeps advising against `--evm-version amsterdam`.
+- Amsterdam is still not a sound compiler target: no network schedules it and EIP-7851 (`SETSELFDELEGATE`) is absent. `docs/solidity.md` keeps advising against `--evm-version amsterdam`.
 
 ## Out of scope
 

@@ -186,11 +186,11 @@ func NewEVM(blockCtx BlockContext, statedb StateDB, tradingStateDB *tradingstate
 		// Deep-copy jumptable to prevent modification of opcodes in other tables
 		evm.table = copyJumpTable(evm.table)
 		for _, eip := range evm.Config.ExtraEips {
-			if eip == 8037 && !evm.chainRules.IsAmsterdam {
-				// EIP-8037 is only self-consistent once the Amsterdam rules
-				// are active: its opcode refunds and settlement are gated on
-				// the fork, so activating the gas tables alone would
-				// pre-charge account-creation state gas that is never
+			if (eip == 8037 || eip == 8038) && !evm.chainRules.IsAmsterdam {
+				// EIP-8037 and EIP-8038 are only self-consistent once the
+				// Amsterdam rules are active: their opcode charges and refunds
+				// are gated on the fork, so activating the gas tables alone
+				// would pre-charge account-creation state gas that is never
 				// refunded.
 				log.Error("EIP activation failed", "eip", eip, "error", "requires Amsterdam rules")
 				continue
@@ -205,9 +205,9 @@ func NewEVM(blockCtx BlockContext, statedb StateDB, tradingStateDB *tradingstate
 		if evm.chainRules.IsAmsterdam {
 			// ExtraEips can re-install pre-Amsterdam activators (EIP-2929,
 			// EIP-3529, EIP-3860, EIP-7702) that replace gas tables owned by
-			// EIP-8037. Put the state-gas meters back on top so a refund is
-			// always paired with the charge it cancels.
-			enable8037(evm.table)
+			// EIP-8037/EIP-8038. Put the Amsterdam gas meters back on top so a
+			// refund is always paired with the charge it cancels.
+			enable8037And8038(evm.table)
 		}
 	}
 	evm.Config.ExtraEips = slices.Clip(extraEips)

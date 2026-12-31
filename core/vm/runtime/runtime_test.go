@@ -68,9 +68,10 @@ func TestSlotNumBlockContext(t *testing.T) {
 // dimension nets to zero and the scalar result is only the execution cost.
 func TestAmsterdamRuntimeGasIncludesStateReservoir(t *testing.T) {
 	const gasLimit = 1_000_000
-	// 4 PUSH1 (3 gas each) + cold slot creation (SSTORE_RESET_GAS) + warm
-	// restore (WARM_STORAGE_READ_COST). The state charge nets to zero.
-	wantUsed := uint64(4*3) + params.SstoreResetGasEIP2200 + params.WarmStorageReadCostEIP2929
+	// 4 PUSH1 (3 gas each) + cold slot creation (COLD_STORAGE_ACCESS +
+	// STORAGE_WRITE) + warm restore (WARM_STORAGE_ACCESS). The state charge
+	// nets to zero.
+	wantUsed := uint64(4*3) + params.ColdStorageAccessAmsterdam + params.StorageWriteAmsterdam + params.WarmStorageAccessAmsterdam
 	wantLeft := gasLimit - wantUsed
 
 	code := []byte{
@@ -3020,7 +3021,7 @@ func TestDelegatedAccountAccessCost(t *testing.T) {
 				byte(vm.PUSH1), 0xff, byte(vm.DUP1), byte(vm.CALL), byte(vm.POP),
 			},
 			step: 7,
-			want: 5455,
+			want: 6255,
 		},
 		{ // CALLCODE(0xff)
 			code: []byte{
@@ -3029,7 +3030,7 @@ func TestDelegatedAccountAccessCost(t *testing.T) {
 				byte(vm.PUSH1), 0xff, byte(vm.DUP1), byte(vm.CALLCODE), byte(vm.POP),
 			},
 			step: 7,
-			want: 5455,
+			want: 6255,
 		},
 		{ // DELEGATECALL(0xff)
 			code: []byte{
@@ -3038,7 +3039,7 @@ func TestDelegatedAccountAccessCost(t *testing.T) {
 				byte(vm.PUSH1), 0xff, byte(vm.DUP1), byte(vm.DELEGATECALL), byte(vm.POP),
 			},
 			step: 6,
-			want: 5455,
+			want: 6255,
 		},
 		{ // STATICCALL(0xff)
 			code: []byte{
@@ -3047,14 +3048,14 @@ func TestDelegatedAccountAccessCost(t *testing.T) {
 				byte(vm.PUSH1), 0xff, byte(vm.DUP1), byte(vm.STATICCALL), byte(vm.POP),
 			},
 			step: 6,
-			want: 5455,
+			want: 6255,
 		},
 		{ // SELFDESTRUCT(0xff): should not be affected by resolution
 			code: []byte{
 				byte(vm.PUSH1), 0xff, byte(vm.SELFDESTRUCT),
 			},
 			step: 1,
-			want: 7600,
+			want: 8000,
 		},
 	} {
 		var step = 0

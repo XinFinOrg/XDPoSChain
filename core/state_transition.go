@@ -83,7 +83,7 @@ func IntrinsicGas(data []byte, accessList types.AccessList, authList []types.Set
 	// Add gas for authorizations
 	if authList != nil {
 		if rules.IsAmsterdam {
-			gas.ExecutionGas += uint64(len(authList)) * params.TxAuthTupleRegularGas
+			gas.ExecutionGas += uint64(len(authList)) * (params.AccountWriteAmsterdam + params.TxAuthTupleRegularGas)
 			gas.StateGas += uint64(len(authList)) * (params.AuthorizationCreationSize + params.AccountCreationSize) * costPerStateByte
 		} else {
 			gas.ExecutionGas += uint64(len(authList)) * params.CallNewAccountGas
@@ -123,14 +123,21 @@ func IntrinsicGas(data []byte, accessList types.AccessList, authList []types.Set
 		addresses := uint64(len(accessList))
 		storageKeys := uint64(accessList.StorageKeys())
 
-		if (math.MaxUint64-gas.ExecutionGas)/params.TxAccessListAddressGas < addresses {
+		// Amsterdam re-prices the per-entry access-list cost
+		addressCost := params.TxAccessListAddressGas
+		storageKeyCost := params.TxAccessListStorageKeyGas
+		if rules.IsAmsterdam {
+			addressCost = params.TxAccessListAddressGasAmsterdam
+			storageKeyCost = params.TxAccessListStorageKeyGasAmsterdam
+		}
+		if (math.MaxUint64-gas.ExecutionGas)/addressCost < addresses {
 			return vm.GasCosts{}, ErrGasUintOverflow
 		}
-		gas.ExecutionGas += addresses * params.TxAccessListAddressGas
-		if (math.MaxUint64-gas.ExecutionGas)/params.TxAccessListStorageKeyGas < storageKeys {
+		gas.ExecutionGas += addresses * addressCost
+		if (math.MaxUint64-gas.ExecutionGas)/storageKeyCost < storageKeys {
 			return vm.GasCosts{}, ErrGasUintOverflow
 		}
-		gas.ExecutionGas += storageKeys * params.TxAccessListStorageKeyGas
+		gas.ExecutionGas += storageKeys * storageKeyCost
 
 		// EIP-7981: access list data is charged in addition to the base charge.
 		if rules.IsAmsterdam {
@@ -857,6 +864,7 @@ func (st *stateTransition) applyAuthorization(rules params.Rules, auth *types.Se
 	if err != nil {
 		if rules.IsAmsterdam {
 			st.gasRemaining.RefundStateToReservoir((params.AccountCreationSize + params.AuthorizationCreationSize) * st.evm.Context.CostPerStateByte)
+			st.state.AddRefund(params.AccountWriteAmsterdam)
 		}
 		return err
 	}
@@ -869,9 +877,11 @@ func (st *stateTransition) applyAuthorization(rules params.Rules, auth *types.Se
 		}
 	} else {
 		// An EIP-161-empty authority is created by the authorization, so only a
-		// non-empty one skips the account-creation state charge.
+		// non-empty one skips the account-creation state charge and the
+		// ACCOUNT_WRITE surcharge.
 		if !st.state.Empty(authority) {
 			st.gasRemaining.RefundStateToReservoir(params.AccountCreationSize * st.evm.Context.CostPerStateByte)
+			st.state.AddRefund(params.AccountWriteAmsterdam)
 		}
 		authBase := params.AuthorizationCreationSize * st.evm.Context.CostPerStateByte
 

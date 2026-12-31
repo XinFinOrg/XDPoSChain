@@ -217,7 +217,7 @@ func TestAuthRefundCreditsReservoir(t *testing.T) {
 		t.Fatalf("execution failed: %v", res.Err)
 	}
 	var (
-		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxAuthTupleRegularGas
+		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.AccountWriteAmsterdam + params.TxAuthTupleRegularGas
 		authPrepay         = uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
 		want               = gasLimit - intrinsicExecution - authPrepay - vm.GasQuickStep
 	)
