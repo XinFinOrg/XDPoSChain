@@ -147,6 +147,9 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 		if len(header.Validators)%common.AddressLength != 0 {
 			return utils.ErrInvalidCheckpointSigners
 		}
+		if x.config.IsSubnet && len(header.Penalties)%common.AddressLength != 0 {
+			return utils.ErrInvalidCheckpointSigners
+		}
 
 		// Check the validator list against the gap snapshot when one exists and,
 		// on a reduced check, the header does not read the bootstrap snapshot.
@@ -164,7 +167,7 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 		if fullVerify {
 			verifiedNodes, verifyErr = x.VerifyEpochSwitchMasternodes(chain, header, round)
 		} else {
-			verifiedNodes, verifyErr = x.verifyEpochSwitchCandidates(chain, header, round)
+			verifiedNodes, verifyErr = x.verifyEpochSwitchCandidates(chain, header, parents, round)
 		}
 		if verifyErr != nil {
 			if !snapshotUnavailable(verifyErr) || (fullVerify && !x.HeaderOnFastSyncAnchor(header)) {
@@ -282,8 +285,26 @@ func (x *XDPoS_v2) VerifyEpochSwitchMasternodes(chain consensus.ChainReader, hea
 // verification skips the checkpoint signer lists. The comparison would
 // authenticate nothing, and it would reject an honest switch while a forged
 // switch header is still the stored canonical one.
-func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, header *types.Header, round types.Round) ([]common.Address, error) {
+//
+// A subnet gap snapshot also holds the next-epoch penalties, so there the
+// penalty list is compared too. It is found through the header's ancestry and
+// never derived here, which would open state and read block bodies.
+func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, header *types.Header, parents []*types.Header, round types.Round) ([]common.Address, error) {
 	penalties := common.ExtractAddressFromBytes(header.Penalties)
+	if x.config.IsSubnet {
+		snap, err := x.subnetGapSnapshotForEpochSwitch(chain, header.Number.Uint64(), header.ParentHash, parents, false)
+		if err != nil {
+			return nil, err
+		}
+		expected := subnetMasternodes(snap.NextEpochCandidates, snap.NextEpochPenalties, x.config.V2.Config(uint64(round)).MaxMasternodes)
+		if !validatorsMatch(chain.Config(), header.Number, expected, common.ExtractAddressFromBytes(header.Validators)) {
+			return nil, utils.ErrValidatorsNotLegit
+		}
+		if !utils.CompareSignersLists(snap.NextEpochPenalties, penalties) {
+			return nil, utils.ErrPenaltiesNotLegit
+		}
+		return expected, nil
+	}
 	// calcMasternodes never assigns penalties to the first v2 block.
 	firstV2 := header.Number.Cmp(new(big.Int).Add(x.config.V2.SwitchBlock, big.NewInt(1))) == 0
 	if firstV2 && len(penalties) != 0 {

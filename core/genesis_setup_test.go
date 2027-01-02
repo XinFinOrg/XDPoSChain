@@ -1453,3 +1453,33 @@ func TestSetupGenesisBlockPreservesExplicitProvidedCustomMaxMasternodesV2Without
 		t.Fatalf("expected custom TRC21 issuer to be preserved: have %s want %s", resolvedCfg.TRC21IssuerSMC.Hex(), genesisCfg.TRC21IssuerSMC.Hex())
 	}
 }
+
+func TestSetupGenesisPersistsSubnetMetadata(t *testing.T) {
+	cfg := params.LocalnetChainConfig.Clone()
+	cfg.ChainID = big.NewInt(18448)
+	cfg.TIPFixedRewardBlock, cfg.TIPProportionalRewardBlock, cfg.TIPEpochHalvingBlock = nil, nil, nil
+	cfg.TIPNoHalvingMNRewardBlock = big.NewInt(0)
+	cfg.TIPSigningBlock = big.NewInt(0)
+	cfg.TIPValidatorOrderBlock = big.NewInt(0)
+	cfg.XDPoS.IsSubnet = true
+	cfg.XDPoS.NetworkName, cfg.XDPoS.Denom = "old", "OLD"
+	db := rawdb.NewMemoryDatabase()
+	genesis := &Genesis{Config: cfg, GasLimit: 4700000, Difficulty: big.NewInt(1), ExtraData: bytes.Repeat([]byte{1}, 32+common.AddressLength+crypto.SignatureLength)}
+	_, hash, _, err := SetupGenesisBlock(db, genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range [][2]string{{"new", "OLD"}, {"new", "NEW"}} {
+		cfg.XDPoS.NetworkName, cfg.XDPoS.Denom = want[0], want[1]
+		if _, _, _, err := SetupGenesisBlock(db, genesis); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := rawdb.ReadChainConfig(db, hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := [2]string{stored.XDPoS.NetworkName, stored.XDPoS.Denom}; got != want {
+			t.Fatalf("stored subnet metadata = %v, want %v", got, want)
+		}
+	}
+}

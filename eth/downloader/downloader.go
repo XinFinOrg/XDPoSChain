@@ -29,6 +29,7 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain"
 	"github.com/XinFinOrg/XDPoSChain/common"
+	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/engines/engine_v2"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
@@ -2710,7 +2711,7 @@ func (d *Downloader) syncGapPivots(P *fetchResult, gapNumbers []uint64, pendingG
 		if !ok {
 			return fmt.Errorf("gap pivot block hash %d not found", gapNum)
 		}
-		if err := d.storeGapSnapshot(gapNum, gapHash, root); err != nil {
+		if err := d.storeGapSnapshot(gapNum, gapHash, root, P.Header); err != nil {
 			return err
 		}
 		syncedGaps[gapNum] = true
@@ -2733,7 +2734,7 @@ func (d *Downloader) generatePivotGapSnapshot(header *types.Header) error {
 	if !cfg.IsGapBlock(header.Number.Uint64()) || cfg.BlockConsensusVersion(header.Number) != params.ConsensusEngineVersion2 {
 		return nil
 	}
-	return d.storeGapSnapshot(header.Number.Uint64(), header.Hash(), header.Root)
+	return d.storeGapSnapshot(header.Number.Uint64(), header.Hash(), header.Root, header)
 }
 
 // verifyPivotEpochSwitches runs the full consensus check on the epoch-switch headers at or
@@ -2864,14 +2865,15 @@ func (d *Downloader) branchFrom(base, head *types.Header) []common.Hash {
 }
 
 // storeGapSnapshot opens the already-synced state trie at root and persists
-// the derived V2 masternode snapshot for the gap block.
-func (d *Downloader) storeGapSnapshot(number uint64, hash, root common.Hash) error {
+// the derived V2 masternode snapshot for the gap block. pivot is passed on to
+// generateSnapshot.
+func (d *Downloader) storeGapSnapshot(number uint64, hash, root common.Hash, pivot *types.Header) error {
 	statedb, err := state.NewWithChainConfig(root, state.NewDatabase(d.stateDB), d.blockchain.Config())
 	if err != nil {
 		log.Error("Failed to create state for gap pivot snapshot", "number", number, "root", root, "err", err)
 		return err
 	}
-	snap, err := d.generateSnapshot(statedb, number, hash)
+	snap, err := d.generateSnapshot(statedb, number, hash, pivot)
 	if err != nil {
 		// Abort fast sync instead of persisting an empty or partial
 		// snapshot that would permanently mask the gap. A normal chain
@@ -3204,9 +3206,52 @@ func (d *Downloader) requestTTL() time.Duration {
 }
 
 // generateSnapshot derives the masternode snapshot of a gap block from the
-// given state, stores it and returns it.
-func (d *Downloader) generateSnapshot(statedb *state.StateDB, number uint64, hash common.Hash) (*engine_v2.SnapshotV2, error) {
-	snap, err := engine_v2.BuildSnapshotFromState(statedb, number, hash)
+// given state, stores it and returns it. pivot is the sync pivot the gap block
+// is an ancestor of.
+//
+// A subnet snapshot also holds the next-epoch penalties. Under unified mainnet
+// headers (Option B), those penalties are published in the epoch switch block
+// at number+Gap:
+//   - If that epoch switch block is at or below the pivot, its header.Penalties
+//     already holds the finalized penalties.
+//   - If the pivot is the gap block or sits between it and its epoch switch
+//     (number <= pivot < number+Gap), fast sync has already committed the blocks
+//     and receipts below the pivot via commitFastSyncData, so the consensus
+//     engine derives the penalties directly via BuildGapSnapshot.
+func (d *Downloader) generateSnapshot(statedb *state.StateDB, number uint64, hash common.Hash, pivot *types.Header) (*engine_v2.SnapshotV2, error) {
+	var (
+		snap *engine_v2.SnapshotV2
+		err  error
+	)
+	if d.blockchain != nil && d.blockchain.Config().IsSubnet() {
+		switchNum := number + d.blockchain.Config().XDPoS.Gap
+		if sw := d.localAncestor(pivot, switchNum); sw != nil {
+			snap, err = engine_v2.BuildSubnetSnapshotFromState(statedb, number, hash, common.ExtractAddressFromBytes(sw.Penalties))
+		} else {
+			gapHdr := d.localAncestor(pivot, number)
+			if gapHdr == nil || gapHdr.Hash() != hash {
+				return nil, fmt.Errorf("subnet gap pivot %d (%s): gap header is not available locally", number, hash.Hex())
+			}
+			type gapSnapshotEngine interface {
+				BuildGapSnapshot(consensus.ChainReader, *state.StateDB, *types.Header) (*engine_v2.SnapshotV2, error)
+			}
+			type engineChainReader interface {
+				consensus.ChainReader
+				Engine() consensus.Engine
+			}
+			ecr, ok := d.blockchain.(engineChainReader)
+			if !ok {
+				return nil, fmt.Errorf("subnet gap pivot %d (%s): blockchain does not expose consensus engine for penalty derivation", number, hash.Hex())
+			}
+			builder, ok := ecr.Engine().(gapSnapshotEngine)
+			if !ok {
+				return nil, fmt.Errorf("subnet gap pivot %d (%s): consensus engine cannot derive subnet gap snapshot", number, hash.Hex())
+			}
+			snap, err = builder.BuildGapSnapshot(ecr, statedb, gapHdr)
+		}
+	} else {
+		snap, err = engine_v2.BuildSnapshotFromState(statedb, number, hash)
+	}
 	if err != nil {
 		return nil, err
 	}

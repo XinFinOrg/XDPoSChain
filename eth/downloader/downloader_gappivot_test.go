@@ -490,18 +490,18 @@ func TestStoreGapSnapshotAttachesChainConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen unconfigured state: %v", err)
 	}
-	if _, err := tester.downloader.generateSnapshot(unconfigured, 450, gapHash); !errors.Is(err, engine_v2.ErrMissingChainConfig) {
+	if _, err := tester.downloader.generateSnapshot(unconfigured, 450, gapHash, nil); !errors.Is(err, engine_v2.ErrMissingChainConfig) {
 		t.Fatalf("generateSnapshot without chain config = %v, want %v", err, engine_v2.ErrMissingChainConfig)
 	}
 
-	if err := tester.downloader.storeGapSnapshot(450, gapHash, root); err != nil {
+	if err := tester.downloader.storeGapSnapshot(450, gapHash, root, nil); err != nil {
 		t.Fatalf("storeGapSnapshot with chain config failed: %v", err)
 	}
 	assertGapSnapshot(t, tester, 450, gapHash)
 
 	otherHash := common.HexToHash("0x4501")
 	tester.downloader.blockchain = nilConfigChain{BlockChain: tester.downloader.blockchain}
-	if err := tester.downloader.storeGapSnapshot(450, otherHash, root); err == nil || !strings.Contains(err.Error(), "missing chain config") {
+	if err := tester.downloader.storeGapSnapshot(450, otherHash, root, nil); err == nil || !strings.Contains(err.Error(), "missing chain config") {
 		t.Fatalf("storeGapSnapshot with nil chain config = %v, want missing chain config error", err)
 	}
 	if has, err := rawdb.HasXdposV2Snapshot(tester.downloader.stateDB, otherHash); err != nil || has {
