@@ -38,7 +38,12 @@ func (c *ChainConfig) IsSubnet() bool {
 //     since subnet epochs are numbered by block (epoch = number / Epoch).
 //   - 1 <= Gap <= Epoch - 2, so the first gap block (Epoch - Gap) is at least
 //     block 2 and at least one mined block (block 1) precedes the first
-//     gap-block penalty walk.
+//     gap-block penalty walk. This does not make a schedule safe for a given
+//     validator set: the walk counts mined blocks in segments of Epoch - Gap
+//     and Gap blocks (Epoch - Gap - 1 in the first epoch) and penalizes a
+//     masternode that mined none in one, so each segment needs at least as many
+//     blocks as there are active masternodes. MaxMasternodes is only a cap on
+//     that count, so it cannot be checked here.
 //   - Modern EVM forks (EIP-1559, TIPBaseFeeBurn, Cancun, Prague, Osaka,
 //     Amsterdam) are permitted and validated by checkConfigForkOrder, because
 //     unified subnets use the standard XDPoS mainnet header RLP/JSON layout.

@@ -36,7 +36,7 @@ all modern EVM forks (`EIP-1559`, `TIPBaseFeeBurn`, `Cancun`, `Prague`,
 `XDPoS.isSubnet` runs the v2 engine from genesis (`BlockConsensusVersion`
 returns v2 for every block, genesis included, with `V2.SwitchBlock == 0` and
 `V2.SwitchEpoch == 0`). The flag is covered by semantic config equality, the
-config digest (version 6), and `CheckCompatible`. Subnet configs are never
+config digest, and `CheckCompatible`. Subnet configs are never
 backfilled from Localnet defaults (`core/genesis.go`), and genesis `BaseFee` is
 preserved when `EIP1559Block == 0`. `params.checkSubnetConfig` enforces:
 
@@ -49,6 +49,8 @@ preserved when `EIP1559Block == 0`. `params.checkSubnetConfig` enforces:
 - `TIPSigningBlock == 0`, as legacy subnets hardcode it: every signing
   transaction counts from genesis, so the penalty and reward hooks never read
   receipts or depend on the signing-tx cache;
+- `TIPValidatorOrderBlock == 0`, so full verification and the fast-sync pivot
+  check compare epoch-switch validators in exact order from genesis;
 - flat legacy masternode rewards (`TIPNoHalvingMNRewardBlock == 0`, tiered
   reward and epoch-halving forks unset);
 - positive `MaxMasternodes` on every v2 runtime config.
@@ -80,11 +82,13 @@ publishing results in standard epoch-switch headers:
 - **Snapshots keyed by gap block hash:** `subnetGapSnapshotForEpochSwitch`
   walks parent links from the epoch switch back to its preceding gap block and
   loads or derives the snapshot by hash, so competing forks spanning a gap
-  block and epoch switch verify against their own gap state.
-- **Startup, CLI import, and fast sync:** consensus v2 hooks are attached
-  before `SetHead` rollback and `engine.Initial()` (`RepairGapSnapshots`) in
+  block and epoch switch verify against their own gap state. The reduced check
+  header import runs compares `Validators` and `Penalties` with a stored
+  snapshot only; it never derives one, which would open state and read bodies.
+- **Startup, CLI import, and fast sync:** on a subnet, consensus v2 hooks are
+  attached before `SetHead` rollback and `engine.Initial()` (`RepairGapSnapshots`) in
   `eth/backend.go` and for writable CLI imports in `cmd/utils/flags.go`;
-  `cmd/utils.ImportChain` and `eth/api_admin.ImportChain` advance past
+  on a subnet, `cmd/utils.ImportChain` and `eth/api_admin.ImportChain` advance past
   `ErrGapSnapshotUnavailable` boundaries when a single import batch spans both
   a gap block and its epoch switch. Fast sync (`eth/downloader/downloader.go`)
   populates gap-pivot penalties from the epoch switch header when

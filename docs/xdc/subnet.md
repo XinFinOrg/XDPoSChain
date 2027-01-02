@@ -21,6 +21,7 @@ Osaka, and Amsterdam** from genesis and work natively with Go `ethclient`,
 | Epoch numbering | Round-based (`SwitchEpoch + round / Epoch`) | Block-numbered (`number / Epoch`; switch at `number % Epoch == 0`) |
 | Validator contract | `XDCValidator` candidates at slot 8 | Permissioned grandmaster `XDCValidator` candidates at **slot 7** |
 | Penalties | Computed at epoch switch (`HookPenalty`) | Computed at **gap block** (`n % Epoch == Epoch - Gap`, 15/150 comeback window), carried over from the current epoch's switch header, published in the **next epoch switch header** (`header.Penalties`) |
+| Epoch switch `validators` | Candidates minus penalties, exact order from `tipValidatorOrderBlock` | Candidates minus penalties, exact order (`tipValidatorOrderBlock = 0`) |
 | `gap+1` block | None | **None** (no `nextValidators` field) |
 | Rewards | Flat or tiered forks | Flat legacy masternode reward (`TIPNoHalvingMNRewardBlock = 0`, tiered forks unset) |
 
@@ -33,9 +34,19 @@ Localnet defaults):
 - `XDPoS.v2.switchBlock` must be `0` and `XDPoS.v2.switchEpoch` must be `0`.
 - `1 <= XDPoS.gap <= XDPoS.epoch - 2` (so the first gap block is at height
   `>= 2`, leaving at least block 1 mined before the first penalty walk).
+  These are only the structural bounds. The penalty walk counts mined blocks in
+  segments of `epoch - gap` and `gap` blocks (`epoch - gap - 1` in the first
+  epoch) and penalizes every masternode that mined none in a segment. Choose
+  both so that `gap` and `epoch - gap - 1` are at least the number of active
+  masternodes, with room for skipped rounds; otherwise honest masternodes are
+  penalized because they never had a turn. The config check cannot enforce
+  this, because `maxMasternodes` is a cap and not the actual count.
 - `tipSigningBlock` must be `0`: as on legacy subnets, every signing
   transaction counts from genesis, whatever its receipt. A genesis that omits
   it is rejected, because an unset fork block means the fork never activates.
+- `tipValidatorOrderBlock` must be `0`, so the `validators` of an epoch switch
+  are compared in order from genesis, both in full verification and in the
+  check fast sync runs below its pivot. A genesis that omits it is rejected.
 - `TIPNoHalvingMNRewardBlock` must be `0`; `TIPFixedRewardBlock`,
   `TIPProportionalRewardBlock`, and `TIPEpochHalvingBlock` must be unset.
 - Every `XDPoS.v2.allConfigs[round].maxMasternodes` must be positive.
@@ -106,7 +117,7 @@ unified mainnet headers must apply the following contract:
 ### 4. `Subnet-Deployment` Generator & `subnet-stats-service`
 
 - **`Subnet-Deployment`:** emit `"isSubnet": true` in `config.XDPoS` and
-  `"tipSigningBlock": 0` in `config`, with modern EVM fork blocks (`eip1559Block`, `tipBaseFeeBurnBlock`, `cancunBlock`,
+  `"tipSigningBlock": 0` and `"tipValidatorOrderBlock": 0` in `config`, with modern EVM fork blocks (`eip1559Block`, `tipBaseFeeBurnBlock`, `cancunBlock`,
   `pragueBlock`, `osakaBlock`, `amsterdamBlock`) set to `0` (or desired
   heights), and pass `ENABLE_RPC=true` / `ENABLE_WS=true` explicitly in Docker
   Compose templates for nodes that serve RPC.
