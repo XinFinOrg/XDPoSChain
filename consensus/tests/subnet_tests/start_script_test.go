@@ -65,6 +65,7 @@ case "${1:-}" in
       exit 0
     elif [ "$sub" = "list" ]; then
       printf '%s\n' "${FAKE_ACCOUNT_LIST:-Account #0: {bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}}"
+      seq 1 "${FAKE_EXTRA_ACCOUNTS:-0}" | awk '{printf "Account #%d: {%040d}\n", $1, $1}'
       exit 0
     fi
     ;;
@@ -296,5 +297,38 @@ func TestSubnetStartScriptFailureModesAndCleanup(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected no leftover temp files/dirs after already-exists recovery, got: %v", entries)
+	}
+}
+
+// The list must exceed the pipe buffer, so that a reader which stops at the
+// first match would kill the writer with SIGPIPE.
+func TestSubnetStartScriptFindsWalletInLargeKeystore(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "xdcchain")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wallet := strings.Repeat("b", 40)
+	for path, content := range map[string]string{
+		filepath.Join(dir, "genesis.json"):          "{}",
+		filepath.Join(dir, ".pwd"):                  "",
+		filepath.Join(dataDir, ".validator-wallet"): wallet,
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := runStartScript(t, map[string]string{
+		"DATA_DIR":            dataDir,
+		"GENESIS":             filepath.Join(dir, "genesis.json"),
+		"PWD_FILE":            filepath.Join(dir, ".pwd"),
+		"XDC_BIN":             writeFakeXDC(t, dir),
+		"FAKE_DATA_DIR":       dataDir,
+		"FAKE_ARGS_FILE":      filepath.Join(dir, "args.txt"),
+		"FAKE_EXTRA_ACCOUNTS": "20000",
+		"EXTIP":               "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatalf("saved wallet not accepted: %v\n%s", err, out)
 	}
 }

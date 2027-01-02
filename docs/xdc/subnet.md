@@ -157,9 +157,11 @@ XDC-Subnet, Nethermind and this client.
 
 The Docker image starts a subnet node when a genesis is mounted at
 `/work/genesis.json` and `NETWORK` is unset (or `NETWORK=subnet`). It takes the
-environment of the XDC-Subnet image, so the files the subnet generator writes
-work unchanged: set the generator's node image (`VERSION_SUBNET_IMAGE`) to this
-image.
+environment of the XDC-Subnet image, so the env and compose files the subnet
+generator writes work with it: set the generator's node image
+(`VERSION_SUBNET_IMAGE`) to this image. The generated `genesis.json` does not
+have the whole config above, so add the missing fields by hand before the first
+start.
 
 | Variable | Flag | Default |
 |---|---|---|
