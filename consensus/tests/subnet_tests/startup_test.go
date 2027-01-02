@@ -361,3 +361,19 @@ func TestSubnetMakeChainWiresPenaltyHook(t *testing.T) {
 		t.Fatalf("imported gap snapshot mismatch:\n got=%+v\nwant=%+v", got, want)
 	}
 }
+
+// TestSubnetMasternodesCap checks that the staker ROI input is read from the
+// candidates of the subnet validator contract.
+func TestSubnetMasternodesCap(t *testing.T) {
+	h := newSubnetHarness(t, 4, []int64{50, 40, 30, 20, 10}, 4)
+	_, backend := openEthNode(t, t.TempDir(), h.genesis)
+	caps := backend.APIBackend.GetMasternodesCap(0)
+	if len(caps) != len(h.nodes) {
+		t.Fatalf("caps of %d candidates, want %d", len(caps), len(h.nodes))
+	}
+	for _, n := range h.nodes {
+		if got := caps[n.addr]; got == nil || got.Cmp(n.stake) != 0 {
+			t.Fatalf("cap of %s = %v, want %v", n.addr.Hex(), got, n.stake)
+		}
+	}
+}
