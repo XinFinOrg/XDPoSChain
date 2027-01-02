@@ -95,8 +95,9 @@ func (p *chainPeer) RequestNodeData(hashes []common.Hash, _ chan *eth.Response) 
 	return nil, eth.ErrLegacyRequest
 }
 
-// TestSubnetFastSyncDerivesGapSnapshot fast-syncs a subnet to a pinned pivot at,
-// after and past the gap block of an epoch, then imports the blocks above it.
+// TestSubnetFastSyncDerivesGapSnapshot fast-syncs a subnet to a pinned pivot
+// before, at and after the gap block of an epoch and past its epoch switch, then
+// imports the blocks above it.
 // The next epoch switch only verifies when the gap snapshot holds the penalties
 // its header publishes.
 func TestSubnetFastSyncDerivesGapSnapshot(t *testing.T) {
@@ -107,7 +108,7 @@ func TestSubnetFastSyncDerivesGapSnapshot(t *testing.T) {
 
 	const gapNumber = 2*testEpoch - testGap
 	gapHash := src.bc.GetHeaderByNumber(gapNumber).Hash()
-	for _, pivotNumber := range []uint64{gapNumber, gapNumber + 3, 2*testEpoch + 1} {
+	for _, pivotNumber := range []uint64{gapNumber - 3, gapNumber, gapNumber + 3, 2*testEpoch + 1} {
 		t.Run(fmt.Sprintf("pivot %d", pivotNumber), func(t *testing.T) {
 			dst := src.replica()
 			d := downloader.New(dst.db, new(event.TypeMux), dst.bc, nil, func(string, downloader.Peer) {}, nil)
