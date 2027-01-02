@@ -69,6 +69,10 @@ func (x *XDPoS_v2) EpochNumber(number uint64, round types.Round) uint64 {
 // number ensures a competing fork spanning both a gap block and an epoch switch
 // validates and caches against its own gap snapshot. derive is passed on to
 // getSnapshotByHash.
+//
+// The caller has checked the parent of the switch, so a header missing further
+// back is a hole in this node's database and not a fault of the switch: it is
+// reported as ErrGapSnapshotUnavailable.
 func (x *XDPoS_v2) subnetGapSnapshotForEpochSwitch(chain consensus.ChainReader, switchNumber uint64, parentHash common.Hash, headers []*types.Header, derive bool) (*SnapshotV2, error) {
 	if switchNumber == 0 {
 		return nil, fmt.Errorf("%w: genesis has no preceding gap block", errNotSubnetGapBlock)
@@ -98,7 +102,7 @@ func (x *XDPoS_v2) subnetGapSnapshotForEpochSwitch(chain consensus.ChainReader, 
 			hdr = chain.GetHeader(curHash, curNum)
 		}
 		if hdr == nil {
-			return nil, fmt.Errorf("%w: missing ancestor header %d (%s) locating gap block %d", consensus.ErrUnknownAncestor, curNum, curHash.Hex(), gapNumber)
+			return nil, fmt.Errorf("%w: missing ancestor header %d (%s) locating gap block %d", consensus.ErrGapSnapshotUnavailable, curNum, curHash.Hex(), gapNumber)
 		}
 		curHash = hdr.ParentHash
 	}
@@ -193,7 +197,7 @@ func (x *XDPoS_v2) getSnapshotByHash(chain consensus.ChainReader, hash common.Ha
 	}
 	header := chain.GetHeaderByHash(hash)
 	if header == nil {
-		return nil, fmt.Errorf("%w: unknown gap block %s", consensus.ErrUnknownAncestor, hash.Hex())
+		return nil, fmt.Errorf("%w: missing header of gap block %s", consensus.ErrGapSnapshotUnavailable, hash.Hex())
 	}
 	number := header.Number.Uint64()
 	// The genesis snapshot is owned by initial(), which may not have stored it

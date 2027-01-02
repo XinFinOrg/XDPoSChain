@@ -118,3 +118,17 @@ func TestSubnetGetSnapshotByHashKeepsOtherErrors(t *testing.T) {
 		t.Fatalf("err = %v, must not be ErrGapSnapshotUnavailable", err)
 	}
 }
+
+// TestSubnetMissingHeaderIsLocal checks that a header this node lacks between
+// an epoch switch and its gap block, or the gap block's own, is reported as an
+// unavailable gap snapshot, which core does not blame on the block.
+func TestSubnetMissingHeaderIsLocal(t *testing.T) {
+	chain, missing := newSubnetGapChain(t, false), common.Hash{0x1}
+	x := newSubnetSnapshotEngine()
+	if _, err := x.subnetGapSnapshotForEpochSwitch(chain, 20, missing, nil, true); !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+		t.Fatalf("missing ancestor: err = %v, want ErrGapSnapshotUnavailable", err)
+	}
+	if _, err := x.getSnapshotByHash(chain, missing, true); !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+		t.Fatalf("missing gap header: err = %v, want ErrGapSnapshotUnavailable", err)
+	}
+}
