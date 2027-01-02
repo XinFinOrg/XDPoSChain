@@ -27,7 +27,9 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/params"
+	"github.com/holiman/uint256"
 )
 
 // txGasEvent is one transaction-level gas change as a tracer observes it: the
@@ -79,16 +81,20 @@ func TestTxGasChangeStream(t *testing.T) {
 				false: {
 					txev(0, 100_000, tracing.GasChangeTxInitialBalance),
 					txev(100_000, 79_000, tracing.GasChangeTxIntrinsicGas),
+					txev(79_000, 0, tracing.GasChangeTxGasForwarded),
 					txev(0, 79_000, tracing.GasChangeCallInitialBalance),
 					txev(79_000, 0, tracing.GasChangeCallLeftOverReturned),
+					txev(0, 79_000, tracing.GasChangeCallLeftOverRefunded),
 					txev(79_000, 79_000, tracing.GasChangeTxRefunds),
 					txev(79_000, 0, tracing.GasChangeTxLeftOverReturned),
 				},
 				true: {
 					txev(0, 100_000, tracing.GasChangeTxInitialBalance),
 					txev(100_000, 85_000, tracing.GasChangeTxIntrinsicGas),
+					txev(85_000, 0, tracing.GasChangeTxGasForwarded),
 					txev(0, 85_000, tracing.GasChangeCallInitialBalance),
 					txev(85_000, 0, tracing.GasChangeCallLeftOverReturned),
+					txev(0, 85_000, tracing.GasChangeCallLeftOverRefunded),
 					txev(85_000, 85_000, tracing.GasChangeTxRefunds),
 					txev(85_000, 0, tracing.GasChangeTxLeftOverReturned),
 				},
@@ -100,8 +106,10 @@ func TestTxGasChangeStream(t *testing.T) {
 				false: {
 					txev(0, 100_000, tracing.GasChangeTxInitialBalance),
 					txev(100_000, 77_400, tracing.GasChangeTxIntrinsicGas),
+					txev(77_400, 0, tracing.GasChangeTxGasForwarded),
 					txev(0, 77_400, tracing.GasChangeCallInitialBalance),
 					txev(77_400, 0, tracing.GasChangeCallLeftOverReturned),
+					txev(0, 77_400, tracing.GasChangeCallLeftOverRefunded),
 					txev(77_400, 77_400, tracing.GasChangeTxRefunds),
 					txev(77_400, 75_000, tracing.GasChangeTxDataFloor),
 					txev(75_000, 0, tracing.GasChangeTxLeftOverReturned),
@@ -109,8 +117,10 @@ func TestTxGasChangeStream(t *testing.T) {
 				true: {
 					txev(0, 100_000, tracing.GasChangeTxInitialBalance),
 					txev(100_000, 83_400, tracing.GasChangeTxIntrinsicGas),
+					txev(83_400, 0, tracing.GasChangeTxGasForwarded),
 					txev(0, 83_400, tracing.GasChangeCallInitialBalance),
 					txev(83_400, 0, tracing.GasChangeCallLeftOverReturned),
+					txev(0, 83_400, tracing.GasChangeCallLeftOverRefunded),
 					txev(83_400, 83_400, tracing.GasChangeTxRefunds),
 					txev(83_400, 78_600, tracing.GasChangeTxDataFloor),
 					txev(78_600, 0, tracing.GasChangeTxLeftOverReturned),
@@ -127,24 +137,28 @@ func TestTxGasChangeStream(t *testing.T) {
 				false: {
 					txev(0, 100_000, tracing.GasChangeTxInitialBalance),
 					txev(100_000, 79_000, tracing.GasChangeTxIntrinsicGas),
+					txev(79_000, 0, tracing.GasChangeTxGasForwarded),
 					txev(0, 79_000, tracing.GasChangeCallInitialBalance),
 					txev(79_000, 78_997, tracing.GasChangeCallOpCode),
 					txev(78_997, 78_994, tracing.GasChangeCallOpCode),
 					txev(78_994, 73_994, tracing.GasChangeCallOpCode),
 					txev(73_994, 73_994, tracing.GasChangeCallOpCode),
 					txev(73_994, 0, tracing.GasChangeCallLeftOverReturned),
+					txev(0, 73_994, tracing.GasChangeCallLeftOverRefunded),
 					txev(73_994, 78_794, tracing.GasChangeTxRefunds),
 					txev(78_794, 0, tracing.GasChangeTxLeftOverReturned),
 				},
 				true: {
 					txev(0, 100_000, tracing.GasChangeTxInitialBalance),
 					txev(100_000, 85_000, tracing.GasChangeTxIntrinsicGas),
+					txev(85_000, 0, tracing.GasChangeTxGasForwarded),
 					txev(0, 85_000, tracing.GasChangeCallInitialBalance),
 					txev(85_000, 84_997, tracing.GasChangeCallOpCode),
 					txev(84_997, 84_994, tracing.GasChangeCallOpCode),
 					txev(84_994, 79_994, tracing.GasChangeCallOpCode),
 					txev(79_994, 79_994, tracing.GasChangeCallOpCode),
 					txev(79_994, 0, tracing.GasChangeCallLeftOverReturned),
+					txev(0, 79_994, tracing.GasChangeCallLeftOverRefunded),
 					txev(79_994, 83_995, tracing.GasChangeTxRefunds),
 					txev(83_995, 0, tracing.GasChangeTxLeftOverReturned),
 				},
@@ -165,7 +179,7 @@ func TestTxGasChangeStream(t *testing.T) {
 					hooks := &tracing.Hooks{}
 					if v2Only {
 						hooks.OnGasChangeV2 = func(old, new tracing.Gas, reason tracing.GasChangeReason) {
-							events = append(events, txGasEvent{old.Regular, new.Regular, old.State, new.State, reason})
+							events = append(events, txGasEvent{old.Execution, new.Execution, old.State, new.State, reason})
 						}
 					} else {
 						hooks.OnGasChange = func(old, new uint64, reason tracing.GasChangeReason) {
@@ -210,6 +224,78 @@ func TestTxGasChangeStream(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestTxGasChangeStreamStateLeftover pins that settlement reports the scalar
+// leftover total in the execution slot for both V1 and V2, including when it
+// comes entirely from state gas. A wrong-chain-ID authorization refunds its
+// state-gas prepayment into the reservoir, and the top-level halt burns only
+// execution gas, so the leftover returned to the sender is state gas.
+func TestTxGasChangeStreamStateLeftover(t *testing.T) {
+	config := eip8037CreateConfig()
+	authKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+	auth, err := types.SignSetCode(authKey, types.SetCodeAuthorization{
+		ChainID: *uint256.NewInt(config.ChainID.Uint64() + 1),
+		Address: common.HexToAddress("0x00000000000000000000000000000000000000d1"),
+		Nonce:   0,
+	})
+	if err != nil {
+		t.Fatalf("failed to sign authorization: %v", err)
+	}
+	halt := common.HexToAddress("0x00000000000000000000000000000000000000d2")
+	run := func(v2Only bool) []txGasEvent {
+		statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+		if err != nil {
+			t.Fatalf("failed to open state: %v", err)
+		}
+		statedb.SetCode(halt, []byte{byte(vm.INVALID)})
+
+		var events []txGasEvent
+		hooks := &tracing.Hooks{}
+		if v2Only {
+			hooks.OnGasChangeV2 = func(old, new tracing.Gas, reason tracing.GasChangeReason) {
+				switch reason {
+				case tracing.GasChangeTxRefunds, tracing.GasChangeTxDataFloor, tracing.GasChangeTxLeftOverReturned:
+					events = append(events, txGasEvent{old.Execution, new.Execution, old.State, new.State, reason})
+				}
+			}
+		} else {
+			hooks.OnGasChange = func(old, new uint64, reason tracing.GasChangeReason) {
+				switch reason {
+				case tracing.GasChangeTxRefunds, tracing.GasChangeTxDataFloor, tracing.GasChangeTxLeftOverReturned:
+					events = append(events, txGasEvent{old: old, new: new, reason: reason})
+				}
+			}
+		}
+		header := &types.Header{
+			Number:     common.Big1,
+			Difficulty: new(big.Int),
+			GasLimit:   8_000_000,
+			BaseFee:    new(big.Int),
+		}
+		author := common.Address{}
+		evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, config, vm.Config{NoBaseFee: true, Tracer: hooks})
+
+		const gasLimit = 1_000_000
+		msg := newTestMessage()
+		msg.To = &halt
+		msg.GasLimit = gasLimit
+		msg.SetCodeAuthorizations = []types.SetCodeAuthorization{auth}
+		if _, err := ApplyMessage(evm, msg, NewGasPool(gasLimit), common.Address{}); err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+		return events
+	}
+	authRefund := uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
+	want := []txGasEvent{
+		txev(authRefund, authRefund, tracing.GasChangeTxRefunds),
+		txev(authRefund, 0, tracing.GasChangeTxLeftOverReturned),
+	}
+	checkTxGasEvents(t, "V2 settlement", run(true), want)
+	checkTxGasEvents(t, "V1 settlement", run(false), want)
 }
 
 // TestGasPoolReceiptGasSplit pins the EIP-7778 split: after Amsterdam the
@@ -274,5 +360,57 @@ func TestGasPoolReceiptGasSplit(t *testing.T) {
 				t.Fatalf("block gas mismatch: have %d, want %d", gp.Used(), 20_006)
 			}
 		})
+	}
+}
+
+// TestSStoreRefillBlockGasUsed pins the transaction-level gas accounting for an
+// SSTORE 0->x->0 cycle, whose state-gas charge is refilled in the same frame.
+func TestSStoreRefillBlockGasUsed(t *testing.T) {
+	contract := common.HexToAddress("0x4444444444444444444444444444444444444444")
+	// PUSH1 1; PUSH1 0; SSTORE; PUSH1 0; PUSH1 0; SSTORE; STOP
+	code := []byte{
+		byte(vm.PUSH1), 0x01, byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+		byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+		byte(vm.STOP),
+	}
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+	if err != nil {
+		t.Fatalf("failed to open state: %v", err)
+	}
+	statedb.SetCode(contract, code)
+
+	author := common.Address{}
+	header := &types.Header{
+		Number:     common.Big1,
+		Difficulty: new(big.Int),
+		GasLimit:   8_000_000,
+		BaseFee:    new(big.Int),
+	}
+	config := params.TestChainConfig.Clone()
+	config.AmsterdamBlock = big.NewInt(0)
+	evm := vm.NewEVM(NewEVMBlockContext(header, nil, &author), statedb, nil, config, vm.Config{NoBaseFee: true})
+
+	msg := newTestMessage()
+	msg.To = &contract
+	msg.GasLimit = 1_000_000
+	gp := NewGasPool(msg.GasLimit)
+	result, err := ApplyMessage(evm, msg, gp, common.Address{})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if result.Err != nil {
+		t.Fatalf("execution failed: %v", result.Err)
+	}
+	if gp.cumulativeState != 0 {
+		t.Fatalf("state gas = %d, want 0 (refilled)", gp.cumulativeState)
+	}
+	if result.UsedGas != 17_312 {
+		t.Fatalf("receipt gas mismatch: have %d, want %d", result.UsedGas, 17_312)
+	}
+	if gp.Used() != 20_112 {
+		t.Fatalf("block gas mismatch: have %d, want %d", gp.Used(), 20_112)
+	}
+	if gp.CumulativeUsed() != result.UsedGas {
+		t.Fatalf("receipt gas mismatch: pool has %d, result has %d", gp.CumulativeUsed(), result.UsedGas)
 	}
 }

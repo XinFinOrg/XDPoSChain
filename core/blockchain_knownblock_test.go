@@ -163,7 +163,7 @@ func TestForkChoiceBeatsHead(t *testing.T) {
 		{"equal total difficulty, lower number", 4, 99, 5, false},
 	} {
 		block := candidate(tc.parentNumber, tc.parentTd, tc.number)
-		if got := forkChoiceBeatsHead(chain.blockTd(block), headTd, block.NumberU64(), head); got != tc.want {
+		if got := chain.forkChoiceBeatsHead(block.Header(), chain.blockTd(block), headTd, head); got != tc.want {
 			t.Fatalf("%s: forkChoiceBeatsHead = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -174,7 +174,7 @@ func TestForkChoiceBeatsHead(t *testing.T) {
 		Number:     big.NewInt(20),
 		Difficulty: big.NewInt(1),
 	})
-	if forkChoiceBeatsHead(chain.blockTd(orphan), headTd, orphan.NumberU64(), head) {
+	if chain.forkChoiceBeatsHead(orphan.Header(), chain.blockTd(orphan), headTd, head) {
 		t.Fatalf("a candidate with an unknown total difficulty must not beat the head")
 	}
 	// A head this node holds no record for, and no head at all, are not this rule's case: it

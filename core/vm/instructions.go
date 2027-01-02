@@ -527,13 +527,32 @@ func opSload(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	return nil, nil
 }
 
+// meteredStateSetter is implemented by state wrappers that need to preserve
+// the invocation's storage original across gas-metered SSTORE writes.
+type meteredStateSetter interface {
+	SetStateMetered(common.Address, common.Hash, common.Hash) common.Hash
+}
+
+// meteredStateReader is implemented by state wrappers that need to keep the
+// storage original used to price an SSTORE separate from callback reads.
+type meteredStateReader interface {
+	GetStateAndCommittedStateMetered(common.Address, common.Hash) (common.Hash, common.Hash)
+}
+
 func opSstore(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if evm.readOnly {
 		return nil, ErrWriteProtection
 	}
 	loc := scope.Stack.pop()
 	val := scope.Stack.pop()
-	evm.StateDB.SetState(scope.Contract.Address(), loc.Bytes32(), val.Bytes32())
+	hash, value := loc.Bytes32(), val.Bytes32()
+	// Gas-metered SSTOREs preserve the runtime invocation's pinned originals;
+	// embedder writes through the exposed StateDB bypass this hook.
+	if setter, ok := evm.StateDB.(meteredStateSetter); ok {
+		setter.SetStateMetered(scope.Contract.Address(), hash, value)
+	} else {
+		evm.StateDB.SetState(scope.Contract.Address(), hash, value)
+	}
 	return nil, nil
 }
 
@@ -578,7 +597,7 @@ func opMsize(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 }
 
 func opGas(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
-	scope.Stack.push(new(uint256.Int).SetUint64(scope.Contract.Gas.RegularGas))
+	scope.Stack.push(new(uint256.Int).SetUint64(scope.Contract.Gas.ExecutionGas))
 	return nil, nil
 }
 
@@ -668,8 +687,8 @@ func opCreate(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 		offset, size = scope.Stack.pop(), scope.Stack.pop()
 		input        = scope.Memory.GetCopy(offset.Uint64(), size.Uint64())
 	)
-	// Apply EIP-150 to the regular gas left after the state charge.
-	forward := scope.Contract.Gas.RegularGas
+	// Apply EIP-150 to the execution gas left after the state charge.
+	forward := scope.Contract.Gas.ExecutionGas
 	if evm.chainRules.IsEIP150 {
 		forward -= forward / 64
 	}
@@ -692,7 +711,7 @@ func opCreate(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	scope.Stack.push(&stackvalue)
 
 	// Refund the leftover gas back to current frame
-	scope.Contract.refundGas(result, evm.Config.Tracer, tracing.GasChangeCallLeftOverRefunded)
+	scope.Contract.refundGas(result, evm.Config.Tracer)
 
 	// Refund the state gas of account-creation if creation doesn't happen
 	if evm.chainRules.IsAmsterdam && !creation {
@@ -713,8 +732,8 @@ func opCreate2(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 		salt         = scope.Stack.pop()
 		input        = scope.Memory.GetCopy(offset.Uint64(), size.Uint64())
 	)
-	// Apply EIP-150 to the regular gas left after the state charge.
-	forward := scope.Contract.Gas.RegularGas
+	// Apply EIP-150 to the execution gas left after the state charge.
+	forward := scope.Contract.Gas.ExecutionGas
 	forward -= forward / 64
 	// reuse size int for stackvalue
 	stackvalue := size
@@ -730,7 +749,7 @@ func opCreate2(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	scope.Stack.push(&stackvalue)
 
 	// Refund the leftover gas back to current frame
-	scope.Contract.refundGas(result, evm.Config.Tracer, tracing.GasChangeCallLeftOverRefunded)
+	scope.Contract.refundGas(result, evm.Config.Tracer)
 
 	// Refund the state gas of account-creation if creation doesn't happen
 	if evm.chainRules.IsAmsterdam && !creation {
@@ -762,7 +781,7 @@ func opCall(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	if !value.IsZero() {
 		gas += params.CallStipend
 	}
-	// Regular gas for the forward was already pre-deducted by the dynamic
+	// Execution gas for the forward was already pre-deducted by the dynamic
 	// gas table, only the state reservoir needs to be handed off to the
 	// child here.
 	childBudget := NewGasBudget(gas, scope.Contract.Gas.StateGas)
@@ -778,7 +797,7 @@ func opCall(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 		scope.Memory.Set(retOffset.Uint64(), retSize.Uint64(), ret)
 	}
 
-	scope.Contract.refundGas(result, evm.Config.Tracer, tracing.GasChangeCallLeftOverRefunded)
+	scope.Contract.refundGas(result, evm.Config.Tracer)
 
 	// If the call frame reverts or halts exceptionally, the charged state-gas
 	// is refilled back to the state reservoir in Amsterdam.
@@ -805,7 +824,7 @@ func opCallCode(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 		gas += params.CallStipend
 	}
 
-	// Regular gas for the forward was already pre-deducted by the dynamic
+	// Execution gas for the forward was already pre-deducted by the dynamic
 	// gas table, only the state reservoir needs to be handed off to the
 	// child here.
 	childBudget := NewGasBudget(gas, scope.Contract.Gas.StateGas)
@@ -820,7 +839,7 @@ func opCallCode(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 		scope.Memory.Set(retOffset.Uint64(), retSize.Uint64(), ret)
 	}
 
-	scope.Contract.refundGas(result, evm.Config.Tracer, tracing.GasChangeCallLeftOverRefunded)
+	scope.Contract.refundGas(result, evm.Config.Tracer)
 
 	evm.returnData = ret
 	return ret, nil
@@ -838,7 +857,7 @@ func opDelegateCall(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	// Get arguments from the memory.
 	args := scope.Memory.GetPtr(inOffset.Uint64(), inSize.Uint64())
 
-	// Regular gas for the forward was already pre-deducted by the dynamic
+	// Execution gas for the forward was already pre-deducted by the dynamic
 	// gas table, only the state reservoir needs to be handed off to the
 	// child here.
 	childBudget := NewGasBudget(gas, scope.Contract.Gas.StateGas)
@@ -853,7 +872,7 @@ func opDelegateCall(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 		scope.Memory.Set(retOffset.Uint64(), retSize.Uint64(), ret)
 	}
 
-	scope.Contract.refundGas(result, evm.Config.Tracer, tracing.GasChangeCallLeftOverRefunded)
+	scope.Contract.refundGas(result, evm.Config.Tracer)
 
 	evm.returnData = ret
 	return ret, nil
@@ -871,7 +890,7 @@ func opStaticCall(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	// Get arguments from the memory.
 	args := scope.Memory.GetPtr(inOffset.Uint64(), inSize.Uint64())
 
-	// Regular gas for the forward was already pre-deducted by the dynamic
+	// Execution gas for the forward was already pre-deducted by the dynamic
 	// gas table, only the state reservoir needs to be handed off to the
 	// child here.
 	childBudget := NewGasBudget(gas, scope.Contract.Gas.StateGas)
@@ -886,7 +905,7 @@ func opStaticCall(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 		scope.Memory.Set(retOffset.Uint64(), retSize.Uint64(), ret)
 	}
 
-	scope.Contract.refundGas(result, evm.Config.Tracer, tracing.GasChangeCallLeftOverRefunded)
+	scope.Contract.refundGas(result, evm.Config.Tracer)
 
 	evm.returnData = ret
 	return ret, nil
@@ -930,12 +949,8 @@ func opSelfdestruct(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	evm.StateDB.AddBalance(beneficiary.Bytes20(), balance, tracing.BalanceIncreaseSelfdestruct)
 	evm.StateDB.SelfDestruct(scope.Contract.Address())
 	if tracer := evm.Config.Tracer; tracer != nil {
-		if tracer.OnEnter != nil {
-			tracer.OnEnter(evm.depth, byte(SELFDESTRUCT), scope.Contract.Address(), beneficiary.Bytes20(), []byte{}, 0, balance)
-		}
-		if tracer.OnExit != nil {
-			tracer.OnExit(evm.depth, []byte{}, 0, nil, false)
-		}
+		tracer.EmitEnter(evm.depth, byte(SELFDESTRUCT), scope.Contract.Address(), beneficiary.Bytes20(), []byte{}, tracing.Gas{}, balance)
+		tracer.EmitExit(evm.depth, []byte{}, tracing.Gas{}, tracing.Gas{}, nil, false)
 	}
 	return nil, errStopToken
 }
@@ -974,12 +989,8 @@ func opSelfdestruct6780(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, erro
 		evm.StateDB.AddLog(types.EthTransferLog(this, beneficiary, balance))
 	}
 	if tracer := evm.Config.Tracer; tracer != nil {
-		if tracer.OnEnter != nil {
-			tracer.OnEnter(evm.depth, byte(SELFDESTRUCT), this, beneficiary, []byte{}, 0, balance)
-		}
-		if tracer.OnExit != nil {
-			tracer.OnExit(evm.depth, []byte{}, 0, nil, false)
-		}
+		tracer.EmitEnter(evm.depth, byte(SELFDESTRUCT), this, beneficiary, []byte{}, tracing.Gas{}, balance)
+		tracer.EmitExit(evm.depth, []byte{}, tracing.Gas{}, tracing.Gas{}, nil, false)
 	}
 	return nil, errStopToken
 }

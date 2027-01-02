@@ -19,6 +19,7 @@ package p2p
 import (
 	"cmp"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
@@ -37,6 +38,13 @@ type Protocol struct {
 	// Length should contain the number of message codes used
 	// by the protocol.
 	Length uint64
+
+	// AllowBrowser indicates the protocol may run on anonymous browser connections.
+	AllowBrowser bool
+
+	// BrowserOnly indicates the protocol runs only on browser connections and
+	// must not be advertised or negotiated on TCP connections.
+	BrowserOnly bool
 
 	// Run is called in a new groutine when the protocol has been
 	// negotiated with a peer. It should read and write messages from
@@ -69,6 +77,23 @@ func (p Protocol) cap() Cap {
 	return Cap{p.Name, p.Version}
 }
 
+// filterProtocols returns the protocols a connection may run. Browser
+// connections only get protocols marked AllowBrowser; TCP connections get all
+// protocols not marked BrowserOnly.
+func filterProtocols(protos []Protocol, browser bool) []Protocol {
+	var allowed []Protocol
+	for _, p := range protos {
+		if browser {
+			if p.AllowBrowser {
+				allowed = append(allowed, p)
+			}
+		} else if !p.BrowserOnly {
+			allowed = append(allowed, p)
+		}
+	}
+	return allowed
+}
+
 // Cap is the structure of a peer capability.
 type Cap struct {
 	Name    string
@@ -77,6 +102,19 @@ type Cap struct {
 
 func (cap Cap) String() string {
 	return fmt.Sprintf("%s/%d", cap.Name, cap.Version)
+}
+
+// parseCap parses a "name/version" capability entry, e.g. "eth/70".
+func parseCap(s string) (Cap, bool) {
+	i := strings.LastIndexByte(s, '/')
+	if i <= 0 {
+		return Cap{}, false
+	}
+	version, err := strconv.ParseUint(s[i+1:], 10, 0)
+	if err != nil {
+		return Cap{}, false
+	}
+	return Cap{Name: s[:i], Version: uint(version)}, true
 }
 
 // Cmp defines the canonical sorting order of capabilities.
@@ -92,5 +130,5 @@ type capsByNameAndVersion []Cap
 func (cs capsByNameAndVersion) Len() int      { return len(cs) }
 func (cs capsByNameAndVersion) Swap(i, j int) { cs[i], cs[j] = cs[j], cs[i] }
 func (cs capsByNameAndVersion) Less(i, j int) bool {
-	return cs[i].Name < cs[j].Name || (cs[i].Name == cs[j].Name && cs[i].Version < cs[j].Version)
+	return cs[i].Cmp(cs[j]) < 0
 }

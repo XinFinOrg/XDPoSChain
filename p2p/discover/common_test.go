@@ -32,8 +32,8 @@ func TestConfigWithDefaultsPingInterval(t *testing.T) {
 		interval time.Duration
 		want     time.Duration
 	}{
-		{"zero", 0, revalidateInterval},
-		{"negative", -time.Second, revalidateInterval},
+		{"zero", 0, 3 * time.Second},
+		{"negative", -time.Second, 3 * time.Second},
 		{"custom", 5 * time.Second, 5 * time.Second},
 	}
 	for _, test := range tests {
@@ -52,8 +52,29 @@ func TestConfigWithDefaultsPingInterval(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tab.pingInterval != test.want {
-				t.Fatalf("table pingInterval = %v, want %v", tab.pingInterval, test.want)
+			if tab.cfg.PingInterval != test.want {
+				t.Fatalf("table config PingInterval = %v, want %v", tab.cfg.PingInterval, test.want)
+			}
+		})
+	}
+}
+
+func TestConfigWithDefaultsV5RespTimeout(t *testing.T) {
+	const defaultTimeout = 700 * time.Millisecond
+	tests := []struct {
+		name    string
+		timeout time.Duration
+		want    time.Duration
+	}{
+		{"zero", 0, defaultTimeout},
+		{"negative", -time.Second, defaultTimeout},
+		{"custom", 5 * time.Second, 5 * time.Second},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := Config{V5RespTimeout: test.timeout}
+			if got := cfg.withDefaults().V5RespTimeout; got != test.want {
+				t.Fatalf("withDefaults V5RespTimeout = %v, want %v", got, test.want)
 			}
 		})
 	}

@@ -625,7 +625,7 @@ func TestTransaction_RoundTripRpcJSON(t *testing.T) {
 		tx, err := types.SignNewTx(key, signer, txdata)
 		require.NoErrorf(t, err, "test %d: signing failed", i)
 
-		rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, config)
+		rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, signer)
 		data, err := json.Marshal(rpcTx)
 		require.NoErrorf(t, err, "test %d: rpc marshal failed", i)
 
@@ -2650,7 +2650,7 @@ func TestNewRPCTransactionLegacyMined(t *testing.T) {
 	require.NoError(t, err)
 
 	blockHash := common.HexToHash("0x1234")
-	rpcTx := newRPCTransaction(tx, blockHash, 99, 0, 1, big.NewInt(10), config)
+	rpcTx := newRPCTransaction(tx, blockHash, 99, 0, 1, big.NewInt(10), types.MakeSigner(config, big.NewInt(99)))
 	require.NotNil(t, rpcTx)
 	require.NotNil(t, rpcTx.BlockHash)
 	require.Equal(t, blockHash, *rpcTx.BlockHash)
@@ -2682,7 +2682,7 @@ func TestNewRPCTransactionLegacyPending(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, config)
+	rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, types.LatestSigner(config))
 	require.NotNil(t, rpcTx)
 	require.Nil(t, rpcTx.BlockHash)
 	require.Nil(t, rpcTx.BlockNumber)
@@ -2713,7 +2713,7 @@ func TestNewRPCTransactionDynamicPending(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, big.NewInt(10), config)
+	rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, big.NewInt(10), types.LatestSigner(config))
 	require.NotNil(t, rpcTx)
 	require.Nil(t, rpcTx.BlockHash)
 	require.Nil(t, rpcTx.BlockNumber)
@@ -2746,7 +2746,7 @@ func TestNewRPCTransactionAccessListPending(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, config)
+	rpcTx := newRPCTransaction(tx, common.Hash{}, 0, 0, 0, nil, types.LatestSigner(config))
 	require.NotNil(t, rpcTx)
 	require.EqualValues(t, types.AccessListTxType, rpcTx.Type)
 	require.Equal(t, (*hexutil.Big)(tx.GasPrice()), rpcTx.GasPrice)
@@ -2779,7 +2779,7 @@ func TestNewRPCTransactionDynamicMinedFeeCapClamp(t *testing.T) {
 	require.NoError(t, err)
 
 	blockHash := common.HexToHash("0x5678")
-	rpcTx := newRPCTransaction(tx, blockHash, 1200, 0, 0, big.NewInt(20), config)
+	rpcTx := newRPCTransaction(tx, blockHash, 1200, 0, 0, big.NewInt(20), types.MakeSigner(config, big.NewInt(1200)))
 	require.NotNil(t, rpcTx)
 	require.NotNil(t, rpcTx.BlockHash)
 	require.Equal(t, blockHash, *rpcTx.BlockHash)
@@ -6783,10 +6783,9 @@ func TestDoCallZeroGasCap(t *testing.T) {
 
 			gasLeft := new(big.Int).SetBytes(result.ReturnData).Uint64()
 			if tt.unbounded {
-				// Amsterdam caps the regular (execution) budget of a
-				// transaction at MaxTxGas; the rest of the gas limit is the
-				// EIP-8037 state-gas reservoir, which GAS does not report.
-				require.GreaterOrEqual(t, gasLeft, params.MaxTxGas-1_000_000)
+				// DoCall lifts the Amsterdam execution gas cap, so the call
+				// gets the full uint64 pool minus the intrinsic gas.
+				require.GreaterOrEqual(t, gasLeft, uint64(math.MaxUint64-1_000_000))
 			} else {
 				require.Less(t, gasLeft, tt.gasCap)
 			}
@@ -6794,6 +6793,210 @@ func TestDoCallZeroGasCap(t *testing.T) {
 			require.Less(t, result.UsedGas, uint64(100_000))
 		})
 	}
+}
+
+// TestExecutionGasCapAmsterdam checks that after Amsterdam (EIP-8037), eth_call
+// and non-strict eth_simulateV1 may spend more than params.MaxTxGas on execution,
+// while eth_estimateGas and strict eth_simulateV1 are still bound by it.
+func TestExecutionGasCapAmsterdam(t *testing.T) {
+	t.Parallel()
+
+	const (
+		threshold = 20_000_000 // Execution gas the contract requires, above params.MaxTxGas
+		gasLimit  = 30_000_000 // Gas limit of the calls
+		gasCap    = 50_000_000 // RPC gas cap
+	)
+	var (
+		account  = common.HexToAddress("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1")
+		contract = common.HexToAddress("0x000000000000000000000000000000000000c0de")
+		code     = hexutil.MustDecode("0x5a6301312d0081106011575f5260205ff35b5f5ffd")
+	)
+	config := params.MergedTestChainConfig.Clone()
+	config.AmsterdamBlock = new(big.Int)
+	genesis := &core.Genesis{
+		Config:   config,
+		GasLimit: 60_000_000,
+		BaseFee:  big.NewInt(0),
+		Alloc: types.GenesisAlloc{
+			account:  {Balance: new(big.Int).Mul(big.NewInt(10), big.NewInt(params.Ether))},
+			contract: {Code: code},
+		},
+	}
+	db := rawdb.NewMemoryDatabase()
+	genesisBlock := genesis.MustCommit(db)
+	header := genesisBlock.Header()
+	statedb, err := state.New(genesisBlock.Root(), state.NewDatabase(db))
+	require.NoError(t, err)
+	block := types.NewBlock(header, &types.Body{}, nil, newHasher())
+
+	backend := &executionGasCapBackendMock{
+		callBackendMock: &callBackendMock{
+			backendMock: newBackendMock(),
+			stateDB:     statedb,
+			header:      header,
+			block:       block,
+		},
+		config: config,
+		gasCap: gasCap,
+	}
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	newArgs := func() TransactionArgs {
+		gas := hexutil.Uint64(gasLimit)
+		return TransactionArgs{
+			From:         &account,
+			To:           &contract,
+			Gas:          &gas,
+			MaxFeePerGas: (*hexutil.Big)(new(big.Int).Mul(big.NewInt(100), big.NewInt(params.GWei))),
+		}
+	}
+
+	// eth_call gets the whole gas limit for execution.
+	res, err := DoCall(context.Background(), backend, newArgs(), latest, nil, nil, 0, gasCap)
+	require.NoError(t, err)
+	require.Nil(t, res.Err)
+	left := new(big.Int).SetBytes(res.ReturnData)
+	require.GreaterOrEqual(t, left.Uint64(), uint64(threshold))
+
+	// eth_estimateGas must not report a gas limit that a transaction cannot
+	// actually execute with.
+	_, err = DoEstimateGas(context.Background(), backend, newArgs(), latest, nil, nil, gasCap)
+	require.ErrorContains(t, err, "execution reverted")
+
+	type simulatedCall struct {
+		Status hexutil.Uint64 `json:"status"`
+	}
+	type simulatedBlock struct {
+		Calls []simulatedCall `json:"calls"`
+	}
+	parse := func(result []map[string]interface{}) simulatedBlock {
+		raw, err := json.Marshal(result)
+		require.NoError(t, err)
+		var out []simulatedBlock
+		require.NoError(t, json.Unmarshal(raw, &out))
+		require.Len(t, out, 1)
+		require.Len(t, out[0].Calls, 1)
+		return out[0]
+	}
+
+	// eth_simulateV1 lifts the cap only in non-strict mode.
+	for _, validate := range []bool{false, true} {
+		simState, err := state.New(genesisBlock.Root(), state.NewDatabase(db))
+		require.NoError(t, err)
+		result, err := (&simulator{
+			b:           backend,
+			state:       simState,
+			base:        header,
+			chainConfig: config,
+			budget:      newGasBudget(gasCap),
+			validate:    validate,
+		}).execute(context.Background(), []simBlock{{Calls: []TransactionArgs{newArgs()}}})
+		require.NoError(t, err)
+		call := parse(result).Calls[0]
+		if validate {
+			require.Equal(t, hexutil.Uint64(types.ReceiptStatusFailed), call.Status)
+		} else {
+			require.Equal(t, hexutil.Uint64(types.ReceiptStatusSuccessful), call.Status)
+		}
+	}
+}
+
+// executionGasCapBackendMock extends callBackendMock with the XDCx service and
+// EVM plumbing that applyMessage needs under the test chain config.
+type executionGasCapBackendMock struct {
+	*callBackendMock
+	config *params.ChainConfig
+	gasCap uint64
+}
+
+func (b *executionGasCapBackendMock) ChainConfig() *params.ChainConfig { return b.config }
+func (b *executionGasCapBackendMock) RPCGasCap() uint64                { return b.gasCap }
+func (b *executionGasCapBackendMock) StateAndHeaderByNumberOrHash(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (*state.StateDB, *types.Header, error) {
+	return b.stateDB.Copy(), b.header, nil
+}
+func (b *executionGasCapBackendMock) XDCxService() *XDCx.XDCX {
+	return &XDCx.XDCX{StateCache: tradingstate.NewDatabase(rawdb.NewMemoryDatabase())}
+}
+func (b *executionGasCapBackendMock) GetEVM(ctx context.Context, state *state.StateDB, XDCxState *tradingstate.TradingStateDB, header *types.Header, vmConfig *vm.Config, blockContext *vm.BlockContext) (*vm.EVM, func() error, error) {
+	return vm.NewEVM(*blockContext, state, XDCxState, b.ChainConfig(), *vmConfig), func() error { return nil }, nil
+}
+
+// TestSimulateGasLimitAmsterdam checks that after Amsterdam (EIP-8037), the
+// default and the maximum gas of a call in non-strict eth_simulateV1 account
+// for the uncapped execution gas reservation of the preceding calls.
+func TestSimulateGasLimitAmsterdam(t *testing.T) {
+	t.Parallel()
+
+	const gasLimit = 30_000_000 // Block gas limit, above params.MaxTxGas
+	account := common.HexToAddress("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1")
+	config := params.MergedTestChainConfig.Clone()
+	config.AmsterdamBlock = new(big.Int)
+	genesis := &core.Genesis{
+		Config:   config,
+		GasLimit: gasLimit,
+		BaseFee:  big.NewInt(0),
+		Alloc: types.GenesisAlloc{
+			account: {Balance: new(big.Int).Mul(big.NewInt(10), big.NewInt(params.Ether))},
+		},
+	}
+	db := rawdb.NewMemoryDatabase()
+	genesisBlock := genesis.MustCommit(db)
+	header := genesisBlock.Header()
+	backend := &simulateBackendMock{
+		estimateBackendMock: &estimateBackendMock{
+			backendMock: &backendMock{config: config, engine: ethash.NewFaker()},
+			header:      header,
+			engine:      ethash.NewFaker(),
+		},
+		gasCap: 50_000_000,
+	}
+	newArgs := func(gas *hexutil.Uint64) TransactionArgs {
+		return TransactionArgs{
+			From:         &account,
+			To:           &account,
+			Gas:          gas,
+			MaxFeePerGas: (*hexutil.Big)(new(big.Int).Mul(big.NewInt(100), big.NewInt(params.GWei))),
+		}
+	}
+	run := func(calls ...TransactionArgs) ([]map[string]interface{}, error) {
+		simState, err := state.New(genesisBlock.Root(), state.NewDatabase(db))
+		require.NoError(t, err)
+		sim := &simulator{
+			b:           backend,
+			state:       simState,
+			base:        header,
+			chainConfig: config,
+			budget:      newGasBudget(50_000_000),
+		}
+		return sim.execute(context.Background(), []simBlock{{Calls: calls}})
+	}
+
+	// A call without gas following another call defaults to the gas left.
+	results, err := run(newArgs(nil), newArgs(nil))
+	require.NoError(t, err)
+	type simulatedCall struct {
+		Status hexutil.Uint64 `json:"status"`
+		Error  *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	type simulatedBlock struct {
+		Calls []simulatedCall `json:"calls"`
+	}
+	raw, err := json.Marshal(results)
+	require.NoError(t, err)
+	var parsed []simulatedBlock
+	require.NoError(t, json.Unmarshal(raw, &parsed))
+	require.Len(t, parsed, 1)
+	for i, call := range parsed[0].Calls {
+		require.Equal(t, hexutil.Uint64(types.ReceiptStatusSuccessful), call.Status, "call %d failed: %v", i, call.Error)
+	}
+
+	// A call with more gas than left in the execution dimension is rejected
+	// with the block gas limit error.
+	gas := hexutil.Uint64(gasLimit)
+	_, err = run(newArgs(nil), newArgs(&gas))
+	var gasErr *blockGasLimitReachedError
+	require.ErrorAs(t, err, &gasErr)
 }
 
 // TestRPCMarshalHeaderBaseFeeField tests rpc marshal header base fee field.
@@ -6939,6 +7142,36 @@ func TestNewRPCPendingTransactionWithCurrentHeader(t *testing.T) {
 	require.Equal(t, (*hexutil.Big)(tx.GasFeeCap()), rpcTx.GasPrice)
 	require.Equal(t, (*hexutil.Big)(tx.GasFeeCap()), rpcTx.GasFeeCap)
 	require.Equal(t, (*hexutil.Big)(tx.GasTipCap()), rpcTx.GasTipCap)
+}
+
+// TestNewRPCPendingTransactionSetCodeBeforePrague tests that a queued SetCode
+// transaction keeps its sender after a rewind moved the head before Prague.
+func TestNewRPCPendingTransactionSetCodeBeforePrague(t *testing.T) {
+	t.Parallel()
+
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	config := *params.TestChainConfig
+	config.PragueBlock = big.NewInt(100)
+
+	to := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	tx := types.MustSignNewTx(key, types.NewPragueSigner(config.ChainID), &types.SetCodeTx{
+		ChainID:   uint256.MustFromBig(config.ChainID),
+		Nonce:     0,
+		GasTipCap: uint256.NewInt(1),
+		GasFeeCap: uint256.NewInt(2),
+		Gas:       21000,
+		To:        to,
+		Value:     uint256.NewInt(0),
+	})
+	current := &types.Header{Number: big.NewInt(10), GasLimit: 10_000_000, BaseFee: big.NewInt(10)}
+
+	if _, err := types.Sender(types.MakeSigner(&config, current.Number), tx); err == nil {
+		t.Fatal("expected the pre-Prague block signer to reject the SetCode transaction")
+	}
+	rpcTx := NewRPCPendingTransaction(tx, current, &config)
+	require.Equal(t, from, rpcTx.From)
 }
 
 // TestNewRPCPendingTransactionLegacyNilCurrent tests new rpc pending transaction legacy nil current.

@@ -46,6 +46,9 @@ func (c *ChainConfig) IsSubnet() bool {
 //     subnets: every signing transaction counts, whatever its receipt, so the
 //     penalty and reward hooks never depend on receipts or on which entry the
 //     signing-tx cache holds.
+//   - TIPValidatorOrder is active from genesis (TIPValidatorOrderBlock is 0), so
+//     full verification and the fast-sync pivot check both compare an epoch
+//     switch's validators in order, and the header cannot choose the leaders.
 //   - The masternode reward is the flat legacy one: no halving
 //     (TIPNoHalvingMNRewardBlock is 0) and none of the tiered reward forks.
 //   - Every v2 config caps the masternodes (maxMasternodes > 0), which the
@@ -69,6 +72,9 @@ func (c *ChainConfig) checkSubnetConfig() error {
 	}
 	if c.TIPSigningBlock == nil || c.TIPSigningBlock.Sign() != 0 {
 		return fmt.Errorf("%w: TIPSigningBlock must be 0, the subnet counts every signing transaction from genesis", ErrInvalidSubnetConfig)
+	}
+	if c.TIPValidatorOrderBlock == nil || c.TIPValidatorOrderBlock.Sign() != 0 {
+		return fmt.Errorf("%w: TIPValidatorOrderBlock must be 0, the subnet checks the epoch-switch validator order from genesis", ErrInvalidSubnetConfig)
 	}
 	if c.TIPNoHalvingMNRewardBlock == nil || c.TIPNoHalvingMNRewardBlock.Sign() != 0 {
 		return fmt.Errorf("%w: TIPNoHalvingMNRewardBlock must be 0, the subnet reward does not halve", ErrInvalidSubnetConfig)

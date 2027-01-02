@@ -38,6 +38,9 @@ type Node struct {
 	r  enr.Record
 	id ID
 
+	// hostname tracks the DNS name of the node.
+	hostname string
+
 	// endpoint information
 	ip  netip.Addr
 	udp uint16
@@ -195,20 +198,185 @@ func (n *Node) TCP() int {
 	return int(n.tcp)
 }
 
-// UDPEndpoint returns the announced UDP endpoint.
-func (n *Node) UDPEndpoint() (netip.AddrPort, bool) {
-	if !n.ip.IsValid() || n.ip.IsUnspecified() || n.udp == 0 {
-		return netip.AddrPort{}, false
-	}
-	return netip.AddrPortFrom(n.ip, n.udp), true
+// WithHostname adds a DNS hostname to the node.
+func (n *Node) WithHostname(hostname string) *Node {
+	cpy := *n
+	cpy.hostname = hostname
+	return &cpy
 }
 
-// TCPEndpoint returns the announced TCP endpoint.
-func (n *Node) TCPEndpoint() (netip.AddrPort, bool) {
-	if !n.ip.IsValid() || n.ip.IsUnspecified() || n.tcp == 0 {
+// Hostname returns the DNS name assigned by WithHostname.
+func (n *Node) Hostname() string {
+	return n.hostname
+}
+
+// WithIPs returns a copy of n with its IP entries replaced by ip4 and ip6.
+// An invalid address removes the corresponding entry. ip4 must be IPv4 and ip6
+// must be IPv6; IPv4-mapped addresses are accepted for ip4. The sequence number,
+// node ID, hostname and all other record entries are preserved. It returns an
+// error if an address has the wrong family or the updated record exceeds the
+// ENR size limit.
+func (n *Node) WithIPs(ip4, ip6 netip.Addr) (*Node, error) {
+	ip4, ip6 = ip4.Unmap(), ip6.Unmap()
+	if ip4.IsValid() && !ip4.Is4() {
+		return nil, errors.New("ip4 is not an IPv4 address")
+	}
+	if ip6.IsValid() && !ip6.Is6() {
+		return nil, errors.New("ip6 is not an IPv6 address")
+	}
+	rec := new(enr.Record)
+	entries := n.Record().AppendElements(nil)
+	for i := 1; i < len(entries); i += 2 {
+		key := entries[i].(string)
+		if key != "ip" && key != "ip6" {
+			rec.Set(enr.WithEntry(key, entries[i+1]))
+		}
+	}
+	if ip4.IsValid() {
+		rec.Set(enr.IPv4Addr(ip4))
+	}
+	if ip6.IsValid() {
+		rec.Set(enr.IPv6Addr(ip6))
+	}
+	rec.SetSeq(n.Seq())
+	updated, err := signNull(rec, n.ID())
+	if err != nil {
+		return nil, err
+	}
+	return updated.WithHostname(n.Hostname()), nil
+}
+
+// WithPreferredIP returns a copy of n with ip as its preferred endpoint address.
+// The address must match one of the node's IP entries; otherwise n is returned unchanged.
+func (n *Node) WithPreferredIP(ip netip.Addr) *Node {
+	ip = ip.Unmap()
+	if !validIP(ip) || ip.IsUnspecified() || ip.Zone() != "" {
+		return n
+	}
+	switch {
+	case ip.Is4():
+		var ip4 netip.Addr
+		if n.Load((*enr.IPv4Addr)(&ip4)) != nil || ip != ip4 {
+			return n
+		}
+		cpy := *n
+		cpy.setIP4(ip)
+		return &cpy
+	case ip.Is6():
+		var ip6 netip.Addr
+		if n.Load((*enr.IPv6Addr)(&ip6)) != nil || ip != ip6 {
+			return n
+		}
+		cpy := *n
+		cpy.setIP6(ip)
+		return &cpy
+	}
+	return n
+}
+
+// UDPEndpoint returns the announced UDP endpoint. A family-specific port entry
+// is paired with the address of its own family; a legacy "udp" entry is paired
+// with the preferred address.
+func (n *Node) UDPEndpoint() (netip.AddrPort, bool) {
+	var ip6 netip.Addr
+	n.Load((*enr.IPv6Addr)(&ip6))
+
+	var udp4, udp6 uint16
+	hasUDP4 := n.Load((*enr.UDP)(&udp4)) == nil
+	hasUDP6 := n.Load((*enr.UDP6)(&udp6)) == nil
+	if n.ip.Is6() && !n.ip.Is4In6() {
+		if hasUDP6 && validEndpoint(n.ip, udp6) {
+			return netip.AddrPortFrom(n.ip, udp6), true
+		}
+		if !hasUDP6 && hasUDP4 && validEndpoint(n.ip, udp4) {
+			return netip.AddrPortFrom(n.ip, udp4), true
+		}
 		return netip.AddrPort{}, false
 	}
-	return netip.AddrPortFrom(n.ip, n.tcp), true
+	if n.ip.Is4() || n.ip.Is4In6() {
+		if hasUDP4 && validEndpoint(n.ip, udp4) {
+			return netip.AddrPortFrom(n.ip, udp4), true
+		}
+		if hasUDP6 && validEndpoint(ip6, udp6) {
+			return netip.AddrPortFrom(ip6, udp6), true
+		}
+	}
+	return netip.AddrPort{}, false
+}
+
+// TCPEndpoint returns the announced TCP endpoint. A family-specific port entry
+// is paired with the address of its own family; a legacy "tcp" entry is paired
+// with the preferred address.
+func (n *Node) TCPEndpoint() (netip.AddrPort, bool) {
+	var ip6 netip.Addr
+	n.Load((*enr.IPv6Addr)(&ip6))
+
+	var tcp4, tcp6 uint16
+	hasTCP4 := n.Load((*enr.TCP)(&tcp4)) == nil
+	hasTCP6 := n.Load((*enr.TCP6)(&tcp6)) == nil
+	if n.ip.Is6() && !n.ip.Is4In6() {
+		if hasTCP6 && validEndpoint(n.ip, tcp6) {
+			return netip.AddrPortFrom(n.ip, tcp6), true
+		}
+		if !hasTCP6 && hasTCP4 && validEndpoint(n.ip, tcp4) {
+			return netip.AddrPortFrom(n.ip, tcp4), true
+		}
+		return netip.AddrPort{}, false
+	}
+	if n.ip.Is4() || n.ip.Is4In6() {
+		if hasTCP4 && validEndpoint(n.ip, tcp4) {
+			return netip.AddrPortFrom(n.ip, tcp4), true
+		}
+		if hasTCP6 && validEndpoint(ip6, tcp6) {
+			return netip.AddrPortFrom(ip6, tcp6), true
+		}
+	}
+	return netip.AddrPort{}, false
+}
+
+// QUICEndpoint returns the announced QUIC endpoint.
+func (n *Node) QUICEndpoint() (netip.AddrPort, bool) {
+	var ip4, ip6 netip.Addr
+	n.Load((*enr.IPv4Addr)(&ip4))
+	n.Load((*enr.IPv6Addr)(&ip6))
+
+	var quic uint16
+	if n.ip.Is6() && !n.ip.Is4In6() {
+		if n.Load((*enr.QUIC6)(&quic)) == nil && validEndpoint(n.ip, quic) {
+			return netip.AddrPortFrom(n.ip, quic), true
+		}
+		if n.Load((*enr.QUIC)(&quic)) == nil && validEndpoint(ip4, quic) {
+			return netip.AddrPortFrom(ip4, quic), true
+		}
+		return netip.AddrPort{}, false
+	}
+	if n.ip.Is4() || n.ip.Is4In6() {
+		if n.Load((*enr.QUIC)(&quic)) == nil && validEndpoint(n.ip, quic) {
+			return netip.AddrPortFrom(n.ip, quic), true
+		}
+		if n.Load((*enr.QUIC6)(&quic)) == nil && validEndpoint(ip6, quic) {
+			return netip.AddrPortFrom(ip6, quic), true
+		}
+	}
+	return netip.AddrPort{}, false
+}
+
+func validEndpoint(ip netip.Addr, port uint16) bool {
+	return ip.IsValid() && !ip.IsUnspecified() && !ip.IsMulticast() && port != 0
+}
+
+func (n *Node) udpPortForIP(ip net.IP) int {
+	var port uint16
+	if ip.To4() != nil {
+		if n.Load((*enr.UDP)(&port)) != nil {
+			n.Load((*enr.UDP6)(&port))
+		}
+	} else {
+		if n.Load((*enr.UDP6)(&port)) != nil {
+			n.Load((*enr.UDP)(&port))
+		}
+	}
+	return int(port)
 }
 
 // Pubkey returns the secp256k1 public key of the node, if present.
@@ -248,6 +416,12 @@ func (n *Node) ValidateComplete() error {
 func (n *Node) String() string {
 	if isNewV4(n) {
 		return n.URLv4() // backwards-compatibility glue for NewV4 nodes
+	}
+	if n.hostname != "" && n.r.IdentityScheme() != "v4" && n.Pubkey() != nil {
+		// DNS-updated nodes are re-signed with the null scheme, which
+		// ValidSchemes cannot decode. Encode hostname nodes as enode://
+		// URLs so they stay round-trippable as text.
+		return n.URLv4()
 	}
 	enc, _ := rlp.EncodeToBytes(&n.r) // always succeeds because record is valid
 	b64 := base64.RawURLEncoding.EncodeToString(enc)

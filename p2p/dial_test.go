@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net"
+	"net/netip"
 	"reflect"
 	"sync"
 	"testing"
@@ -31,6 +32,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/internal/testlog"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
+	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 	"github.com/XinFinOrg/XDPoSChain/p2p/netutil"
 )
 
@@ -530,6 +532,445 @@ func TestDialSchedResolve(t *testing.T) {
 	})
 }
 
+func TestDialSchedDNSHostname(t *testing.T) {
+	t.Parallel()
+
+	config := dialConfig{
+		maxActiveDials: 1,
+		maxDialPeers:   1,
+	}
+	node := newNode(uintID(0x01), ":30303").WithHostname("node-hostname")
+	resolved := newNode(uintID(0x01), "1.2.3.4:30303").WithHostname("node-hostname")
+	runDialTest(t, config, []dialTestRound{
+		{
+			update: func(d *dialScheduler) {
+				d.dnsLookupFunc = func(ctx context.Context, network string, name string) ([]netip.Addr, error) {
+					if name != "node-hostname" {
+						t.Error("wrong hostname in DNS lookup:", name)
+					}
+					result := []netip.Addr{netip.MustParseAddr("1.2.3.4")}
+					return result, nil
+				}
+				d.addStatic(node)
+			},
+			wantNewDials: []*enode.Node{
+				resolved,
+			},
+		},
+	})
+}
+
+func TestDialSchedDNSHostnameIPv6Preferred(t *testing.T) {
+	t.Parallel()
+
+	config := dialConfig{
+		maxActiveDials: 1,
+		maxDialPeers:   1,
+	}
+	id := uintID(0x01)
+	node := newNode(id, ":30303").WithHostname("node-hostname")
+	ip4 := netip.MustParseAddr("192.0.2.1")
+	ip6 := netip.MustParseAddr("2001:db8::1")
+	var rec enr.Record
+	rec.Set(enr.TCP(30303))
+	rec.Set(enr.UDP(30303))
+	resolved, err := enode.SignNull(&rec, id).WithHostname("node-hostname").WithIPs(ip4, ip6)
+	if err != nil {
+		t.Fatalf("WithIPs failed: %v", err)
+	}
+	resolved = resolved.WithPreferredIP(ip6)
+	runDialTest(t, config, []dialTestRound{
+		{
+			update: func(d *dialScheduler) {
+				d.dnsLookupFunc = func(ctx context.Context, network string, name string) ([]netip.Addr, error) {
+					if name != "node-hostname" {
+						t.Error("wrong hostname in DNS lookup:", name)
+					}
+					return []netip.Addr{ip6, ip4}, nil
+				}
+				d.addStatic(node)
+			},
+			wantNewDials: []*enode.Node{
+				resolved,
+			},
+		},
+		{
+			succeeded: []enode.ID{
+				id,
+			},
+		},
+	})
+}
+
+func TestDialSchedDNSHostnamePreserveAcrossResolve(t *testing.T) {
+	t.Parallel()
+
+	config := dialConfig{
+		maxActiveDials: 1,
+		maxDialPeers:   1,
+	}
+	node := newNode(uintID(0x01), ":30303").WithHostname("node-hostname")
+	resolved := newNode(uintID(0x01), "127.0.0.1:30303")
+	resolved2 := newNode(uintID(0x01), "127.0.0.55:30303")
+	runDialTest(t, config, []dialTestRound{
+		{
+			update: func(d *dialScheduler) {
+				d.dnsLookupFunc = func(ctx context.Context, network string, name string) ([]netip.Addr, error) {
+					return nil, errors.New("dns lookup failed")
+				}
+				d.addStatic(node)
+			},
+			wantResolves: map[enode.ID]*enode.Node{
+				uintID(0x01): resolved,
+			},
+			wantNewDials: []*enode.Node{
+				resolved.WithHostname("node-hostname"),
+			},
+		},
+		{
+			failed: []enode.ID{
+				uintID(0x01),
+			},
+			wantResolves: map[enode.ID]*enode.Node{
+				uintID(0x01): resolved2,
+			},
+			wantNewDials: []*enode.Node{
+				resolved2.WithHostname("node-hostname"),
+			},
+		},
+	})
+}
+
+func TestDialSchedDNSHostnameNetRestrict(t *testing.T) {
+	t.Parallel()
+
+	var restrict netutil.Netlist
+	restrict.Add("127.0.2.0/24")
+	config := dialConfig{
+		netRestrict:    &restrict,
+		maxActiveDials: 2,
+		maxDialPeers:   2,
+	}
+	node := newNode(uintID(0x02), ":30303").WithHostname("node-hostname")
+	resolved := newNode(uintID(0x02), "127.0.2.5:30303").WithHostname("node-hostname")
+	runDialTest(t, config, []dialTestRound{
+		{
+			update: func(d *dialScheduler) {
+				d.dnsLookupFunc = func(ctx context.Context, network string, name string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr("127.0.2.5")}, nil
+				}
+				d.addStatic(node)
+			},
+			wantNewDials: []*enode.Node{
+				resolved,
+			},
+		},
+		{
+			succeeded: []enode.ID{
+				uintID(0x02),
+			},
+		},
+	})
+}
+
+func TestDialSchedDNSHostnameNetRestrictDenied(t *testing.T) {
+	t.Parallel()
+
+	var restrict netutil.Netlist
+	restrict.Add("127.0.2.0/24")
+	config := dialConfig{
+		netRestrict:    &restrict,
+		maxActiveDials: 1,
+		maxDialPeers:   1,
+	}
+	node := newNode(uintID(0x02), ":30303").WithHostname("node-hostname")
+	runDialTest(t, config, []dialTestRound{
+		{
+			update: func(d *dialScheduler) {
+				d.dnsLookupFunc = func(ctx context.Context, network string, name string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr("127.0.0.9")}, nil
+				}
+				d.addStatic(node)
+			},
+		},
+	})
+}
+
+func TestDialSchedDNSHostnameNetRestrictDeniedThenAllowed(t *testing.T) {
+	t.Parallel()
+
+	var restrict netutil.Netlist
+	restrict.Add("127.0.2.0/24")
+	node := newNode(uintID(0x02), ":30303").WithHostname("node-hostname")
+	resolved := newNode(uintID(0x02), "127.0.2.5:30303").WithHostname("node-hostname")
+
+	var (
+		answerMu sync.Mutex
+		answer   = netip.MustParseAddr("127.0.0.9")
+	)
+	dialDone := make(chan enode.ID, 1)
+	config := dialConfig{
+		netRestrict:    &restrict,
+		maxActiveDials: 1,
+		maxDialPeers:   1,
+		dialDone: func(task *dialTask) {
+			select {
+			case dialDone <- task.dest().ID():
+			default:
+			}
+		},
+	}
+	runDialTest(t, config, []dialTestRound{
+		{
+			update: func(d *dialScheduler) {
+				d.dnsLookupFunc = func(ctx context.Context, network string, name string) ([]netip.Addr, error) {
+					answerMu.Lock()
+					defer answerMu.Unlock()
+					return []netip.Addr{answer}, nil
+				}
+				d.addStatic(node)
+			},
+			wait: func() {
+				select {
+				case id := <-dialDone:
+					if id != node.ID() {
+						t.Fatalf("denied dial completed for unexpected node %v", id)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("timed out waiting for denied dial attempt to complete")
+				}
+				// Only expose the allowed address after the denied attempt finished.
+				answerMu.Lock()
+				answer = netip.MustParseAddr("127.0.2.5")
+				answerMu.Unlock()
+			},
+		},
+		{},
+		{},
+		{
+			wantNewDials: []*enode.Node{
+				resolved,
+			},
+		},
+		{
+			succeeded: []enode.ID{
+				uintID(0x02),
+			},
+		},
+	})
+}
+
+func TestDialSchedDNSHostnameNetRestrictFiltersCandidates(t *testing.T) {
+	t.Parallel()
+
+	var restrict netutil.Netlist
+	restrict.Add("127.0.2.0/24")
+	config := dialConfig{
+		netRestrict:    &restrict,
+		maxActiveDials: 2,
+		maxDialPeers:   2,
+	}
+	node := newNode(uintID(0x02), ":30303").WithHostname("node-hostname")
+	resolved := newNode(uintID(0x02), "127.0.2.5:30303").WithHostname("node-hostname")
+	runDialTest(t, config, []dialTestRound{
+		{
+			update: func(d *dialScheduler) {
+				d.dnsLookupFunc = func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+					return []netip.Addr{
+						netip.MustParseAddr("127.0.0.9"),
+						netip.MustParseAddr("127.0.2.5"),
+					}, nil
+				}
+				d.addStatic(node)
+			},
+			wantNewDials: []*enode.Node{
+				resolved,
+			},
+		},
+	})
+}
+
+func TestDialTaskNetRestrictSkipsResolveWithoutAddress(t *testing.T) {
+	t.Parallel()
+
+	var restrict netutil.Netlist
+	restrict.Add("127.0.2.0/24")
+	dialer := newDialTestDialer()
+	resolver := new(dialTestResolver)
+	d := &dialScheduler{
+		dialConfig: dialConfig{
+			netRestrict: &restrict,
+			log:         testlog.Logger(t, log.LvlTrace),
+			dialer:      dialer,
+			resolver:    resolver,
+			clock:       mclock.System{},
+		},
+		ctx: context.Background(),
+		dnsLookupFunc: func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+			return nil, errors.New("dns lookup failed")
+		},
+	}
+	task := newDialTask(newNode(uintID(0x01), ":30303").WithHostname("node-hostname"), staticDialedConn)
+	task.run(d)
+
+	if len(resolver.calls) != 0 {
+		t.Fatalf("unexpected Resolve calls: %v", resolver.calls)
+	}
+	select {
+	case req := <-dialer.init:
+		t.Fatalf("unexpected dial to %v", req.n)
+	default:
+	}
+}
+
+func TestDialTaskNetRestrictSkipsDiscoveryRetry(t *testing.T) {
+	t.Parallel()
+
+	var restrict netutil.Netlist
+	restrict.Add("127.0.2.0/24")
+	dialer := &dialRecordDialer{calls: make(chan *enode.Node, 1)}
+	resolver := new(dialTestResolver)
+	d := &dialScheduler{
+		dialConfig: dialConfig{
+			netRestrict: &restrict,
+			log:         testlog.Logger(t, log.LvlTrace),
+			dialer:      dialer,
+			resolver:    resolver,
+			clock:       mclock.System{},
+		},
+		ctx: context.Background(),
+		dnsLookupFunc: func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.2.5")}, nil
+		},
+	}
+	task := newDialTask(newNode(uintID(0x01), ":30303").WithHostname("node-hostname"), staticDialedConn)
+	task.run(d)
+
+	select {
+	case n := <-dialer.calls:
+		if n.IP().String() != "127.0.2.5" {
+			t.Fatalf("dialed %v, want 127.0.2.5", n.IP())
+		}
+	default:
+		t.Fatal("dial was not attempted")
+	}
+	if len(resolver.calls) != 0 {
+		t.Fatalf("unexpected Resolve calls: %v", resolver.calls)
+	}
+}
+
+func TestDialTaskDNSUsesConfiguredEndpoint(t *testing.T) {
+	t.Parallel()
+
+	id := uintID(0x01)
+	configured := newNode(id, ":30303").WithHostname("node-hostname")
+	discovered := newNode(id, "127.0.0.1:30305")
+	dialer := newDialTestDialer()
+	d := &dialScheduler{
+		dialConfig: dialConfig{
+			log:    testlog.Logger(t, log.LvlTrace),
+			dialer: dialer,
+		},
+		ctx: context.Background(),
+		dnsLookupFunc: func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("1.2.3.4")}, nil
+		},
+	}
+	task := newDialTask(configured, staticDialedConn)
+	task.destPtr.Store(discovered.WithHostname("node-hostname"))
+	want := newNode(id, "1.2.3.4:30303").WithHostname("node-hostname")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		task.run(d)
+	}()
+	if err := dialer.waitForDials([]*enode.Node{want}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dialer.completeDials([]enode.ID{id}, errors.New("oops")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("dial task did not finish")
+	}
+}
+
+func TestDialTaskNetRestrictHostnameDestination(t *testing.T) {
+	t.Parallel()
+
+	var restrict netutil.Netlist
+	restrict.Add("127.0.2.0/24")
+	d := &dialScheduler{
+		dialConfig: dialConfig{
+			netRestrict: &restrict,
+			log:         testlog.Logger(t, log.LvlTrace),
+		},
+		dialing: make(map[enode.ID]*dialTask),
+		peers:   make(map[enode.ID]struct{}),
+		static:  make(map[enode.ID]*dialTask),
+	}
+	// Unresolved static hostname nodes are admitted so DNS resolution can run.
+	unresolved := newNode(uintID(0x01), ":30303").WithHostname("node-hostname")
+	d.static[unresolved.ID()] = newDialTask(unresolved, staticDialedConn)
+	if err := d.checkDial(unresolved); err != nil {
+		t.Fatalf("checkDial rejected unresolved static hostname node: %v", err)
+	}
+	// A resolved static hostname destination is also admitted; its current address
+	// is checked immediately before dialing so DNS updates can recover later.
+	resolved := newNode(uintID(0x03), "127.0.0.5:30303").WithHostname("node-hostname")
+	d.static[resolved.ID()] = newDialTask(resolved, staticDialedConn)
+	if err := d.checkDial(resolved); err != nil {
+		t.Fatalf("checkDial rejected resolved static hostname node: %v", err)
+	}
+	// Dynamic hostname candidates are not exempt from netrestrict.
+	dynamic := newNode(uintID(0x04), "127.0.0.5:30303").WithHostname("node-hostname")
+	if err := d.checkDial(dynamic); !errors.Is(err, errNetRestrict) {
+		t.Fatalf("dynamic hostname candidate error: have %v, want %v", err, errNetRestrict)
+	}
+	// The resolved destination is checked immediately before dialing.
+	task := newDialTask(newNode(uintID(0x01), ":30303").WithHostname("node-hostname"), staticDialedConn)
+	disallowed := newNode(uintID(0x01), "127.0.0.5:30303").WithHostname("node-hostname")
+	if err := task.dial(d, disallowed); !errors.Is(err, errNetRestrict) {
+		t.Fatalf("dial error: have %v, want %v", err, errNetRestrict)
+	}
+}
+
+func TestDialTaskHostnameAllowsUDPOnlyDiscoveryResult(t *testing.T) {
+	t.Parallel()
+
+	var rec enr.Record
+	rec.Set(enr.IP(net.ParseIP("127.0.0.5")))
+	rec.Set(enr.UDP(30303))
+	node := enode.SignNull(&rec, uintID(0x01)).WithHostname("node-hostname")
+
+	d := &dialScheduler{
+		dialConfig: dialConfig{log: testlog.Logger(t, log.LvlTrace)},
+		dialing:    make(map[enode.ID]*dialTask),
+		peers:      make(map[enode.ID]struct{}),
+		static:     make(map[enode.ID]*dialTask),
+	}
+	configured := newNode(uintID(0x01), ":30303").WithHostname("node-hostname")
+	task := newDialTask(configured, staticDialedConn)
+	task.destPtr.Store(node)
+	d.static[task.dest().ID()] = task
+	if err := d.checkDial(node); err != nil {
+		t.Fatalf("checkDial rejected static hostname node without TCP port: %v", err)
+	}
+	dynamicNode := enode.SignNull(&rec, uintID(0x02)).WithHostname("node-hostname")
+	if err := d.checkDial(dynamicNode); !errors.Is(err, errNoPort) {
+		t.Fatalf("dynamic hostname candidate error: have %v, want %v", err, errNoPort)
+	}
+	d.updateStaticPool(task.dest().ID())
+	if task.staticPoolIndex < 0 {
+		t.Fatal("hostname task with UDP-only discovery result was not returned to static pool")
+	}
+	if err := task.dial(d, task.dest()); !errors.Is(err, errNoPort) {
+		t.Fatalf("dial error: have %v, want %v", err, errNoPort)
+	}
+}
+
 func TestDialSchedulerCheckDialAllowsWhenNotConnected(t *testing.T) {
 	t.Parallel()
 
@@ -576,6 +1017,7 @@ type dialTestRound struct {
 	failed       []enode.ID           // dials which fail this round
 	wantResolves map[enode.ID]*enode.Node
 	wantNewDials []*enode.Node // dials that should be launched in this round
+	wait         func()        // called after handling dials, before advancing the clock
 }
 
 func runDialTest(t *testing.T, config dialConfig, rounds []dialTestRound) {
@@ -650,6 +1092,9 @@ func runDialTest(t *testing.T, config dialConfig, rounds []dialTestRound) {
 		}
 		if !resolver.checkCalls() {
 			t.Fatalf("unexpected calls to Resolve: %v", resolver.calls)
+		}
+		if round.wait != nil {
+			round.wait()
 		}
 
 		clock.Run(16 * time.Second)
@@ -754,7 +1199,7 @@ func (d *dialTestDialer) Dial(ctx context.Context, n *enode.Node) (net.Conn, err
 // waitForDials waits for calls to Dial with the given nodes as argument.
 // Those calls will be held blocking until completeDials is called with the same nodes.
 func (d *dialTestDialer) waitForDials(nodes []*enode.Node) error {
-	waitset := make(map[enode.ID]*enode.Node)
+	waitset := make(map[enode.ID]*enode.Node, len(nodes))
 	for _, n := range nodes {
 		waitset[n.ID()] = n
 	}
@@ -839,4 +1284,252 @@ func (t *dialTestResolver) Resolve(n *enode.Node) *enode.Node {
 
 	t.calls = append(t.calls, n.ID())
 	return t.answers[n.ID()]
+}
+
+func TestTCPDialerUsesTransportEndpoint(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	defer ln.Close()
+	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+	var r enr.Record
+	r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+	r.Set(enr.IPv6Addr(netip.MustParseAddr("::1")))
+	r.Set(enr.TCP6(port))
+	node := enode.SignNull(&r, enode.HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc"))
+	accepted := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err == nil {
+			conn.Close()
+		}
+		accepted <- err
+	}()
+	d := tcpDialer{&net.Dialer{Timeout: time.Second}}
+	conn, err := d.Dial(context.Background(), node)
+	if err != nil {
+		t.Fatalf("dial via TCP endpoint: %v", err)
+	}
+	conn.Close()
+	select {
+	case err := <-accepted:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("listener did not accept the TCP endpoint dial")
+	}
+}
+
+func TestDialSchedulerCheckDialNetRestrictUsesTCPEndpoint(t *testing.T) {
+	t.Parallel()
+
+	restrict := new(netutil.Netlist)
+	restrict.Add("127.0.0.0/8")
+	state := &dialScheduler{
+		dialConfig: dialConfig{
+			netRestrict: restrict,
+			log:         testlog.Logger(t, log.LvlTrace),
+		},
+		dialing: make(map[enode.ID]*dialTask),
+		peers:   make(map[enode.ID]struct{}),
+	}
+	var r enr.Record
+	r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+	r.Set(enr.IPv6Addr(netip.MustParseAddr("::1")))
+	r.Set(enr.TCP6(30303))
+	node := enode.SignNull(&r, enode.HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc"))
+	if err := state.checkDial(node); err != errNetRestrict {
+		t.Fatalf("checkDial error = %v, want %v for node whose TCP endpoint is outside netrestrict", err, errNetRestrict)
+	}
+	if err := newDialTask(node, staticDialedConn).dial(state, node); !errors.Is(err, errNetRestrict) {
+		t.Fatalf("dial error = %v, want %v for node whose TCP endpoint is outside netrestrict", err, errNetRestrict)
+	}
+}
+
+func TestDialTaskDialsEndpointPermittedByNetRestrict(t *testing.T) {
+	t.Parallel()
+
+	var restrict netutil.Netlist
+	restrict.Add("::1/128")
+	dialer := &dialRecordDialer{calls: make(chan *enode.Node, 1)}
+	state := &dialScheduler{
+		dialConfig: dialConfig{
+			netRestrict: &restrict,
+			log:         testlog.Logger(t, log.LvlTrace),
+			dialer:      dialer,
+		},
+		ctx:     context.Background(),
+		dialing: make(map[enode.ID]*dialTask),
+		peers:   make(map[enode.ID]struct{}),
+	}
+	var r enr.Record
+	r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+	r.Set(enr.IPv6Addr(netip.MustParseAddr("::1")))
+	r.Set(enr.TCP6(30303))
+	node := enode.SignNull(&r, uintID(0x02))
+	if err := state.checkDial(node); err != nil {
+		t.Fatalf("checkDial rejected node whose TCP endpoint is inside netrestrict: %v", err)
+	}
+	task := newDialTask(node, staticDialedConn)
+	if err := task.dial(state, node); err == nil {
+		t.Fatal("dial succeeded with failing recording dialer")
+	}
+	select {
+	case got := <-dialer.calls:
+		if got != node {
+			t.Fatalf("dialed %v, want original node %v", got, node)
+		}
+	default:
+		t.Fatal("dial was not attempted for node whose TCP endpoint is inside netrestrict")
+	}
+}
+
+func TestDialSchedulerCheckDialUsesTCPEndpointForZeroLegacyPort(t *testing.T) {
+	t.Parallel()
+
+	dialer := &dialRecordDialer{calls: make(chan *enode.Node, 1)}
+	state := &dialScheduler{
+		dialConfig: dialConfig{
+			log:    testlog.Logger(t, log.LvlTrace),
+			dialer: dialer,
+		},
+		ctx:     context.Background(),
+		dialing: make(map[enode.ID]*dialTask),
+		peers:   make(map[enode.ID]struct{}),
+	}
+	var r enr.Record
+	r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+	r.Set(enr.IPv6Addr(netip.MustParseAddr("::1")))
+	r.Set(enr.TCP(0))
+	r.Set(enr.TCP6(30303))
+	node := enode.SignNull(&r, enode.HexID("00000000000000806ad9b61fa5ae014307ebdc964253adcd9f2c0a392aa11abc"))
+	if err := state.checkDial(node); err != nil {
+		t.Fatalf("checkDial rejected node with valid IPv6 TCP endpoint: %v", err)
+	}
+	if err := newDialTask(node, staticDialedConn).dial(state, node); err == nil {
+		t.Fatal("dial succeeded with failing recording dialer")
+	}
+	select {
+	case got := <-dialer.calls:
+		if got != node {
+			t.Fatalf("dialed %v, want original node %v", got, node)
+		}
+	default:
+		t.Fatal("dial was not attempted for node with valid IPv6 TCP endpoint")
+	}
+}
+
+func TestDialTaskUsesTCPEndpointForZeroLegacyPort(t *testing.T) {
+	t.Parallel()
+
+	dialer := &dialRecordDialer{calls: make(chan *enode.Node, 1)}
+	d := &dialScheduler{
+		dialConfig: dialConfig{
+			log:    testlog.Logger(t, log.LvlTrace),
+			dialer: dialer,
+		},
+		ctx: context.Background(),
+	}
+	var r enr.Record
+	r.Set(enr.IPv4Addr(netip.MustParseAddr("127.0.0.1")))
+	r.Set(enr.IPv6Addr(netip.MustParseAddr("::1")))
+	r.Set(enr.TCP(0))
+	r.Set(enr.TCP6(30303))
+	node := enode.SignNull(&r, uintID(0x01))
+	task := newDialTask(node, staticDialedConn)
+	task.run(d)
+
+	select {
+	case got := <-dialer.calls:
+		if got != node {
+			t.Fatalf("dialed %v, want original node %v", got, node)
+		}
+	default:
+		t.Fatal("dial was not attempted for node with valid IPv6 TCP endpoint")
+	}
+}
+
+func TestDialTaskResolvesEndpointWithoutTCPPort(t *testing.T) {
+	t.Parallel()
+
+	var rec enr.Record
+	rec.Set(enr.IP(net.ParseIP("127.0.0.5")))
+	rec.Set(enr.UDP(30303))
+	incomplete := enode.SignNull(&rec, uintID(0x01)).WithHostname("node-hostname")
+
+	dialer := &dialRecordDialer{calls: make(chan *enode.Node, 1)}
+	resolver := new(dialTestResolver)
+	complete := newNode(uintID(0x01), "127.0.0.6:30303")
+	resolver.setAnswers(map[enode.ID]*enode.Node{complete.ID(): complete})
+	d := &dialScheduler{
+		dialConfig: dialConfig{
+			log:      testlog.Logger(t, log.LvlTrace),
+			dialer:   dialer,
+			resolver: resolver,
+			clock:    mclock.System{},
+		},
+		ctx: context.Background(),
+		dnsLookupFunc: func(context.Context, string, string) ([]netip.Addr, error) {
+			return nil, errors.New("dns lookup failed")
+		},
+	}
+	task := newDialTask(newNode(uintID(0x01), ":30303").WithHostname("node-hostname"), staticDialedConn)
+	task.destPtr.Store(incomplete)
+	task.run(d)
+
+	if len(resolver.calls) != 1 {
+		t.Fatalf("Resolve calls: have %d, want 1", len(resolver.calls))
+	}
+	select {
+	case n := <-dialer.calls:
+		if n.IP().String() != "127.0.0.6" || n.TCP() != 30303 || n.Hostname() != "node-hostname" {
+			t.Fatalf("dialed %v with TCP %d and hostname %q, want 127.0.0.6:30303 with hostname", n.IP(), n.TCP(), n.Hostname())
+		}
+	default:
+		t.Fatal("dial was not attempted")
+	}
+}
+
+func TestDialTaskNetRestrictSkipsResolveWithoutTCPPort(t *testing.T) {
+	t.Parallel()
+
+	var restrict netutil.Netlist
+	restrict.Add("127.0.2.0/24")
+	var rec enr.Record
+	rec.Set(enr.IP(net.ParseIP("127.0.2.5")))
+	rec.Set(enr.UDP(30303))
+	incomplete := enode.SignNull(&rec, uintID(0x01)).WithHostname("node-hostname")
+
+	dialer := newDialTestDialer()
+	resolver := new(dialTestResolver)
+	resolver.setAnswers(map[enode.ID]*enode.Node{
+		uintID(0x01): newNode(uintID(0x01), "127.0.2.5:30303"),
+	})
+	d := &dialScheduler{
+		dialConfig: dialConfig{
+			netRestrict: &restrict,
+			log:         testlog.Logger(t, log.LvlTrace),
+			dialer:      dialer,
+			resolver:    resolver,
+			clock:       mclock.System{},
+		},
+		ctx: context.Background(),
+		dnsLookupFunc: func(context.Context, string, string) ([]netip.Addr, error) {
+			return nil, errors.New("dns lookup failed")
+		},
+	}
+	task := newDialTask(newNode(uintID(0x01), ":30303").WithHostname("node-hostname"), staticDialedConn)
+	task.destPtr.Store(incomplete)
+	task.run(d)
+
+	if len(resolver.calls) != 0 {
+		t.Fatalf("unexpected Resolve calls: %v", resolver.calls)
+	}
+	select {
+	case req := <-dialer.init:
+		t.Fatalf("unexpected dial to %v", req.n)
+	default:
+	}
 }

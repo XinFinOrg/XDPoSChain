@@ -1593,7 +1593,7 @@ func TestNewBlockHashesAnnounceBudget(t *testing.T) {
 	}
 	before := propHashInRejectedMeter.Snapshot().Count()
 	// Sink the bucket so refill cannot pay for the second batch however long the test stalls
-	peer.Peer.announceTokens = -float64(maxAnnounceRate * maxAnnounceBurst)
+	peer.Peer.announceBudget.tokens = -float64(maxAnnounceRate * maxAnnounceBurst)
 	go p2p.Send(peer.app, NewBlockHashesMsg, announces(maxBlockHashesAnnounce))
 
 	select {
@@ -1622,14 +1622,14 @@ func TestAnnounceBudget(t *testing.T) {
 	if peer.spendAnnounceBudget(maxAnnounceRate) {
 		t.Fatal("empty bucket paid another announcement")
 	}
-	peer.announceRefill = peer.announceRefill.Add(-time.Second)
+	peer.announceBudget.refill = peer.announceBudget.refill.Add(-time.Second)
 	if !peer.spendAnnounceBudget(maxAnnounceRate) {
 		t.Fatalf("one second of refill did not buy %d announcements", maxAnnounceRate)
 	}
 	if peer.spendAnnounceBudget(maxAnnounceRate) {
 		t.Fatal("bucket paid beyond the refill")
 	}
-	peer.announceRefill = peer.announceRefill.Add(-time.Hour)
+	peer.announceBudget.refill = peer.announceBudget.refill.Add(-time.Hour)
 	if !peer.spendAnnounceBudget(maxAnnounceBurst) {
 		t.Fatal("an hour of refill did not reach the burst")
 	}
@@ -1902,8 +1902,9 @@ func TestXDCPacketsReachBackend(t *testing.T) {
 	vote := &types.Vote{ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0x01}, Round: 1, Number: big.NewInt(2)}, Signature: types.Signature{0x01}}
 	timeout := &types.Timeout{Round: 2, Signature: types.Signature{0x02}}
 	syncInfo := &types.SyncInfo{
-		HighestQuorumCert:  &types.QuorumCert{ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0x02}, Round: 1, Number: big.NewInt(2)}, Signatures: []types.Signature{{0x03}}},
-		HighestTimeoutCert: &types.TimeoutCert{Round: 3, Signatures: []types.Signature{{0x04}}},
+		// Certificate signatures must be 65 bytes, or ingress drops the syncInfo.
+		HighestQuorumCert:  &types.QuorumCert{ProposedBlockInfo: &types.BlockInfo{Hash: common.Hash{0x02}, Round: 1, Number: big.NewInt(2)}, Signatures: []types.Signature{append(types.Signature{0x03}, make(types.Signature, 64)...)}},
+		HighestTimeoutCert: &types.TimeoutCert{Round: 3, Signatures: []types.Signature{append(types.Signature{0x04}, make(types.Signature, 64)...)}},
 	}
 	orderTx := types.NewOrderTransaction(1, big.NewInt(1), big.NewInt(1), common.Address{}, common.Address{}, common.Address{}, common.Address{}, "status", "side", "type", common.Hash{}, 1)
 	lendingTx := types.NewLendingTransaction(1, big.NewInt(1), 1, 1, common.Address{}, common.Address{}, common.Address{}, common.Address{}, false, "status", "side", "type", common.Hash{}, 1, 1, "")

@@ -76,26 +76,26 @@ func (f *fakePMP) nextRequest(t *testing.T) []byte {
 }
 
 // TestPMPAddMappingAlternativePort checks that an alternative mapped external
-// port is reported as an error and that the unwanted mapping is destroyed.
+// port is returned to the caller and no mapping is destroyed.
 func TestPMPAddMappingAlternativePort(t *testing.T) {
 	f := newFakePMP(t, 40001)
 	p := &pmp{gw: net.IPv4(127, 0, 0, 1), c: natpmp.NewClientWithTimeout(net.IPv4(127, 0, 0, 1), 2*time.Second)}
 
-	err := p.AddMapping("tcp", 40000, 40000, "test", 10*time.Minute)
-	if err == nil {
-		t.Fatal("expected an error when the router maps an alternative external port")
+	port, err := p.AddMapping("tcp", 40000, 40000, "test", 10*time.Minute)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if want := "port 40000 already mapped to another address (tcp)"; err.Error() != want {
-		t.Fatalf("wrong error: got %q, want %q", err, want)
+	if port != 40001 {
+		t.Fatalf("wrong mapped port: got %d, want %d", port, 40001)
 	}
 	req := f.nextRequest(t)
 	if op, intport, extport := req[1], binary.BigEndian.Uint16(req[4:6]), binary.BigEndian.Uint16(req[6:8]); op != 2 || intport != 40000 || extport != 40000 {
 		t.Fatalf("wrong mapping request: opcode %d, internal port %d, external port %d", op, intport, extport)
 	}
-	// The alternative mapping must be destroyed: external port and lifetime zero.
-	req = f.nextRequest(t)
-	if intport, extport, lifetime := binary.BigEndian.Uint16(req[4:6]), binary.BigEndian.Uint16(req[6:8]), binary.BigEndian.Uint32(req[8:12]); intport != 40000 || extport != 0 || lifetime != 0 {
-		t.Fatalf("wrong deletion request: internal port %d, external port %d, lifetime %d", intport, extport, lifetime)
+	select {
+	case req := <-f.requests:
+		t.Fatalf("unexpected extra request: %x", req)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
@@ -105,8 +105,12 @@ func TestPMPAddMappingSamePort(t *testing.T) {
 	f := newFakePMP(t, 40000)
 	p := &pmp{gw: net.IPv4(127, 0, 0, 1), c: natpmp.NewClientWithTimeout(net.IPv4(127, 0, 0, 1), 2*time.Second)}
 
-	if err := p.AddMapping("tcp", 40000, 40000, "test", 10*time.Minute); err != nil {
+	port, err := p.AddMapping("tcp", 40000, 40000, "test", 10*time.Minute)
+	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if port != 40000 {
+		t.Fatalf("wrong mapped port: got %d, want %d", port, 40000)
 	}
 	f.nextRequest(t)
 	select {

@@ -190,7 +190,7 @@ func TestStateProcessorErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tooBigInitCodeRequiredGas := tooBigInitCodeIntrinsicGas.Sum()
+		tooBigInitCodeRequiredGas := tooBigInitCodeIntrinsicGas.ExecutionGas + tooBigInitCodeIntrinsicGas.StateGas
 		if rules.IsPrague {
 			tooBigInitCodeFloorGas, err := FloorDataGas(rules, common.Address{}, nil, nil, tooBigInitCode, nil)
 			if err != nil {
@@ -2309,17 +2309,16 @@ func TestBaseFeeBurnFeeCases(t *testing.T) {
 
 	simulated := func(price *big.Int) (*Message, *types.Transaction) {
 		_, tx := legacy(price, nil)
-		return &Message{
-			From:                  sender,
-			To:                    &recipient,
-			GasLimit:              21_000,
-			GasPrice:              new(big.Int).Set(price),
-			GasFeeCap:             new(big.Int),
-			GasTipCap:             new(big.Int),
-			Value:                 new(big.Int),
-			SkipNonceChecks:       true,
-			SkipTransactionChecks: true,
-		}, tx
+		msg := &Message{
+			From:      sender,
+			To:        &recipient,
+			GasLimit:  21_000,
+			GasPrice:  new(big.Int).Set(price),
+			GasFeeCap: new(big.Int),
+			GasTipCap: new(big.Int),
+			Value:     new(big.Int),
+		}
+		return msg.SkipNonceCheck().SkipEOACheck().SkipGasLimitCapCheck(), tx
 	}
 
 	for _, price := range []*big.Int{new(big.Int), big.NewInt(1_000_000_000)} {
@@ -2557,7 +2556,7 @@ func TestBaseFeeBurnAcrossBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to get genesis state: %v", err)
 	}
-	owner = before.GetOwner(candidate)
+	owner = before.GetCandidateOwner(candidate)
 	beforeBalance := before.GetBalance(owner)
 	first, err := chain.StateAt(blocks[0].Root())
 	if err != nil {
@@ -2913,7 +2912,7 @@ func newReplayTestFixture(t *testing.T, alloc types.GenesisAlloc) *replayTestFix
 // and it skipped the historical balance bypass, which the test below covers.
 //
 // The block context carries a coinbase whose owner is recorded in the state, because the fee
-// goes to GetOwner(coinbase): with nobody recorded there both paths credit nobody, and the
+// goes to GetCandidateOwner(coinbase): with nobody recorded there both paths credit nobody, and the
 // comparison would pass on a replay that credits nobody either.
 func TestApplyTransactionForReplayMirrorsBlockProcessing(t *testing.T) {
 	var (
@@ -2923,7 +2922,7 @@ func TestApplyTransactionForReplayMirrorsBlockProcessing(t *testing.T) {
 	)
 	f := newReplayTestFixture(t, types.GenesisAlloc{sender: {Balance: big.NewInt(1000000000000000000)}})
 
-	// GetOwner reads validatorsState[coinbase].owner out of the masternode voting contract;
+	// GetCandidateOwner reads validatorsState[coinbase].owner out of the masternode voting contract;
 	// slot 1 is slotValidatorMapping["validatorsState"] (core/state/statedb_utils.go).
 	setCoinbaseOwner := func(statedb *state.StateDB) {
 		loc := state.GetLocMappingAtKey(coinbase.Hash(), 1)

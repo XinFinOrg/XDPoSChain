@@ -3,6 +3,7 @@ package countdown
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/core/types"
@@ -15,13 +16,18 @@ type TimeoutDurationHelper interface {
 }
 
 type CountdownTimer struct {
-	lock           sync.RWMutex // Protects the Initilised and stopped fields
+	lock           sync.RWMutex // Protects the Initilised, stopped and lastReset fields
+	lastReset      ResetInfo
 	resetc         chan ResetInfo
 	quitc          chan struct{} // Closed by StopTimer to stop the running loop
 	donec          chan struct{} // Closed once the stopping timer is fully stopped
 	initilised     bool
 	stopped        bool // Set by StopTimer: the timer never starts again
 	durationHelper TimeoutDurationHelper
+	// timeoutInFlight is set while OnTimeoutFn is running. A new expiry does not
+	// start another callback until this one returns, so a stalled signer cannot
+	// pile callbacks up.
+	timeoutInFlight atomic.Bool
 	// Triggered when the countdown timer timeout for the `timeoutDuration` period, it will pass current timestamp to the callback function
 	OnTimeoutFn func(time time.Time, i interface{}) error
 }
@@ -84,6 +90,7 @@ func (t *CountdownTimer) Reset(i interface{}, currentRound, highestRound types.R
 		t.lock.Unlock()
 		return
 	}
+	t.lastReset = ResetInfo{currentRound, highestRound}
 	if !t.initilised {
 		t.initilised = true
 		t.lock.Unlock()
@@ -97,6 +104,14 @@ func (t *CountdownTimer) Reset(i interface{}, currentRound, highestRound types.R
 	case t.resetc <- ResetInfo{currentRound, highestRound}:
 	case <-t.quitc:
 	}
+}
+
+// LastReset returns the rounds of the last Reset call, the ones the timeout duration is
+// computed from.
+func (t *CountdownTimer) LastReset() (currentRound, highestRound types.Round) {
+	t.lock.RLock()
+	defer t.lock.RUnlock()
+	return t.lastReset.currentRound, t.lastReset.highestRound
 }
 
 // A long running process that
@@ -114,15 +129,21 @@ func (t *CountdownTimer) startTimer(i interface{}, currentRound, highestRound ty
 			close(t.donec)
 			return
 		case <-timer.C:
-			log.Debug("Countdown time reached!")
-			go func() {
-				err := t.OnTimeoutFn(time.Now(), i)
-				if err != nil {
-					log.Error("OnTimeoutFn error", "error", err)
-				}
-				log.Debug("OnTimeoutFn processed")
-			}()
-			timer.Reset(t.durationHelper.GetTimeoutDuration(currentRound, highestRound))
+			duration := t.durationHelper.GetTimeoutDuration(currentRound, highestRound)
+			if t.timeoutInFlight.CompareAndSwap(false, true) {
+				log.Debug("Countdown time reached!")
+				go func() {
+					defer t.timeoutInFlight.Store(false)
+					err := t.OnTimeoutFn(time.Now(), i)
+					if err != nil {
+						log.Error("OnTimeoutFn error", "error", err)
+					}
+					log.Debug("OnTimeoutFn processed")
+				}()
+			} else {
+				log.Debug("Countdown timeout skipped, callback already in flight")
+			}
+			timer.Reset(duration)
 		case info := <-t.resetc:
 			currentRound = info.currentRound
 			highestRound = info.highestRound

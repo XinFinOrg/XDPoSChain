@@ -37,6 +37,7 @@ func validModernSubnetConfig() *ChainConfig {
 	cfg.TIPEpochHalvingBlock = nil
 	cfg.TIPNoHalvingMNRewardBlock = big.NewInt(0)
 	cfg.TIPSigningBlock = big.NewInt(0)
+	cfg.TIPValidatorOrderBlock = big.NewInt(0)
 	cfg.XDPoS.IsSubnet = true
 	cfg.XDPoS.NetworkName = "test-subnet"
 	cfg.XDPoS.Denom = "SUB"
@@ -80,6 +81,8 @@ func TestSubnetConfigValidation(t *testing.T) {
 		{"gap zero", func(c *ChainConfig) { c.XDPoS.Gap = 0 }, ErrInvalidEpochGap},
 		{"epoch minus gap is 1", func(c *ChainConfig) { c.XDPoS.Epoch, c.XDPoS.Gap = 3, 2 }, ErrInvalidSubnetConfig},
 		{"tip signing nil", func(c *ChainConfig) { c.TIPSigningBlock = nil }, ErrInvalidSubnetConfig},
+		{"validator order nil", func(c *ChainConfig) { c.TIPValidatorOrderBlock = nil }, ErrInvalidSubnetConfig},
+		{"validator order past genesis", func(c *ChainConfig) { c.TIPValidatorOrderBlock = big.NewInt(1) }, ErrInvalidSubnetConfig},
 		{"no halving nil", func(c *ChainConfig) { c.TIPNoHalvingMNRewardBlock = nil }, ErrInvalidSubnetConfig},
 		{"no halving nonzero", func(c *ChainConfig) {
 			c.TIPNoHalvingMNRewardBlock = big.NewInt(1)

@@ -59,6 +59,11 @@ func setupQueueAdmissionPool(t *testing.T, accountQueue, globalSlots, globalQueu
 		t.Fatalf("failed to init pool: %v", err)
 	}
 	t.Cleanup(func() { pool.Close() })
+	t.Cleanup(func() {
+		if err := validatePoolInternals(pool); err != nil {
+			t.Errorf("pool internals invalid: %v", err)
+		}
+	})
 	<-pool.initDoneCh
 
 	return pool
@@ -95,10 +100,10 @@ func TestQueueAdmissionAllowsExecutableBurst(t *testing.T) {
 	}
 }
 
-// Tests that 100 transactions added in reverse nonce order are not rejected:
-// the highest nonces are evicted instead of leaving the account stuck behind
-// a gap.
-func TestQueueAdmissionReverseBurstKeepsLowestNonces(t *testing.T) {
+// Tests that 100 transactions added in reverse nonce order are all admitted
+// and promoted: the batch is processed from the gap filler up, so every
+// transaction joins the executable run before the bound is measured.
+func TestQueueAdmissionReverseBurstKeepsExecutableRun(t *testing.T) {
 	t.Parallel()
 
 	pool := setupQueueLimitPool(t, 64)
@@ -113,11 +118,11 @@ func TestQueueAdmissionReverseBurstKeepsLowestNonces(t *testing.T) {
 			t.Fatalf("tx %d (nonce %d) rejected: %v", i, 99-i, err)
 		}
 	}
-	if pending, queued := pool.Stats(); pending != 65 || queued != 0 {
-		t.Fatalf("pool stats = (%d pending, %d queued), want (65, 0)", pending, queued)
+	if pending, queued := pool.Stats(); pending != len(txs) || queued != 0 {
+		t.Fatalf("pool stats = (%d pending, %d queued), want (%d, 0)", pending, queued, len(txs))
 	}
-	if got := pool.all.Count(); got != 65 {
-		t.Fatalf("total transaction mismatch: have %d, want 65", got)
+	if got := pool.all.Count(); got != len(txs) {
+		t.Fatalf("total transaction mismatch: have %d, want %d", got, len(txs))
 	}
 }
 
@@ -293,7 +298,8 @@ func TestQueueAdmissionValidatesRejectedTx(t *testing.T) {
 
 // Tests that a replacement accepted while the pool is globally full stays in
 // the pool after promotion, even though the insertion evicts the cheapest
-// queued transaction and the account queue then needs trimming.
+// queued transaction and the account queue then needs trimming. Every
+// transaction this batch loses is reported back instead of returning nil.
 func TestQueueAdmissionKeepsReplacementAfterGlobalEviction(t *testing.T) {
 	t.Parallel()
 
@@ -311,9 +317,18 @@ func TestQueueAdmissionKeepsReplacementAfterGlobalEviction(t *testing.T) {
 	replacement := pricedTransaction(8, 100000, big.NewInt(900000000), key)
 	batch = append(batch, replacement)
 
-	for i, err := range pool.Add(batch, true) {
+	errs := pool.Add(batch, true)
+	for i, err := range errs {
+		nonce := batch[i].Nonce()
+		lost := nonce == 0 || nonce == 5 || nonce == 6 || nonce == 7
+		if lost {
+			if !errors.Is(err, txpool.ErrAccountLimitExceeded) {
+				t.Fatalf("tx %d (nonce %d): err = %v, want %v", i, nonce, err, txpool.ErrAccountLimitExceeded)
+			}
+			continue
+		}
 		if err != nil {
-			t.Fatalf("tx %d (nonce %d) rejected: %v", i, batch[i].Nonce(), err)
+			t.Fatalf("tx %d (nonce %d) rejected: %v", i, nonce, err)
 		}
 	}
 	if !pool.Has(replacement.Hash()) {
@@ -514,10 +529,11 @@ func TestQueueAdmissionRechecksQueueAfterEviction(t *testing.T) {
 	}
 }
 
-// Tests that a transaction whose insertion makes a globally full pool discard
-// the executable prefix of its own account is reported as rejected: losing
-// the prefix pushes the queue over AccountQueue, and the caller must see the
-// refusal instead of promotion silently dropping the highest nonce.
+// Tests that both transactions lost when a globally full pool discards the
+// executable prefix of an account are reported back: the evicted prefix entry
+// (nonce 0) and the incoming transaction (nonce 6) that no longer fits the
+// gapped bound afterwards. A nil result would promise a transaction that is
+// not in the pool.
 func TestQueueAdmissionRejectsAfterPrefixEviction(t *testing.T) {
 	t.Parallel()
 
@@ -536,9 +552,9 @@ func TestQueueAdmissionRejectsAfterPrefixEviction(t *testing.T) {
 	}
 	errs := pool.Add(batch, true)
 	for i, err := range errs {
-		if nonces[i] == 6 {
+		if nonces[i] == 0 || nonces[i] == 6 {
 			if !errors.Is(err, txpool.ErrAccountLimitExceeded) {
-				t.Fatalf("nonce 6: err = %v, want %v", err, txpool.ErrAccountLimitExceeded)
+				t.Fatalf("nonce %d: err = %v, want %v", nonces[i], err, txpool.ErrAccountLimitExceeded)
 			}
 			continue
 		}

@@ -1368,7 +1368,7 @@ func (s *StateDB) Commit(block uint64, deleteEmptyObjects bool) (common.Hash, er
 // - Add coinbase to access list (EIP-3651)
 // - Reset transient storage (EIP-1153)
 func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, dst *common.Address, precompiles []common.Address, list types.AccessList) {
-	if rules.IsEIP1559 {
+	if rules.IsEIP1559 || rules.IsAmsterdam {
 		// Clear out any leftover from previous executions
 		al := newAccessList()
 		s.accessList = al
@@ -1424,15 +1424,6 @@ func (s *StateDB) AddressInAccessList(addr common.Address) bool {
 // SlotInAccessList returns true if the given (address, slot)-tuple is in the access list.
 func (s *StateDB) SlotInAccessList(addr common.Address, slot common.Hash) (addressPresent bool, slotPresent bool) {
 	return s.accessList.Contains(addr, slot)
-}
-
-func (s *StateDB) GetOwner(candidate common.Address) common.Address {
-	slot := slotValidatorMapping["validatorsState"]
-	// validatorsState[_candidate].owner;
-	locValidatorsState := GetLocMappingAtKey(candidate.Hash(), slot)
-	locCandidateOwner := locValidatorsState.Add(locValidatorsState, new(big.Int).SetUint64(uint64(0)))
-	ret := s.GetState(common.MasternodeVotingSMCBinary, common.BigToHash(locCandidateOwner))
-	return common.HexToAddress(ret.Hex())
 }
 
 // copySet returns a deep-copied set.

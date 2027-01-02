@@ -300,10 +300,32 @@ func discv4Test(ctx *cli.Context) error {
 	if !ctx.IsSet(remoteEnodeFlag.Name) {
 		return fmt.Errorf("missing -%v", remoteEnodeFlag.Name)
 	}
-	v4test.Remote = ctx.String(remoteEnodeFlag.Name)
+	remote, err := resolveV4TestRemote(ctx.String(remoteEnodeFlag.Name))
+	if err != nil {
+		return err
+	}
+	v4test.Remote = remote
 	v4test.Listen1 = ctx.String(testListen1Flag.Name)
 	v4test.Listen2 = ctx.String(testListen2Flag.Name)
 	return runTests(ctx, v4test.AllTests)
+}
+
+// resolveV4TestRemote resolves a hostname-based enode URL for the discv4 test
+// suite. v4test parses the remote again and applies loopback defaults to nodes
+// without an IP, so the hostname must be resolved before the string is passed on.
+func resolveV4TestRemote(remote string) (string, error) {
+	if !strings.HasPrefix(remote, "enode://") {
+		return remote, nil // enr: remotes are handled by v4test
+	}
+	n, err := enode.ParseV4(remote)
+	if err != nil {
+		return "", err
+	}
+	n, err = resolveNodeHostname(n)
+	if err != nil {
+		return "", err
+	}
+	return n.WithHostname("").String(), nil // keep the resolved IP in the URL
 }
 
 // startV4 starts an ephemeral discovery V4 node.
@@ -445,7 +467,11 @@ func parseBootnodes(ctx *cli.Context) ([]*enode.Node, error) {
 	nodes := make([]*enode.Node, len(s))
 	var err error
 	for i, record := range s {
-		nodes[i], err = parseNode(record)
+		if strings.HasPrefix(record, "enode://") {
+			nodes[i], err = enode.ParseV4(record)
+		} else {
+			nodes[i], err = parseNode(record)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("invalid bootstrap node: %v", err)
 		}
@@ -464,6 +490,10 @@ func (api *discv4API) LookupRandom(n int) (ns []*enode.Node) {
 		ns = append(ns, it.Node())
 	}
 	return ns
+}
+
+func (api *discv4API) Buckets() [][]discover.BucketNode {
+	return api.host.TableBuckets()
 }
 
 func (api *discv4API) Self() *enode.Node {
@@ -609,6 +639,10 @@ func loadNodeFile(path string) ([]*enode.Node, error) {
 			continue
 		}
 		n, err := enode.ParseV4(line)
+		if err != nil {
+			return nil, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+		}
+		n, err = resolveNodeHostname(n)
 		if err != nil {
 			return nil, fmt.Errorf("%s:%d: %w", path, lineNo, err)
 		}

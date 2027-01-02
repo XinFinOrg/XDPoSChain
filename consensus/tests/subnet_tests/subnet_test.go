@@ -382,8 +382,8 @@ func TestSubnetPenaltyLifecycle(t *testing.T) {
 	if !slices.Equal(gotPens2, []common.Address{penalized}) {
 		t.Fatalf("epoch 2 penalties (carry-over) = %v, want [%s]", gotPens2, penalized.Hex())
 	}
-	if gotPrev := h.engine.EngineV2.GetPreviousPenaltyByHash(h.bc, sw2.Hash(), 1); !slices.Equal(gotPrev, []common.Address{penalized}) {
-		t.Fatalf("GetPreviousPenaltyByHash(limit=1) = %v, want [%s]", gotPrev, penalized.Hex())
+	if gotPrev, err := h.engine.EngineV2.GetPreviousPenaltyByHash(h.bc, sw2.Hash(), 1); err != nil || !slices.Equal(gotPrev, []common.Address{penalized}) {
+		t.Fatalf("GetPreviousPenaltyByHash(limit=1) = %v, %v, want [%s]", gotPrev, err, penalized.Hex())
 	}
 }
 

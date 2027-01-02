@@ -88,18 +88,17 @@ func CallContractWithState(call ethereum.CallMsg, chain consensus.ChainContext, 
 
 	// Execute the call.
 	msg := &Message{
-		From:                  call.From,
-		To:                    call.To,
-		Value:                 call.Value,
-		GasLimit:              call.Gas,
-		GasPrice:              call.GasPrice,
-		GasFeeCap:             call.GasFeeCap,
-		GasTipCap:             call.GasTipCap,
-		Data:                  call.Data,
-		AccessList:            call.AccessList,
-		SkipNonceChecks:       true,
-		SkipTransactionChecks: true,
+		From:       call.From,
+		To:         call.To,
+		Value:      call.Value,
+		GasLimit:   call.Gas,
+		GasPrice:   call.GasPrice,
+		GasFeeCap:  call.GasFeeCap,
+		GasTipCap:  call.GasTipCap,
+		Data:       call.Data,
+		AccessList: call.AccessList,
 	}
+	msg.SkipNonceCheck().SkipEOACheck().SkipGasLimitCapCheck()
 	feeCapacity := statedb.GetTRC21FeeCapacityFromState()
 	if msg.To != nil {
 		if value, ok := feeCapacity[*msg.To]; ok {

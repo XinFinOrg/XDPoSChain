@@ -212,6 +212,29 @@ func TestNonceIncOnCreate(t *testing.T) {
 	}
 }
 
+// TestNonceIncOnCreateWithoutFrame pins that a creator nonce recorded before
+// its frame opens survives the halted frame's revert.
+func TestNonceIncOnCreateWithoutFrame(t *testing.T) {
+	const opCREATE = 0xf0
+
+	tr := &testTracer{t: t}
+	wr, err := WrapWithJournal(&Hooks{OnNonceChange: tr.OnNonceChange})
+	if err != nil {
+		t.Fatalf("failed to wrap test tracer: %v", err)
+	}
+
+	addr := common.HexToAddress("0x1234")
+	{
+		wr.OnNonceChangeV2(addr, 0, 1, NonceChangeContractCreator)
+		wr.OnEnter(0, opCREATE, addr, addr, nil, 1000, big.NewInt(0))
+		wr.OnExit(0, nil, 1000, errors.New("out of gas"), true)
+	}
+
+	if tr.nonce != 1 {
+		t.Fatalf("unexpected nonce: %v", tr.nonce)
+	}
+}
+
 // TestNonceIncOnCreateParentReverts checks that the creator's nonce increment
 // from CREATE survives the CREATE frame's own revert but is properly reverted
 // when the parent call frame reverts.
@@ -351,4 +374,103 @@ func (t *tracerAllHooks) hooks() *Hooks {
 		hooksValue.Field(i).Set(hookMethod)
 	}
 	return h
+}
+
+// TestJournalV1V2HookDispatch pins every V1/V2 enter and exit hook combination:
+// V2 hooks take precedence when both are registered, and every frame, including
+// one without a usable enter or exit hook of its own, journals state changes
+// and rolls back a reverted frame.
+func TestJournalV1V2HookDispatch(t *testing.T) {
+	addr := common.HexToAddress("0x1234")
+	slot := common.Hash{1}
+	for _, enter := range []string{"v1", "v2", "both", "none"} {
+		for _, exit := range []string{"v1", "v2", "both", "none"} {
+			t.Run(enter+"/"+exit, func(t *testing.T) {
+				tr := &testTracer{t: t}
+				var calls struct{ v1Enter, v2Enter, v1Exit, v2Exit int }
+				hooks := &Hooks{
+					OnBalanceChange: tr.OnBalanceChange,
+					OnNonceChange:   tr.OnNonceChange,
+					OnCodeChange:    tr.OnCodeChange,
+					OnStorageChange: tr.OnStorageChange,
+				}
+				if enter == "v1" || enter == "both" {
+					hooks.OnEnter = func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) {
+						calls.v1Enter++
+					}
+				}
+				if enter == "v2" || enter == "both" {
+					hooks.OnEnterV2 = func(int, byte, common.Address, common.Address, []byte, Gas, *big.Int) {
+						calls.v2Enter++
+					}
+				}
+				if exit == "v1" || exit == "both" {
+					hooks.OnExit = func(int, []byte, uint64, error, bool) {
+						calls.v1Exit++
+					}
+				}
+				if exit == "v2" || exit == "both" {
+					hooks.OnExitV2 = func(int, []byte, Gas, error, bool) {
+						calls.v2Exit++
+					}
+				}
+				wrapped, err := WrapWithJournal(hooks)
+				if err != nil {
+					t.Fatalf("failed to wrap hooks: %v", err)
+				}
+
+				wrapped.EmitEnter(0, 0, addr, addr, nil, Gas{Execution: 1000}, big.NewInt(0))
+				wrapped.OnBalanceChange(addr, big.NewInt(0), big.NewInt(100), BalanceChangeUnspecified)
+				wrapped.OnStorageChange(addr, slot, common.Hash{}, common.Hash{2})
+				wrapped.EmitEnter(1, 0, addr, addr, nil, Gas{Execution: 500}, big.NewInt(0))
+				wrapped.OnBalanceChange(addr, big.NewInt(100), big.NewInt(200), BalanceChangeUnspecified)
+				wrapped.OnStorageChange(addr, slot, common.Hash{2}, common.Hash{3})
+				wrapped.OnNonceChangeV2(addr, 0, 1, NonceChangeEoACall)
+				wrapped.OnCodeChange(addr, common.Hash{}, nil, common.Hash{}, []byte{1, 2, 3})
+				wrapped.EmitExit(1, nil, Gas{Execution: 500}, Gas{Execution: 200}, errors.New("revert"), true)
+				wrapped.EmitExit(0, nil, Gas{Execution: 1000}, Gas{Execution: 900}, nil, false)
+
+				if tr.bal.Cmp(big.NewInt(100)) != 0 {
+					t.Fatalf("unexpected balance after revert: %v", tr.bal)
+				}
+				if tr.nonce != 0 {
+					t.Fatalf("unexpected nonce after revert: %d", tr.nonce)
+				}
+				if len(tr.code) != 0 {
+					t.Fatalf("unexpected code after revert: %x", tr.code)
+				}
+				if got := tr.storage[slot]; got != (common.Hash{2}) {
+					t.Fatalf("unexpected storage after revert: got %v, want %v", got, common.Hash{2})
+				}
+				switch enter {
+				case "v1":
+					if calls.v1Enter != 2 || calls.v2Enter != 0 {
+						t.Fatalf("enter calls: v1=%d v2=%d, want v1=2 v2=0", calls.v1Enter, calls.v2Enter)
+					}
+				case "v2", "both":
+					if calls.v1Enter != 0 || calls.v2Enter != 2 {
+						t.Fatalf("enter calls: v1=%d v2=%d, want v1=0 v2=2", calls.v1Enter, calls.v2Enter)
+					}
+				default:
+					if calls.v1Enter != 0 || calls.v2Enter != 0 {
+						t.Fatalf("unexpected enter calls: v1=%d v2=%d", calls.v1Enter, calls.v2Enter)
+					}
+				}
+				switch exit {
+				case "v1":
+					if calls.v1Exit != 2 || calls.v2Exit != 0 {
+						t.Fatalf("exit calls: v1=%d v2=%d, want v1=2 v2=0", calls.v1Exit, calls.v2Exit)
+					}
+				case "v2", "both":
+					if calls.v1Exit != 0 || calls.v2Exit != 2 {
+						t.Fatalf("exit calls: v1=%d v2=%d, want v1=0 v2=2", calls.v1Exit, calls.v2Exit)
+					}
+				default:
+					if calls.v1Exit != 0 || calls.v2Exit != 0 {
+						t.Fatalf("unexpected exit calls: v1=%d v2=%d", calls.v1Exit, calls.v2Exit)
+					}
+				}
+			})
+		}
+	}
 }

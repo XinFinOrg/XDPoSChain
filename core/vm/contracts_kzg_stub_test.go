@@ -188,7 +188,7 @@ func TestKZGPointEvaluationStubFails(t *testing.T) {
 			if !errors.Is(err, errKZGUnsupported) {
 				t.Fatalf("0x0a call with %s returned %v, want %v", test.name, err, errKZGUnsupported)
 			}
-			if leftOverGas.RegularGas != 0 {
+			if leftOverGas.ExecutionGas != 0 {
 				t.Fatalf("expected all gas to be consumed, leftOverGas = %d", leftOverGas)
 			}
 		})

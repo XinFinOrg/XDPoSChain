@@ -216,6 +216,29 @@ func TestUDPv4_resolveReturnsNilWhenUnresolved(t *testing.T) {
 	}
 }
 
+func TestUDPv4_requestENRWithoutAddress(t *testing.T) {
+	testshort.Skip(t)
+
+	test := newUDPTest(t)
+	defer test.close()
+
+	test.pipe.mu.Lock()
+	queued := len(test.pipe.queue)
+	test.pipe.mu.Unlock()
+
+	node := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	if _, err := test.udp.RequestENR(node); !errors.Is(err, errNoAddress) {
+		t.Fatalf("RequestENR error: have %v, want %v", err, errNoAddress)
+	}
+
+	test.pipe.mu.Lock()
+	sent := len(test.pipe.queue) - queued
+	test.pipe.mu.Unlock()
+	if sent != 0 {
+		t.Fatalf("%d packets were sent to a node without an address", sent)
+	}
+}
+
 func TestUDPv4_resolveReturnsNilWhenLookupMisses(t *testing.T) {
 	testshort.Skip(t)
 
@@ -348,12 +371,12 @@ func TestUDPv4_findnode(t *testing.T) {
 		n := wrapNode(enode.NewV4(&key.PublicKey, ip, 0, 2000))
 		// Ensure half of table content isn't verified live yet.
 		if i > numCandidates/2 {
-			n.livenessChecks = 1
+			n.isValidatedLive = true
 			live[n.ID()] = true
 		}
 		nodes.push(n, numCandidates)
 	}
-	fillTable(test.table, nodes.entries)
+	fillTable(test.table, nodes.entries, false)
 
 	// ensure there's a bond with the test node,
 	// findnode won't be accepted otherwise.
@@ -400,7 +423,7 @@ func TestUDPv4_findnodeMultiReply(t *testing.T) {
 	// queue a pending findnode request
 	resultc, errc := make(chan []*node, 1), make(chan error, 1)
 	go func() {
-		rid := encodePubkey(&test.remotekey.PublicKey).id()
+		rid := v4wire.EncodePubkey(&test.remotekey.PublicKey).ID()
 		ns, err := test.udp.findnode(rid, test.remoteaddr, testTarget)
 		if err != nil && len(ns) == 0 {
 			errc <- err
@@ -483,7 +506,7 @@ func TestUDPv4_successfulPing(t *testing.T) {
 	testshort.Skip(t)
 	test := newUDPTest(t)
 	added := make(chan *node, 1)
-	test.table.nodeAddedHook = func(n *node) { added <- n }
+	test.table.nodeAddedHook = func(b *bucket, n *node) { added <- n }
 	defer test.close()
 
 	// The remote side sends a ping packet to initiate the exchange.
@@ -527,7 +550,7 @@ func TestUDPv4_successfulPing(t *testing.T) {
 	// pong packet.
 	select {
 	case n := <-added:
-		rid := encodePubkey(&test.remotekey.PublicKey).id()
+		rid := v4wire.EncodePubkey(&test.remotekey.PublicKey).ID()
 		if n.ID() != rid {
 			t.Errorf("node has wrong ID: got %v, want %v", n.ID(), rid)
 		}

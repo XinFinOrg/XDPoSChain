@@ -1,11 +1,13 @@
 package engine_v2
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math"
+	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -13,6 +15,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"golang.org/x/sync/errgroup"
 )
 
 func (x *XDPoS_v2) timeoutHandler(blockChainReader consensus.ChainReader, timeout *types.Timeout) error {
@@ -244,6 +247,16 @@ func isBlankTC(timeoutCert *types.TimeoutCert) bool {
 // of the head. Callers drop the certificate, not the QC.
 var errGapNumberOutOfWindow = errors.New("timeout certificate gap number out of window")
 
+// errTCRoundOutOfWindow marks a TC whose round is far behind the node's current
+// round (more than 3 epochs back). Callers drop the certificate, not the QC.
+var errTCRoundOutOfWindow = errors.New("timeout certificate round out of window")
+
+// isTCOutOfWindow reports a TC rejected by the gap or round window gate before
+// snapshot or epoch-history lookups.
+func isTCOutOfWindow(err error) bool {
+	return errors.Is(err, errGapNumberOutOfWindow) || errors.Is(err, errTCRoundOutOfWindow)
+}
+
 // isLocalTCFailure reports a TC failure caused by this node's own chain or
 // database. verifyTC must keep wrapping these with %w, or callers drop the QC
 // along with the certificate.
@@ -252,12 +265,37 @@ func isLocalTCFailure(err error) bool {
 		errors.Is(err, consensus.ErrGapSnapshotUnavailable)
 }
 
-// tcGapNumberInWindow bounds the peer-supplied gap before verifyTC resolves a
-// snapshot for it: zero or a gap block of this schedule, at or below the head,
-// within the epoch*3 window Bfter.Timeout applies. A gap above the head has no
-// canonical header, and that snapshot miss is not the drop sentinel. Without a
-// head only the schedule judgement runs.
-func (x *XDPoS_v2) tcGapNumberInWindow(chain consensus.ChainReader, gap uint64) bool {
+// tcRoundInWindow bounds a peer-supplied TC round before verifyTC walks
+// historical epochs in getTCEpochInfo. A TC more than Epoch*3 rounds behind
+// max(relayRound, headRound) cannot advance the node's round and matches the
+// 3-epoch reach of gapNumberInWindow.
+func (x *XDPoS_v2) tcRoundInWindow(chain consensus.ChainReader, round types.Round) bool {
+	if x.config == nil || x.config.Epoch == 0 || x.config.Epoch > math.MaxUint64/3 {
+		return true
+	}
+	refRound := types.Round(x.relayRound.Load())
+	if x.config.V2 != nil && x.config.V2.SwitchBlock != nil {
+		if header := chain.CurrentHeader(); header != nil && header.Number != nil {
+			if headRound, err := x.GetRoundNumber(header); err == nil && headRound > refRound {
+				refRound = headRound
+			}
+		}
+	}
+	window := types.Round(x.config.Epoch * 3)
+	if refRound <= window {
+		return true
+	}
+	return round >= refRound-window
+}
+
+// gapNumberInWindow bounds a peer-supplied gap before verifyTC,
+// VerifyVoteMessage or VerifyTimeoutMessage resolves a snapshot for it: zero
+// or a gap block of this schedule, at or below the head and at most epoch*3
+// below it. It is stricter than the window Bfter.Vote and Bfter.Timeout apply,
+// which also admits a gap up to epoch*3 above the head: a gap above the head
+// has no canonical header, and that snapshot miss is not the drop sentinel.
+// Without a head only the schedule judgement runs.
+func (x *XDPoS_v2) gapNumberInWindow(chain consensus.ChainReader, gap uint64) bool {
 	if _, ok := x.config.GapTrigger(); !ok {
 		return true
 	}
@@ -289,9 +327,14 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 		return utils.ErrInvalidTC
 	}
 	// Bound the peer-controlled gap before the snapshot lookup reads a header for it
-	if !x.tcGapNumberInWindow(chain, timeoutCert.GapNumber) {
+	if !x.gapNumberInWindow(chain, timeoutCert.GapNumber) {
 		log.Debug("[verifyTC] Disqualified TC, gap number is not a gap block within reach of the head", "tcGapNumber", timeoutCert.GapNumber, "tcRound", timeoutCert.Round)
 		return errGapNumberOutOfWindow
+	}
+	// Bound the peer-controlled round before getTCEpochInfo walks back through historical epochs
+	if !x.tcRoundInWindow(chain, timeoutCert.Round) {
+		log.Debug("[verifyTC] Disqualified TC, round is too far behind current round", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber)
+		return errTCRoundOutOfWindow
 	}
 
 	snap, err := x.getSnapshot(chain, timeoutCert.GapNumber, true)
@@ -310,14 +353,12 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 	})
 	signatures, duplicates, err := RecoverUniqueSigners(signedTimeoutObj, timeoutCert.Signatures)
 	if err != nil {
-		log.Error("[verifyTC] Error while getting unique signatures", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(timeoutCert.Signatures), "error", err)
+		utils.SigFaultLog(err, log.Error)("[verifyTC] Error while getting unique signatures", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(timeoutCert.Signatures), "error", err)
 		return err
 	}
 
 	if len(duplicates) != 0 {
-		for _, d := range duplicates {
-			log.Warn("[verifyQC] duplicated signature in QC", "duplicate", common.Bytes2Hex(d))
-		}
+		log.Warn("[verifyTC] duplicated signatures in TC", "count", len(duplicates), "tcRound", timeoutCert.Round)
 	}
 
 	epochInfo, err := x.getTCEpochInfo(chain, timeoutCert.Round)
@@ -331,35 +372,30 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 		return utils.ErrInvalidTCSignatures
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(len(signatures))
-
-	var mutex sync.Mutex
-	var haveError error
-
-	for _, signature := range signatures {
-		go func(sig types.Signature) {
-			defer wg.Done()
-			verified, _, err := x.verifyMsgSignature(signedTimeoutObj, sig, epochInfo.Masternodes)
-			if err != nil || !verified {
-				log.Error("[verifyTC] Error or verification failure", "signature", sig, "error", err)
-				mutex.Lock() // Lock before accessing haveError
-				if haveError == nil {
-					if err != nil {
-						log.Error("[verifyTC] Error while verfying TC message signatures", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(signatures), "error", err)
-						haveError = fmt.Errorf("error while verifying TC message signatures, %s", err)
-					} else {
-						log.Warn("[verifyTC] Signature not verified doing TC verification", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(signatures))
-						haveError = errors.New("fail to verify TC due to signature mis-match")
-					}
-				}
-				mutex.Unlock() // Unlock after modifying haveError
+	// At most NumCPU goroutines run at once. After the first signature that
+	// fails, the rest return on the cancelled context without recovering, so
+	// a bad TC costs few recoveries; each still starts a goroutine, and a
+	// throttled warning held back is still logged at Debug.
+	eg, ctx := errgroup.WithContext(context.Background())
+	eg.SetLimit(runtime.NumCPU())
+	for _, sig := range signatures {
+		eg.Go(func() error {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-		}(signature)
+			verified, _, err := x.verifyMsgSignature(signedTimeoutObj, sig, epochInfo.Masternodes)
+			if err != nil {
+				return fmt.Errorf("error while verifying TC message signatures, %w", err)
+			}
+			if !verified {
+				return fmt.Errorf("fail to verify TC due to signature mis-match: %w", utils.ErrSignerNotMasternode)
+			}
+			return nil
+		})
 	}
-	wg.Wait()
-	if haveError != nil {
-		return haveError
+	if err := eg.Wait(); err != nil {
+		utils.SigFaultLog(err, log.Warn)("[verifyTC] TC signature verification failed", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(signatures), "error", err)
+		return err
 	}
 	return nil
 }
@@ -451,6 +487,10 @@ func (x *XDPoS_v2) OnCountdownTimeout(time time.Time, chain interface{}) error {
 	// above can be stale by now: the engine may have shut down while this
 	// callback was waiting for the lock.
 	if x.quitClosed() {
+		return nil
+	}
+	// A rewind to or below the v2 switch block leaves the timer running with no highestQC to send.
+	if !x.isInitilised {
 		return nil
 	}
 

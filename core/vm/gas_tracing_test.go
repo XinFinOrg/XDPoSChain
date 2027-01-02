@@ -17,6 +17,8 @@
 package vm
 
 import (
+	"errors"
+	"math/big"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
@@ -58,7 +60,7 @@ func runGasEvents(t *testing.T, code map[common.Address][]byte, target common.Ad
 	if v2Only {
 		hooks.OnGasChangeV2 = func(old, new tracing.Gas, reason tracing.GasChangeReason) {
 			events = append(events, gasEvent{
-				old: old.Regular, new: new.Regular,
+				old: old.Execution, new: new.Execution,
 				oldState: old.State, newState: new.State,
 				reason: reason,
 			})
@@ -159,7 +161,7 @@ func runGasSite(t *testing.T, v2Only bool, fn func(evm *EVM, statedb StateDB)) [
 	if v2Only {
 		hooks.OnGasChangeV2 = func(old, new tracing.Gas, reason tracing.GasChangeReason) {
 			events = append(events, gasEvent{
-				old: old.Regular, new: new.Regular,
+				old: old.Execution, new: new.Execution,
 				oldState: old.State, newState: new.State,
 				reason: reason,
 			})
@@ -279,7 +281,7 @@ func zeroState(events []gasEvent) []gasEvent {
 func TestGasTracingV2CarriesStateDimension(t *testing.T) {
 	caller := common.HexToAddress("0xaaaa")
 	callee := common.HexToAddress("0xcccc")
-	budget := GasBudget{RegularGas: 100_000, StateGas: 7}
+	budget := GasBudget{ExecutionGas: 100_000, StateGas: 7}
 	initcode := []byte{byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(RETURN)}
 	failing := []gasEvent{
 		evs(0, 100_000, 0, 7, tracing.GasChangeCallInitialBalance),
@@ -357,14 +359,14 @@ func TestGasTracingV2CarriesStateDimension(t *testing.T) {
 // TestGasTracingV2OpcodeStateCharge pins that an opcode paying state gas
 // reports the reservoir movement. The old side is the budget before the
 // charge, so the event exposes the debit; reconstructing the result from the
-// regular cost would repeat the post-charge reservoir on both sides and hide
+// execution cost would repeat the post-charge reservoir on both sides and hide
 // it.
 func TestGasTracingV2OpcodeStateCharge(t *testing.T) {
 	var events []gasEvent
 	hooks := &tracing.Hooks{
 		OnGasChangeV2: func(old, new tracing.Gas, reason tracing.GasChangeReason) {
 			events = append(events, gasEvent{
-				old: old.Regular, new: new.Regular,
+				old: old.Execution, new: new.Execution,
 				oldState: old.State, newState: new.State,
 				reason: reason,
 			})
@@ -406,6 +408,298 @@ func TestGasTracingV2OpcodeStateCharge(t *testing.T) {
 		t.Errorf("reason mismatch: have %v, want %v", sstore.reason, tracing.GasChangeCallOpCode)
 	}
 	if sstore.new >= sstore.old {
-		t.Errorf("regular dimension did not move: %d -> %d", sstore.old, sstore.new)
+		t.Errorf("execution dimension did not move: %d -> %d", sstore.old, sstore.new)
+	}
+}
+
+// TestCaptureTopFrameHaltSkipsUnchangedTracingBalances pins that the synthetic
+// top-frame halt compares the tracing balances, not the internal usage
+// counters: a rejection whose two dimensions end where they started emits no
+// zero-value failed-execution event, but still enters and exits once.
+func TestCaptureTopFrameHaltSkipsUnchangedTracingBalances(t *testing.T) {
+	statedb := newCallGasTestStateDB(t)
+	evm := newCallGasTestEVM(t, statedb, params.Rules{IsEIP150: true, IsEIP158: true})
+	var (
+		events        []gasEvent
+		enters, exits int
+	)
+	evm.Config.Tracer = &tracing.Hooks{
+		OnEnter: func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) { enters++ },
+		OnExit:  func(int, []byte, uint64, error, bool) { exits++ },
+		OnGasChangeV2: func(old, next tracing.Gas, reason tracing.GasChangeReason) {
+			events = append(events, gasEvent{
+				old: old.Execution, new: next.Execution,
+				oldState: old.State, newState: next.State,
+				reason: reason,
+			})
+		},
+	}
+	entry := NewGasBudget(100_000, 7)
+	exit := entry
+	exit.UsedExecutionGas = 5
+	exit.UsedStateGas = 3
+	evm.CaptureTopFrameHalt(CALL, common.Address{}, common.HexToAddress("0xdead"), nil, entry, exit, new(big.Int), ErrOutOfGas)
+
+	want := []gasEvent{
+		evs(100_000, 0, 7, 0, tracing.GasChangeTxGasForwarded),
+		evs(0, 100_000, 0, 7, tracing.GasChangeCallInitialBalance),
+		evs(100_000, 0, 7, 0, tracing.GasChangeCallLeftOverReturned),
+		evs(0, 100_000, 0, 7, tracing.GasChangeCallLeftOverRefunded),
+	}
+	checkGasEvents(t, "halt", events, want)
+	if enters != 1 || exits != 1 {
+		t.Errorf("trace frames: %d enter, %d exit; want one balanced top-level frame", enters, exits)
+	}
+}
+
+// TestCaptureTopFrameHaltSkipsZeroForwardedDebit pins that a halt with an empty
+// entry budget emits no zero-to-zero GasChangeTxGasForwarded event.
+func TestCaptureTopFrameHaltSkipsZeroForwardedDebit(t *testing.T) {
+	statedb := newCallGasTestStateDB(t)
+	evm := newCallGasTestEVM(t, statedb, params.Rules{IsEIP150: true, IsEIP158: true})
+	var events []gasEvent
+	evm.Config.Tracer = &tracing.Hooks{
+		OnGasChangeV2: func(old, next tracing.Gas, reason tracing.GasChangeReason) {
+			events = append(events, gasEvent{
+				old: old.Execution, new: next.Execution,
+				oldState: old.State, newState: next.State,
+				reason: reason,
+			})
+		},
+	}
+	evm.CaptureTopFrameHalt(CALL, common.Address{}, common.HexToAddress("0xdead"), nil, GasBudget{}, GasBudget{}, new(big.Int), ErrOutOfGas)
+	for _, event := range events {
+		if event.reason == tracing.GasChangeTxGasForwarded {
+			t.Fatalf("zero-budget halt emitted forwarded debit: %+v", events)
+		}
+	}
+}
+
+// TestCaptureTopFrameHaltStateRollback pins that a halt reports the state
+// reservoir change together with the execution gas it burns in the
+// failed-execution movement.
+func TestCaptureTopFrameHaltStateRollback(t *testing.T) {
+	tests := []struct {
+		name        string
+		entry, exit GasBudget
+		want        []gasEvent
+	}{
+		{
+			name:  "state refill",
+			entry: NewGasBudget(100_000, 7),
+			exit:  GasBudget{StateGas: 9},
+			want: []gasEvent{
+				evs(100_000, 0, 7, 0, tracing.GasChangeTxGasForwarded),
+				evs(0, 100_000, 0, 7, tracing.GasChangeCallInitialBalance),
+				evs(100_000, 0, 7, 9, tracing.GasChangeCallFailedExecution),
+				evs(0, 0, 9, 0, tracing.GasChangeCallLeftOverReturned),
+				evs(0, 0, 0, 9, tracing.GasChangeCallLeftOverRefunded),
+			},
+		},
+		{
+			name:  "reversed state refund",
+			entry: NewGasBudget(100_000, 9),
+			exit:  GasBudget{StateGas: 7},
+			want: []gasEvent{
+				evs(100_000, 0, 9, 0, tracing.GasChangeTxGasForwarded),
+				evs(0, 100_000, 0, 9, tracing.GasChangeCallInitialBalance),
+				evs(100_000, 0, 9, 7, tracing.GasChangeCallFailedExecution),
+				evs(0, 0, 7, 0, tracing.GasChangeCallLeftOverReturned),
+				evs(0, 0, 0, 7, tracing.GasChangeCallLeftOverRefunded),
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			statedb := newCallGasTestStateDB(t)
+			evm := newCallGasTestEVM(t, statedb, params.Rules{IsEIP150: true, IsEIP158: true})
+			var events []gasEvent
+			evm.Config.Tracer = &tracing.Hooks{
+				OnGasChangeV2: func(old, next tracing.Gas, reason tracing.GasChangeReason) {
+					events = append(events, gasEvent{
+						old: old.Execution, new: next.Execution,
+						oldState: old.State, newState: next.State,
+						reason: reason,
+					})
+				},
+			}
+			evm.CaptureTopFrameHalt(CALL, common.Address{}, common.HexToAddress("0xdead"), nil, tt.entry, tt.exit, new(big.Int), ErrOutOfGas)
+			checkGasEvents(t, "halt", events, tt.want)
+		})
+	}
+}
+
+// TestGasTracingV2FrameHooks pins that the V2 enter/exit and opcode/fault
+// hooks take precedence over their V1 counterparts and carry the full gas
+// vector.
+func TestGasTracingV2FrameHooks(t *testing.T) {
+	statedb := newCallGasTestStateDB(t)
+	target := common.HexToAddress("0xcccc")
+	statedb.SetCode(target, []byte{byte(PUSH1), 0x01, byte(POP), byte(STOP)})
+	var (
+		v1Enters, v2Enters int
+		v1Exits, v2Exits   int
+		v1Opcodes          int
+		v2Opcodes          int
+		v2EnterGas         tracing.Gas
+		v2ExitGas          tracing.Gas
+	)
+	hooks := &tracing.Hooks{
+		OnEnter: func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) { v1Enters++ },
+		OnEnterV2: func(_ int, _ byte, _, _ common.Address, _ []byte, gas tracing.Gas, _ *big.Int) {
+			v2Enters++
+			v2EnterGas = gas
+		},
+		OnExit: func(int, []byte, uint64, error, bool) { v1Exits++ },
+		OnExitV2: func(_ int, _ []byte, gasLeft tracing.Gas, _ error, _ bool) {
+			v2Exits++
+			v2ExitGas = gasLeft
+		},
+		OnOpcode: func(uint64, byte, uint64, uint64, tracing.OpContext, []byte, int, error) { v1Opcodes++ },
+		OnOpcodeV2: func(uint64, byte, tracing.Gas, tracing.Gas, tracing.OpContext, []byte, int, error) {
+			v2Opcodes++
+		},
+	}
+	evm := newCallGasTestEVM(t, statedb, params.Rules{IsEIP150: true, IsEIP158: true})
+	evm.Config.Tracer = hooks
+	if _, _, err := evm.Call(common.Address{}, target, nil, NewGasBudget(100_000, 7), new(uint256.Int)); err != nil {
+		t.Fatalf("call failed: %v", err)
+	}
+	if v1Enters != 0 || v1Exits != 0 || v1Opcodes != 0 {
+		t.Fatalf("V1 hooks called alongside V2: enters=%d exits=%d opcodes=%d", v1Enters, v1Exits, v1Opcodes)
+	}
+	if v2Enters != 1 || v2Exits != 1 {
+		t.Fatalf("V2 frame hooks: enters=%d exits=%d, want 1 each", v2Enters, v2Exits)
+	}
+	if v2EnterGas != (tracing.Gas{Execution: 100_000, State: 7}) {
+		t.Fatalf("V2 enter gas = %+v, want <100000,7>", v2EnterGas)
+	}
+	if v2ExitGas != (tracing.Gas{Execution: 99_995, State: 7}) {
+		t.Fatalf("V2 exit gas = %+v, want <99995,7>", v2ExitGas)
+	}
+	if v2Opcodes != 3 {
+		t.Fatalf("V2 opcode hooks = %d, want 3 (PUSH1, POP, STOP)", v2Opcodes)
+	}
+
+	// A fault is reported through OnFaultV2, not the V1 hook.
+	v1Faults, v2Faults := 0, 0
+	faultState := newCallGasTestStateDB(t)
+	faultState.SetCode(target, []byte{0xfe})
+	faultEVM := newCallGasTestEVM(t, faultState, params.Rules{IsEIP150: true, IsEIP158: true})
+	faultEVM.Config.Tracer = &tracing.Hooks{
+		OnOpcodeV2: func(uint64, byte, tracing.Gas, tracing.Gas, tracing.OpContext, []byte, int, error) {},
+		OnFault:    func(uint64, byte, uint64, uint64, tracing.OpContext, int, error) { v1Faults++ },
+		OnFaultV2:  func(uint64, byte, tracing.Gas, tracing.Gas, tracing.OpContext, int, error) { v2Faults++ },
+	}
+	var invalid *ErrInvalidOpCode
+	if _, _, err := faultEVM.Call(common.Address{}, target, nil, NewGasBudget(100_000, 0), new(uint256.Int)); !errors.As(err, &invalid) {
+		t.Fatalf("call error = %v, want ErrInvalidOpCode", err)
+	}
+	if v1Faults != 0 || v2Faults != 1 {
+		t.Fatalf("fault hooks: V1=%d V2=%d, want 0 and 1", v1Faults, v2Faults)
+	}
+}
+
+// TestGasTracingStateGasRepaid pins that merging a child which refilled state
+// gas repays the caller's execution gas spill as a separate StateGasRepaid
+// movement after the leftover refund.
+func TestGasTracingStateGasRepaid(t *testing.T) {
+	caller := common.HexToAddress("0xaaaa")
+	child := common.HexToAddress("0xbbbb")
+	setSlot0 := []byte{byte(PUSH1), 0x01, byte(PUSH1), 0x00, byte(SSTORE)}
+	clrSlot0 := []byte{byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(SSTORE)}
+	callChild := []byte{
+		byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(PUSH1), 0x00,
+		byte(PUSH20),
+	}
+	callChild = append(callChild, child.Bytes()...)
+	callChild = append(callChild, byte(GAS), byte(DELEGATECALL), byte(POP), byte(STOP))
+
+	statedb := newCallGasTestStateDB(t)
+	statedb.SetCode(caller, append(setSlot0, callChild...))
+	statedb.SetCode(child, append(clrSlot0, byte(STOP)))
+
+	var events []gasEvent
+	hooks := &tracing.Hooks{
+		OnGasChangeV2: func(old, new tracing.Gas, reason tracing.GasChangeReason) {
+			events = append(events, gasEvent{
+				old: old.Execution, new: new.Execution,
+				oldState: old.State, newState: new.State,
+				reason: reason,
+			})
+		},
+	}
+	evm := newCallGasTestEVM(t, statedb, params.Rules{IsEIP150: true, IsEIP158: true, IsBerlin: true, IsAmsterdam: true})
+	evm.Config.Tracer = hooks
+	evm.Context.CostPerStateByte = params.CostPerStateByte
+	if _, _, err := evm.Call(common.Address{}, caller, nil, NewGasBudget(400_000, 0), new(uint256.Int)); err != nil {
+		t.Fatalf("call failed: %v", err)
+	}
+	idx := -1
+	for i, e := range events {
+		if e.reason == tracing.GasChangeStateGasRepaid {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		t.Fatalf("no GasChangeStateGasRepaid event in %v", events)
+	}
+	e := events[idx]
+	if e.oldState <= e.newState || e.new <= e.old {
+		t.Fatalf("StateGasRepaid event %+v does not move state gas into execution gas", e)
+	}
+	if e.new-e.old != e.oldState-e.newState {
+		t.Fatalf("StateGasRepaid event %+v does not conserve total gas", e)
+	}
+	if idx == 0 || events[idx-1].reason != tracing.GasChangeCallLeftOverRefunded {
+		t.Fatalf("StateGasRepaid not preceded by CallLeftOverRefunded: %v", events)
+	}
+}
+
+// TestGasTracingFrameRevertRefundsState pins that a reverting frame whose
+// state-gas refund changes its budget reports it as RefundRevertedState.
+func TestGasTracingFrameRevertRefundsState(t *testing.T) {
+	caller := common.HexToAddress("0xaaaa")
+	child := common.HexToAddress("0xbbbb")
+	setSlot0 := []byte{byte(PUSH1), 0x01, byte(PUSH1), 0x00, byte(SSTORE), byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(REVERT)}
+	callChild := []byte{
+		byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(PUSH1), 0x00, byte(PUSH1), 0x00,
+		byte(PUSH20),
+	}
+	callChild = append(callChild, child.Bytes()...)
+	callChild = append(callChild, byte(GAS), byte(CALL), byte(POP), byte(STOP))
+
+	statedb := newCallGasTestStateDB(t)
+	statedb.SetCode(caller, callChild)
+	statedb.SetCode(child, setSlot0)
+
+	var events []gasEvent
+	hooks := &tracing.Hooks{
+		OnGasChangeV2: func(old, new tracing.Gas, reason tracing.GasChangeReason) {
+			events = append(events, gasEvent{
+				old: old.Execution, new: new.Execution,
+				oldState: old.State, newState: new.State,
+				reason: reason,
+			})
+		},
+	}
+	evm := newCallGasTestEVM(t, statedb, params.Rules{IsEIP150: true, IsEIP158: true, IsBerlin: true, IsAmsterdam: true})
+	evm.Config.Tracer = hooks
+	evm.Context.CostPerStateByte = params.CostPerStateByte
+	if _, _, err := evm.Call(common.Address{}, caller, nil, NewGasBudget(400_000, 0), new(uint256.Int)); err != nil {
+		t.Fatalf("call failed: %v", err)
+	}
+	found := false
+	for _, e := range events {
+		if e.reason == tracing.GasChangeRefundRevertedState {
+			found = true
+			if e.new <= e.old {
+				t.Fatalf("RefundRevertedState event %+v does not restore execution gas", e)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("no GasChangeRefundRevertedState event in %v", events)
 	}
 }

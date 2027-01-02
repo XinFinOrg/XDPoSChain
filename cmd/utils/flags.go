@@ -203,7 +203,7 @@ var (
 	}
 	FastSyncPivotHashFlag = &cli.StringFlag{
 		Name:     "fastsyncpivothash",
-		Usage:    "Pivot block hash for fast sync verification (hex string, must be set if fastsyncpivotnumber is set)",
+		Usage:    "Pivot block hash for fast sync verification (hex string, must be set if fastsyncpivotnumber is set). An XDPoS fast sync requires this hash together with the pivot number and root, wherever the pivot sits relative to the v2 switch block",
 		Value:    "",
 		Category: flags.EthCategory,
 	}
@@ -671,6 +671,18 @@ var (
 		DefaultText: "follows --port when unset",
 		Category:    flags.NetworkingCategory,
 	}
+	QUICPortFlag = &cli.IntFlag{
+		Name:     "quic.port",
+		Usage:    "UDP listening port for the experimental QUIC/WebTransport transport (0 = OS-assigned). Setting this enables QUIC. A conflicting concrete bind address fails startup unless IPv4 NAT is configured.",
+		Value:    0,
+		Category: flags.NetworkingCategory,
+	}
+	QUICMaxBrowsersFlag = &cli.IntFlag{
+		Name:     "quic.maxbrowsers",
+		Usage:    "Maximum number of browser peers connected over QUIC, budgeted separately from maxpeers",
+		Value:    node.DefaultConfig.P2P.MaxBrowserPeers,
+		Category: flags.NetworkingCategory,
+	}
 	PeersAllowlistFlag = &cli.StringFlag{
 		Name:     "peers-allowlist",
 		Usage:    "Comma separated NodeID or enode URLs for peer allowlist (only connect to them)",
@@ -1113,6 +1125,9 @@ func setListenAddress(ctx *cli.Context, cfg *p2p.Config) {
 	if ctx.IsSet(DiscoveryPortFlag.Name) {
 		cfg.DiscAddr = fmt.Sprintf(":%d", ctx.Int(DiscoveryPortFlag.Name))
 	}
+	if ctx.IsSet(QUICPortFlag.Name) {
+		cfg.ListenQUICAddr = fmt.Sprintf(":%d", ctx.Int(QUICPortFlag.Name))
+	}
 }
 
 // setNAT creates a port mapper from command line flags.
@@ -1355,6 +1370,12 @@ func SetP2PConfig(ctx *cli.Context, cfg *p2p.Config) {
 
 	if ctx.IsSet(MaxPendingPeersFlag.Name) {
 		cfg.MaxPendingPeers = ctx.Int(MaxPendingPeersFlag.Name)
+	}
+	if ctx.IsSet(QUICMaxBrowsersFlag.Name) {
+		cfg.MaxBrowserPeers = ctx.Int(QUICMaxBrowsersFlag.Name)
+		if cfg.MaxBrowserPeers < 0 {
+			Fatalf("Option %q: must not be negative", QUICMaxBrowsersFlag.Name)
+		}
 	}
 	if ctx.IsSet(NoDiscoverFlag.Name) {
 		cfg.NoDiscovery = ctx.Bool(NoDiscoverFlag.Name)

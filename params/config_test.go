@@ -1545,12 +1545,12 @@ func TestXDCNetworkConfigsGatherForks(t *testing.T) {
 		{
 			name:   "TestnetChainConfig",
 			config: TestnetChainConfig,
-			want:   []uint64{1, 2, 3, 4, 3000000, 3464000, 5000000, 23779191, 56828700, 61290000, 66825000, 71550000, 71551800, 83600000, 84333000, 84733000},
+			want:   []uint64{1, 2, 3, 4, 3000000, 3464000, 5000000, 23779191, 56828700, 61290000, 66825000, 71550000, 71551800, 83600000, 84333000, 84733000, 87065000},
 		},
 		{
 			name:   "DevnetChainConfig",
 			config: DevnetChainConfig,
-			want:   []uint64{2700, 25000, 50000, 1218600, 1782900},
+			want:   []uint64{2700, 25000, 50000, 1218600, 1782900, 2178900},
 		},
 	}
 

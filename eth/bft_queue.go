@@ -25,7 +25,7 @@ const (
 // queuedBFTMsg is a BFT message received while synchronising, kept until the
 // sync finishes.
 type queuedBFTMsg struct {
-	peer string
+	from bftConn
 	hash common.Hash
 	size uint32 // Wire size of the message
 	msg  any    // *types.Vote, *types.Timeout or *types.SyncInfo
@@ -50,7 +50,7 @@ func newBFTQueue() *bftQueue {
 // runs under the queue lock, so a message is either queued before a drain
 // takes the queue, or reported as not queued and must be handled directly.
 // A message larger than maxQueuedBFTMsgSize is dropped while syncing.
-func (q *bftQueue) enqueueIf(syncing func() bool, peer string, hash common.Hash, size uint32, msg any) bool {
+func (q *bftQueue) enqueueIf(syncing func() bool, from bftConn, hash common.Hash, size uint32, msg any) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -72,7 +72,7 @@ func (q *bftQueue) enqueueIf(syncing func() bool, peer string, hash common.Hash,
 		q.msgs = q.msgs[1:]
 		log.Debug("BFT message queue full, dropping oldest", "hash", oldest.hash)
 	}
-	q.msgs = append(q.msgs, queuedBFTMsg{peer: peer, hash: hash, size: size, msg: msg})
+	q.msgs = append(q.msgs, queuedBFTMsg{from: from, hash: hash, size: size, msg: msg})
 	q.hashes[hash] = struct{}{}
 	q.bytes += uint64(size)
 	return true

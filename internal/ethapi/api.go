@@ -1181,13 +1181,13 @@ func applyMessage(ctx context.Context, b Backend, args TransactionArgs, state *s
 	}
 
 	// Get a new instance of the EVM. Under Amsterdam the two-dimensional
-	// pool may hold more regular gas than the state dimension can cover; the
+	// pool may hold more execution gas than the state dimension can cover; the
 	// call has to start from the smaller headroom, as upstream #35773 does.
 	available := gp.Available(b.ChainConfig().IsAmsterdam(header.Number))
 	if err := args.CallDefaults(available, blockContext.BaseFee, b.ChainConfig().ChainID); err != nil {
 		return nil, err
 	}
-	msg := args.ToMessage(b, header.BaseFee, true)
+	msg := args.ToMessage(b, header.BaseFee, true).SkipExecutionGasCapCheck()
 	msg.BalanceTokenFee = new(big.Int).SetUint64(msg.GasLimit)
 	msg.BalanceTokenFee.Mul(msg.BalanceTokenFee, msg.GasPrice)
 	// Lower the basefee to 0 to avoid breaking EVM
@@ -1630,8 +1630,7 @@ type RPCTransaction struct {
 
 // newRPCTransaction returns a transaction that will serialize to the RPC
 // representation, with the given location metadata set (if available).
-func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber uint64, blockTime uint64, index uint64, baseFee *big.Int, config *params.ChainConfig) *RPCTransaction {
-	signer := types.MakeSigner(config, new(big.Int).SetUint64(blockNumber))
+func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber uint64, blockTime uint64, index uint64, baseFee *big.Int, signer types.Signer) *RPCTransaction {
 	from, _ := types.Sender(signer, tx)
 	v, r, s := tx.RawSignatureValues()
 	result := &RPCTransaction{
@@ -1728,7 +1727,7 @@ func NewRPCPendingTransaction(tx *types.Transaction, current *types.Header, conf
 		blockNumber = current.Number.Uint64()
 		blockTime = current.Time
 	}
-	return newRPCTransaction(tx, common.Hash{}, blockNumber, blockTime, 0, baseFee, config)
+	return newRPCTransaction(tx, common.Hash{}, blockNumber, blockTime, 0, baseFee, types.LatestSigner(config))
 }
 
 // newRPCTransactionFromBlockIndex returns a transaction that will serialize to the RPC representation.
@@ -1737,7 +1736,7 @@ func newRPCTransactionFromBlockIndex(b *types.Block, index uint64, config *param
 	if index >= uint64(len(txs)) {
 		return nil
 	}
-	return newRPCTransaction(txs[index], b.Hash(), b.NumberU64(), b.Time(), index, b.BaseFee(), config)
+	return newRPCTransaction(txs[index], b.Hash(), b.NumberU64(), b.Time(), index, b.BaseFee(), types.MakeSigner(config, new(big.Int).SetUint64(b.NumberU64())))
 }
 
 // newRPCRawTransactionFromBlockIndex returns the bytes of a transaction given a block and a transaction index.
@@ -1989,7 +1988,7 @@ func (s *TransactionAPI) GetTransactionByHash(ctx context.Context, hash common.H
 		if err != nil {
 			return nil, err
 		}
-		return newRPCTransaction(tx, blockHash, blockNumber, header.Time, index, header.BaseFee, s.b.ChainConfig()), nil
+		return newRPCTransaction(tx, blockHash, blockNumber, header.Time, index, header.BaseFee, types.MakeSigner(s.b.ChainConfig(), new(big.Int).SetUint64(blockNumber))), nil
 	}
 	// No finalized transaction, try to retrieve it from the pool
 	if tx := s.b.GetPoolTransaction(hash); tx != nil {
@@ -2571,8 +2570,14 @@ func GetSignersFromBlocks(b Backend, blockNumber uint64, blockHash common.Hash, 
 				}
 			}
 			for _, signtx := range signTxs {
-				blkHash := common.BytesToHash(signtx.Data()[len(signtx.Data())-32:])
-				from, _ := types.Sender(signer, signtx)
+				_, blkHash, ok := types.ParseSignTxPayload(signtx.Data())
+				if !ok {
+					continue
+				}
+				from, err := types.Sender(signer, signtx)
+				if err != nil {
+					continue
+				}
 				if blkHash == blockHash && mapMN[from] {
 					addrs = append(addrs, from)
 					delete(mapMN, from)
@@ -2666,7 +2671,6 @@ func (api *BlockChainAPI) GetStakerROIMasternode(masternode common.Address) (flo
 		return 0, errXDPoSConfigMissing
 	}
 	blockNumber := api.b.CurrentBlock().Number.Uint64()
-	// GetEpochDuration looks two epochs back and underflows below one epoch.
 	if config.Epoch == 0 || blockNumber < config.Epoch {
 		return 0, nil
 	}

@@ -67,8 +67,9 @@ func (x *XDPoS_v2) EpochNumber(number uint64, round types.Round) uint64 {
 // (switchNumber-1) back to the epoch switch's preceding gap block and returns
 // its snapshot by hash. Walking ancestry instead of reading the canonical
 // number ensures a competing fork spanning both a gap block and an epoch switch
-// validates and caches against its own gap snapshot.
-func (x *XDPoS_v2) subnetGapSnapshotForEpochSwitch(chain consensus.ChainReader, switchNumber uint64, parentHash common.Hash, headers []*types.Header) (*SnapshotV2, error) {
+// validates and caches against its own gap snapshot. derive is passed on to
+// getSnapshotByHash.
+func (x *XDPoS_v2) subnetGapSnapshotForEpochSwitch(chain consensus.ChainReader, switchNumber uint64, parentHash common.Hash, headers []*types.Header, derive bool) (*SnapshotV2, error) {
 	if switchNumber == 0 {
 		return nil, fmt.Errorf("%w: genesis has no preceding gap block", errNotSubnetGapBlock)
 	}
@@ -101,7 +102,7 @@ func (x *XDPoS_v2) subnetGapSnapshotForEpochSwitch(chain consensus.ChainReader, 
 		}
 		curHash = hdr.ParentHash
 	}
-	return x.getSnapshotByHash(chain, curHash)
+	return x.getSnapshotByHash(chain, curHash, derive)
 }
 
 // calcSubnetMasternodes returns the masternodes of the epoch that starts at
@@ -109,7 +110,7 @@ func (x *XDPoS_v2) subnetGapSnapshotForEpochSwitch(chain consensus.ChainReader, 
 // snapshot along parentHash's ancestry minus its penalties, keeping the
 // candidate order and dropping duplicates, capped at MaxMasternodes.
 func (x *XDPoS_v2) calcSubnetMasternodes(chain consensus.ChainReader, blockNum *big.Int, parentHash common.Hash, round types.Round) ([]common.Address, []common.Address, error) {
-	snap, err := x.subnetGapSnapshotForEpochSwitch(chain, blockNum.Uint64(), parentHash, nil)
+	snap, err := x.subnetGapSnapshotForEpochSwitch(chain, blockNum.Uint64(), parentHash, nil, true)
 	if err != nil {
 		log.Error("[calcSubnetMasternodes] subnetGapSnapshotForEpochSwitch has error", "number", blockNum, "parentHash", parentHash, "err", err)
 		return nil, nil, err
@@ -180,7 +181,9 @@ var errNotSubnetGapBlock = errors.New("not a subnet gap block")
 // It is keyed by hash rather than by number, so it also serves a gap block on a
 // fork that is not canonical yet: such a block has no stored snapshot, which is
 // then derived from its own state, as the import of a canonical gap block does.
-func (x *XDPoS_v2) getSnapshotByHash(chain consensus.ChainReader, hash common.Hash) (*SnapshotV2, error) {
+// Deriving replays the penalty hook over block bodies, so a caller that only
+// has headers passes derive=false and gets ErrGapSnapshotUnavailable instead.
+func (x *XDPoS_v2) getSnapshotByHash(chain consensus.ChainReader, hash common.Hash, derive bool) (*SnapshotV2, error) {
 	if snap, ok := x.snapshots.Get(hash); ok && snap != nil {
 		return snap, nil
 	}
@@ -196,10 +199,13 @@ func (x *XDPoS_v2) getSnapshotByHash(chain consensus.ChainReader, hash common.Ha
 	// The genesis snapshot is owned by initial(), which may not have stored it
 	// yet when a vote or a block arrives first.
 	if number == 0 {
-		return x.rebuildBootstrapSnapshot(chain, 0, hash)
+		return x.bootstrapSnapshot(chain, 0, hash)
 	}
 	if number%x.config.Epoch != x.config.Epoch-x.config.Gap {
 		return nil, fmt.Errorf("%w: block %d (%s)", errNotSubnetGapBlock, number, hash.Hex())
+	}
+	if !derive {
+		return nil, fmt.Errorf("%w: gap block %d (%s) has no stored snapshot", consensus.ErrGapSnapshotUnavailable, number, hash.Hex())
 	}
 	stateChain, ok := chain.(stateReader)
 	if !ok {

@@ -318,12 +318,19 @@ func GetRewardForCheckpoint(c *XDPoS.XDPoS, chain consensus.ChainReader, header 
 
 	data := make(map[common.Hash][]common.Address)
 	for i := prevCheckpoint + (rCheckpoint * 2) - 1; i >= startBlockNumber; i-- {
-		header = chain.GetHeader(header.ParentHash, i)
+		parentHash := header.ParentHash
+		header = chain.GetHeader(parentHash, i)
+		if header == nil {
+			return nil, fmt.Errorf("%w: fail to get header in GetRewardForCheckpoint at number: %v, hash: %v", consensus.ErrMissingHistoryBlock, i, parentHash)
+		}
 		mapBlkHash[i] = header.Hash()
 		signingTxs, ok := c.GetCachedSigningTxs(header.Hash())
 		if !ok {
 			log.Debug("Failed get from cached", "hash", header.Hash(), "number", i)
 			block := chain.GetBlock(header.Hash(), i)
+			if block == nil {
+				return nil, fmt.Errorf("%w: fail to get block in GetRewardForCheckpoint at number: %v, hash: %v", consensus.ErrMissingHistoryBlock, i, header.Hash())
+			}
 			txs := block.Transactions()
 			if !chain.Config().IsTIPSigning(header.Number) {
 				receipts := rawdb.ReadRawReceipts(c.GetDb(), header.Hash(), i)
@@ -333,12 +340,18 @@ func GetRewardForCheckpoint(c *XDPoS.XDPoS, chain consensus.ChainReader, header 
 			}
 		}
 		for _, tx := range signingTxs {
-			blkHash := common.BytesToHash(tx.Data()[len(tx.Data())-32:])
-			from := *tx.From()
+			blkHash, from, ok := tx.SigningTxInfo()
+			if !ok {
+				continue
+			}
 			data[blkHash] = append(data[blkHash], from)
 		}
 	}
-	header = chain.GetHeader(header.ParentHash, prevCheckpoint)
+	parentHash := header.ParentHash
+	header = chain.GetHeader(parentHash, prevCheckpoint)
+	if header == nil {
+		return nil, fmt.Errorf("%w: fail to get checkpoint header in GetRewardForCheckpoint at number: %v, hash: %v", consensus.ErrMissingHistoryBlock, prevCheckpoint, parentHash)
+	}
 	masternodes := c.GetMasternodesFromCheckpointHeader(header)
 
 	for i := startBlockNumber; i <= endBlockNumber; i++ {

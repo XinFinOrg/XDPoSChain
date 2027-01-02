@@ -17,14 +17,14 @@ func syncingFn(v bool) func() bool { return func() bool { return v } }
 
 func TestBFTQueueEnqueueOnlyWhileSyncing(t *testing.T) {
 	q := newBFTQueue()
-	if q.enqueueIf(syncingFn(false), "p", common.Hash{1}, 100, &types.Vote{}) {
+	if q.enqueueIf(syncingFn(false), bftConn{peer: "p"}, common.Hash{1}, 100, &types.Vote{}) {
 		t.Fatal("message queued while not syncing")
 	}
-	if !q.enqueueIf(syncingFn(true), "p", common.Hash{1}, 100, &types.Vote{}) {
+	if !q.enqueueIf(syncingFn(true), bftConn{peer: "p"}, common.Hash{1}, 100, &types.Vote{}) {
 		t.Fatal("message not queued while syncing")
 	}
 	// A duplicate is accepted but stored once.
-	if !q.enqueueIf(syncingFn(true), "p", common.Hash{1}, 100, &types.Vote{}) {
+	if !q.enqueueIf(syncingFn(true), bftConn{peer: "p"}, common.Hash{1}, 100, &types.Vote{}) {
 		t.Fatal("duplicate not accepted while syncing")
 	}
 	if n := q.len(); n != 1 {
@@ -34,20 +34,20 @@ func TestBFTQueueEnqueueOnlyWhileSyncing(t *testing.T) {
 
 func TestBFTQueueTakeKeepsWhileSyncing(t *testing.T) {
 	q := newBFTQueue()
-	q.enqueueIf(syncingFn(true), "p", common.Hash{1}, 100, &types.Vote{})
+	q.enqueueIf(syncingFn(true), bftConn{peer: "p"}, common.Hash{1}, 100, &types.Vote{})
 
 	if msgs := q.takeUnless(syncingFn(true)); msgs != nil {
 		t.Fatalf("queue taken while syncing: %d messages", len(msgs))
 	}
 	msgs := q.takeUnless(syncingFn(false))
-	if len(msgs) != 1 || msgs[0].hash != (common.Hash{1}) || msgs[0].peer != "p" {
+	if len(msgs) != 1 || msgs[0].hash != (common.Hash{1}) || msgs[0].from.peer != "p" {
 		t.Fatalf("unexpected taken messages: %+v", msgs)
 	}
 	if n := q.len(); n != 0 {
 		t.Fatalf("queue length after take: have %d, want 0", n)
 	}
 	// The hash set is reset too, so the same message can be queued again.
-	q.enqueueIf(syncingFn(true), "p", common.Hash{1}, 100, &types.Vote{})
+	q.enqueueIf(syncingFn(true), bftConn{peer: "p"}, common.Hash{1}, 100, &types.Vote{})
 	if n := q.len(); n != 1 {
 		t.Fatalf("queue length after requeue: have %d, want 1", n)
 	}
@@ -56,7 +56,7 @@ func TestBFTQueueTakeKeepsWhileSyncing(t *testing.T) {
 func TestBFTQueueDropsOldestWhenFull(t *testing.T) {
 	q := newBFTQueue()
 	for i := 0; i < maxQueuedBFTMsgs+1; i++ {
-		q.enqueueIf(syncingFn(true), "p", common.BigToHash(big.NewInt(int64(i))), 100, &types.Vote{})
+		q.enqueueIf(syncingFn(true), bftConn{peer: "p"}, common.BigToHash(big.NewInt(int64(i))), 100, &types.Vote{})
 	}
 	msgs := q.takeUnless(syncingFn(false))
 	if len(msgs) != maxQueuedBFTMsgs {
@@ -74,7 +74,7 @@ func TestBFTQueueDropsOldestOverByteBudget(t *testing.T) {
 	q := newBFTQueue()
 	n := maxQueuedBFTBytes / maxQueuedBFTMsgSize
 	for i := 0; i < n+1; i++ {
-		q.enqueueIf(syncingFn(true), "p", common.BigToHash(big.NewInt(int64(i))), maxQueuedBFTMsgSize, &types.Vote{})
+		q.enqueueIf(syncingFn(true), bftConn{peer: "p"}, common.BigToHash(big.NewInt(int64(i))), maxQueuedBFTMsgSize, &types.Vote{})
 	}
 	if q.bytes > maxQueuedBFTBytes {
 		t.Fatalf("queued bytes: have %d, want at most %d", q.bytes, maxQueuedBFTBytes)
@@ -93,7 +93,7 @@ func TestBFTQueueDropsOldestOverByteBudget(t *testing.T) {
 
 func TestBFTQueueDropsOversizedMessage(t *testing.T) {
 	q := newBFTQueue()
-	if !q.enqueueIf(syncingFn(true), "p", common.Hash{1}, maxQueuedBFTMsgSize+1, &types.Vote{}) {
+	if !q.enqueueIf(syncingFn(true), bftConn{peer: "p"}, common.Hash{1}, maxQueuedBFTMsgSize+1, &types.Vote{}) {
 		t.Fatal("oversized message not consumed while syncing")
 	}
 	if n := q.len(); n != 0 {

@@ -116,6 +116,7 @@ func TestCheckpointPenalties(t *testing.T) {
 	cfg.TIPProportionalRewardBlock = nil
 	cfg.TIPEpochHalvingBlock = nil
 	cfg.TIPNoHalvingMNRewardBlock = big.NewInt(0)
+	cfg.TIPValidatorOrderBlock = big.NewInt(0)
 	cfg.XDPoS.Epoch = 10
 	cfg.XDPoS.Gap = 5
 	cfg.XDPoS.IsSubnet = true
@@ -153,6 +154,7 @@ func TestGetCheckpointFromEpochSubnet(t *testing.T) {
 	cfg.TIPProportionalRewardBlock = nil
 	cfg.TIPEpochHalvingBlock = nil
 	cfg.TIPNoHalvingMNRewardBlock = big.NewInt(0)
+	cfg.TIPValidatorOrderBlock = big.NewInt(0)
 	cfg.XDPoS.Epoch = 900
 	cfg.XDPoS.Gap = 450
 	cfg.XDPoS.IsSubnet = true

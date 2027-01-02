@@ -24,13 +24,17 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"os"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/internal/testlog"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/metrics"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 	"github.com/XinFinOrg/XDPoSChain/p2p/rlpx"
@@ -53,13 +57,12 @@ func newTestTransport(rpub *ecdsa.PublicKey, fd net.Conn, dialDest *ecdsa.Public
 	return &testTransport{rpub: rpub, rlpxTransport: wrapped}
 }
 
-func (c *testTransport) doEncHandshake(prv *ecdsa.PrivateKey) (*ecdsa.PublicKey, error) {
-	return c.rpub, nil
+func (c *testTransport) doEncHandshake(prv *ecdsa.PrivateKey) (*enode.Node, error) {
+	return enode.NewV4(c.rpub, nil, 0, 0), nil
 }
 
-func (c *testTransport) doProtoHandshake(our *protoHandshake) (*protoHandshake, error) {
-	pubkey := crypto.FromECDSAPub(c.rpub)[1:]
-	return &protoHandshake{ID: pubkey, Name: "test"}, nil
+func (c *testTransport) doProtoHandshake(our *devp2pProtocolHandshake) (transportHello, error) {
+	return transportHello{NodeID: hashPublicKeyV4(c.rpub), Name: "test"}, nil
 }
 
 func (c *testTransport) close(err error) {
@@ -304,6 +307,14 @@ func TestServerRemovePeerDisconnect(t *testing.T) {
 	srv2.Start()
 	defer srv2.Stop()
 
+	s := strings.Split(srv2.ListenAddr, ":")
+	if len(s) != 2 {
+		t.Fatal("invalid ListenAddr")
+	}
+	if port, err := strconv.Atoi(s[1]); err == nil {
+		srv2.localnode.Set(enr.TCP(uint16(port)))
+	}
+
 	if !syncAddPeer(srv1, srv2.Self()) {
 		t.Fatal("peer not connected")
 	}
@@ -397,7 +408,7 @@ func TestPostHandshakeChecksRejectsDuplicateNodeID(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &conn{node: newNode(id, ""), flags: tc.flags}
-			if err := srv.postHandshakeChecks(peers, 0, c); err != DiscAlreadyConnected {
+			if err := srv.postHandshakeChecks(peers, 0, 0, nil, c); err != DiscAlreadyConnected {
 				t.Fatalf("unexpected error: got %v want %v", err, DiscAlreadyConnected)
 			}
 		})
@@ -411,8 +422,8 @@ func TestServerPeerLimits(t *testing.T) {
 
 	var tp = &setupTransport{
 		pubkey: &clientkey.PublicKey,
-		phs: protoHandshake{
-			ID: crypto.FromECDSAPub(&clientkey.PublicKey)[1:],
+		phs: transportHello{
+			NodeID: hashPublicKeyV4(&clientkey.PublicKey),
 			// Force "DiscUselessPeer" due to unmatching caps
 			// Caps: []Cap{discard.cap()},
 		},
@@ -524,7 +535,7 @@ func TestServerSetupConn(t *testing.T) {
 			wantCloseErr: readErr,
 		},
 		{
-			tt:           &setupTransport{pubkey: clientpub, phs: protoHandshake{ID: randomID().Bytes()}},
+			tt:           &setupTransport{pubkey: clientpub, phs: transportHello{NodeID: randomID()}},
 			dialDest:     enode.NewV4(clientpub, nil, 0, 0),
 			flags:        dynDialedConn,
 			wantCalls:    "doEncHandshake,doProtoHandshake,close,",
@@ -538,26 +549,26 @@ func TestServerSetupConn(t *testing.T) {
 			wantCloseErr: fooErr,
 		},
 		{
-			tt:           &setupTransport{pubkey: srvpub, phs: protoHandshake{ID: crypto.FromECDSAPub(srvpub)[1:]}},
+			tt:           &setupTransport{pubkey: srvpub, phs: transportHello{NodeID: hashPublicKeyV4(srvpub)}},
 			flags:        inboundConn,
 			wantCalls:    "doEncHandshake,close,",
 			wantCloseErr: DiscSelf,
 		},
 		{
-			tt:           &setupTransport{pubkey: clientpub, phs: protoHandshake{ID: crypto.FromECDSAPub(clientpub)[1:]}},
+			tt:           &setupTransport{pubkey: clientpub, phs: transportHello{NodeID: hashPublicKeyV4(clientpub)}},
 			flags:        inboundConn,
 			wantCalls:    "doEncHandshake,doProtoHandshake,close,",
 			wantCloseErr: DiscUselessPeer,
 		},
 		{
-			tt:           &setupTransport{pubkey: clientpub, phs: protoHandshake{ID: crypto.FromECDSAPub(clientpub)[1:]}},
+			tt:           &setupTransport{pubkey: clientpub, phs: transportHello{NodeID: hashPublicKeyV4(clientpub)}},
 			flags:        inboundConn,
 			denyPeers:    map[enode.ID]struct{}{enode.PubkeyToIDV4(clientpub): {}},
 			wantCalls:    "doEncHandshake,close,",
 			wantCloseErr: DiscDenylistedPeer,
 		},
 		{
-			tt:           &setupTransport{pubkey: clientpub, phs: protoHandshake{ID: crypto.FromECDSAPub(clientpub)[1:]}},
+			tt:           &setupTransport{pubkey: clientpub, phs: transportHello{NodeID: hashPublicKeyV4(clientpub)}},
 			flags:        inboundConn,
 			allowPeers:   map[enode.ID]struct{}{randomID(): {}},
 			wantCalls:    "doEncHandshake,close,",
@@ -593,6 +604,9 @@ func TestServerSetupConn(t *testing.T) {
 			if !errors.Is(test.tt.closeErr, test.wantCloseErr) {
 				t.Errorf("test %d: close error mismatch: got %q, want %q", i, test.tt.closeErr, test.wantCloseErr)
 			}
+			if test.tt.encHandshakeErr != nil && !errors.Is(test.tt.closeErr, errEncHandshakeError) {
+				t.Errorf("test %d: close error %q does not wrap %q", i, test.tt.closeErr, errEncHandshakeError)
+			}
 			if test.tt.calls != test.wantCalls {
 				t.Errorf("test %d: calls mismatch: got %q, want %q", i, test.tt.calls, test.wantCalls)
 			}
@@ -603,24 +617,27 @@ func TestServerSetupConn(t *testing.T) {
 type setupTransport struct {
 	pubkey            *ecdsa.PublicKey
 	encHandshakeErr   error
-	phs               protoHandshake
+	phs               transportHello
 	protoHandshakeErr error
 
 	calls    string
 	closeErr error
 }
 
-func (c *setupTransport) doEncHandshake(prv *ecdsa.PrivateKey) (*ecdsa.PublicKey, error) {
+func (c *setupTransport) doEncHandshake(prv *ecdsa.PrivateKey) (*enode.Node, error) {
 	c.calls += "doEncHandshake,"
-	return c.pubkey, c.encHandshakeErr
+	if c.encHandshakeErr != nil {
+		return nil, c.encHandshakeErr
+	}
+	return enode.NewV4(c.pubkey, nil, 0, 0), nil
 }
 
-func (c *setupTransport) doProtoHandshake(our *protoHandshake) (*protoHandshake, error) {
+func (c *setupTransport) doProtoHandshake(our *devp2pProtocolHandshake) (transportHello, error) {
 	c.calls += "doProtoHandshake,"
 	if c.protoHandshakeErr != nil {
-		return nil, c.protoHandshakeErr
+		return transportHello{}, c.protoHandshakeErr
 	}
-	return &c.phs, nil
+	return c.phs, nil
 }
 func (c *setupTransport) close(err error) {
 	c.calls += "close,"
@@ -838,4 +855,162 @@ func TestServerDialSchedulerPeerLists(t *testing.T) {
 		t.Fatalf("dial scheduler lists = %v/%v, want %v/%v",
 			srv.dialsched.allowPeers, srv.dialsched.denyPeers, allow, deny)
 	}
+}
+
+func TestServerStartQUICBindFailure(t *testing.T) {
+	// Occupy a UDP port so the QUIC listener cannot bind.
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+
+	srv := &Server{Config: Config{
+		PrivateKey:     newkey(),
+		MaxPeers:       10,
+		NoDial:         true,
+		NoDiscovery:    true,
+		ListenAddr:     "127.0.0.1:0",
+		ListenQUICAddr: udp.LocalAddr().String(),
+		Logger:         testlog.Logger(t, log.LvlTrace),
+	}}
+	if err := srv.Start(); err == nil {
+		t.Fatal("expected Start to fail")
+	}
+	if srv.running {
+		t.Error("server still marked running")
+	}
+	// The TCP port bound by the failed start must be free again.
+	l, err := net.Listen("tcp", srv.ListenAddr)
+	if err != nil {
+		t.Fatalf("TCP listener not released: %v", err)
+	}
+	l.Close()
+	// Loops (listenLoop, port mapping) must exit on their own.
+	done := make(chan struct{})
+	go func() {
+		srv.loopWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server loops still running after failed start")
+	}
+	// Stop must be a safe no-op.
+	srv.Stop()
+}
+
+func TestMain(m *testing.M) {
+	metrics.Enable()
+	os.Exit(m.Run())
+}
+
+func TestServerSetupConnDialEncHandshakeMetric(t *testing.T) {
+	srvkey := newkey()
+	clientpub := &newkey().PublicKey
+	encErr := errors.New("read error")
+
+	newServer := func(t *testing.T, tt *setupTransport) *Server {
+		t.Helper()
+		cfg := Config{
+			PrivateKey:  srvkey,
+			MaxPeers:    10,
+			NoDial:      true,
+			NoDiscovery: true,
+			Protocols:   []Protocol{discard},
+			Logger:      testlog.Logger(t, log.LvlTrace),
+		}
+		srv := &Server{
+			Config:       cfg,
+			newTransport: func(fd net.Conn, dialDest *ecdsa.PublicKey) transport { return tt },
+			log:          cfg.Logger,
+		}
+		if err := srv.Start(); err != nil {
+			t.Fatalf("couldn't start server: %v", err)
+		}
+		t.Cleanup(srv.Stop)
+		return srv
+	}
+
+	t.Run("doEncHandshake error increments dialEncHandshakeError", func(t *testing.T) {
+		tt := &setupTransport{pubkey: clientpub, encHandshakeErr: encErr}
+		srv := newServer(t, tt)
+		p1, p2 := net.Pipe()
+		defer p1.Close()
+		defer p2.Close()
+
+		before := dialEncHandshakeError.Snapshot().Count()
+		err := srv.SetupConn(p1, dynDialedConn, enode.NewV4(clientpub, nil, 0, 0))
+		if !errors.Is(err, errEncHandshakeError) {
+			t.Fatalf("SetupConn error %q does not wrap errEncHandshakeError", err)
+		}
+		if !errors.Is(err, encErr) {
+			t.Fatalf("SetupConn error %q does not preserve underlying error %q", err, encErr)
+		}
+		if got := dialEncHandshakeError.Snapshot().Count(); got != before+1 {
+			t.Fatalf("dialEncHandshakeError count = %d, want %d", got, before+1)
+		}
+	})
+
+	t.Run("inbound doEncHandshake error does not increment dialEncHandshakeError", func(t *testing.T) {
+		tt := &setupTransport{pubkey: clientpub, encHandshakeErr: encErr}
+		srv := newServer(t, tt)
+		p1, p2 := net.Pipe()
+		defer p1.Close()
+		defer p2.Close()
+
+		before := dialEncHandshakeError.Snapshot().Count()
+		err := srv.SetupConn(p1, inboundConn, nil)
+		if !errors.Is(err, errEncHandshakeError) {
+			t.Fatalf("SetupConn error %q does not wrap errEncHandshakeError", err)
+		}
+		if got := dialEncHandshakeError.Snapshot().Count(); got != before {
+			t.Fatalf("dialEncHandshakeError count = %d, want %d for inbound conn", got, before)
+		}
+	})
+
+	t.Run("doEncHandshake DiscReason stays extractable via errors.As", func(t *testing.T) {
+		tt := &setupTransport{pubkey: clientpub, encHandshakeErr: DiscTooManyPeers}
+		srv := newServer(t, tt)
+		p1, p2 := net.Pipe()
+		defer p1.Close()
+		defer p2.Close()
+
+		beforeTooMany := dialTooManyPeers.Snapshot().Count()
+		beforeEnc := dialEncHandshakeError.Snapshot().Count()
+		err := srv.SetupConn(p1, dynDialedConn, enode.NewV4(clientpub, nil, 0, 0))
+		var reason DiscReason
+		if !errors.As(err, &reason) || reason != DiscTooManyPeers {
+			t.Fatalf("SetupConn error %q did not preserve DiscTooManyPeers", err)
+		}
+		if !errors.Is(err, errEncHandshakeError) {
+			t.Fatalf("SetupConn error %q does not wrap errEncHandshakeError", err)
+		}
+		if got := dialTooManyPeers.Snapshot().Count(); got != beforeTooMany+1 {
+			t.Fatalf("dialTooManyPeers count = %d, want %d", got, beforeTooMany+1)
+		}
+		if got := dialEncHandshakeError.Snapshot().Count(); got != beforeEnc {
+			t.Fatalf("dialEncHandshakeError count = %d, want %d (DiscReason takes precedence)", got, beforeEnc)
+		}
+	})
+
+	t.Run("missing secp256k1 pubkey increments dialEncHandshakeError", func(t *testing.T) {
+		tt := &setupTransport{pubkey: clientpub}
+		srv := newServer(t, tt)
+		p1, p2 := net.Pipe()
+		defer p1.Close()
+		defer p2.Close()
+
+		var rec enr.Record
+		noKeyNode := enode.SignNull(&rec, randomID())
+		before := dialEncHandshakeError.Snapshot().Count()
+		err := srv.SetupConn(p1, dynDialedConn, noKeyNode)
+		if !errors.Is(err, errEncHandshakeError) {
+			t.Fatalf("SetupConn error %q does not wrap errEncHandshakeError", err)
+		}
+		if got := dialEncHandshakeError.Snapshot().Count(); got != before+1 {
+			t.Fatalf("dialEncHandshakeError count = %d, want %d", got, before+1)
+		}
+	})
 }

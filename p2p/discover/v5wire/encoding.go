@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"slices"
 
 	"github.com/XinFinOrg/XDPoSChain/common/mclock"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
@@ -179,6 +180,50 @@ func NewCodec(ln *enode.LocalNode, key *ecdsa.PrivateKey, clock mclock.Clock, pr
 // 'challenge' parameter should be the most recently received WHOAREYOU packet from that
 // node.
 func (c *Codec) Encode(id enode.ID, addr string, packet Packet, challenge *Whoareyou) ([]byte, Nonce, error) {
+	enc, nonce, session, err := c.encode(id, addr, packet, challenge, nil)
+	if err == nil && session != nil {
+		c.sc.storeNewSession(id, addr, session)
+	}
+	return enc, nonce, err
+}
+
+// EncodeHandshake encodes a handshake packet like Encode, but returns the new
+// session without adding it to the session cache. The caller must install the
+// session with StoreSession after the packet has been written.
+func (c *Codec) EncodeHandshake(id enode.ID, addr string, packet Packet, challenge *Whoareyou) ([]byte, Nonce, *Session, error) {
+	return c.encode(id, addr, packet, challenge, nil)
+}
+
+// EncodeWithSession encodes a packet using the given session, falling back to the
+// session cache when session is nil.
+func (c *Codec) EncodeWithSession(id enode.ID, addr string, packet Packet, session *Session) ([]byte, Nonce, error) {
+	enc, nonce, _, err := c.encode(id, addr, packet, nil, session)
+	return enc, nonce, err
+}
+
+// Session returns the cached session for the given node if it has been
+// confirmed by an authenticated inbound packet.
+func (c *Codec) Session(id enode.ID, addr string) *Session {
+	s := c.sc.session(id, addr)
+	if s == nil || !s.confirmed {
+		return nil
+	}
+	return s
+}
+
+// CachedSession returns the current cached session for the given node,
+// including a session that has not been confirmed by an inbound packet yet.
+func (c *Codec) CachedSession(id enode.ID, addr string) *Session {
+	return c.sc.session(id, addr)
+}
+
+// StoreSession installs a session in the cache. It is used to cache the
+// session returned by EncodeHandshake after the handshake packet has been sent.
+func (c *Codec) StoreSession(id enode.ID, addr string, session *Session) {
+	c.sc.storeNewSession(id, addr, session)
+}
+
+func (c *Codec) encode(id enode.ID, addr string, packet Packet, challenge *Whoareyou, useSession *session) ([]byte, Nonce, *session, error) {
 	// Create the packet header.
 	var (
 		head    Header
@@ -188,12 +233,34 @@ func (c *Codec) Encode(id enode.ID, addr string, packet Packet, challenge *Whoar
 	)
 	switch {
 	case packet.Kind() == WhoareyouPacket:
-		head, err = c.encodeWhoareyou(id, packet.(*Whoareyou))
+		// Replay the cached packet bytes when this is the active challenge for
+		// the destination and its fields were not edited since encoding,
+		// without extending its lifetime. Otherwise encode a fresh challenge
+		// for the requested destination.
+		w := packet.(*Whoareyou)
+		if len(w.Encoded) > 0 {
+			cached, raw := c.sc.getHandshake(id, addr)
+			if cached == w && raw != nil &&
+				w.encodedNonce == w.Nonce &&
+				w.encodedIDNonce == w.IDNonce &&
+				w.encodedRecordSeq == w.RecordSeq {
+				return bytes.Clone(raw), w.Nonce, nil, nil
+			}
+			wc := *w
+			wc.Encoded = nil
+			w = &wc
+			packet = w
+		}
+		head, err = c.encodeWhoareyou(id, w)
 	case challenge != nil:
 		// We have an unanswered challenge, send handshake.
 		head, session, err = c.encodeHandshakeHeader(id, addr, challenge)
 	default:
-		session = c.sc.session(id, addr)
+		if useSession != nil {
+			session = useSession
+		} else {
+			session = c.sc.session(id, addr)
+		}
 		if session != nil {
 			// There is a session, use it.
 			head, err = c.encodeMessageHeader(id, session)
@@ -203,12 +270,12 @@ func (c *Codec) Encode(id enode.ID, addr string, packet Packet, challenge *Whoar
 		}
 	}
 	if err != nil {
-		return nil, Nonce{}, err
+		return nil, Nonce{}, nil, err
 	}
 
 	// Generate masking IV.
 	if err := c.sc.maskingIVGen(head.IV[:]); err != nil {
-		return nil, Nonce{}, fmt.Errorf("can't generate masking IV: %v", err)
+		return nil, Nonce{}, nil, fmt.Errorf("can't generate masking IV: %v", err)
 	}
 
 	// Encode header data.
@@ -216,18 +283,34 @@ func (c *Codec) Encode(id enode.ID, addr string, packet Packet, challenge *Whoar
 
 	// Store sent WHOAREYOU challenges.
 	if challenge, ok := packet.(*Whoareyou); ok {
-		challenge.ChallengeData = bytesCopy(&c.buf)
+		challenge.ChallengeData = slices.Clone(c.buf.Bytes())
+		enc, err := c.EncodeRaw(id, head, msgData)
+		if err != nil {
+			return nil, Nonce{}, nil, err
+		}
+		challenge.Encoded = bytes.Clone(enc)
+		challenge.encodedNonce = challenge.Nonce
+		challenge.encodedIDNonce = challenge.IDNonce
+		challenge.encodedRecordSeq = challenge.RecordSeq
 		c.sc.storeSentHandshake(id, addr, challenge)
-	} else if msgData == nil {
+		return enc, head.Nonce, nil, nil
+	}
+
+	if msgData == nil {
 		headerData := c.buf.Bytes()
 		msgData, err = c.encryptMessage(session, packet, &head, headerData)
 		if err != nil {
-			return nil, Nonce{}, err
+			return nil, Nonce{}, nil, err
 		}
 	}
-
 	enc, err := c.EncodeRaw(id, head, msgData)
-	return enc, head.Nonce, err
+	if err != nil {
+		return nil, Nonce{}, nil, err
+	}
+	if challenge != nil {
+		return enc, head.Nonce, session, nil
+	}
+	return enc, head.Nonce, nil, nil
 }
 
 // EncodeRaw encodes a packet with the given header.
@@ -242,6 +325,14 @@ func (c *Codec) EncodeRaw(id enode.ID, head Header, msgdata []byte) ([]byte, err
 	// Write message data.
 	c.buf.Write(msgdata)
 	return c.buf.Bytes(), nil
+}
+
+// CurrentChallenge returns the latest challenge sent to the given node.
+// This will return non-nil while a handshake is in progress, for handshakeTimeout
+// after the challenge was sent.
+func (c *Codec) CurrentChallenge(id enode.ID, addr string) *Whoareyou {
+	challenge, _ := c.sc.getHandshake(id, addr)
+	return challenge
 }
 
 func (c *Codec) writeHeaders(head *Header) {
@@ -306,7 +397,7 @@ func (c *Codec) encodeWhoareyou(toID enode.ID, packet *Whoareyou) (Header, error
 
 	// Create header.
 	head := c.makeHeader(toID, flagWhoareyou, 0)
-	head.AuthData = bytesCopy(&c.buf)
+	head.AuthData = slices.Clone(c.buf.Bytes())
 	head.Nonce = packet.Nonce
 
 	// Encode auth data.
@@ -340,8 +431,6 @@ func (c *Codec) encodeHandshakeHeader(toID enode.ID, addr string, challenge *Who
 	}
 
 	// TODO: this should happen when the first authenticated message is received
-	c.sc.storeNewSession(toID, addr, session)
-
 	// Encode the auth header.
 	var (
 		authsizeExtra = len(auth.pubkey) + len(auth.signature) + len(auth.record)
@@ -366,11 +455,11 @@ func (c *Codec) makeHandshakeAuth(toID enode.ID, addr string, challenge *Whoarey
 	// key is part of the ID nonce signature.
 	var remotePubkey = new(ecdsa.PublicKey)
 	if err := challenge.Node.Load((*enode.Secp256k1)(remotePubkey)); err != nil {
-		return nil, nil, fmt.Errorf("can't find secp256k1 key for recipient")
+		return nil, nil, errors.New("can't find secp256k1 key for recipient")
 	}
 	ephkey, err := c.sc.ephemeralKeyGen()
 	if err != nil {
-		return nil, nil, fmt.Errorf("can't generate ephemeral key")
+		return nil, nil, errors.New("can't generate ephemeral key")
 	}
 	ephpubkey := EncodePubkey(&ephkey.PublicKey)
 	auth.pubkey = ephpubkey[:]
@@ -394,7 +483,7 @@ func (c *Codec) makeHandshakeAuth(toID enode.ID, addr string, challenge *Whoarey
 	// Create session keys.
 	sec := deriveKeys(sha256.New, ephkey, remotePubkey, c.localnode.ID(), challenge.Node.ID(), cdata)
 	if sec == nil {
-		return nil, nil, fmt.Errorf("key derivation failed")
+		return nil, nil, errors.New("key derivation failed")
 	}
 	return auth, sec, err
 }
@@ -411,7 +500,7 @@ func (c *Codec) encodeMessageHeader(toID enode.ID, s *session) (Header, error) {
 	auth := messageAuthData{SrcID: c.localnode.ID()}
 	c.buf.Reset()
 	binary.Write(&c.buf, binary.BigEndian, &auth)
-	head.AuthData = bytesCopy(&c.buf)
+	head.AuthData = slices.Clone(c.buf.Bytes())
 	head.Nonce = nonce
 	return head, err
 }
@@ -515,6 +604,7 @@ func (c *Codec) decodeHandshakeMessage(fromAddr string, head *Header, headerData
 	}
 
 	// Handshake OK, drop the challenge and store the new session keys.
+	session.confirmed = true
 	c.sc.storeNewSession(auth.h.SrcID, fromAddr, session)
 	c.sc.deleteHandshake(auth.h.SrcID, fromAddr)
 	return node, msg, nil
@@ -526,7 +616,7 @@ func (c *Codec) decodeHandshake(fromAddr string, head *Header) (n *enode.Node, a
 	}
 
 	// Verify against our last WHOAREYOU.
-	challenge := c.sc.getHandshake(auth.h.SrcID, fromAddr)
+	challenge, _ := c.sc.getHandshake(auth.h.SrcID, fromAddr)
 	if challenge == nil {
 		return nil, auth, nil, errUnexpectedHandshake
 	}
@@ -617,11 +707,18 @@ func (c *Codec) decodeMessage(fromAddr string, head *Header, headerData, msgData
 	head.src = auth.SrcID
 
 	// Try decrypting the message.
-	key := c.sc.readKey(auth.SrcID, fromAddr)
+	session := c.sc.session(auth.SrcID, fromAddr)
+	var key []byte
+	if session != nil {
+		key = session.readKey
+	}
 	msg, err := c.decryptMessage(msgData, head.Nonce[:], headerData, key)
 	if errors.Is(err, errMessageDecrypt) {
 		// It didn't work. Start the handshake since this is an ordinary message packet.
 		return &Unknown{Nonce: head.Nonce}, nil
+	}
+	if err == nil && session != nil {
+		session.confirmed = true
 	}
 	return msg, err
 }
@@ -662,10 +759,4 @@ func (h *Header) mask(destID enode.ID) cipher.Stream {
 		panic("can't create cipher")
 	}
 	return cipher.NewCTR(block, h.IV[:])
-}
-
-func bytesCopy(r *bytes.Buffer) []byte {
-	b := make([]byte, r.Len())
-	copy(b, r.Bytes())
-	return b
 }

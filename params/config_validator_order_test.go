@@ -19,15 +19,15 @@ func TestTIPValidatorOrderActivation(t *testing.T) {
 	assert.False(t, XDCMainnetChainConfig.IsTIPValidatorOrder(big.NewInt(1<<62)))
 }
 
-func TestBuiltInNetworksLeaveTIPValidatorOrderUnset(t *testing.T) {
+func TestBuiltInNetworksTIPValidatorOrderSchedule(t *testing.T) {
 	for name, cfg := range map[string]*ChainConfig{
 		"mainnet":  XDCMainnetChainConfig,
 		"testnet":  TestnetChainConfig,
-		"devnet":   DevnetChainConfig,
 		"localnet": LocalnetChainConfig,
 	} {
 		assert.Nil(t, cfg.TIPValidatorOrderBlock, "%s: schedule the strict validator order deliberately, not by default", name)
 	}
+	assert.Equal(t, big.NewInt(2178900), DevnetChainConfig.TIPValidatorOrderBlock, "devnet schedules the strict validator order at 2178900")
 }
 
 // TestTIPValidatorOrderIsOutsideTheForkOrder checks that the fork is accepted at

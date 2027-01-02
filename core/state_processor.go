@@ -501,7 +501,7 @@ func ApplyTransactionWithEVM(msg *Message, gp *GasPool, statedb *state.StateDB, 
 	applyHistoricalBalanceBypass(statedb, blockNumber, msg.From)
 
 	// Apply the transaction to the current state (included in the env)
-	coinbaseOwner := statedb.GetOwner(evm.Context.Coinbase)
+	coinbaseOwner := statedb.GetCandidateOwner(evm.Context.Coinbase)
 	result, err := ApplyMessage(evm, msg, gp, coinbaseOwner)
 	if err != nil {
 		return nil, 0, false, err
@@ -713,7 +713,7 @@ func ApplyTransactionForReplay(msg *Message, gp *GasPool, blockNumber *big.Int, 
 
 	applyHistoricalBalanceBypass(statedb, blockNumber, msg.From)
 
-	coinbaseOwner := statedb.GetOwner(evm.Context.Coinbase)
+	coinbaseOwner := statedb.GetCandidateOwner(evm.Context.Coinbase)
 	result, err := ApplyMessage(evm, msg, gp, coinbaseOwner)
 	if err != nil {
 		return err
@@ -746,10 +746,10 @@ func applySignTransactionNonce(msg *Message, config *params.ChainConfig, statedb
 		}
 	}
 	nonce := statedb.GetNonce(from)
-	// For tracing/simulation calls (e.g., debug_traceCall), SkipNonceChecks is true,
+	// For tracing/simulation calls (e.g., debug_traceCall), skipNonceCheck is true,
 	// so nonce checks and incrementing are skipped, allowing the transaction to be processed
 	// regardless of the current account nonce. For regular transactions, nonce checks are enforced.
-	if !msg.SkipNonceChecks {
+	if !msg.skipNonceCheck {
 		if nonce < tx.Nonce() {
 			return ErrNonceTooHigh
 		} else if nonce > tx.Nonce() {

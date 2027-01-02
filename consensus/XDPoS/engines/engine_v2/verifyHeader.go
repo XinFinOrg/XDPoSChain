@@ -2,6 +2,7 @@ package engine_v2
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/big"
 	"slices"
@@ -150,46 +151,32 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 			return utils.ErrInvalidCheckpointSigners
 		}
 
-		// if fullVerify, verify masternodes and penalties; else use them inside header
+		// Check the validator list against the gap snapshot when one exists and,
+		// on a reduced check, the header does not read the bootstrap snapshot.
+		// Otherwise use the header list only for this pass, or when the header
+		// sits under a pinned fast-sync pivot.
+		//
+		// A reduced check does not recompute the penalties: they depend on the
+		// signing transactions in the epoch's blocks, which a header chain cannot
+		// serve. It checks the list against the snapshot candidates instead, and
+		// full verification on import compares the penalties exactly.
+		var (
+			verifiedNodes []common.Address
+			verifyErr     error
+		)
 		if fullVerify {
-			localMasterNodes, localPenalties, err := x.calcMasternodes(chain, header.Number, header.ParentHash, round)
-			if err != nil {
-				log.Error("[verifyHeader] Fail to calculate master nodes list with penalty", "Number", header.Number, "Hash", header.Hash())
-				return err
-			}
-
-			validatorsAddress := common.ExtractAddressFromBytes(header.Validators)
-			if !validatorsMatch(chain.Config(), header.Number, localMasterNodes, validatorsAddress) {
-				for i, addr := range localMasterNodes {
-					log.Warn("[verifyHeader] localMasterNodes", "i", i, "addr", addr.Hex())
-				}
-				for i, addr := range validatorsAddress {
-					log.Warn("[verifyHeader] validatorsAddress", "i", i, "addr", addr.Hex())
-				}
-				return utils.ErrValidatorsNotLegit
-			}
-			// The leader check below uses the computed order, so the header
-			// cannot pick the leader. A subnet also requires header.Validators
-			// to be in that exact order: the rest of the epoch and the reduced
-			// check read the leader order from the header.
-			if x.config.IsSubnet && !slices.Equal(localMasterNodes, validatorsAddress) {
-				log.Warn("[verifyHeader] subnet epoch switch validators are not in the computed order", "Number", header.Number, "Hash", header.Hash())
-				return utils.ErrValidatorsNotLegit
-			}
-			masterNodes = localMasterNodes
-
-			penaltiesAddress := common.ExtractAddressFromBytes(header.Penalties)
-			if !utils.CompareSignersLists(localPenalties, penaltiesAddress) {
-				for i, addr := range localPenalties {
-					log.Warn("[verifyHeader] localPenalties", "i", i, "addr", addr.Hex())
-				}
-				for i, addr := range penaltiesAddress {
-					log.Warn("[verifyHeader] penaltiesAddress", "i", i, "addr", addr.Hex())
-				}
-				return utils.ErrPenaltiesNotLegit
-			}
+			verifiedNodes, verifyErr = x.VerifyEpochSwitchMasternodes(chain, header, round)
 		} else {
+			verifiedNodes, verifyErr = x.verifyEpochSwitchCandidates(chain, header, parents, round)
+		}
+		if verifyErr != nil {
+			if !snapshotUnavailable(verifyErr) || (fullVerify && !x.HeaderOnFastSyncAnchor(header)) {
+				log.Error("[verifyHeader] Fail to verify epoch switch master nodes", "Number", header.Number, "Hash", header.Hash(), "fullVerify", fullVerify, "err", verifyErr)
+				return verifyErr
+			}
 			masterNodes = common.ExtractAddressFromBytes(header.Validators)
+		} else {
+			masterNodes = verifiedNodes
 		}
 	} else {
 		if len(header.Validators) != 0 {
@@ -200,10 +187,15 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 			log.Warn("[verifyHeader] Penalties shall not have values in non-epochSwitch block", "Hash", header.Hash(), "Number", header.Number, "header.Penalties", header.Penalties)
 			return utils.ErrInvalidFieldInNonEpochSwitch
 		}
-		masterNodes = x.GetMasternodes(chain, header)
+		epochSwitchInfo, err := x.getEpochSwitchInfo(chain, parents, header.ParentHash)
+		if err != nil {
+			log.Error("[verifyHeader] error when getting epoch switch info", "Hash", header.Hash(), "Number", header.Number, "Error", err)
+			return err
+		}
+		masterNodes = epochSwitchInfo.Masternodes
 	}
 
-	verified, validatorAddress, err := x.verifyMsgSignature(sigHash(header), header.Validator, masterNodes)
+	verified, validatorAddress, err := verifySignature(sigHash(header), header.Validator, masterNodes, nil)
 	if err != nil {
 		for index, mn := range masterNodes {
 			log.Error("[verifyHeader] masternode list during validator verification", "Masternode Address", mn.Hex(), "index", index)
@@ -235,4 +227,119 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 		x.verifiedHeaders.Add(header.Hash(), struct{}{})
 	}
 	return nil
+}
+
+// snapshotUnavailable reports whether err is a gap snapshot this node does not
+// have yet, rather than a validator list that disagreed with one it does have.
+func snapshotUnavailable(err error) bool {
+	return errors.Is(err, consensus.ErrGapSnapshotUnavailable) || errors.Is(err, consensus.ErrMissingCanonicalGapHeader)
+}
+
+// VerifyEpochSwitchMasternodes compares the header's validator and penalty
+// lists with the gap snapshot. round is already decoded from the header.
+// A missing snapshot is ErrGapSnapshotUnavailable or ErrMissingCanonicalGapHeader.
+func (x *XDPoS_v2) VerifyEpochSwitchMasternodes(chain consensus.ChainReader, header *types.Header, round types.Round) ([]common.Address, error) {
+	localMasterNodes, localPenalties, err := x.calcMasternodes(chain, header.Number, header.ParentHash, round)
+	if err != nil {
+		return nil, err
+	}
+	validatorsAddress := common.ExtractAddressFromBytes(header.Validators)
+	if !validatorsMatch(chain.Config(), header.Number, localMasterNodes, validatorsAddress) {
+		for i, addr := range localMasterNodes {
+			log.Warn("[verifyHeader] localMasterNodes", "i", i, "addr", addr.Hex())
+		}
+		for i, addr := range validatorsAddress {
+			log.Warn("[verifyHeader] validatorsAddress", "i", i, "addr", addr.Hex())
+		}
+		return nil, utils.ErrValidatorsNotLegit
+	}
+	penaltiesAddress := common.ExtractAddressFromBytes(header.Penalties)
+	if !utils.CompareSignersLists(localPenalties, penaltiesAddress) {
+		for i, addr := range localPenalties {
+			log.Warn("[verifyHeader] localPenalties", "i", i, "addr", addr.Hex())
+		}
+		for i, addr := range penaltiesAddress {
+			log.Warn("[verifyHeader] penaltiesAddress", "i", i, "addr", addr.Hex())
+		}
+		return nil, utils.ErrPenaltiesNotLegit
+	}
+	return localMasterNodes, nil
+}
+
+// verifyEpochSwitchCandidates is the reduced form of VerifyEpochSwitchMasternodes.
+// It reads no block bodies: the penalty list is taken from the header, and the
+// validator list has to be exactly the snapshot candidates without those
+// penalties, capped as calcMasternodes caps it. A peer can therefore only drop
+// candidates through the penalty list, never add an address the snapshot does
+// not name. Whether the penalties themselves are right is left to full
+// verification, which recomputes them from the signing transactions.
+// RemoveItemFromArray keeps the candidates' order, so expected is in the order
+// calcMasternodes would produce and validatorsMatch can apply the same order rule.
+// A missing snapshot is ErrGapSnapshotUnavailable or ErrMissingCanonicalGapHeader.
+//
+// A switch that reads the bootstrap snapshot is reported as having no snapshot.
+// Switches are placed by round, so this can be the second one too: a skipped
+// round in the first v2 epoch puts it below SwitchBlock+Epoch, on the same gap
+// block. The bootstrap snapshot is built from the v2 switch header the chain
+// reader returns, which a reduced check has not verified either: reduced v1
+// verification skips the checkpoint signer lists. The comparison would
+// authenticate nothing, and it would reject an honest switch while a forged
+// switch header is still the stored canonical one.
+//
+// A subnet gap snapshot also holds the next-epoch penalties, so there the
+// penalty list is compared too. It is found through the header's ancestry and
+// never derived here, which would open state and read block bodies.
+func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, header *types.Header, parents []*types.Header, round types.Round) ([]common.Address, error) {
+	penalties := common.ExtractAddressFromBytes(header.Penalties)
+	if x.config.IsSubnet {
+		snap, err := x.subnetGapSnapshotForEpochSwitch(chain, header.Number.Uint64(), header.ParentHash, parents, false)
+		if err != nil {
+			return nil, err
+		}
+		expected := subnetMasternodes(snap.NextEpochCandidates, snap.NextEpochPenalties, x.config.V2.Config(uint64(round)).MaxMasternodes)
+		if !validatorsMatch(chain.Config(), header.Number, expected, common.ExtractAddressFromBytes(header.Validators)) {
+			return nil, utils.ErrValidatorsNotLegit
+		}
+		if !utils.CompareSignersLists(snap.NextEpochPenalties, penalties) {
+			return nil, utils.ErrPenaltiesNotLegit
+		}
+		return expected, nil
+	}
+	// calcMasternodes never assigns penalties to the first v2 block.
+	firstV2 := header.Number.Cmp(new(big.Int).Add(x.config.V2.SwitchBlock, big.NewInt(1))) == 0
+	if firstV2 && len(penalties) != 0 {
+		return nil, utils.ErrPenaltiesNotLegit
+	}
+	if gap, _ := x.config.GapBlockNumber(header.Number.Uint64()); gap == x.bootstrapGapNumber() {
+		return nil, fmt.Errorf("%w: epoch switch %d: its bootstrap snapshot comes from the unverified v2 switch header",
+			consensus.ErrGapSnapshotUnavailable, header.Number)
+	}
+	snap, err := x.getSnapshot(chain, header.Number.Uint64(), false)
+	if err != nil {
+		return nil, err
+	}
+	expected := common.RemoveItemFromArray(snap.NextEpochCandidates, penalties)
+	if maxMasternodes := x.config.V2.Config(uint64(round)).MaxMasternodes; len(expected) > maxMasternodes {
+		expected = expected[:maxMasternodes]
+	}
+	if !validatorsMatch(chain.Config(), header.Number, expected, common.ExtractAddressFromBytes(header.Validators)) {
+		return nil, utils.ErrValidatorsNotLegit
+	}
+	return expected, nil
+}
+
+// CheckEpochSwitchMasternodes is the execution-time form of the epoch-switch
+// list check. A header whose gap snapshot is not available yet is refused,
+// unless it sits on a fast-sync pivot the operator pinned by hash: that hash
+// chain is what authenticates the list.
+func (x *XDPoS_v2) CheckEpochSwitchMasternodes(chain consensus.ChainReader, header *types.Header) error {
+	_, round, _, err := x.getExtraFields(header)
+	if err != nil {
+		return err
+	}
+	_, err = x.VerifyEpochSwitchMasternodes(chain, header, round)
+	if err != nil && snapshotUnavailable(err) && x.HeaderOnFastSyncAnchor(header) {
+		return nil
+	}
+	return err
 }

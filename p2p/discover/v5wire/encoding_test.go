@@ -86,14 +86,286 @@ func TestHandshake(t *testing.T) {
 
 	// A -> B   FINDNODE (handshake packet)
 	findnode, _ := net.nodeA.encodeWithChallenge(t, net.nodeB, challenge, &Findnode{})
+	if net.nodeA.c.Session(net.nodeB.id(), net.nodeB.addr()) != nil {
+		t.Fatalf("node A session confirmed before receiving handshake response")
+	}
 	net.nodeB.expectDecode(t, FindnodeMsg, findnode)
+	if net.nodeB.c.Session(net.nodeA.id(), net.nodeA.addr()) == nil {
+		t.Fatalf("node B session not available after decoding handshake")
+	}
 	if len(net.nodeB.c.sc.handshakes) > 0 {
 		t.Fatalf("node B didn't remove handshake from challenge map")
+	}
+	if net.nodeA.c.Session(net.nodeB.id(), net.nodeB.addr()) != nil {
+		t.Fatalf("node A session confirmed before receiving handshake response")
 	}
 
 	// A <- B   NODES
 	nodes, _ := net.nodeB.encode(t, net.nodeA, &Nodes{RespCount: 1})
 	net.nodeA.expectDecode(t, NodesMsg, nodes)
+	if net.nodeA.c.Session(net.nodeB.id(), net.nodeB.addr()) == nil {
+		t.Fatalf("node A session not confirmed after decoding handshake response")
+	}
+}
+
+// This test checks that replayed WHOAREYOU packets reuse the cached bytes
+// without extending the handshake deadline, and that expired or misdirected
+// reuse encodes a fresh challenge.
+func TestEncodeWhoareyouReplay(t *testing.T) {
+	t.Parallel()
+	net := newHandshakeTest()
+	defer net.close()
+
+	idB, addrB := net.nodeB.id(), net.nodeB.addr()
+	challenge := &Whoareyou{Nonce: Nonce{1, 2, 3}, IDNonce: testIDnonce}
+	enc1, nonce1, err := net.nodeA.c.Encode(idB, addrB, challenge, nil)
+	if err != nil {
+		t.Fatalf("can't encode WHOAREYOU: %v", err)
+	}
+	saved := append([]byte(nil), enc1...)
+	sent := challenge.sent
+
+	// Encode an unrelated packet to force reuse of the codec's internal buffer.
+	net.clock.Run(handshakeTimeout / 2)
+	if _, _, err := net.nodeA.c.Encode(idB, addrB, &Findnode{}, nil); err != nil {
+		t.Fatalf("can't encode unrelated packet: %v", err)
+	}
+
+	enc2, nonce2, err := net.nodeA.c.Encode(idB, addrB, challenge, nil)
+	if err != nil {
+		t.Fatalf("can't replay WHOAREYOU: %v", err)
+	}
+	if !bytes.Equal(saved, enc2) {
+		t.Fatal("replayed WHOAREYOU does not match cached bytes")
+	}
+	if nonce1 != nonce2 {
+		t.Fatal("replayed WHOAREYOU has wrong nonce")
+	}
+	if challenge.sent != sent {
+		t.Fatal("replayed WHOAREYOU extended the handshake deadline")
+	}
+
+	// The returned buffer must not alias the bytes retained by the codec.
+	for i := range enc2 {
+		enc2[i] = 0xff
+	}
+	encReplay, _, err := net.nodeA.c.Encode(idB, addrB, challenge, nil)
+	if err != nil {
+		t.Fatalf("can't replay WHOAREYOU after mutation: %v", err)
+	}
+	if !bytes.Equal(saved, encReplay) {
+		t.Fatal("mutating a returned WHOAREYOU buffer corrupted the cached packet")
+	}
+
+	// Editing the raw bytes held by the challenge itself must not affect replay
+	// either, even when the object comes from CurrentChallenge.
+	for i := range challenge.Encoded {
+		challenge.Encoded[i] = 0xff
+	}
+	encEdited, _, err := net.nodeA.c.Encode(idB, addrB, net.nodeA.c.CurrentChallenge(idB, addrB), nil)
+	if err != nil {
+		t.Fatalf("can't replay WHOAREYOU after editing its raw bytes: %v", err)
+	}
+	if !bytes.Equal(saved, encEdited) {
+		t.Fatal("editing the challenge raw bytes corrupted the cached packet")
+	}
+
+	// Reusing the object for another destination encodes a fresh challenge
+	// without disturbing the active challenge for the original destination.
+	otherID, otherAddr := enode.ID{1}, "127.0.0.1:1"
+	if _, _, err := net.nodeA.c.Encode(otherID, otherAddr, challenge, nil); err != nil {
+		t.Fatalf("can't encode WHOAREYOU for other destination: %v", err)
+	}
+	if c := net.nodeA.c.CurrentChallenge(otherID, otherAddr); c == nil || c == challenge {
+		t.Fatal("WHOAREYOU was not encoded for the requested destination")
+	}
+	enc3, _, err := net.nodeA.c.Encode(idB, addrB, challenge, nil)
+	if err != nil {
+		t.Fatalf("can't replay original WHOAREYOU: %v", err)
+	}
+	if !bytes.Equal(saved, enc3) {
+		t.Fatal("original destination WHOAREYOU was altered by reuse")
+	}
+
+	// A challenge with no active cache entry is re-encoded and re-registered.
+	net.nodeA.c.sc.deleteHandshake(idB, addrB)
+	encStale, _, err := net.nodeA.c.Encode(idB, addrB, challenge, nil)
+	if err != nil {
+		t.Fatalf("can't re-encode stale WHOAREYOU: %v", err)
+	}
+	savedStale := bytes.Clone(encStale)
+	cached := net.nodeA.c.CurrentChallenge(idB, addrB)
+	if cached == nil || cached == challenge {
+		t.Fatal("stale WHOAREYOU was not re-encoded and registered")
+	}
+
+	// The challenge expires after handshakeTimeout even if Decode never runs
+	// garbage collection, so CurrentChallenge and replay no longer use it.
+	net.clock.Run(handshakeTimeout + 1)
+	if c := net.nodeA.c.CurrentChallenge(otherID, otherAddr); c != nil {
+		t.Fatal("CurrentChallenge returned an expired WHOAREYOU")
+	}
+	// Call Encode directly with the expired cached challenge so the replay
+	// guard itself handles expiry instead of CurrentChallenge evicting it.
+	enc4, _, err := net.nodeA.c.Encode(idB, addrB, cached, nil)
+	if err != nil {
+		t.Fatalf("can't re-encode expired WHOAREYOU: %v", err)
+	}
+	if bytes.Equal(savedStale, enc4) {
+		t.Fatal("expired WHOAREYOU was replayed from the cache")
+	}
+	if c := net.nodeA.c.CurrentChallenge(idB, addrB); c == nil || c == cached {
+		t.Fatal("expired WHOAREYOU was not re-encoded and registered")
+	}
+
+	// A new handshake attempt after expiry gets a fresh challenge with a new nonce.
+	recovery := &Whoareyou{Nonce: Nonce{4, 5, 6}, IDNonce: testIDnonce}
+	enc5, nonce5, err := net.nodeA.c.Encode(idB, addrB, recovery, nil)
+	if err != nil {
+		t.Fatalf("can't encode recovery WHOAREYOU: %v", err)
+	}
+	if nonce5 == nonce1 || bytes.Equal(saved, enc5) {
+		t.Fatal("new handshake attempt reused expired WHOAREYOU")
+	}
+	if c := net.nodeA.c.CurrentChallenge(idB, addrB); c == nil || c != recovery {
+		t.Fatal("recovery WHOAREYOU was not registered")
+	}
+}
+
+// This test checks that editing a cached WHOAREYOU packet encodes a fresh
+// challenge instead of replaying bytes that no longer match its fields.
+func TestEncodeWhoareyouEditedInput(t *testing.T) {
+	t.Parallel()
+	net := newHandshakeTest()
+	defer net.close()
+
+	idB, addrB := net.nodeB.id(), net.nodeB.addr()
+	challenge := &Whoareyou{Nonce: Nonce{1, 2, 3}, IDNonce: testIDnonce}
+	enc1, nonce1, err := net.nodeA.c.Encode(idB, addrB, challenge, nil)
+	if err != nil {
+		t.Fatalf("can't encode WHOAREYOU: %v", err)
+	}
+	saved1 := bytes.Clone(enc1)
+
+	// Editing the nonce of the same object for a new request to the same
+	// destination must not return the previously encoded packet.
+	challenge.Nonce = Nonce{4, 5, 6}
+	enc2, nonce2, err := net.nodeA.c.Encode(idB, addrB, challenge, nil)
+	if err != nil {
+		t.Fatalf("can't encode edited WHOAREYOU: %v", err)
+	}
+	saved2 := bytes.Clone(enc2)
+	if bytes.Equal(saved1, enc2) {
+		t.Fatal("edited WHOAREYOU replayed cached bytes")
+	}
+	if nonce1 == nonce2 || nonce2 != challenge.Nonce {
+		t.Fatalf("wrong nonce returned for edited WHOAREYOU: got %v, want %v", nonce2, challenge.Nonce)
+	}
+	cached := net.nodeA.c.CurrentChallenge(idB, addrB)
+	if cached == nil || cached.Nonce != challenge.Nonce {
+		t.Fatal("edited WHOAREYOU was not registered")
+	}
+
+	// Editing the ID nonce must also invalidate the cached encoding.
+	cached.IDNonce = [16]byte{7, 8, 9}
+	enc3, nonce3, err := net.nodeA.c.Encode(idB, addrB, cached, nil)
+	if err != nil {
+		t.Fatalf("can't encode WHOAREYOU with edited ID nonce: %v", err)
+	}
+	if bytes.Equal(saved2, enc3) {
+		t.Fatal("WHOAREYOU with edited ID nonce replayed cached bytes")
+	}
+	if nonce3 != cached.Nonce {
+		t.Fatalf("wrong nonce returned for edited ID nonce: got %v, want %v", nonce3, cached.Nonce)
+	}
+}
+
+// This test checks that handshake encoding leaves the session cache untouched
+// until the new session is explicitly stored.
+func TestEncodeHandshakeDefersSessionCache(t *testing.T) {
+	t.Parallel()
+	net := newHandshakeTest()
+	defer net.close()
+
+	net.nodeA.c.sc = NewSessionCache(1, &net.clock)
+	otherID := enode.ID{1}
+	otherAddr := "127.0.0.1:30303"
+	otherSession := &session{
+		writeKey: []byte("0123456789abcdef"),
+		readKey:  []byte("fedcba9876543210"),
+	}
+	net.nodeA.c.StoreSession(otherID, otherAddr, otherSession)
+
+	challenge := &Whoareyou{Node: net.nodeB.n(), IDNonce: testIDnonce}
+	_, _, session, err := net.nodeA.c.EncodeHandshake(net.nodeB.id(), net.nodeB.addr(), &Findnode{}, challenge)
+	if err != nil {
+		t.Fatalf("can't encode handshake: %v", err)
+	}
+	if session == nil {
+		t.Fatal("handshake did not return a session")
+	}
+	if got := net.nodeA.c.CachedSession(otherID, otherAddr); got != otherSession {
+		t.Fatalf("encoding handshake evicted cached session: got %p, want %p", got, otherSession)
+	}
+	if got := net.nodeA.c.CachedSession(net.nodeB.id(), net.nodeB.addr()); got != nil {
+		t.Fatalf("encoding handshake cached session before write: %p", got)
+	}
+
+	net.nodeA.c.StoreSession(net.nodeB.id(), net.nodeB.addr(), session)
+	if got := net.nodeA.c.CachedSession(net.nodeB.id(), net.nodeB.addr()); got != session {
+		t.Fatalf("stored session = %p, want %p", got, session)
+	}
+	if got := net.nodeA.c.CachedSession(otherID, otherAddr); got != nil {
+		t.Fatalf("full cache still contains other session after store: %p", got)
+	}
+}
+
+// This test checks that EncodeWithSession uses the supplied session after the
+// sender's cache entry has been removed.
+func TestEncodeWithSessionUsesRetainedSession(t *testing.T) {
+	t.Parallel()
+	net := newHandshakeTest()
+	defer net.close()
+
+	// Complete the handshake between A and B.
+	packet, _ := net.nodeA.encode(t, net.nodeB, &Findnode{})
+	resp := net.nodeB.expectDecode(t, UnknownPacket, packet)
+	challenge := &Whoareyou{
+		Nonce:     resp.(*Unknown).Nonce,
+		IDNonce:   testIDnonce,
+		RecordSeq: 0,
+	}
+	whoareyou, _ := net.nodeB.encode(t, net.nodeA, challenge)
+	net.nodeA.expectDecode(t, WhoareyouPacket, whoareyou)
+	findnode, _ := net.nodeA.encodeWithChallenge(t, net.nodeB, challenge, &Findnode{})
+	net.nodeB.expectDecode(t, FindnodeMsg, findnode)
+	nodes, _ := net.nodeB.encode(t, net.nodeA, &Nodes{RespCount: 1})
+	net.nodeA.expectDecode(t, NodesMsg, nodes)
+
+	session := net.nodeA.c.CachedSession(net.nodeB.id(), net.nodeB.addr())
+	if session == nil {
+		t.Fatal("node A has no cached session after handshake")
+	}
+	key := sessionID{id: net.nodeB.id(), addr: net.nodeB.addr()}
+	net.nodeA.c.sc.sessions.Remove(key)
+	if got := net.nodeA.c.CachedSession(net.nodeB.id(), net.nodeB.addr()); got != nil {
+		t.Fatalf("session still cached after removal: %p", got)
+	}
+
+	// A TALK reply encoded with the retained session must still be decodable by B.
+	talk := &TalkResponse{ReqID: []byte("talk"), Message: []byte("reply")}
+	enc, _, err := net.nodeA.c.EncodeWithSession(net.nodeB.id(), net.nodeB.addr(), talk, session)
+	if err != nil {
+		t.Fatalf("can't encode TALKRESP with retained session: %v", err)
+	}
+	decoded := net.nodeB.expectDecode(t, TalkResponseMsg, enc)
+	respTalk, ok := decoded.(*TalkResponse)
+	if !ok {
+		t.Fatalf("decoded packet type %T, want *TalkResponse", decoded)
+	}
+	if !bytes.Equal(respTalk.ReqID, talk.ReqID) || !bytes.Equal(respTalk.Message, talk.Message) {
+		t.Fatalf("wrong TALKRESP: reqid %q message %q", respTalk.ReqID, respTalk.Message)
+	}
 }
 
 // This test checks that a custom protocol ID is used and that packets with a
@@ -266,20 +538,20 @@ func TestHandshake_BadHandshakeAttack(t *testing.T) {
 	net.nodeA.expectDecode(t, WhoareyouPacket, whoareyou)
 
 	// A -> B   FINDNODE
-	incorrect_challenge := &Whoareyou{
+	incorrectChallenge := &Whoareyou{
 		IDNonce:   [16]byte{5, 6, 7, 8, 9, 6, 11, 12},
 		RecordSeq: challenge.RecordSeq,
 		Node:      challenge.Node,
 		sent:      challenge.sent,
 	}
-	incorrect_findnode, _ := net.nodeA.encodeWithChallenge(t, net.nodeB, incorrect_challenge, &Findnode{})
-	incorrect_findnode2 := make([]byte, len(incorrect_findnode))
-	copy(incorrect_findnode2, incorrect_findnode)
+	incorrectFindNode, _ := net.nodeA.encodeWithChallenge(t, net.nodeB, incorrectChallenge, &Findnode{})
+	incorrectFindNode2 := make([]byte, len(incorrectFindNode))
+	copy(incorrectFindNode2, incorrectFindNode)
 
-	net.nodeB.expectDecodeErr(t, errInvalidNonceSig, incorrect_findnode)
+	net.nodeB.expectDecodeErr(t, errInvalidNonceSig, incorrectFindNode)
 
 	// Reject new findnode as previous handshake is now deleted.
-	net.nodeB.expectDecodeErr(t, errUnexpectedHandshake, incorrect_findnode2)
+	net.nodeB.expectDecodeErr(t, errUnexpectedHandshake, incorrectFindNode2)
 
 	// The findnode packet is again rejected even with a valid challenge this time.
 	findnode, _ := net.nodeA.encodeWithChallenge(t, net.nodeB, challenge, &Findnode{})
@@ -301,9 +573,38 @@ func TestDecodeErrorsV5(t *testing.T) {
 	b = make([]byte, 63)
 	net.nodeA.expectDecodeErr(t, errInvalidHeader, b)
 
-	// TODO some more tests would be nice :)
-	// - check invalid authdata sizes
-	// - check invalid handshake data sizes
+	t.Run("invalid-handshake-datasize", func(t *testing.T) {
+		requiredNumber := 108
+
+		testDataFile := filepath.Join("testdata", "v5.1-ping-handshake"+".txt")
+		enc := hexFile(testDataFile)
+		//delete some byte from handshake to make it invalid
+		enc = enc[:len(enc)-requiredNumber]
+		net.nodeB.expectDecodeErr(t, errMsgTooShort, enc)
+	})
+
+	t.Run("invalid-auth-datasize", func(t *testing.T) {
+		testPacket := []byte{}
+		testDataFiles := []string{"v5.1-whoareyou", "v5.1-ping-handshake"}
+		for counter, name := range testDataFiles {
+			file := filepath.Join("testdata", name+".txt")
+			enc := hexFile(file)
+			if counter == 0 {
+				//make whoareyou header
+				testPacket = enc[:sizeofStaticPacketData-1]
+				testPacket = append(testPacket, 255)
+			}
+			if counter == 1 {
+				//append invalid auth size
+				testPacket = append(testPacket, enc[sizeofStaticPacketData:]...)
+			}
+		}
+
+		wantErr := "invalid auth size"
+		if _, err := net.nodeB.decode(testPacket); err == nil || !strings.HasPrefix(err.Error(), wantErr) {
+			t.Fatal(fmt.Errorf("(%s) got err %q, want %q", net.nodeB.ln.ID().TerminalString(), err, wantErr))
+		}
+	})
 }
 
 // This test checks that all test vectors can be decoded.

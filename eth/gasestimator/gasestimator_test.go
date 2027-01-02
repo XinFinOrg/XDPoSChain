@@ -83,16 +83,14 @@ func TestEstimateCapsHiAtMaxTxGasOnOsaka(t *testing.T) {
 		State:  stateDB,
 	}
 	msg := &core.Message{
-		From:                  from,
-		To:                    &to,
-		Nonce:                 0,
-		Value:                 new(big.Int),
-		GasLimit:              header.GasLimit,
-		GasPrice:              new(big.Int),
-		GasFeeCap:             new(big.Int),
-		GasTipCap:             new(big.Int),
-		SkipNonceChecks:       false,
-		SkipTransactionChecks: false,
+		From:      from,
+		To:        &to,
+		Nonce:     0,
+		Value:     new(big.Int),
+		GasLimit:  header.GasLimit,
+		GasPrice:  new(big.Int),
+		GasFeeCap: new(big.Int),
+		GasTipCap: new(big.Int),
 	}
 
 	estimate, _, err := Estimate(context.Background(), msg, opts, 0)
@@ -278,14 +276,16 @@ func TestEstimateAboveTotalCap(t *testing.T) {
 			header.GasLimit = 8_000_000
 
 			msg := &core.Message{
-				From:                  from,
-				To:                    &to,
-				GasLimit:              gas,
-				GasPrice:              new(big.Int),
-				GasFeeCap:             new(big.Int),
-				GasTipCap:             new(big.Int),
-				Value:                 new(big.Int),
-				SkipTransactionChecks: tt.skip,
+				From:      from,
+				To:        &to,
+				GasLimit:  gas,
+				GasPrice:  new(big.Int),
+				GasFeeCap: new(big.Int),
+				GasTipCap: new(big.Int),
+				Value:     new(big.Int),
+			}
+			if tt.skip {
+				msg.SkipEOACheck().SkipGasLimitCapCheck()
 			}
 			opts := &Options{
 				Config: amsterdam,
@@ -338,7 +338,7 @@ func TestEstimateUnboundedHighTerminates(t *testing.T) {
 		}
 		// Reverts unless gasleft() exceeds 2^63. The search only walks the low
 		// bound past math.MaxUint64/2 with a contract that rejects such high
-		// limits, so this case has to run without the Amsterdam regular-gas cap.
+		// limits, so this case has to run without the Amsterdam execution-gas cap.
 		overflowBoundary = []byte{
 			0x67, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // PUSH8 2^63
 			0x5a,       // GAS
@@ -354,7 +354,7 @@ func TestEstimateUnboundedHighTerminates(t *testing.T) {
 	// Amsterdam is active here, so the initial high bound is not clamped to
 	// the EIP-7825 cap and stays at the explicitly requested gas limit.
 	config := params.TestChainConfig.Clone()
-	// The pre-Amsterdam rules keep the regular-gas cap out of the way, so the
+	// The pre-Amsterdam rules keep the execution-gas cap out of the way, so the
 	// search reaches the overflow boundary the guard protects.
 	preAmsterdam := params.TestChainConfig.Clone()
 	preAmsterdam.OsakaBlock = nil
@@ -393,15 +393,15 @@ func TestEstimateUnboundedHighTerminates(t *testing.T) {
 			// Zero fee fields keep the balance and base fee recaps from lowering the
 			// high bound; the estimation then starts its binary search at MaxUint64.
 			msg := &core.Message{
-				From:                  from,
-				To:                    &to,
-				GasLimit:              math.MaxUint64,
-				GasPrice:              new(big.Int),
-				GasFeeCap:             new(big.Int),
-				GasTipCap:             new(big.Int),
-				Value:                 new(big.Int),
-				SkipTransactionChecks: true,
+				From:      from,
+				To:        &to,
+				GasLimit:  math.MaxUint64,
+				GasPrice:  new(big.Int),
+				GasFeeCap: new(big.Int),
+				GasTipCap: new(big.Int),
+				Value:     new(big.Int),
 			}
+			msg.SkipEOACheck().SkipGasLimitCapCheck()
 			opts := &Options{
 				Config: tt.config,
 				Chain:  &testChainContext{engine: ethash.NewFaker()},

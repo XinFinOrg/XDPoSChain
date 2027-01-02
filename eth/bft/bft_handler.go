@@ -3,6 +3,7 @@ package bft
 import (
 	"errors"
 	"math/big"
+	"sync"
 
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
@@ -28,6 +29,7 @@ type Bfter struct {
 	blockChainReader consensus.ChainReader
 	broadcastCh      chan interface{}
 	quit             chan struct{}
+	wg               sync.WaitGroup
 	consensus        ConsensusFns
 	broadcast        BroadcastFns
 	chainHeight      chainHeightFn // Retrieves the current chain's height
@@ -136,7 +138,7 @@ func (b *Bfter) Vote(peer string, vote *types.Vote) error {
 	verified, err := b.consensus.verifyVote(b.blockChainReader, vote)
 
 	if err != nil {
-		log.Error("[Vote] Verify BFT Vote", "error", err)
+		utils.SigFaultLog(err, log.Error)("[Vote] Verify BFT Vote", "error", err)
 		return err
 	}
 
@@ -185,7 +187,7 @@ func (b *Bfter) Timeout(peer string, timeout *types.Timeout) error {
 
 	verified, err := b.consensus.verifyTimeout(b.blockChainReader, timeout)
 	if err != nil {
-		log.Error("[Timeout] Verify BFT Timeout", "timeoutRound", timeout.Round, "timeoutGapNum", gapNum, "error", err)
+		utils.SigFaultLog(err, log.Error)("[Timeout] Verify BFT Timeout", "timeoutRound", timeout.Round, "timeoutGapNum", gapNum, "error", err)
 		return err
 	}
 	log.Debug("[Timeout] Received Timeout", "gap", gapNum, "hash", timeout.Hash().Hex(), "round", timeout.Round, "signer", timeout.GetSigner().Hex()) //get signer after verifyTimeout
@@ -237,7 +239,7 @@ func (b *Bfter) SyncInfo(peer string, syncInfo *types.SyncInfo) error {
 
 	verified, err := b.consensus.verifySyncInfo(b.blockChainReader, syncInfo)
 	if err != nil {
-		log.Error("[SyncInfo] Verify BFT SyncInfo", "error", err)
+		utils.SigFaultLog(err, log.Error)("[SyncInfo] Verify BFT SyncInfo", "error", err)
 		return err
 	}
 
@@ -266,11 +268,20 @@ func (b *Bfter) enqueueForBroadcast(msg interface{}) bool {
 
 // Start Bft receiver
 func (b *Bfter) Start() {
-	go b.loop()
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		b.loop()
+	}()
 }
+
+// Stop signals the loop to quit and waits for it and its in-flight broadcasts
+// to finish.
 func (b *Bfter) Stop() {
 	close(b.quit)
+	b.wg.Wait()
 }
+
 func (b *Bfter) loop() {
 	log.Info("BFT Loop Start")
 	for {
@@ -279,16 +290,24 @@ func (b *Bfter) loop() {
 			log.Warn("BFT Loop Close")
 			return
 		case obj := <-b.broadcastCh:
-			switch v := obj.(type) {
-			case *types.Vote:
-				go b.broadcast.Vote(v)
-			case *types.Timeout:
-				go b.broadcast.Timeout(v)
-			case *types.SyncInfo:
-				go b.broadcast.SyncInfo(v)
-			default:
-				log.Error("Unknown message type received", "value", v)
-			}
+			b.wg.Add(1)
+			go func() {
+				defer b.wg.Done()
+				b.broadcastMessage(obj)
+			}()
 		}
+	}
+}
+
+func (b *Bfter) broadcastMessage(obj interface{}) {
+	switch v := obj.(type) {
+	case *types.Vote:
+		b.broadcast.Vote(v)
+	case *types.Timeout:
+		b.broadcast.Timeout(v)
+	case *types.SyncInfo:
+		b.broadcast.SyncInfo(v)
+	default:
+		log.Error("Unknown message type received", "value", v)
 	}
 }

@@ -353,9 +353,10 @@ jobs:
       - name: Fetch start scripts from XinFin-Node
         run: |
           set -euo pipefail
-          curl -fsSL -o start-devnet.sh  https://raw.githubusercontent.com/XinFinOrg/XinFin-Node/devnet/devnet/start-devnet.sh
-          curl -fsSL -o start-apothem.sh https://raw.githubusercontent.com/XinFinOrg/XinFin-Node/master/testnet/start-apothem.sh
-          curl -fsSL -o start-node.sh    https://raw.githubusercontent.com/XinFinOrg/XinFin-Node/master/mainnet/start-node.sh
+          # raw.githubusercontent.com intermittently returns 503; retry so a transient upstream error does not fail the deploy.
+          curl -fsSL --retry 5 --retry-all-errors -o start-devnet.sh  https://raw.githubusercontent.com/XinFinOrg/XinFin-Node/devnet/devnet/start-devnet.sh
+          curl -fsSL --retry 5 --retry-all-errors -o start-apothem.sh https://raw.githubusercontent.com/XinFinOrg/XinFin-Node/master/testnet/start-apothem.sh
+          curl -fsSL --retry 5 --retry-all-errors -o start-node.sh    https://raw.githubusercontent.com/XinFinOrg/XinFin-Node/master/mainnet/start-node.sh
       - name: Apply configmaps
         run: |
           set -euo pipefail

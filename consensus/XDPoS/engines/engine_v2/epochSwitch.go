@@ -1,6 +1,7 @@
 package engine_v2
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -9,6 +10,11 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
 )
+
+// errEpochSwitchHeaderNotFound reports that getEpochSwitchInfo, or one of its recursive
+// calls, could not read a header by hash from this node's database. Callers that walk this
+// node's own chain mark it as missing history; it is left untyped for header verification.
+var errEpochSwitchHeaderNotFound = errors.New("[getEpochSwitchInfo] can not find header from db")
 
 // Given header and its hash, get epoch switch info from the epoch switch block of that epoch,
 // headers is allow to be nil. if not nil, headers contain header (as last item) and its parents if any, which can be used to avoid
@@ -27,7 +33,7 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 		log.Debug("[getEpochSwitchInfo] header doesn't provide, get header by hash", "hash", hash.Hex())
 		h = chain.GetHeaderByHash(hash)
 		if h == nil {
-			return nil, fmt.Errorf("[getEpochSwitchInfo] can not find header from db hash %v", hash.Hex())
+			return nil, fmt.Errorf("%w hash %v", errEpochSwitchHeaderNotFound, hash.Hex())
 		}
 	} else {
 		if h.Hash() != hash {
@@ -45,10 +51,8 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 			// handle genesis block differently as follows
 			masternodes := common.ExtractAddressFromBytes(h.Extra[32 : len(h.Extra)-65])
 			penalties := []common.Address{}
-			standbynodes := []common.Address{}
 			epochSwitchInfo := &types.EpochSwitchInfo{
 				Penalties:      penalties,
-				Standbynodes:   standbynodes,
 				Masternodes:    masternodes,
 				MasternodesLen: len(masternodes),
 				EpochSwitchBlockInfo: &types.BlockInfo{
@@ -70,32 +74,9 @@ func (x *XDPoS_v2) getEpochSwitchInfo(chain consensus.ChainReader, headers []*ty
 		}
 
 		penalties := common.ExtractAddressFromBytes(h.Penalties)
-		standbynodes := []common.Address{}
-		var (
-			snap    *SnapshotV2
-			snapErr error
-		)
-		if x.config.IsSubnet {
-			snap, snapErr = x.subnetGapSnapshotForEpochSwitch(chain, h.Number.Uint64(), h.ParentHash, headers)
-		} else {
-			snap, snapErr = x.getSnapshot(chain, h.Number.Uint64(), false)
-		}
-		if snapErr != nil {
-			// While syncing, snapshots for old blocks may not be built yet, so
-			// standbynodes can't be derived — expected and benign, log at Debug.
-			// At a synced head a missing snapshot is unexpected, so Warn instead.
-			if x.HookSyncing != nil && x.HookSyncing() {
-				log.Debug("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes, fast syncing", "err", snapErr)
-			} else {
-				log.Warn("[getEpochSwitchInfo] getSnapshot has error, cannot get standbynodes", "err", snapErr)
-			}
-		} else {
-			standbynodes = standbynodesFromSnapshot(snap, masternodes, penalties)
-		}
 
 		epochSwitchInfo := &types.EpochSwitchInfo{
 			Penalties:      penalties,
-			Standbynodes:   standbynodes,
 			Masternodes:    masternodes,
 			MasternodesLen: len(masternodes),
 			EpochSwitchBlockInfo: &types.BlockInfo{

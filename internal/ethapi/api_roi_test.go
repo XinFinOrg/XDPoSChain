@@ -34,7 +34,7 @@ func newROIBackendMock() *roiBackendMock {
 	return &roiBackendMock{
 		backendMock: mock,
 		number:      uint64(2 * roiProbeEpoch),
-		duration:    big.NewInt(-1800), // EthAPIBackend reports secondToLast - last
+		duration:    big.NewInt(1800),
 	}
 }
 

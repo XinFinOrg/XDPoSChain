@@ -99,7 +99,7 @@ func newSubnetSnapshotEngine() *XDPoS_v2 {
 // like a state that does not open, so the import does not mark the block bad.
 func TestSubnetGetSnapshotByHashTagsDeferredStateReadError(t *testing.T) {
 	chain := newSubnetGapChain(t, true)
-	_, err := newSubnetSnapshotEngine().getSnapshotByHash(chain, chain.gap.Hash())
+	_, err := newSubnetSnapshotEngine().getSnapshotByHash(chain, chain.gap.Hash(), true)
 	if !errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
 		t.Fatalf("err = %v, want ErrGapSnapshotUnavailable", err)
 	}
@@ -110,7 +110,7 @@ func TestSubnetGetSnapshotByHashTagsDeferredStateReadError(t *testing.T) {
 func TestSubnetGetSnapshotByHashKeepsOtherErrors(t *testing.T) {
 	chain := newSubnetGapChain(t, false)
 	// The state reads fine; the missing penalty hook fails the derivation.
-	_, err := newSubnetSnapshotEngine().getSnapshotByHash(chain, chain.gap.Hash())
+	_, err := newSubnetSnapshotEngine().getSnapshotByHash(chain, chain.gap.Hash(), true)
 	if err == nil {
 		t.Fatal("err = nil, want the missing penalty hook error")
 	}

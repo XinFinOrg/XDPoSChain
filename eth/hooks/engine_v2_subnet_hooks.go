@@ -26,7 +26,6 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
-	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
 )
 
@@ -144,11 +143,12 @@ func newSubnetPenaltyHook(adaptor *XDPoS.XDPoS) func(consensus.ChainReader, *big
 					signingTxs = adaptor.CacheSigningTxs(blockHash, block.Transactions())
 				}
 				for _, tx := range signingTxs {
-					if _, ok := signedBlocks[signedBlockHash(tx)]; !ok {
+					blkHash, from, ok := tx.SigningTxInfo()
+					if !ok {
 						continue
 					}
-					if from := tx.From(); from != nil {
-						delete(penalties, *from)
+					if _, ok := signedBlocks[blkHash]; ok {
+						delete(penalties, from)
 					}
 				}
 			}
@@ -167,11 +167,4 @@ func newSubnetPenaltyHook(adaptor *XDPoS.XDPoS) func(consensus.ChainReader, *big
 		log.Info("[HookPenalty] subnet penalties calculated", "gapNumber", gapNumber, "count", len(result), "elapsed", common.PrettyDuration(time.Since(start)))
 		return result, nil
 	}
-}
-
-// signedBlockHash returns the block hash a signing transaction signs, which is
-// the last 32 bytes of its data.
-func signedBlockHash(tx *types.Transaction) common.Hash {
-	data := tx.Data()
-	return common.BytesToHash(data[len(data)-32:])
 }

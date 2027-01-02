@@ -230,9 +230,10 @@ func TestClientWebsocketPing(t *testing.T) {
 	defer client.Close()
 
 	resultChan := make(chan int)
-	// A deadline, not a cancel: expiring it before the ping is what reproduces
-	// https://github.com/ethereum/go-ethereum/issues/19798.
-	subCtx, cancelSub := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	// The subscribe request gets a bound of its own, like the handshake above:
+	// 5s leaves room for a slow round trip on a loaded CI runner while a hung
+	// server still fails the test instead of blocking until the go test timeout.
+	subCtx, cancelSub := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelSub()
 	sub, err := client.EthSubscribe(subCtx, resultChan, "foo")
 	if err != nil {
@@ -241,8 +242,23 @@ func TestClientWebsocketPing(t *testing.T) {
 	// Note: Unsubscribe is not called on this subscription because the mockup
 	// server can't handle the request.
 
-	// Wait for the context's deadline to be reached before proceeding.
-	<-subCtx.Done()
+	wc, ok := client.writeConn.(*websocketCodec)
+	if !ok {
+		t.Fatalf("client writeConn has type %T, want *websocketCodec", client.writeConn)
+	}
+	expired := time.Now().Add(-time.Second)
+	wc.jsonCodec.encMu.Lock()
+	err = wc.conn.SetWriteDeadline(expired)
+	if err == nil {
+		err = wc.conn.UnderlyingConn().SetWriteDeadline(expired)
+	}
+	wc.jsonCodec.encMu.Unlock()
+	if err != nil {
+		t.Fatalf("failed to expire write deadline: %v", err)
+	}
+
+	// The ping arrives after the request write deadline has expired, as in
+	// https://github.com/ethereum/go-ethereum/issues/19798.
 	close(sendPing)
 
 	// Wait for the subscription result.

@@ -24,12 +24,15 @@ import (
 	"fmt"
 	mrand "math/rand"
 	"net"
+	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/common/mclock"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
+	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 	"github.com/XinFinOrg/XDPoSChain/p2p/netutil"
 )
 
@@ -68,6 +71,9 @@ func (t tcpDialer) Dial(ctx context.Context, dest *enode.Node) (net.Conn, error)
 }
 
 func nodeAddr(n *enode.Node) net.Addr {
+	if ep, ok := n.TCPEndpoint(); ok {
+		return &net.TCPAddr{IP: ep.Addr().AsSlice(), Port: int(ep.Port())}
+	}
 	return &net.TCPAddr{IP: n.IP(), Port: n.TCP()}
 }
 
@@ -81,6 +87,7 @@ var (
 	errNotAllowlisted   = errors.New("peer is not in allowlist")
 	errDenylisted       = errors.New("peer is in denylist")
 	errNoPort           = errors.New("node does not provide TCP port")
+	errNoResolvedIP     = errors.New("node does not provide a resolved IP")
 )
 
 // dialer creates outbound connections and submits them into Server.
@@ -94,16 +101,17 @@ var (
 //     to create peer connections to nodes arriving through the iterator.
 type dialScheduler struct {
 	dialConfig
-	setupFunc   dialSetupFunc
-	wg          sync.WaitGroup
-	cancel      context.CancelFunc
-	ctx         context.Context
-	nodesIn     chan *enode.Node
-	doneCh      chan *dialTask
-	addStaticCh chan *enode.Node
-	remStaticCh chan *enode.Node
-	addPeerCh   chan *conn
-	remPeerCh   chan *conn
+	setupFunc     dialSetupFunc
+	dnsLookupFunc func(ctx context.Context, network string, name string) ([]netip.Addr, error)
+	wg            sync.WaitGroup
+	cancel        context.CancelFunc
+	ctx           context.Context
+	nodesIn       chan *enode.Node
+	doneCh        chan *dialTask
+	addStaticCh   chan *enode.Node
+	remStaticCh   chan *enode.Node
+	addPeerCh     chan *conn
+	remPeerCh     chan *conn
 
 	// Everything below here belongs to loop and
 	// should only be accessed by code on the loop goroutine.
@@ -141,6 +149,7 @@ type dialConfig struct {
 	log            log.Logger
 	clock          mclock.Clock
 	rand           *mrand.Rand
+	dialDone       func(*dialTask) // test hook called when a dial task finishes
 }
 
 func (cfg dialConfig) withDefaults() dialConfig {
@@ -165,18 +174,19 @@ func (cfg dialConfig) withDefaults() dialConfig {
 func newDialScheduler(config dialConfig, it enode.Iterator, setupFunc dialSetupFunc) *dialScheduler {
 	cfg := config.withDefaults()
 	d := &dialScheduler{
-		dialConfig:   cfg,
-		historyTimer: mclock.NewAlarm(cfg.clock),
-		setupFunc:    setupFunc,
-		dialing:      make(map[enode.ID]*dialTask),
-		static:       make(map[enode.ID]*dialTask),
-		peers:        make(map[enode.ID]struct{}),
-		doneCh:       make(chan *dialTask),
-		nodesIn:      make(chan *enode.Node),
-		addStaticCh:  make(chan *enode.Node),
-		remStaticCh:  make(chan *enode.Node),
-		addPeerCh:    make(chan *conn),
-		remPeerCh:    make(chan *conn),
+		dialConfig:    cfg,
+		historyTimer:  mclock.NewAlarm(cfg.clock),
+		setupFunc:     setupFunc,
+		dnsLookupFunc: net.DefaultResolver.LookupNetIP,
+		dialing:       make(map[enode.ID]*dialTask),
+		static:        make(map[enode.ID]*dialTask),
+		peers:         make(map[enode.ID]struct{}),
+		doneCh:        make(chan *dialTask),
+		nodesIn:       make(chan *enode.Node),
+		addStaticCh:   make(chan *enode.Node),
+		remStaticCh:   make(chan *enode.Node),
+		addPeerCh:     make(chan *conn),
+		remPeerCh:     make(chan *conn),
 	}
 	d.lastStatsLog = d.clock.Now()
 	d.ctx, d.cancel = context.WithCancel(context.Background())
@@ -252,10 +262,13 @@ loop:
 			}
 
 		case task := <-d.doneCh:
-			id := task.dest.ID()
+			id := task.dest().ID()
 			delete(d.dialing, id)
 			d.updateStaticPool(id)
 			d.doneSinceLastLog++
+			if d.dialDone != nil {
+				d.dialDone(task)
+			}
 
 		case c := <-d.addPeerCh:
 			if c.is(dynDialedConn) || c.is(staticDialedConn) {
@@ -280,7 +293,7 @@ loop:
 		case node := <-d.addStaticCh:
 			id := node.ID()
 			_, exists := d.static[id]
-			d.log.Trace("Adding static node", "id", id, "ip", node.IP(), "added", !exists)
+			d.log.Trace("Adding static node", "id", id, "endpoint", nodeEndpointForLog(node), "added", !exists)
 			if exists {
 				continue loop
 			}
@@ -297,6 +310,7 @@ loop:
 			task := d.static[id]
 			d.log.Trace("Removing static node", "id", id, "ok", task != nil)
 			if task != nil {
+				task.removed.Store(true)
 				delete(d.static, id)
 				if task.staticPoolIndex >= 0 {
 					d.removeFromStaticPool(task.staticPoolIndex)
@@ -381,10 +395,12 @@ func (d *dialScheduler) checkDial(n *enode.Node) error {
 	if n.ID() == d.self {
 		return errSelf
 	}
-	if n.IP() != nil && n.TCP() == 0 {
+	ep, hasEndpoint := n.TCPEndpoint()
+	staticHostname := n.Hostname() != "" && d.static[n.ID()] != nil
+	if n.IP() != nil && !hasEndpoint && !staticHostname {
 		// This check can trigger if a non-TCP node is found
-		// by discovery. If there is no IP, the node is a static
-		// node and the actual endpoint will be resolved later in dialTask.
+		// by discovery. Static hostname nodes are admitted so they
+		// can retry DNS; dialTask checks the concrete port before dialing.
 		return errNoPort
 	}
 	if _, ok := d.dialing[n.ID()]; ok {
@@ -393,8 +409,17 @@ func (d *dialScheduler) checkDial(n *enode.Node) error {
 	if _, ok := d.peers[n.ID()]; ok {
 		return errAlreadyConnected
 	}
-	if d.netRestrict != nil && !d.netRestrict.Contains(n.IP()) {
-		return errNetRestrict
+	if d.netRestrict != nil && !staticHostname {
+		// Static hostname nodes are admitted here because their current IP may
+		// change on the next DNS lookup; the concrete address is checked
+		// against netrestrict right before every dial.
+		ip := n.IP()
+		if hasEndpoint {
+			ip = ep.Addr().AsSlice()
+		}
+		if !d.netRestrict.Contains(ip) {
+			return errNetRestrict
+		}
 	}
 	if err := checkPeerID(d.allowPeers, d.denyPeers, n.ID()); err != nil {
 		return err
@@ -419,7 +444,7 @@ func (d *dialScheduler) startStaticDials(n int) (started int) {
 // updateStaticPool attempts to move the given static dial back into staticPool.
 func (d *dialScheduler) updateStaticPool(id enode.ID) {
 	task, ok := d.static[id]
-	if ok && task.staticPoolIndex < 0 && d.checkDial(task.dest) == nil {
+	if ok && task.staticPoolIndex < 0 && d.checkDial(task.dest()) == nil {
 		d.addToStaticPool(task)
 	}
 }
@@ -444,12 +469,90 @@ func (d *dialScheduler) removeFromStaticPool(idx int) {
 	task.staticPoolIndex = -1
 }
 
+// dnsResolveHostname updates the given node from its DNS hostname.
+// This is used to resolve static dial targets.
+func (d *dialScheduler) dnsResolveHostname(n *enode.Node) (*enode.Node, error) {
+	if n.Hostname() == "" {
+		return n, nil
+	}
+
+	ctx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
+	defer cancel()
+	foundIPs, err := d.dnsLookupFunc(ctx, "ip", n.Hostname())
+	if err != nil {
+		return n, err
+	}
+
+	// Check for IP updates.
+	var (
+		nodeIP4, nodeIP6   netip.Addr
+		foundIP4, foundIP6 netip.Addr
+		candidates         []netip.Addr
+		restricted         bool
+	)
+	n.Load((*enr.IPv4Addr)(&nodeIP4))
+	n.Load((*enr.IPv6Addr)(&nodeIP6))
+	for _, ip := range foundIPs {
+		ip = ip.Unmap()
+		if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.Zone() != "" {
+			continue
+		}
+		if d.netRestrict != nil && !d.netRestrict.Contains(net.IP(ip.AsSlice())) {
+			restricted = true
+			continue
+		}
+		if ip.Is4() && !foundIP4.IsValid() {
+			foundIP4 = ip
+			candidates = append(candidates, ip)
+		}
+		if ip.Is6() && !foundIP6.IsValid() {
+			foundIP6 = ip
+			candidates = append(candidates, ip)
+		}
+	}
+
+	if !foundIP4.IsValid() && !foundIP6.IsValid() {
+		if restricted {
+			return n, errNetRestrict
+		}
+		// Lookup failed.
+		return n, errNoResolvedIP
+	}
+
+	// Update the node. Note this invalidates the ENR signature, because we use SignNull
+	// to create a modified copy. But this should be OK, since we just use the node as a
+	// dial target. And nodes will usually only have a DNS hostname if they came from a
+	// enode:// URL, which has no signature anyway. If it ever becomes a problem, the
+	// resolved IP could also be stored into dialTask instead of the node.
+	newNode, err := n.WithIPs(foundIP4, foundIP6)
+	if err != nil {
+		return n, err
+	}
+	// Pick the first DNS answer whose configured TCP endpoint is usable.
+	preferred := candidates[0]
+	for _, ip := range candidates {
+		if _, ok := newNode.WithPreferredIP(ip).TCPEndpoint(); ok {
+			preferred = ip
+			break
+		}
+	}
+	if foundIP4 == nodeIP4 && foundIP6 == nodeIP6 && n.IPAddr() == preferred {
+		// No updates necessary.
+		d.log.Trace("Node DNS lookup had no update", "id", n.ID(), "name", n.Hostname(), "ip", foundIP4, "ip6", foundIP6)
+		return n, nil
+	}
+	newNode = newNode.WithPreferredIP(preferred)
+	d.log.Debug("Node updated from DNS lookup", "id", n.ID(), "name", n.Hostname(), "ip", newNode.IP())
+	return newNode, nil
+}
+
 // startDial runs the given dial task in a separate goroutine.
 func (d *dialScheduler) startDial(task *dialTask) {
-	d.log.Trace("Starting p2p dial", "id", task.dest.ID(), "ip", task.dest.IP(), "flag", task.flags)
-	hkey := string(task.dest.ID().Bytes())
+	node := task.dest()
+	d.log.Trace("Starting p2p dial", "id", node.ID(), "endpoint", nodeEndpointForLog(node), "flag", task.flags)
+	hkey := string(node.ID().Bytes())
 	d.history.add(hkey, d.clock.Now().Add(dialHistoryExpiration))
-	d.dialing[task.dest.ID()] = task
+	d.dialing[node.ID()] = task
 	go func() {
 		task.run(d)
 		d.doneCh <- task
@@ -460,39 +563,103 @@ func (d *dialScheduler) startDial(task *dialTask) {
 type dialTask struct {
 	staticPoolIndex int
 	flags           connFlag
+
+	// configured is the static node as configured by the user. DNS answers
+	// are always applied to it, so a resolved IP is never combined with the
+	// ports of a record returned by discovery.
+	configured *enode.Node
+
+	// removed is set by the scheduler loop when the task is removed from
+	// d.static, so run can discard lookups that complete afterwards.
+	removed atomic.Bool
+
 	// These fields are private to the task and should not be
 	// accessed by dialScheduler while the task is running.
-	dest         *enode.Node
+	destPtr      atomic.Pointer[enode.Node]
 	lastResolved mclock.AbsTime
 	resolveDelay time.Duration
+
+	// dnsFailureLogged is set after a DNS failure was logged at Warn, so later
+	// attempts for the same static node log at Debug until a lookup succeeds.
+	dnsFailureLogged bool
 }
 
 func newDialTask(dest *enode.Node, flags connFlag) *dialTask {
-	return &dialTask{dest: dest, flags: flags, staticPoolIndex: -1}
+	t := &dialTask{flags: flags, staticPoolIndex: -1}
+	if flags&staticDialedConn != 0 {
+		t.configured = dest
+	}
+	t.destPtr.Store(dest)
+	return t
 }
 
 type dialError struct {
 	error
 }
 
+func (t *dialTask) dest() *enode.Node {
+	return t.destPtr.Load()
+}
+
 func (t *dialTask) run(d *dialScheduler) {
-	if t.needResolve() && !t.resolve(d) {
+	if t.removed.Load() {
 		return
 	}
+	if t.isStatic() {
+		// Resolve DNS.
+		if n := t.configured; n != nil && n.Hostname() != "" {
+			resolved, err := d.dnsResolveHostname(n)
+			if t.removed.Load() {
+				return
+			}
+			if err != nil {
+				if t.dnsFailureLogged {
+					d.log.Debug("DNS lookup of static node failed", "id", n.ID(), "name", n.Hostname(), "err", err)
+				} else {
+					t.dnsFailureLogged = true
+					d.log.Warn("DNS lookup of static node failed", "id", n.ID(), "name", n.Hostname(), "err", err)
+				}
+				if errors.Is(err, errNetRestrict) {
+					return
+				}
+			} else {
+				t.dnsFailureLogged = false
+				t.destPtr.Store(resolved)
+			}
+		}
+		// Try resolving node ID through the DHT if the endpoint lacks an IP address or TCP port.
+		if _, ok := t.dest().TCPEndpoint(); !ok {
+			if d.netRestrict != nil {
+				// Discovery picks the endpoint itself and does not apply netrestrict
+				// to the addresses it contacts, so wait for DNS to yield a
+				// checkable address before dialing.
+				return
+			}
+			if !t.resolve(d) {
+				return // DHT resolve failed, skip dial.
+			}
+		}
+		if t.removed.Load() {
+			return
+		}
+	}
 
-	err := t.dial(d, t.dest)
+	err := t.dial(d, t.dest())
 	if err != nil {
-		// For static nodes, resolve one more time if dialing fails.
-		if _, ok := err.(*dialError); ok && t.flags&staticDialedConn != 0 {
+		// For static nodes, resolve one more time if dialing fails. Discovery picks the
+		// endpoint itself and does not apply netrestrict to the addresses it contacts,
+		// so a hostname task must not fall back to it when netrestrict is configured.
+		var dialErr *dialError
+		if errors.As(err, &dialErr) && t.isStatic() && (d.netRestrict == nil || t.configured.Hostname() == "") {
 			if t.resolve(d) {
-				t.dial(d, t.dest)
+				t.dial(d, t.dest())
 			}
 		}
 	}
 }
 
-func (t *dialTask) needResolve() bool {
-	return t.flags&staticDialedConn != 0 && t.dest.IP() == nil
+func (t *dialTask) isStatic() bool {
+	return t.flags&staticDialedConn != 0
 }
 
 // resolve attempts to find the current endpoint for the destination
@@ -511,30 +678,47 @@ func (t *dialTask) resolve(d *dialScheduler) bool {
 	if t.lastResolved > 0 && time.Duration(d.clock.Now()-t.lastResolved) < t.resolveDelay {
 		return false
 	}
-	resolved := d.resolver.Resolve(t.dest)
+	node := t.dest()
+	resolved := d.resolver.Resolve(node)
 	t.lastResolved = d.clock.Now()
 	if resolved == nil {
 		t.resolveDelay *= 2
 		if t.resolveDelay > maxResolveDelay {
 			t.resolveDelay = maxResolveDelay
 		}
-		d.log.Debug("Resolving node failed", "id", t.dest.ID(), "newdelay", t.resolveDelay)
+		d.log.Debug("Resolving node failed", "id", node.ID(), "newdelay", t.resolveDelay)
 		return false
 	}
 	// The node was found.
 	t.resolveDelay = initialResolveDelay
-	t.dest = resolved
-	d.log.Debug("Resolved node", "id", t.dest.ID(), "addr", &net.TCPAddr{IP: t.dest.IP(), Port: t.dest.TCP()})
+	if hostname := node.Hostname(); hostname != "" {
+		resolved = resolved.WithHostname(hostname)
+	}
+	t.destPtr.Store(resolved)
+	d.log.Debug("Resolved node", "id", resolved.ID(), "addr", nodeAddr(resolved))
 	return true
 }
 
 // dial performs the actual connection attempt.
 func (t *dialTask) dial(d *dialScheduler, dest *enode.Node) error {
+	if !dest.IPAddr().IsValid() {
+		d.log.Debug("Skipping dial without resolved IP", "id", dest.ID(), "name", dest.Hostname())
+		return errNoResolvedIP
+	}
+	ep, ok := dest.TCPEndpoint()
+	if !ok {
+		d.log.Debug("Skipping dial without TCP port", "id", dest.ID(), "name", dest.Hostname())
+		return errNoPort
+	}
+	if d.netRestrict != nil && !d.netRestrict.ContainsAddr(ep.Addr()) {
+		d.log.Debug("Skipping dial outside netrestrict", "id", dest.ID(), "ip", ep.Addr())
+		return errNetRestrict
+	}
 	dialMeter.Mark(1)
-	fd, err := d.dialer.Dial(d.ctx, t.dest)
+	fd, err := d.dialer.Dial(d.ctx, dest)
 	if err != nil {
 		dialConnectionError.Mark(1)
-		d.log.Trace("Dial error", "id", t.dest.ID(), "addr", nodeAddr(t.dest), "conn", t.flags, "err", cleanupDialErr(err))
+		d.log.Trace("Dial error", "id", dest.ID(), "addr", nodeAddr(dest), "conn", t.flags, "err", cleanupDialErr(err))
 		return &dialError{err}
 	}
 	mfd := newMeteredConn(fd)
@@ -542,8 +726,9 @@ func (t *dialTask) dial(d *dialScheduler, dest *enode.Node) error {
 }
 
 func (t *dialTask) String() string {
-	id := t.dest.ID()
-	return fmt.Sprintf("%v %x %v:%d", t.flags, id[:8], t.dest.IP(), t.dest.TCP())
+	node := t.dest()
+	id := node.ID()
+	return fmt.Sprintf("%v %x %v:%d", t.flags, id[:8], node.IP(), node.TCP())
 }
 
 func cleanupDialErr(err error) error {
@@ -551,4 +736,11 @@ func cleanupDialErr(err error) error {
 		return netErr.Err
 	}
 	return err
+}
+
+func nodeEndpointForLog(n *enode.Node) string {
+	if n.Hostname() != "" {
+		return n.Hostname()
+	}
+	return n.IPAddr().String()
 }

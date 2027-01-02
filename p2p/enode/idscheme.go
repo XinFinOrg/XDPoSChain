@@ -18,7 +18,7 @@ package enode
 
 import (
 	"crypto/ecdsa"
-	"fmt"
+	"errors"
 	"io"
 
 	"github.com/XinFinOrg/XDPoSChain/common/math"
@@ -66,7 +66,7 @@ func (V4ID) Verify(r *enr.Record, sig []byte) error {
 	if err := r.Load(&entry); err != nil {
 		return err
 	} else if len(entry) != 33 {
-		return fmt.Errorf("invalid public key")
+		return errors.New("invalid public key")
 	}
 
 	h := sha3.NewLegacyKeccak256()
@@ -151,10 +151,18 @@ func (NullID) NodeAddr(r *enr.Record) []byte {
 }
 
 func SignNull(r *enr.Record, id ID) *Node {
+	n, err := signNull(r, id)
+	if err != nil {
+		panic(err)
+	}
+	return n
+}
+
+func signNull(r *enr.Record, id ID) (*Node, error) {
 	r.Set(enr.ID("null"))
 	r.Set(enr.WithEntry("nulladdr", id))
 	if err := r.SetSig(NullID{}, []byte{}); err != nil {
-		panic(err)
+		return nil, err
 	}
-	return newNodeWithID(r, id)
+	return newNodeWithID(r, id), nil
 }

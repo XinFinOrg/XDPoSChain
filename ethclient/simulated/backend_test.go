@@ -471,11 +471,12 @@ func TestEstimateGasWithPrice(t *testing.T) {
 	}
 	for i, c := range cases {
 		got, err := sim.EstimateGas(context.Background(), c)
-		// T16-c moves the account-creation state charge out of EVM.Call, so a
-		// top-level value transfer to an empty recipient costs only the
-		// regular 21,000 gas until the T18 runtime charge lands.
-		if err != nil || got != 21_000 {
-			t.Fatalf("case %d failed, gas=%d err=%v", i, got, err)
+		// The recipient is empty, so the estimate includes the
+		// account-creation state gas on top of the regular transfer cost.
+		want := params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxValueCost2780 +
+			params.AccountCreationSize*params.CostPerStateByte
+		if err != nil || got != want {
+			t.Fatalf("case %d failed, gas=%d want=%d err=%v", i, got, want, err)
 		}
 	}
 }
@@ -752,6 +753,46 @@ func TestPendingAndCallContract(t *testing.T) {
 	}
 	if !bytes.Equal(res, expectedReturn) || !strings.Contains(string(res), "hello world") {
 		t.Fatalf("unexpected call at hash return")
+	}
+}
+
+// TestCallContractExecutionGasCapAmsterdam checks that after Amsterdam the
+// simulated reads lift the execution gas cap while EstimateGas keeps it.
+func TestCallContractExecutionGasCapAmsterdam(t *testing.T) {
+	t.Parallel()
+	const (
+		threshold = 20_000_000
+		gasLimit  = 30_000_000
+	)
+	config := params.MergedTestChainConfig.Clone()
+	config.AmsterdamBlock = new(big.Int)
+	contract := common.HexToAddress("0xc0de")
+	code := common.FromHex("0x5a6301312d0081106011575f5260205ff35b5f5ffd")
+	sim := New(types.GenesisAlloc{
+		testAddr: {Balance: big.NewInt(params.Ether)},
+		contract: {Code: code},
+	}, 60_000_000, config)
+	defer sim.Close()
+	ctx := context.Background()
+	call := ethereum.CallMsg{From: testAddr, To: &contract, Gas: gasLimit}
+	check := func(name string, res []byte, err error) {
+		if err != nil || len(res) != 32 {
+			t.Fatalf("%s: res=%x err=%v", name, res, err)
+		}
+		if gas := new(big.Int).SetBytes(res).Uint64(); gas < threshold {
+			t.Fatalf("%s: gas left = %d, want >= %d", name, gas, threshold)
+		}
+	}
+	blockHash := sim.blockchain.CurrentBlock().Hash()
+	res, err := sim.CallContract(ctx, call, nil)
+	check("CallContract", res, err)
+	res, err = sim.CallContractAtHash(ctx, call, blockHash)
+	check("CallContractAtHash", res, err)
+	res, err = sim.PendingCallContract(ctx, call)
+	check("PendingCallContract", res, err)
+	_, err = sim.EstimateGas(ctx, ethereum.CallMsg{From: testAddr, To: &contract, GasPrice: big.NewInt(0)})
+	if err == nil || !strings.Contains(err.Error(), "execution reverted") {
+		t.Fatalf("EstimateGas error = %v, want execution reverted", err)
 	}
 }
 
