@@ -331,13 +331,12 @@ func (t *jsTracer) onStart(from common.Address, to common.Address, create bool, 
 
 // OnOpcode implements the Tracer interface to trace a single step of VM execution.
 func (t *jsTracer) OnOpcode(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
-	if !t.traceStep {
-		return
-	}
 	if t.err != nil {
 		return
 	}
 
+	// OnFault passes the same log to fault(), so it has to be filled even if the
+	// tracer has no step().
 	log := t.log
 	log.op.op = vm.OpCode(op)
 	log.memory.memory = scope.MemoryData()
@@ -349,6 +348,9 @@ func (t *jsTracer) OnOpcode(pc uint64, op byte, gas, cost uint64, scope tracing.
 	log.refund = t.env.StateDB.GetRefund()
 	log.depth = depth
 	log.err = err
+	if !t.traceStep {
+		return
+	}
 	if _, err := t.step(t.obj, t.logValue, t.dbValue); err != nil {
 		t.onError("step", err)
 	}

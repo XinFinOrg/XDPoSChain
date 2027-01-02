@@ -366,3 +366,34 @@ func TestSetup(t *testing.T) {
 		t.Errorf("tracer returned wrong result. have: %s, want: \"bar\"\n", string(have))
 	}
 }
+
+// TestFaultWithoutStep tests that fault receives the details of the failing
+// opcode when the tracer does not define step.
+func TestFaultWithoutStep(t *testing.T) {
+	const fields = "[log.op.toString(), log.getPC(), log.getDepth(), log.stack.length(), log.memory.length(), toHex(log.contract.getAddress()), toHex(log.contract.getCaller()), log.contract.getValue().toString(), log.contract.getInput().length]"
+	// The jump destination is invalid.
+	code := []byte{byte(vm.PUSH1), 0xff, byte(vm.JUMP)}
+
+	trace := func(step string) string {
+		t.Helper()
+		tracer, err := newJsTracer("{res: null, "+step+" fault: function(log) { this.res = "+fields+"; }, result: function() { return this.res; }}", nil, nil, params.TestChainConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runTrace(tracer, testCtx(), params.TestChainConfig, code); !errors.Is(err, vm.ErrInvalidJump) {
+			t.Fatalf("unexpected execution error: %v", err)
+		}
+		res, err := tracer.GetResult()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(res)
+	}
+	want := `["JUMP",2,1,1,0,"0x0000000000000000000000000000000000000000","0x0000000000000000000000000000000000000000","0",0]`
+	if have := trace("step: function() {},"); have != want {
+		t.Errorf("with step: have %s, want %s", have, want)
+	}
+	if have := trace(""); have != want {
+		t.Errorf("without step: have %s, want %s", have, want)
+	}
+}
