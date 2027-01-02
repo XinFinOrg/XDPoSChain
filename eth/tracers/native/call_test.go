@@ -136,8 +136,8 @@ func TestCallTracerNonEVMTx(t *testing.T) {
 				}
 			} else {
 				// For regular transactions, simulate normal EVM execution
-				tracer.OnEnter(0, byte(vm.CALL), from, tt.to, data, gasLimit, value)
-				tracer.OnExit(0, []byte{0x04, 0x05}, 50000, nil, false)
+				tracer.OnEnterV2(0, byte(vm.CALL), from, tt.to, data, tracing.Gas{Execution: gasLimit}, value)
+				tracer.OnExitV2(0, []byte{0x04, 0x05}, tracing.Gas{Execution: 50000}, nil, false)
 
 				receipt := &types.Receipt{
 					GasUsed: 50000,
@@ -252,8 +252,8 @@ func TestCallTracerStateReset(t *testing.T) {
 	})
 
 	tracer.OnTxStart(vmContext, tx2, from)
-	tracer.OnEnter(0, byte(vm.CALL), from, regularTo, []byte{0x01}, 100000, big.NewInt(1000))
-	tracer.OnExit(0, []byte{0x02}, 50000, nil, false)
+	tracer.OnEnterV2(0, byte(vm.CALL), from, regularTo, []byte{0x01}, tracing.Gas{Execution: 100000}, big.NewInt(1000))
+	tracer.OnExitV2(0, []byte{0x02}, tracing.Gas{Execution: 50000}, nil, false)
 	receipt2 := &types.Receipt{
 		GasUsed: 50000,
 	}
@@ -550,13 +550,13 @@ func TestCallTracerKeepsRealFrame(t *testing.T) {
 
 	tracer.OnTxStart(&tracing.VMContext{BlockNumber: big.NewInt(1)}, tx, from)
 	// The EVM ran the transaction, so a real top-level frame was pushed.
-	tracer.OnEnter(0, byte(vm.CALL), from, to, []byte{0x01}, gasLimit, big.NewInt(1000))
+	tracer.OnEnterV2(0, byte(vm.CALL), from, to, []byte{0x01}, tracing.Gas{Execution: gasLimit}, big.NewInt(1000))
 	tracer.OnLog(&types.Log{
 		Address: to,
 		Topics:  []common.Hash{common.HexToHash("0x1234")},
 		Data:    []byte{0x02},
 	})
-	tracer.OnExit(0, []byte{0x03}, 21000, nil, false)
+	tracer.OnExitV2(0, []byte{0x03}, tracing.Gas{Execution: 79000}, nil, false)
 	tracer.OnTxEnd(&types.Receipt{GasUsed: 21000}, nil)
 
 	res, err := tracer.GetResult()
@@ -570,4 +570,88 @@ func TestCallTracerKeepsRealFrame(t *testing.T) {
 	logs, ok := frame["logs"].([]interface{})
 	require.True(t, ok, "the real frame must carry the logs of the transaction")
 	require.Len(t, logs, 1)
+}
+
+// TestCallTracerStateGasReservoir checks EIP-8037 state gas reservoir emission
+// and sub-frame gas accounting from Amsterdam on.
+func TestCallTracerStateGasReservoir(t *testing.T) {
+	newTracer := func(t *testing.T) *tracers.Tracer {
+		t.Helper()
+		tracer, err := tracers.DefaultDirectory.New("callTracer", &tracers.Context{}, nil, params.MainnetChainConfig)
+		require.NoError(t, err)
+		return tracer
+	}
+	var (
+		from = common.HexToAddress("0xabcdef1234567890abcdef1234567890abcdef12")
+		to   = common.HexToAddress("0x1234567890123456789012345678901234567890")
+		sub  = common.HexToAddress("0x9999999999999999999999999999999999999999")
+	)
+	resultFrame := func(t *testing.T, tracer *tracers.Tracer) map[string]interface{} {
+		t.Helper()
+		res, err := tracer.GetResult()
+		require.NoError(t, err)
+		var frame map[string]interface{}
+		require.NoError(t, json.Unmarshal(res, &frame))
+		return frame
+	}
+
+	t.Run("pre-Amsterdam omits reservoir", func(t *testing.T) {
+		tracer := newTracer(t)
+		tracer.OnTxStart(&tracing.VMContext{BlockNumber: big.NewInt(1)}, types.NewTx(&types.LegacyTx{Gas: 100000}), from)
+		tracer.OnEnterV2(0, byte(vm.CALL), from, to, nil, tracing.Gas{Execution: 100000}, big.NewInt(0))
+		tracer.OnEnterV2(1, byte(vm.CALL), to, sub, nil, tracing.Gas{Execution: 50000}, big.NewInt(0))
+		tracer.OnExitV2(1, nil, tracing.Gas{Execution: 30000}, nil, false)
+		tracer.OnExitV2(0, nil, tracing.Gas{Execution: 60000}, nil, false)
+		tracer.OnTxEnd(&types.Receipt{GasUsed: 45000}, nil)
+
+		frame := resultFrame(t, tracer)
+		require.NotContains(t, frame, "stateGasReservoir")
+		calls, ok := frame["calls"].([]interface{})
+		require.True(t, ok)
+		require.Len(t, calls, 1)
+		call := calls[0].(map[string]interface{})
+		require.NotContains(t, call, "stateGasReservoir")
+		require.Equal(t, hexutil.Uint64(20000).String(), call["gasUsed"])
+	})
+
+	t.Run("Amsterdam emits zero and sub-frame reservoir", func(t *testing.T) {
+		tracer := newTracer(t)
+		env := &tracing.VMContext{BlockNumber: big.NewInt(1), Rules: params.Rules{IsAmsterdam: true}}
+		tracer.OnTxStart(env, types.NewTx(&types.LegacyTx{Gas: 100000}), from)
+		tracer.OnEnterV2(0, byte(vm.CALL), from, to, nil, tracing.Gas{Execution: 100000}, big.NewInt(0))
+		tracer.OnEnterV2(1, byte(vm.CALL), to, sub, nil, tracing.Gas{Execution: 50000, State: 4000}, big.NewInt(0))
+		tracer.OnExitV2(1, nil, tracing.Gas{Execution: 30000, State: 1000}, nil, false)
+		tracer.OnExitV2(0, nil, tracing.Gas{Execution: 60000}, nil, false)
+		tracer.OnTxEnd(&types.Receipt{GasUsed: 45000}, nil)
+
+		frame := resultFrame(t, tracer)
+		require.Equal(t, "0x0", frame["stateGasReservoir"])
+		calls, ok := frame["calls"].([]interface{})
+		require.True(t, ok)
+		require.Len(t, calls, 1)
+		call := calls[0].(map[string]interface{})
+		require.Equal(t, "0xfa0", call["stateGasReservoir"])
+		require.Equal(t, "0x4e20", call["gasUsed"])
+	})
+
+	t.Run("nil tx resets Amsterdam state", func(t *testing.T) {
+		tracer := newTracer(t)
+		env := &tracing.VMContext{BlockNumber: big.NewInt(1), Rules: params.Rules{IsAmsterdam: true}}
+		tracer.OnTxStart(env, types.NewTx(&types.LegacyTx{Gas: 200000}), from)
+		tracer.OnEnterV2(0, byte(vm.CALL), from, to, nil, tracing.Gas{Execution: 200000, State: 183600}, big.NewInt(0))
+		tracer.OnExitV2(0, nil, tracing.Gas{Execution: 150000, State: 183600}, nil, false)
+		tracer.OnTxEnd(&types.Receipt{GasUsed: 50000}, nil)
+		frame := resultFrame(t, tracer)
+		require.Equal(t, "0x2cd30", frame["stateGasReservoir"])
+
+		require.NotPanics(t, func() {
+			tracer.OnTxStart(nil, nil, from)
+		})
+		tracer.OnEnterV2(0, byte(vm.CALL), from, to, nil, tracing.Gas{Execution: 100000}, big.NewInt(0))
+		tracer.OnExitV2(0, nil, tracing.Gas{Execution: 80000}, nil, false)
+		tracer.OnTxEnd(&types.Receipt{GasUsed: 20000}, nil)
+		frame = resultFrame(t, tracer)
+		require.NotContains(t, frame, "stateGasReservoir")
+		require.Equal(t, "0x0", frame["gas"])
+	})
 }

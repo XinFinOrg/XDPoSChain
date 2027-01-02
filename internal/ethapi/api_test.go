@@ -38,6 +38,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
+	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
@@ -8486,10 +8487,10 @@ func TestTransferTracerSkipsCallCode(t *testing.T) {
 
 	// Distinct recipients: the synthesized log only carries from/to, so equal
 	// addresses would hide which frame actually produced it.
-	hooks.OnEnter(0, byte(vm.CALL), from, toCall, nil, 100_000, big.NewInt(1))
-	hooks.OnEnter(1, byte(vm.CALLCODE), from, toCallCode, nil, 100_000, big.NewInt(1))
-	hooks.OnExit(1, nil, 0, nil, false)
-	hooks.OnExit(0, nil, 0, nil, false)
+	hooks.OnEnterV2(0, byte(vm.CALL), from, toCall, nil, tracing.Gas{Execution: 100_000}, big.NewInt(1))
+	hooks.OnEnterV2(1, byte(vm.CALLCODE), from, toCallCode, nil, tracing.Gas{Execution: 100_000}, big.NewInt(1))
+	hooks.OnExitV2(1, nil, tracing.Gas{}, nil, false)
+	hooks.OnExitV2(0, nil, tracing.Gas{}, nil, false)
 
 	logs := tr.Logs()
 	require.Len(t, logs, 1, "only the CALL frame moves value")
@@ -8512,13 +8513,13 @@ func TestTransferTracerReleasesRevertedIndexes(t *testing.T) {
 
 	// The reverted frame holds a synthesized transfer log and a plain one, so the
 	// rollback has to release both indices and to cover transfer logs too.
-	hooks.OnEnter(0, byte(vm.CALL), from, to, nil, 100_000, nil)
+	hooks.OnEnterV2(0, byte(vm.CALL), from, to, nil, tracing.Gas{Execution: 100_000}, nil)
 	hooks.OnLog(&types.Log{Address: from})
-	hooks.OnEnter(1, byte(vm.CALL), from, to, nil, 100_000, big.NewInt(1))
+	hooks.OnEnterV2(1, byte(vm.CALL), from, to, nil, tracing.Gas{Execution: 100_000}, big.NewInt(1))
 	hooks.OnLog(&types.Log{Address: to})
-	hooks.OnExit(1, nil, 0, nil, true)
+	hooks.OnExitV2(1, nil, tracing.Gas{}, nil, true)
 	hooks.OnLog(&types.Log{Address: from})
-	hooks.OnExit(0, nil, 0, nil, false)
+	hooks.OnExitV2(0, nil, tracing.Gas{}, nil, false)
 
 	logs := tr.Logs()
 	require.Len(t, logs, 2, "the reverted frame's logs are dropped")

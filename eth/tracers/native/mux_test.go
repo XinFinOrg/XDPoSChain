@@ -231,10 +231,10 @@ func TestMuxTracerV2FrameFanout(t *testing.T) {
 		v2Exits     []tracing.Gas
 		v2Opcode    int
 		v2OpGas     tracing.Gas
-		v2OpCost    tracing.Gas
+		v2OpCost    tracing.OpCost
 		v2Fault     int
 		v2FaultGas  tracing.Gas
-		v2FaultCost tracing.Gas
+		v2FaultCost tracing.OpCost
 		v2FaultErr  error
 	)
 	v2Child := &tracers.Tracer{Hooks: &tracing.Hooks{
@@ -244,11 +244,11 @@ func TestMuxTracerV2FrameFanout(t *testing.T) {
 		OnExitV2: func(_ int, _ []byte, gasLeft tracing.Gas, _ error, _ bool) {
 			v2Exits = append(v2Exits, gasLeft)
 		},
-		OnOpcodeV2: func(_ uint64, _ byte, gas, cost tracing.Gas, _ tracing.OpContext, _ []byte, _ int, _ error) {
+		OnOpcodeV2: func(_ uint64, _ byte, gas tracing.Gas, cost tracing.OpCost, _ tracing.OpContext, _ []byte, _ int, _ error) {
 			v2Opcode++
 			v2OpGas, v2OpCost = gas, cost
 		},
-		OnFaultV2: func(_ uint64, _ byte, gas, cost tracing.Gas, _ tracing.OpContext, _ int, err error) {
+		OnFaultV2: func(_ uint64, _ byte, gas tracing.Gas, cost tracing.OpCost, _ tracing.OpContext, _ int, err error) {
 			v2Fault++
 			v2FaultGas, v2FaultCost, v2FaultErr = gas, cost, err
 		},
@@ -273,18 +273,18 @@ func TestMuxTracerV2FrameFanout(t *testing.T) {
 		OnExitV2: func(int, []byte, tracing.Gas, error, bool) {
 			bothV2++
 		},
-		OnOpcodeV2: func(uint64, byte, tracing.Gas, tracing.Gas, tracing.OpContext, []byte, int, error) {
+		OnOpcodeV2: func(uint64, byte, tracing.Gas, tracing.OpCost, tracing.OpContext, []byte, int, error) {
 			bothV2++
 		},
-		OnFaultV2: func(uint64, byte, tracing.Gas, tracing.Gas, tracing.OpContext, int, error) {
+		OnFaultV2: func(uint64, byte, tracing.Gas, tracing.OpCost, tracing.OpContext, int, error) {
 			bothV2++
 		},
 	}}
 	mux := &muxTracer{names: []string{"v1", "v2", "both"}, tracers: []*tracers.Tracer{v1Child, v2Child, bothChild}}
 
 	mux.OnEnterV2(0, byte(vm.CALL), from, to, nil, tracing.Gas{Execution: 1000, State: 5}, big.NewInt(0))
-	mux.OnOpcodeV2(1, byte(vm.PUSH1), tracing.Gas{Execution: 1000, State: 5}, tracing.Gas{Execution: 3, State: 2}, nil, nil, 0, nil)
-	mux.OnFaultV2(1, byte(vm.PUSH1), tracing.Gas{Execution: 1000, State: 5}, tracing.Gas{Execution: 3, State: 2}, nil, 0, faultErr)
+	mux.OnOpcodeV2(1, byte(vm.PUSH1), tracing.Gas{Execution: 1000, State: 5}, tracing.OpCost{Execution: 3, State: 2}, nil, nil, 0, nil)
+	mux.OnFaultV2(1, byte(vm.PUSH1), tracing.Gas{Execution: 1000, State: 5}, tracing.OpCost{Execution: 3, State: 2}, nil, 0, faultErr)
 	mux.OnEnterV2(1, byte(vm.CALL), from, to, nil, tracing.Gas{Execution: 400, State: 7}, big.NewInt(0))
 	mux.OnExitV2(1, nil, tracing.Gas{Execution: 100, State: 7}, nil, false)
 	mux.OnEnterV2(2, byte(vm.SELFDESTRUCT), from, to, nil, tracing.Gas{}, nil)
@@ -315,10 +315,10 @@ func TestMuxTracerV2FrameFanout(t *testing.T) {
 	if !slices.Equal(v2Exits, wantV2Exit) {
 		t.Fatalf("V2 exit gasLeft = %v, want %v", v2Exits, wantV2Exit)
 	}
-	if v2Opcode != 1 || v2OpGas != (tracing.Gas{Execution: 1000, State: 5}) || v2OpCost != (tracing.Gas{Execution: 3, State: 2}) {
+	if v2Opcode != 1 || v2OpGas != (tracing.Gas{Execution: 1000, State: 5}) || v2OpCost != (tracing.OpCost{Execution: 3, State: 2}) {
 		t.Fatalf("V2 opcode = (%d, %+v, %+v)", v2Opcode, v2OpGas, v2OpCost)
 	}
-	if v2Fault != 1 || v2FaultGas != (tracing.Gas{Execution: 1000, State: 5}) || v2FaultCost != (tracing.Gas{Execution: 3, State: 2}) || v2FaultErr != faultErr {
+	if v2Fault != 1 || v2FaultGas != (tracing.Gas{Execution: 1000, State: 5}) || v2FaultCost != (tracing.OpCost{Execution: 3, State: 2}) || v2FaultErr != faultErr {
 		t.Fatalf("V2 fault = (%d, %+v, %+v, %v)", v2Fault, v2FaultGas, v2FaultCost, v2FaultErr)
 	}
 	if bothV1 != 0 || bothV2 != 8 {
@@ -420,10 +420,10 @@ func TestMuxTracerV2FrameFanoutEVM(t *testing.T) {
 			wantUsed = append(wantUsed, used)
 			v2Exits = append(v2Exits, gasLeft)
 		},
-		OnOpcodeV2: func(uint64, byte, tracing.Gas, tracing.Gas, tracing.OpContext, []byte, int, error) {
+		OnOpcodeV2: func(uint64, byte, tracing.Gas, tracing.OpCost, tracing.OpContext, []byte, int, error) {
 			v2Ops++
 		},
-		OnFaultV2: func(uint64, byte, tracing.Gas, tracing.Gas, tracing.OpContext, int, error) {
+		OnFaultV2: func(uint64, byte, tracing.Gas, tracing.OpCost, tracing.OpContext, int, error) {
 			v2Faults++
 		},
 	}}
