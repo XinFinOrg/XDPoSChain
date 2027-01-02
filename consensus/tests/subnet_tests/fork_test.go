@@ -26,6 +26,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
+	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
@@ -422,6 +423,59 @@ func TestSubnetRebuildAcrossGapBlockAndEpochSwitch(t *testing.T) {
 		t.Fatalf("canon head = %d (%s), want heavier fork head %d (%s)",
 			canon.head().NumberU64(), canon.head().Hash().Hex(),
 			fork.head().NumberU64(), fork.head().Hash().Hex())
+	}
+}
+
+// TestSubnetRebuildRaisesSingleHeadEvent checks that an import which rebuilds
+// stored ancestors across several gap blocks announces only the final head.
+func TestSubnetRebuildRaisesSingleHeadEvent(t *testing.T) {
+	const start, stored, tip = 5, 2*testEpoch + 6, 2*testEpoch + 8
+	source := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
+	// A transaction right above start changes the state root, so none of the
+	// stored blocks has its state on the importing node.
+	source.extend(tip, func(n uint64) blockOpts {
+		if n != start+1 {
+			return blockOpts{}
+		}
+		target := source.head()
+		return blockOpts{txs: func(*types.Header) []*types.Transaction {
+			sender := source.nodes[0]
+			return []*types.Transaction{source.signingTx(sender, source.stateAtHead().GetNonce(sender.addr), target.NumberU64(), target.Hash())}
+		}}
+	})
+
+	r := source.replica()
+	for n := uint64(1); n <= start; n++ {
+		r.insert(source.bc.GetBlockByNumber(n))
+	}
+	batch := r.db.NewBatch()
+	for n := uint64(start + 1); n <= stored; n++ {
+		blk := source.bc.GetBlockByNumber(n)
+		rawdb.WriteBlock(batch, blk)
+		rawdb.WriteTd(batch, blk.Hash(), n, new(big.Int).SetUint64(n+1))
+	}
+	if err := batch.Write(); err != nil {
+		t.Fatalf("write stateless segment: %v", err)
+	}
+	if r.bc.HasState(source.bc.GetHeaderByNumber(stored).Root) {
+		t.Fatalf("expected stored block %d to have no state", stored)
+	}
+
+	heads := make(chan core.ChainHeadEvent, tip)
+	sub := r.bc.SubscribeChainHeadEvent(heads)
+	defer sub.Unsubscribe()
+	if _, err := r.bc.InsertChain(types.Blocks{source.bc.GetBlockByNumber(tip - 1), source.bc.GetBlockByNumber(tip)}); err != nil {
+		t.Fatalf("import blocks %d..%d: %v", tip-1, tip, err)
+	}
+	if r.head().Hash() != source.head().Hash() {
+		t.Fatalf("head = %d, want %d", r.head().NumberU64(), tip)
+	}
+	var got []uint64
+	for len(heads) > 0 {
+		got = append(got, (<-heads).Block.NumberU64())
+	}
+	if !slices.Equal(got, []uint64{tip}) {
+		t.Fatalf("head events = %v, want [%d]", got, tip)
 	}
 }
 

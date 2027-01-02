@@ -4719,6 +4719,10 @@ func (bc *BlockChain) insertPrunedSegment(blocks types.Blocks) (events []interfa
 			return events, logs, err
 		}
 		_, partEvents, partLogs, err := bc.insertChain(blocks[:end], false)
+		// One import raises a single head event, for the highest block: see withChainHeadEvent.
+		if slices.ContainsFunc(partEvents, isChainHeadEvent) {
+			events = slices.DeleteFunc(events, isChainHeadEvent)
+		}
 		events, logs = append(events, partEvents...), append(logs, partLogs...)
 		if err != nil {
 			return events, logs, err
@@ -4726,6 +4730,11 @@ func (bc *BlockChain) insertPrunedSegment(blocks types.Blocks) (events []interfa
 		blocks = blocks[end:]
 	}
 	return events, logs, nil
+}
+
+func isChainHeadEvent(event interface{}) bool {
+	_, ok := event.(ChainHeadEvent)
+	return ok
 }
 
 func (bc *BlockChain) InsertBlock(block *types.Block) error {
