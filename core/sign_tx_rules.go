@@ -41,6 +41,11 @@ var (
 	// ErrSignTxFutureBlock is returned for a sign transaction that signs a block
 	// at or above the block it is included in (or past the pool lookahead cap).
 	ErrSignTxFutureBlock = errors.New("sign transaction signs a block that is not below the including block")
+	// ErrSignTxBlockOutOfRange is wrapped alongside ErrSignTxFutureBlock for a
+	// sign transaction whose signed block number does not fit in a uint64. No
+	// chain head reaches such a block, so unlike a plain ErrSignTxFutureBlock
+	// the transaction can never become valid by waiting.
+	ErrSignTxBlockOutOfRange = errors.New("sign transaction signed block number out of range")
 	// ErrSignTxNotMergeBlock is returned for a sign transaction that signs a
 	// block whose number is not a multiple of common.MergeSignRange.
 	ErrSignTxNotMergeBlock = errors.New("sign transaction signs a block outside the merge sign range")
@@ -113,11 +118,11 @@ func checkSignTxFields(config *params.ChainConfig, number *big.Int, tx *types.Tr
 	if tx.Value().Sign() != 0 {
 		return fmt.Errorf("%w: %v", ErrSignTxValue, tx.Value())
 	}
-	signed := signedBlockNumber(tx)
+	signed := SignedBlockNumber(tx)
 	// No block number reaches 2^64; rejecting such a number here also keeps
 	// the merge check below from reading a truncated value.
 	if !signed.IsUint64() {
-		return fmt.Errorf("%w: signed %v", ErrSignTxFutureBlock, signed)
+		return fmt.Errorf("%w: %w: signed %v", ErrSignTxFutureBlock, ErrSignTxBlockOutOfRange, signed)
 	}
 	if limit := new(big.Int).Add(number, big.NewInt(signTxLookahead)); signed.Cmp(limit) > 0 {
 		return fmt.Errorf("%w: signed %v, block %v", ErrSignTxFutureBlock, signed, number)
@@ -138,10 +143,16 @@ func checkSignTxFields(config *params.ChainConfig, number *big.Int, tx *types.Tr
 	return nil
 }
 
-// signedBlockNumber returns the block number a sign transaction signs. The
+// SignedBlockNumber returns the block number a sign transaction signs. The
 // call data must already have passed tx.IsSigningTransaction.
-func signedBlockNumber(tx *types.Transaction) *big.Int {
+func SignedBlockNumber(tx *types.Transaction) *big.Int {
 	return new(big.Int).SetBytes(tx.Data()[4:36])
+}
+
+// SignedBlockHash returns the block hash a sign transaction signs. The
+// call data must already have passed tx.IsSigningTransaction.
+func SignedBlockHash(tx *types.Transaction) common.Hash {
+	return common.BytesToHash(tx.Data()[36:68])
 }
 
 // SignTxRules checks the sign transactions of one block: the per-transaction
@@ -239,7 +250,7 @@ func (r *SignTxRules) Check(tx *types.Transaction, from common.Address) error {
 	if err := checkSignTxFields(r.config, r.number, tx); err != nil {
 		return err
 	}
-	if signed := signedBlockNumber(tx); signed.Cmp(r.number) >= 0 {
+	if signed := SignedBlockNumber(tx); signed.Cmp(r.number) >= 0 {
 		return fmt.Errorf("%w: signed %v, block %v", ErrSignTxFutureBlock, signed, r.number)
 	}
 	if r.candidates != nil {

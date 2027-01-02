@@ -369,3 +369,32 @@ func TestGetVotersRewardsWithoutXDPoSEngine(t *testing.T) {
 		t.Fatalf("GetVotersRewards with a non-XDPoS engine: have %v, want nil", rewards)
 	}
 }
+
+// TestSendTxTracksTransientSignerCheckReject checks that a special transaction
+// rejected because the signer snapshot could not be loaded is tracked for
+// resubmission rather than dropped as a permanent reject.
+func TestSendTxTracksTransientSignerCheckReject(t *testing.T) {
+	b := initBackend(t, true)
+	if b.eth.localTxTracker == nil {
+		t.Fatal("expected local tx tracker to be configured")
+	}
+	b.eth.txPool.SetSignerCheck(func(*types.Header, common.Address) (bool, error) {
+		return false, errors.New("transient snapshot unavailable")
+	})
+	data := common.Hex2Bytes(common.HexSignMethod)
+	data = append(data, make([]byte, 32)...)
+	data = append(data, b.eth.blockchain.Genesis().Hash().Bytes()...)
+	tx, err := types.SignTx(types.NewTransaction(0, common.BlockSignersBinary, common.Big0, 200_000, common.Big0, data), signer, key)
+	if err != nil {
+		t.Fatalf("failed to sign special tx: %v", err)
+	}
+	if err := b.SendTx(context.Background(), tx); err != nil {
+		t.Fatalf("SendTx during snapshot outage = %v, want nil for a temporary reject", err)
+	}
+	if b.eth.txPool.Has(tx.Hash()) {
+		t.Fatal("admission must stay fail-closed while the snapshot is unavailable")
+	}
+	if tracked := reflect.ValueOf(b.eth.localTxTracker).Elem().FieldByName("all").Len(); tracked != 1 {
+		t.Fatalf("unexpected tracked tx count: have %d, want 1", tracked)
+	}
+}

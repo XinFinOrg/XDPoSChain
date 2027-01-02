@@ -180,7 +180,7 @@ func (q *queue) add(tx *types.Transaction, isSpecial func(*types.Transaction) bo
 // - all transactions that were removed from the queue and selected for promotion;
 // - all other transactions that were removed from the queue and dropped;
 // - the list of addresses removed.
-func (q *queue) promoteExecutables(accounts []common.Address, gasLimit uint64, currentState *state.StateDB, nonces *noncer, trc21FeeCapacity map[common.Address]*big.Int, number *big.Int, cfg *params.ChainConfig) ([]*types.Transaction, []common.Hash, []common.Address) {
+func (q *queue) promoteExecutables(accounts []common.Address, gasLimit uint64, currentState *state.StateDB, nonces *noncer, trc21FeeCapacity map[common.Address]*big.Int, number *big.Int, cfg *params.ChainConfig, isSpecial func(*types.Transaction) bool) ([]*types.Transaction, []common.Hash, []common.Address) {
 	// Track the promotable transactions to broadcast them at once
 	var (
 		promotable       []*types.Transaction
@@ -215,7 +215,7 @@ func (q *queue) promoteExecutables(accounts []common.Address, gasLimit uint64, c
 		queuedGauge.Dec(int64(len(readies)))
 
 		// Drop all transactions over the allowed limit
-		var caps = list.Cap(int(q.config.AccountQueue))
+		var caps = capRegular(list, int(q.config.AccountQueue), isSpecial)
 		for _, tx := range caps {
 			hash := tx.Hash()
 			dropped = append(dropped, hash)
@@ -235,14 +235,58 @@ func (q *queue) promoteExecutables(accounts []common.Address, gasLimit uint64, c
 	return promotable, dropped, removedAddresses
 }
 
+// capRegular drops the highest-nonce regular transactions of the queued list l
+// until at most threshold regular ones are left, and returns them. Special-lane
+// transactions have their own budget, bounded per sender at admission: as in
+// truncate, they do not count toward the limit and are never dropped here.
+func capRegular(l *list, threshold int, isSpecial func(*types.Transaction) bool) types.Transactions {
+	if l.Len() <= threshold {
+		return nil
+	}
+	if isSpecial == nil {
+		return l.Cap(threshold)
+	}
+	regular := 0
+	for _, tx := range l.txs.items {
+		if !isSpecial(tx) {
+			regular++
+		}
+	}
+	if regular <= threshold {
+		return nil
+	}
+	txs := l.Flatten()
+	var caps types.Transactions
+	for i := len(txs) - 1; i >= 0 && regular > threshold; i-- {
+		if isSpecial(txs[i]) {
+			continue
+		}
+		l.Remove(txs[i])
+		caps = append(caps, txs[i])
+		regular--
+	}
+	return caps
+}
+
 // truncate drops the oldest transactions from the queue until the total
 // number is below the configured limit. Returns the hashes of all dropped
 // transactions and the addresses of accounts that became empty due to
 // the truncation.
-func (q *queue) truncate() ([]common.Hash, []common.Address) {
+//
+// Special-lane transactions have their own budget, bounded per sender at
+// admission: they do not count toward the limit and are never dropped here.
+func (q *queue) truncate(isSpecial func(*types.Transaction) bool) ([]common.Hash, []common.Address) {
 	queued := uint64(0)
 	for _, list := range q.queued {
-		queued += uint64(list.Len())
+		if isSpecial == nil {
+			queued += uint64(list.Len())
+			continue
+		}
+		for _, tx := range list.txs.items {
+			if !isSpecial(tx) {
+				queued++
+			}
+		}
 	}
 	if queued <= q.config.GlobalQueue {
 		return nil, nil
@@ -255,35 +299,28 @@ func (q *queue) truncate() ([]common.Hash, []common.Address) {
 	}
 	sort.Sort(sort.Reverse(addresses))
 
-	// Drop transactions until the total is below the limit
+	// Drop transactions until the total is below the limit, newest nonces first
 	var (
 		removed          = make([]common.Hash, 0)
 		removedAddresses = make([]common.Address, 0)
 	)
 	for drop := queued - q.config.GlobalQueue; drop > 0 && len(addresses) > 0; {
 		addr := addresses[len(addresses)-1]
-		list := q.queued[addr.address]
-
 		addresses = addresses[:len(addresses)-1]
 
-		// Drop all transactions if they are less than the overflow
-		if size := uint64(list.Len()); size <= drop {
-			for _, tx := range list.Flatten() {
-				q.remove(addr.address, tx)
-				removed = append(removed, tx.Hash())
-			}
-			drop -= size
-			queuedRateLimitMeter.Mark(int64(size))
-			removedAddresses = append(removedAddresses, addr.address)
-			continue
-		}
-		// Otherwise drop only last few transactions
-		txs := list.Flatten()
+		txs := q.queued[addr.address].Flatten()
 		for i := len(txs) - 1; i >= 0 && drop > 0; i-- {
+			if isSpecial != nil && isSpecial(txs[i]) {
+				continue
+			}
 			q.remove(addr.address, txs[i])
 			removed = append(removed, txs[i].Hash())
 			drop--
 			queuedRateLimitMeter.Mark(1)
+		}
+		// remove deletes the account entry once its last transaction is gone
+		if _, ok := q.queued[addr.address]; !ok {
+			removedAddresses = append(removedAddresses, addr.address)
 		}
 	}
 
