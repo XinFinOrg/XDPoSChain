@@ -22,6 +22,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/params"
+	"github.com/holiman/uint256"
 )
 
 // CallRecipientFacts describes the pre-execution state of the top-level call
@@ -34,14 +35,17 @@ type CallRecipientFacts struct {
 	WarmTarget       bool
 }
 
-// CallRecipientCharge records the recipient cost applied before the top frame
-// and how its state-gas part split between the reservoir and spilled execution
-// gas, so a failed call can undo exactly those debits.
-type CallRecipientCharge struct {
-	Creation     bool
-	StateGas     uint64
-	Spilled      uint64
-	ExecutionGas uint64
+// ChargeRuntimeGas deducts an EIP-2780 runtime charge from a gas budget and
+// reports whether the budget covered it.
+func ChargeRuntimeGas(gas *GasBudget, tracer *tracing.Hooks, cost GasCosts) bool {
+	prior, ok := gas.Charge(cost)
+	if !ok {
+		return false
+	}
+	if tracer.HasGasHook() && prior.AsTracing() != gas.AsTracing() {
+		tracer.EmitGasChange(prior.AsTracing(), gas.AsTracing(), tracing.GasChangeTxRuntimeGas)
+	}
+	return true
 }
 
 // ChargeCallRecipient applies the EIP-2780 transaction top-level gas costs for
@@ -56,43 +60,29 @@ type CallRecipientCharge struct {
 //     list. EIP-7702 is only resolved from Prague on, and a precompile recipient
 //     runs instead of its code, so neither case loads the target.
 //
-// It reports the applied charge and whether the budget covered the whole cost.
-// The charge is atomic: on failure neither dimension is debited.
-func ChargeCallRecipient(rules params.Rules, tracer *tracing.Hooks, gas *GasBudget, facts CallRecipientFacts) (CallRecipientCharge, bool) {
+// It reports whether the account-creation charge was applied and whether the
+// budget covered all the charges.
+func ChargeCallRecipient(rules params.Rules, tracer *tracing.Hooks, gas *GasBudget, facts CallRecipientFacts) (creationCharged bool, ok bool) {
 	if !rules.IsAmsterdam {
-		return CallRecipientCharge{}, true
+		return false, true
 	}
-	var (
-		cost   GasCosts
-		charge CallRecipientCharge
-	)
 	if facts.CreateAccount {
-		cost.StateGas += uint64(params.AccountCreationSize) * facts.CostPerStateByte
-		charge.Creation = true
+		cost := GasCosts{StateGas: uint64(params.AccountCreationSize) * facts.CostPerStateByte}
+		if !ChargeRuntimeGas(gas, tracer, cost) {
+			return false, false
+		}
+		creationCharged = true
 	}
 	if rules.IsPrague && !facts.IsPrecompile && facts.Delegated {
 		access := params.ColdAccountAccessAmsterdam
 		if facts.WarmTarget {
 			access = params.WarmAccountAccessAmsterdam
 		}
-		cost.ExecutionGas += access
+		if !ChargeRuntimeGas(gas, tracer, GasCosts{ExecutionGas: access}) {
+			return creationCharged, false
+		}
 	}
-	if cost == (GasCosts{}) {
-		return charge, true
-	}
-	prior, covered := gas.Charge(cost)
-	if !covered {
-		return CallRecipientCharge{}, false
-	}
-	charge.ExecutionGas = cost.ExecutionGas
-	if cost.StateGas > 0 {
-		charge.StateGas = min(cost.StateGas, prior.StateGas)
-		charge.Spilled = cost.StateGas - charge.StateGas
-	}
-	if tracer.HasGasHook() {
-		tracer.EmitGasChange(prior.AsTracing(), gas.AsTracing(), tracing.GasChangeTxRuntimeGas)
-	}
-	return charge, true
+	return creationCharged, true
 }
 
 // HaltTopFrame converts the top frame's budget to its halt leftover and emits
@@ -105,28 +95,19 @@ func HaltTopFrame(evm *EVM, gas *GasBudget, typ OpCode, from, to common.Address,
 
 // SettleTopFrameCall applies the EIP-2780 top-frame settlement after dispatch:
 // a failed call that leaves the recipient empty refunds the account-creation
-// state charge, and an exceptional halt burns the remaining execution gas. A
-// pre-execution ErrInsufficientBalance keeps its budget.
-func SettleTopFrameCall(rules params.Rules, tracer *tracing.Hooks, gas *GasBudget, charge CallRecipientCharge, db StateDB, recipient common.Address, err error) {
+// state charge, and an exceptional halt burns the remaining execution gas.
+func SettleTopFrameCall(rules params.Rules, tracer *tracing.Hooks, gas *GasBudget, db StateDB, recipient common.Address, value *uint256.Int, creationCharged bool, costPerStateByte uint64, err error) {
 	if !rules.IsAmsterdam {
 		return
 	}
-	if charge.Creation && err != nil && (db.Empty(recipient) || err == ErrInsufficientBalance) {
+	if err != nil && creationCharged && value != nil && !value.IsZero() && db.Empty(recipient) {
 		prior := *gas
-		gas.RefundStateExact(charge.StateGas, charge.Spilled)
+		gas.RefundState(params.AccountCreationSize * costPerStateByte)
 		if tracer.HasGasHook() && prior.AsTracing() != gas.AsTracing() {
-			tracer.EmitGasChange(prior.AsTracing(), gas.AsTracing(), tracing.GasChangeTxRefundAccountCreation)
+			tracer.EmitGasChange(prior.AsTracing(), gas.AsTracing(), tracing.GasChangeRefundAccountCreation)
 		}
 	}
-	if err == ErrInsufficientBalance {
-		if charge.ExecutionGas > 0 {
-			prior := *gas
-			gas.RefundExecutionExact(charge.ExecutionGas)
-			if tracer.HasGasHook() {
-				tracer.EmitGasChange(prior.AsTracing(), gas.AsTracing(), tracing.GasChangeTxRecipientRefund)
-			}
-		}
-	} else if err != nil && err != ErrExecutionReverted {
+	if err != nil && err != ErrExecutionReverted {
 		prior := *gas
 		gas.DrainExecution()
 		if tracer.HasGasHook() && prior.AsTracing() != gas.AsTracing() {

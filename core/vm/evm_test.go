@@ -24,7 +24,9 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
+	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/holiman/uint256"
 )
@@ -107,8 +109,8 @@ func TestCallRevertKeepsUncappedStateReservoir(t *testing.T) {
 // TestCreate2TouchedEmptyAccountIsCreation is the STATICCALL-then-CREATE2
 // regression: the cancellation-fee fork touches the predicted destination with
 // a zero-value balance change, so it exists but is still empty. The later
-// CREATE2 must treat that as a creation so the account-creation state gas
-// pre-charged by the EIP-8037 dynamic gas function is not refunded.
+// CREATE2 must treat that as a creation, charging the account-creation state
+// gas in the creating frame and keeping it.
 func TestCreate2TouchedEmptyAccountIsCreation(t *testing.T) {
 	config := params.AllEthashProtocolChanges.Clone()
 	config.AmsterdamBlock = big.NewInt(0)
@@ -119,15 +121,41 @@ func TestCreate2TouchedEmptyAccountIsCreation(t *testing.T) {
 		t.Fatalf("failed to create state: %v", err)
 	}
 	var (
-		caller = common.HexToAddress("0x1111111111111111111111111111111111111111")
-		target = common.HexToAddress("0x2222222222222222222222222222222222222222")
+		caller   = common.HexToAddress("0x1111111111111111111111111111111111111111")
+		factory  = common.HexToAddress("0x2222222222222222222222222222222222222222")
+		initcode = []byte{byte(STOP)}
 	)
+	// PUSH32 init; MSTORE(0, init); PUSH1 salt(0); size; offset; value(0); CREATE2; STOP
+	word := make([]byte, 32)
+	copy(word[32-len(initcode):], initcode)
+	code := append([]byte{byte(PUSH32)}, word...)
+	code = append(code,
+		byte(PUSH1), 0x00, byte(MSTORE),
+		byte(PUSH1), 0x00, // salt
+		byte(PUSH1), byte(len(initcode)), // size
+		byte(PUSH1), byte(32-len(initcode)), // offset
+		byte(PUSH1), 0x00, // value
+		byte(CREATE2), byte(STOP),
+	)
+	statedb.CreateAccount(factory)
+	statedb.SetCode(factory, code)
+	inithash := crypto.Keccak256Hash(initcode)
+	target := crypto.CreateAddress2(factory, [32]byte{}, inithash[:])
+
+	type gasEvent struct{ prior, next tracing.Gas }
+	var creationEvents []gasEvent
 	evm := NewEVM(BlockContext{
 		BlockNumber:      big.NewInt(1),
 		CanTransfer:      func(StateDB, common.Address, *uint256.Int) bool { return true },
 		Transfer:         func(StateDB, common.Address, common.Address, *uint256.Int, *params.Rules) {},
 		CostPerStateByte: params.CostPerStateByte,
-	}, statedb, nil, config, Config{})
+	}, statedb, nil, config, Config{Tracer: &tracing.Hooks{
+		OnGasChangeV2: func(prior, next tracing.Gas, reason tracing.GasChangeReason) {
+			if reason == tracing.GasChangeAccountCreation {
+				creationEvents = append(creationEvents, gasEvent{prior, next})
+			}
+		},
+	}})
 
 	if _, _, err := evm.StaticCall(caller, target, nil, NewGasBudget(100_000, 0)); err != nil {
 		t.Fatalf("STATICCALL failed: %v", err)
@@ -136,13 +164,20 @@ func TestCreate2TouchedEmptyAccountIsCreation(t *testing.T) {
 		t.Fatalf("precondition: touched destination exist=%v empty=%v", statedb.Exist(target), statedb.Empty(target))
 	}
 
-	evm.depth = 1
-	_, _, _, creation, err := evm.create(caller, []byte{byte(STOP)}, NewGasBudget(100_000, 0), new(uint256.Int), target, CREATE2)
-	if err != nil {
+	if _, result, err := evm.Call(caller, factory, nil, NewGasBudget(1_000_000, 0), new(uint256.Int)); err != nil {
 		t.Fatalf("CREATE2 error = %v", err)
-	}
-	if !creation {
-		t.Fatal("touched empty destination must count as a creation")
+	} else {
+		creation := int64(params.AccountCreationSize * params.CostPerStateByte)
+		if result.UsedStateGas != creation {
+			t.Fatalf("state gas = %d, want %d (touched-empty destination must be charged)", result.UsedStateGas, creation)
+		}
+		if len(creationEvents) != 1 {
+			t.Fatalf("account-creation events = %d, want 1", len(creationEvents))
+		}
+		ev := creationEvents[0]
+		if got := (ev.prior.Execution - ev.next.Execution) + (ev.prior.State - ev.next.State); got != uint64(creation) {
+			t.Fatalf("account-creation event delta = %d, want %d", got, creation)
+		}
 	}
 	if statedb.Empty(target) {
 		t.Fatal("CREATE2 did not deploy contract state")

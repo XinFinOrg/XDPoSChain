@@ -56,24 +56,23 @@ const (
 	Keccak256WordGas uint64 = 6  // Once per word of the KECCAK256 operation's data.
 	InitCodeWordGas  uint64 = 2  // Once per word of the init code when creating a contract.
 
-	SstoreResetGas     uint64 = 5000  // Once per SSTORE operation if the zeroness changes from zero.
-	SstoreClearGas     uint64 = 5000  // Once per SSTORE operation if the zeroness doesn't change.
-	SstoreRefundGas    uint64 = 15000 // Once per SSTORE operation if the zeroness changes to zero.
-	JumpdestGas        uint64 = 1     // Once per JUMPDEST operation.
-	EpochDuration      uint64 = 30000 // Duration between proof-of-work epochs.
-	CallGas            uint64 = 40    // Once per CALL operation & message call transaction.
-	CreateDataGas      uint64 = 200   //
-	CallCreateDepth    uint64 = 1024  // Maximum depth of call/create stack.
-	ExpGas             uint64 = 10    // Once per EXP instruction
-	LogGas             uint64 = 375   // Per LOG* operation.
-	CopyGas            uint64 = 3     // Multiplied by the number of 32-byte words that are copied (round up) for any *COPY operation and added.
-	StackLimit         uint64 = 1024  // Maximum size of VM stack allowed.
-	TierStepGas        uint64 = 0     // Once per operation, for a selection of them.
-	LogTopicGas        uint64 = 375   // Multiplied by the * of the LOG*, per LOG transaction. e.g. LOG0 incurs 0 * c_txLogTopicGas, LOG4 incurs 4 * c_txLogTopicGas.
-	CreateGas          uint64 = 32000 // Once per CREATE operation & contract-creation transaction.
-	CreateGasAmsterdam uint64 = 9000  // Regular gas portion of CREATE in Amsterdam (EIP-8037); state gas is charged separately.
-	SuicideRefundGas   uint64 = 24000 // Refunded following a suicide operation.
-	MemoryGas          uint64 = 3     // Times the address of the (highest referenced byte in memory + 1). NOTE: referencing happens on read, write and in instructions such as RETURN and CALL.
+	SstoreResetGas   uint64 = 5000  // Once per SSTORE operation if the zeroness changes from zero.
+	SstoreClearGas   uint64 = 5000  // Once per SSTORE operation if the zeroness doesn't change.
+	SstoreRefundGas  uint64 = 15000 // Once per SSTORE operation if the zeroness changes to zero.
+	JumpdestGas      uint64 = 1     // Once per JUMPDEST operation.
+	EpochDuration    uint64 = 30000 // Duration between proof-of-work epochs.
+	CallGas          uint64 = 40    // Once per CALL operation & message call transaction.
+	CreateDataGas    uint64 = 200   //
+	CallCreateDepth  uint64 = 1024  // Maximum depth of call/create stack.
+	ExpGas           uint64 = 10    // Once per EXP instruction
+	LogGas           uint64 = 375   // Per LOG* operation.
+	CopyGas          uint64 = 3     // Multiplied by the number of 32-byte words that are copied (round up) for any *COPY operation and added.
+	StackLimit       uint64 = 1024  // Maximum size of VM stack allowed.
+	TierStepGas      uint64 = 0     // Once per operation, for a selection of them.
+	LogTopicGas      uint64 = 375   // Multiplied by the * of the LOG*, per LOG transaction. e.g. LOG0 incurs 0 * c_txLogTopicGas, LOG4 incurs 4 * c_txLogTopicGas.
+	CreateGas        uint64 = 32000 // Once per CREATE operation & contract-creation transaction.
+	SuicideRefundGas uint64 = 24000 // Refunded following a suicide operation.
+	MemoryGas        uint64 = 3     // Times the address of the (highest referenced byte in memory + 1). NOTE: referencing happens on read, write and in instructions such as RETURN and CALL.
 
 	TxTokenPerNonZeroByte     uint64 = 4     // Token cost per non-zero byte as specified by EIP-7623.
 	TxCostFloorPerToken       uint64 = 10    // Cost floor per byte of data as specified by EIP-7623.
@@ -87,10 +86,18 @@ const (
 	TxBaseCost2780  uint64 = 12000 // Sender cost: signature recovery, account access and write, transaction inclusion.
 	TxValueCost2780 uint64 = 6000  // Recipient balance write and transfer log of a value transfer.
 
-	// EIP-8038 state-access prices, referenced by the EIP-2780 intrinsic base.
-	ColdAccountAccessAmsterdam uint64 = 3000  // COLD_ACCOUNT_ACCESS
-	WarmAccountAccessAmsterdam uint64 = 100   // WARM_ACCESS
-	CreateAccessAmsterdam      uint64 = 12000 // CREATE_ACCESS = ACCOUNT_WRITE + COLD_ACCOUNT_ACCESS
+	// EIP-8038: state-access gas cost update (Amsterdam).
+	ColdAccountAccessAmsterdam         uint64 = 3000  // COLD_ACCOUNT_ACCESS: cold touch of an account
+	WarmAccountAccessAmsterdam         uint64 = 100   // WARM_ACCESS: warm touch of an account
+	AccountWriteAmsterdam              uint64 = 9000  // ACCOUNT_WRITE: surcharge for first-time write to an account
+	CallValueTransferAmsterdam         uint64 = 11300 // CALL_VALUE = ACCOUNT_WRITE + CallStipend (2300)
+	ColdStorageAccessAmsterdam         uint64 = 2100  // COLD_STORAGE_ACCESS: cold touch of a storage slot
+	WarmStorageAccessAmsterdam         uint64 = 100   // WARM_STORAGE_ACCESS: warm touch of a storage slot
+	StorageWriteAmsterdam              uint64 = 10000 // STORAGE_WRITE: surcharge for first-time write to a storage slot
+	StorageClearRefundAmsterdam        uint64 = 11616 // STORAGE_CLEAR_REFUND: refund for clearing a storage slot
+	CreateAccessAmsterdam              uint64 = 12000 // CREATE_ACCESS = ACCOUNT_WRITE + COLD_ACCOUNT_ACCESS
+	TxAccessListAddressGasAmsterdam    uint64 = 2900  // ACCESS_LIST_ADDRESS_COST
+	TxAccessListStorageKeyGasAmsterdam uint64 = 2000  // ACCESS_LIST_STORAGE_KEY_COST
 
 	TxDataNonZeroGas uint64 = 68 // Per byte of data attached to a transaction that is not equal to zero. NOTE: Not payable on data of calls between transactions.
 

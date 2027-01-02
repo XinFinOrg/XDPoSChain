@@ -198,7 +198,7 @@ func TestSStoreRefillCost(t *testing.T) {
 			mem := NewMemory()
 			defer mem.Free()
 
-			cost, err := gasSStore8037(evm, contract, stack, mem, 0)
+			cost, err := gasSStore8037And8038(evm, contract, stack, mem, 0)
 			wantCost := GasCosts{
 				ExecutionGas:   params.WarmStorageReadCostEIP2929,
 				StateGasRefill: tc.refill,
@@ -315,15 +315,21 @@ func TestSStoreChargedAtOpcodeEnd(t *testing.T) {
 }
 
 // The SSTORE reentrancy sentry checks gas_left only; the reservoir is excluded.
-// Uses a noop write (1->1->1) so the sentry is the sole gate.
+// Uses a noop write (1->1->1): the two PUSH1s cost 6, so a budget of
+// 6 + SstoreSentryGasEIP2200 leaves gas_left exactly at the sentry.
 func TestSStoreStipendExcludesReservoir(t *testing.T) {
-	// execution at the sentry, huge reservoir: must still fail.
-	if _, _, err := run8037(t, sstore(0, 1), NewGasBudget(2306, math.MaxUint64/2), new(uint256.Int), setSlot(0, 1)); err == nil {
+	const pushes = 6
+
+	// Execution gas at the sentry, huge reservoir: must still fail, proving the
+	// reservoir does not count toward the sentry.
+	atSentry := pushes + params.SstoreSentryGasEIP2200
+	if _, _, err := run8037(t, sstore(0, 1), NewGasBudget(atSentry, math.MaxUint64/2), new(uint256.Int), setSlot(0, 1)); err == nil {
 		t.Fatal("expected sentry failure with execution gas at the limit")
 	}
-	// one more execution gas clears the sentry.
-	if _, _, err := run8037(t, sstore(0, 1), NewGasBudget(2307, math.MaxUint64/2), new(uint256.Int), setSlot(0, 1)); err != nil {
-		t.Fatalf("unexpected failure above sentry: %v", err)
+	// One gas above the sentry succeeds: the cold-slot access is cheaper than the
+	// sentry, so clearing the sentry is sufficient.
+	if _, _, err := run8037(t, sstore(0, 1), NewGasBudget(atSentry+1, math.MaxUint64/2), new(uint256.Int), setSlot(0, 1)); err != nil {
+		t.Fatalf("unexpected failure one gas above the sentry: %v", err)
 	}
 }
 
@@ -846,18 +852,21 @@ func TestExtraEIPsKeepAmsterdamStateGasTables(t *testing.T) {
 
 // EIP-8037's charge and refund paths are gated on the Amsterdam rules, so a
 // standalone ExtraEips activation would pre-charge account creation without
-// ever refunding it. It must be rejected outside Amsterdam.
+// ever refunding it. It must be rejected outside Amsterdam. EIP-8038 shares the
+// same activator, so it is rejected as well.
 func TestExtraEIP8037RequiresAmsterdam(t *testing.T) {
 	config := params.MergedTestChainConfig.Clone()
 	config.AmsterdamBlock = nil
-	evm := NewEVM(BlockContext{BlockNumber: big.NewInt(0)}, nil, nil, config, Config{ExtraEips: []int{8037}})
-	if len(evm.Config.ExtraEips) != 0 {
-		t.Fatalf("ExtraEips = %v, want EIP-8037 rejected", evm.Config.ExtraEips)
-	}
-	// It stays a no-op when Amsterdam is already active.
-	evm = NewEVM(BlockContext{BlockNumber: big.NewInt(0)}, nil, nil, amsterdam8037Config(), Config{ExtraEips: []int{8037}})
-	if len(evm.Config.ExtraEips) != 1 {
-		t.Fatalf("ExtraEips = %v, want EIP-8037 accepted on Amsterdam", evm.Config.ExtraEips)
+	for _, eip := range []int{8037, 8038} {
+		evm := NewEVM(BlockContext{BlockNumber: big.NewInt(0)}, nil, nil, config, Config{ExtraEips: []int{eip}})
+		if len(evm.Config.ExtraEips) != 0 {
+			t.Fatalf("ExtraEips = %v, want EIP-%d rejected", evm.Config.ExtraEips, eip)
+		}
+		// It stays a no-op when Amsterdam is already active.
+		evm = NewEVM(BlockContext{BlockNumber: big.NewInt(0)}, nil, nil, amsterdam8037Config(), Config{ExtraEips: []int{eip}})
+		if len(evm.Config.ExtraEips) != 1 {
+			t.Fatalf("ExtraEips = %v, want EIP-%d accepted on Amsterdam", evm.Config.ExtraEips, eip)
+		}
 	}
 }
 

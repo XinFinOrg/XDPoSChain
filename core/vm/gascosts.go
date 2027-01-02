@@ -51,8 +51,7 @@ func (g GasCosts) String() string {
 // The same struct serves three roles:
 //
 //   - During execution: Charge / ChargeExecution / ChargeState / RefundState
-//     and RefundStateToReservoir mutate the running balance and the usage
-//     accumulators in lockstep.
+//     mutate the running balance and the usage accumulators in lockstep.
 //
 //   - At frame exit: ExitSuccess / ExitRevert / ExitHalt produce a new
 //     GasBudget in "leftover" form that packages the result for the caller.
@@ -206,43 +205,6 @@ func (g *GasBudget) RefundState(s uint64) {
 	// Whatever is left tops up the reservoir.
 	g.StateGas += s - repay
 	g.UsedStateGas -= int64(s)
-}
-
-// RefundStateToReservoir credits a state-gas refund directly to the
-// reservoir, without repaying spilled execution gas first.
-//
-// Per the spec's set_delegation, authorization refunds (and the post-create
-// new-account refund) are added to message.state_gas_reservoir directly, in
-// contrast to the LIFO inline refunds handled by RefundState. The usage
-// counter is decremented by the full amount, matching the spec's
-// tx_state_gas = intrinsic_state + state_gas_used - state_refund and
-// preserving the per-frame invariant:
-//
-//	StateGas + UsedStateGas == initialStateGas + Spilled
-func (g *GasBudget) RefundStateToReservoir(s uint64) {
-	g.StateGas += s
-	g.UsedStateGas -= int64(s)
-}
-
-// RefundStateExact reverses a state-gas charge by restoring the exact amounts
-// it debited from each dimension: the reservoir portion back to StateGas and
-// the portion borrowed from execution gas back to ExecutionGas. Unlike RefundState,
-// it does not apply the LIFO spill repayment, so a spill that predates the
-// charge (for example an authorization state prepayment) stays borrowed and is
-// not converted into execution gas. Spilled must be exactly the amount the
-// reversed charge added.
-func (g *GasBudget) RefundStateExact(stateGas, spilled uint64) {
-	g.StateGas += stateGas
-	g.ExecutionGas += spilled
-	g.Spilled -= spilled
-	g.UsedStateGas -= int64(stateGas + spilled)
-}
-
-// RefundExecutionExact reverses an execution-gas charge by restoring the exact
-// amount to ExecutionGas and decrementing the usage accumulator.
-func (g *GasBudget) RefundExecutionExact(execution uint64) {
-	g.ExecutionGas += execution
-	g.UsedExecutionGas -= execution
 }
 
 // DrainExecution burns the remaining execution gas. It is used at the transaction
@@ -425,16 +387,4 @@ func (g *GasBudget) repaySpill() {
 	g.ExecutionGas += repay
 	g.StateGas -= repay
 	g.Spilled -= repay
-}
-
-// AbsorbTransaction merges a top-level frame's leftover GasBudget into the
-// transaction's running budget without repaying Spilled: at the transaction
-// boundary the reservoir and execution gas are both refunded to the sender, and
-// a halted frame burns only the execution dimension.
-func (g *GasBudget) AbsorbTransaction(child GasBudget, logger *tracing.Hooks) {
-	prior := *g
-	g.absorb(child)
-	if logger.HasGasHook() && prior.AsTracing() != g.AsTracing() {
-		logger.EmitGasChange(prior.AsTracing(), g.AsTracing(), tracing.GasChangeCallLeftOverRefunded)
-	}
 }

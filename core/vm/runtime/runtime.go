@@ -140,10 +140,12 @@ func topFrameErrors(cfg *Config, rules params.Rules, err error) (error, error) {
 
 func callTopFrame(cfg *Config, vmenv *vm.EVM, rules params.Rules, address common.Address, code, input []byte, installCode bool) ([]byte, vm.GasBudget, error) {
 	var (
-		tracer     = cfg.EVMConfig.Tracer
-		initialGas = vm.NewTxGasBudget(cfg.GasLimit, rules.IsAmsterdam)
-		entryGas   = initialGas
-		value      = uint256.MustFromBig(cfg.Value)
+		tracer          = cfg.EVMConfig.Tracer
+		initialGas      = vm.NewTxGasBudget(cfg.GasLimit, rules.IsAmsterdam)
+		entryGas        = initialGas
+		value           = uint256.MustFromBig(cfg.Value)
+		creationCharged bool
+		ok              bool
 	)
 	// Pre-Amsterdam keeps the legacy setup order.
 	if !rules.IsAmsterdam && installCode {
@@ -159,7 +161,6 @@ func callTopFrame(cfg *Config, vmenv *vm.EVM, rules params.Rules, address common
 		}
 		return nil, entryGas, finalErr
 	}
-	var charge vm.CallRecipientCharge
 	if rules.IsAmsterdam {
 		// Active precompiles skip the code read; Call prices delegations only after Prague.
 		isPrecompile := vmenv.IsPrecompile(address)
@@ -180,15 +181,14 @@ func callTopFrame(cfg *Config, vmenv *vm.EVM, rules params.Rules, address common
 			}
 			target, delegated = types.ParseDelegation(priced)
 		}
-		var covered bool
-		charge, covered = vm.ChargeCallRecipient(rules, tracer, &initialGas, vm.CallRecipientFacts{
+		creationCharged, ok = vm.ChargeCallRecipient(rules, tracer, &initialGas, vm.CallRecipientFacts{
 			CreateAccount:    cfg.Value.Sign() != 0 && empty,
 			CostPerStateByte: vmenv.Context.CostPerStateByte,
 			IsPrecompile:     isPrecompile,
 			Delegated:        delegated,
 			WarmTarget:       delegated && cfg.State.AddressInAccessList(target),
 		})
-		if !covered {
+		if !ok {
 			leftOverGas := initialGas
 			vm.HaltTopFrame(vmenv, &leftOverGas, vm.CALL, cfg.Origin, address, input, value.ToBig(), vm.ErrOutOfGas)
 			finalErr, hookErr := topFrameErrors(cfg, rules, vm.ErrOutOfGas)
@@ -210,9 +210,20 @@ func callTopFrame(cfg *Config, vmenv *vm.EVM, rules params.Rules, address common
 		tracer.EmitGasChange(forwarded.AsTracing(), tracing.Gas{}, tracing.GasChangeTxGasForwarded)
 	}
 	ret, result, err := vmenv.Call(cfg.Origin, address, input, budget, value)
-	initialGas.AbsorbTransaction(result, tracer)
+	initialGas.Absorb(result, tracer)
 
-	vm.SettleTopFrameCall(rules, tracer, &initialGas, charge, cfg.State, address, err)
+	if rules.IsAmsterdam && err == vm.ErrInsufficientBalance {
+		// A frame callback invalidated the sender's balance after the
+		// pre-charge: treat it as a pre-execution rejection and restore the
+		// entry budget.
+		prior := initialGas
+		initialGas = entryGas
+		if tracer.HasGasHook() && prior.AsTracing() != initialGas.AsTracing() {
+			tracer.EmitGasChange(prior.AsTracing(), initialGas.AsTracing(), tracing.GasChangeTxRecipientRefund)
+		}
+	} else {
+		vm.SettleTopFrameCall(rules, tracer, &initialGas, cfg.State, address, value, creationCharged, vmenv.Context.CostPerStateByte, err)
+	}
 	err, hookErr := topFrameErrors(cfg, rules, err)
 	if tracer != nil && tracer.OnTxEnd != nil {
 		tracer.OnTxEnd(txReceipt(rules, err, initialGas.Used(entryGas)), hookErr)
@@ -284,9 +295,9 @@ func Create(input []byte, cfg *Config) ([]byte, common.Address, uint64, error) {
 	creationCost := uint64(params.AccountCreationSize) * vmenv.Context.CostPerStateByte
 	creationCharged := false
 	if rules.IsAmsterdam && cfg.State.GetNonce(cfg.Origin) != math.MaxUint64 &&
-		vmenv.Context.CanTransfer(vmenv.StateDB, cfg.Origin, value) {
-		prior, covered := initialGas.Charge(vm.GasCosts{StateGas: creationCost})
-		if !covered {
+		vmenv.Context.CanTransfer(vmenv.StateDB, cfg.Origin, value) &&
+		cfg.State.Empty(crypto.CreateAddress(cfg.Origin, cfg.State.GetNonce(cfg.Origin))) {
+		if !vm.ChargeRuntimeGas(&initialGas, cfg.EVMConfig.Tracer, vm.GasCosts{StateGas: creationCost}) {
 			address := crypto.CreateAddress(cfg.Origin, cfg.State.GetNonce(cfg.Origin))
 			leftOverGas := initialGas
 			vm.HaltTopFrame(vmenv, &leftOverGas, vm.CREATE, cfg.Origin, address, input, value.ToBig(), vm.ErrOutOfGas)
@@ -297,31 +308,41 @@ func Create(input []byte, cfg *Config) ([]byte, common.Address, uint64, error) {
 			return nil, address, leftOverGas.ExecutionGas + leftOverGas.StateGas, finalErr
 		}
 		creationCharged = true
-		if cfg.EVMConfig.Tracer.HasGasHook() {
-			cfg.EVMConfig.Tracer.EmitGasChange(prior.AsTracing(), initialGas.AsTracing(), tracing.GasChangeTxRuntimeGas)
-		}
 	}
 	forwarded := initialGas
 	budget := initialGas.ForwardAll()
 	if cfg.EVMConfig.Tracer.HasGasHook() && !forwarded.IsZero() {
 		cfg.EVMConfig.Tracer.EmitGasChange(forwarded.AsTracing(), tracing.Gas{}, tracing.GasChangeTxGasForwarded)
 	}
-	code, address, result, creation, err := vmenv.Create(
+	code, address, result, err := vmenv.Create(
 		cfg.Origin,
 		input,
 		budget,
 		value,
 	)
-	initialGas.AbsorbTransaction(result, cfg.EVMConfig.Tracer)
-	if rules.IsAmsterdam && creationCharged {
-		prior := initialGas
+	initialGas.Absorb(result, cfg.EVMConfig.Tracer)
+	if rules.IsAmsterdam {
 		if err == vm.ErrInsufficientBalance || err == vm.ErrNonceUintOverflow {
+			prior := initialGas
 			initialGas = entryGas
-		} else if !creation {
-			initialGas.RefundStateToReservoir(creationCost)
-		}
-		if cfg.EVMConfig.Tracer.HasGasHook() && prior.AsTracing() != initialGas.AsTracing() {
-			cfg.EVMConfig.Tracer.EmitGasChange(prior.AsTracing(), initialGas.AsTracing(), tracing.GasChangeTxRefundAccountCreation)
+			if creationCharged && cfg.EVMConfig.Tracer.HasGasHook() && prior.AsTracing() != initialGas.AsTracing() {
+				cfg.EVMConfig.Tracer.EmitGasChange(prior.AsTracing(), initialGas.AsTracing(), tracing.GasChangeRefundAccountCreation)
+			}
+		} else {
+			if creationCharged && err != nil {
+				prior := initialGas
+				initialGas.RefundState(creationCost)
+				if cfg.EVMConfig.Tracer.HasGasHook() && prior.AsTracing() != initialGas.AsTracing() {
+					cfg.EVMConfig.Tracer.EmitGasChange(prior.AsTracing(), initialGas.AsTracing(), tracing.GasChangeRefundAccountCreation)
+				}
+			}
+			if err != nil && err != vm.ErrExecutionReverted {
+				prior := initialGas
+				initialGas.DrainExecution()
+				if cfg.EVMConfig.Tracer.HasGasHook() && prior.AsTracing() != initialGas.AsTracing() {
+					cfg.EVMConfig.Tracer.EmitGasChange(prior.AsTracing(), initialGas.AsTracing(), tracing.GasChangeCallFailedExecution)
+				}
+			}
 		}
 	}
 	err, hookErr := topFrameErrors(cfg, rules, err)

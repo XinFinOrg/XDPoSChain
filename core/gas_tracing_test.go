@@ -30,11 +30,9 @@
 // is printed on its own. The chain property stays visible either way: each
 // line starts where the previous line at the same depth ended.
 //
-// XDC-specific adaptation: a top-level creation transaction pre-charges the
-// account-creation state gas in its two-dimensional intrinsic charge, and the
-// prepay authorization model refunds state gas with local reasons
-// (GasChangeRefundAuthorization, GasChangeTxRefundAccountCreation). Halt-before-
-// frame examples use the local recipient charge failure and top-frame halt path.
+// XDC-specific adaptation: the EIP-2780 runtime charges are emitted from the
+// transaction boundary with GasChangeTxRuntimeGas. Halt-before-frame examples
+// use the local recipient charge failure and top-frame halt path.
 
 package core
 
@@ -138,6 +136,8 @@ func traceReasonName(r tracing.GasChangeReason) string {
 		return "TxDataFloor"
 	case tracing.GasChangeRefundAccountCreation:
 		return "RefundAccountCreation"
+	case tracing.GasChangeAccountCreation:
+		return "AccountCreation"
 	case tracing.GasChangeTxRuntimeGas:
 		return "TxRuntimeGas"
 	case tracing.GasChangeRefundRevertedState:
@@ -146,12 +146,8 @@ func traceReasonName(r tracing.GasChangeReason) string {
 		return "TxGasForwarded"
 	case tracing.GasChangeStateGasRepaid:
 		return "StateGasRepaid"
-	case tracing.GasChangeRefundAuthorization:
-		return "RefundAuthorization"
 	case tracing.GasChangeTxRecipientRefund:
 		return "TxRecipientRefund"
-	case tracing.GasChangeTxRefundAccountCreation:
-		return "TxRefundAccountCreation"
 	case tracing.GasChangeIgnored:
 		return "Ignored"
 	default:
@@ -313,14 +309,14 @@ func Example_stateGasRefill() {
 	// d0 TxGasForwarded         <385000,0> -> <0,0>
 	// d0 enter CALL gas=<385000,0>
 	// d1 CallInitialBalance     <0,0> -> <385000,0>
-	// d1 CallOpCode x5          <385000,0> -> <282068,0>
-	// d1 CallOpCode             <282068,0> -> <379888,0>
-	// d1 CallOpCode x1          <379888,0> -> <379888,0>
-	// d1 CallLeftOverReturned   <379888,0> -> <0,0>
-	// d0 exit gasLeft=<379888,0>
-	// d0 CallLeftOverRefunded   <0,0> -> <379888,0>
-	// d0 TxRefunds              <379888,0> -> <382688,0>
-	// d0 TxLeftOverReturned     <382688,0> -> <0,0>
+	// d1 CallOpCode x5          <385000,0> -> <274968,0>
+	// d1 CallOpCode             <274968,0> -> <372788,0>
+	// d1 CallOpCode x1          <372788,0> -> <372788,0>
+	// d1 CallLeftOverReturned   <372788,0> -> <0,0>
+	// d0 exit gasLeft=<372788,0>
+	// d0 CallLeftOverRefunded   <0,0> -> <372788,0>
+	// d0 TxRefunds              <372788,0> -> <378230,0>
+	// d0 TxLeftOverReturned     <378230,0> -> <0,0>
 }
 
 // A reverting child is refilled the state gas of the creations it rolled back.
@@ -338,20 +334,20 @@ func Example_childRevert() {
 	// d0 TxGasForwarded         <385000,0> -> <0,0>
 	// d0 enter CALL gas=<385000,0>
 	// d1 CallInitialBalance     <0,0> -> <385000,0>
-	// d1 CallOpCode x8          <385000,0> -> <5974,0>
-	// d1 enter CALL gas=<376406,0>
-	// d2 CallInitialBalance     <0,0> -> <376406,0>
-	// d2 CallOpCode x6          <376406,0> -> <273474,0>
-	// d2 RefundRevertedState    <273474,0> -> <371394,0>
-	// d2 CallLeftOverReturned   <371394,0> -> <0,0>
-	// d1 exit gasLeft=<371394,0>
-	// d1 CallLeftOverRefunded   <5974,0> -> <377368,0>
-	// d1 CallOpCode x2          <377368,0> -> <377366,0>
-	// d1 CallLeftOverReturned   <377366,0> -> <0,0>
-	// d0 exit gasLeft=<377366,0>
-	// d0 CallLeftOverRefunded   <0,0> -> <377366,0>
-	// d0 TxRefunds              <377366,0> -> <377366,0>
-	// d0 TxLeftOverReturned     <377366,0> -> <0,0>
+	// d1 CallOpCode x8          <385000,0> -> <5968,0>
+	// d1 enter CALL gas=<376012,0>
+	// d2 CallInitialBalance     <0,0> -> <376012,0>
+	// d2 CallOpCode x6          <376012,0> -> <265980,0>
+	// d2 RefundRevertedState    <265980,0> -> <363900,0>
+	// d2 CallLeftOverReturned   <363900,0> -> <0,0>
+	// d1 exit gasLeft=<363900,0>
+	// d1 CallLeftOverRefunded   <5968,0> -> <369868,0>
+	// d1 CallOpCode x2          <369868,0> -> <369866,0>
+	// d1 CallLeftOverReturned   <369866,0> -> <0,0>
+	// d0 exit gasLeft=<369866,0>
+	// d0 CallLeftOverRefunded   <0,0> -> <369866,0>
+	// d0 TxRefunds              <369866,0> -> <369866,0>
+	// d0 TxLeftOverReturned     <369866,0> -> <0,0>
 }
 
 // A halting child burns its gas_left; with nothing left there is no leftover
@@ -370,18 +366,18 @@ func Example_childHalt() {
 	// d0 TxGasForwarded         <385000,0> -> <0,0>
 	// d0 enter CALL gas=<385000,0>
 	// d1 CallInitialBalance     <0,0> -> <385000,0>
-	// d1 CallOpCode x8          <385000,0> -> <5974,0>
-	// d1 enter CALL gas=<376406,0>
-	// d2 CallInitialBalance     <0,0> -> <376406,0>
-	// d2 CallOpCode x4          <376406,0> -> <273480,0>
-	// d2 CallFailedExecution    <273480,0> -> <0,0>
+	// d1 CallOpCode x8          <385000,0> -> <5968,0>
+	// d1 enter CALL gas=<376012,0>
+	// d2 CallInitialBalance     <0,0> -> <376012,0>
+	// d2 CallOpCode x4          <376012,0> -> <265986,0>
+	// d2 CallFailedExecution    <265986,0> -> <0,0>
 	// d1 exit gasLeft=<0,0>
-	// d1 CallOpCode x2          <5974,0> -> <5972,0>
-	// d1 CallLeftOverReturned   <5972,0> -> <0,0>
-	// d0 exit gasLeft=<5972,0>
-	// d0 CallLeftOverRefunded   <0,0> -> <5972,0>
-	// d0 TxRefunds              <5972,0> -> <5972,0>
-	// d0 TxLeftOverReturned     <5972,0> -> <0,0>
+	// d1 CallOpCode x2          <5968,0> -> <5966,0>
+	// d1 CallLeftOverReturned   <5966,0> -> <0,0>
+	// d0 exit gasLeft=<5966,0>
+	// d0 CallLeftOverRefunded   <0,0> -> <5966,0>
+	// d0 TxRefunds              <5966,0> -> <5966,0>
+	// d0 TxLeftOverReturned     <5966,0> -> <0,0>
 }
 
 // A value transfer hands the callee the 2300 gas stipend on top of whatever the
@@ -403,19 +399,19 @@ func Example_valueCallStipend() {
 	// d0 TxGasForwarded         <85000,0> -> <0,0>
 	// d0 enter CALL gas=<85000,0>
 	// d1 CallInitialBalance     <0,0> -> <85000,0>
-	// d1 CallOpCode x8          <85000,0> -> <73379,0>
+	// d1 CallOpCode x8          <85000,0> -> <70679,0>
 	// d1 enter CALL gas=<2300,0>
 	// d2 CallInitialBalance     <0,0> -> <2300,0>
 	// d2 CallOpCode x1          <2300,0> -> <2300,0>
 	// d2 CallLeftOverReturned   <2300,0> -> <0,0>
 	// d1 exit gasLeft=<2300,0>
-	// d1 CallLeftOverRefunded   <73379,0> -> <75679,0>
-	// d1 CallOpCode x2          <75679,0> -> <75677,0>
-	// d1 CallLeftOverReturned   <75677,0> -> <0,0>
-	// d0 exit gasLeft=<75677,0>
-	// d0 CallLeftOverRefunded   <0,0> -> <75677,0>
-	// d0 TxRefunds              <75677,0> -> <75677,0>
-	// d0 TxLeftOverReturned     <75677,0> -> <0,0>
+	// d1 CallLeftOverRefunded   <70679,0> -> <72979,0>
+	// d1 CallOpCode x2          <72979,0> -> <72977,0>
+	// d1 CallLeftOverReturned   <72977,0> -> <0,0>
+	// d0 exit gasLeft=<72977,0>
+	// d0 CallLeftOverRefunded   <0,0> -> <72977,0>
+	// d0 TxRefunds              <72977,0> -> <72977,0>
+	// d0 TxLeftOverReturned     <72977,0> -> <0,0>
 }
 
 // The caller creates a slot with an empty reservoir, spilling the state charge
@@ -437,32 +433,33 @@ func Example_crossFrameRefill() {
 	// d0 TxGasForwarded         <385000,0> -> <0,0>
 	// d0 enter CALL gas=<385000,0>
 	// d1 CallInitialBalance     <0,0> -> <385000,0>
-	// d1 CallOpCode x10         <385000,0> -> <4366,0>
-	// d1 enter DELEGATECALL gas=<275091,0>
-	// d2 CallInitialBalance     <0,0> -> <275091,0>
-	// d2 CallOpCode x2          <275091,0> -> <275085,0>
-	// d2 CallOpCode             <275085,0> -> <274985,97920>
-	// d2 CallOpCode x1          <274985,97920> -> <274985,97920>
-	// d2 CallLeftOverReturned   <274985,97920> -> <0,0>
-	// d1 exit gasLeft=<274985,97920>
-	// d1 CallLeftOverRefunded   <4366,0> -> <279351,97920>
-	// d1 StateGasRepaid         <279351,97920> -> <377271,0>
-	// d1 CallOpCode x2          <377271,0> -> <377269,0>
-	// d1 CallLeftOverReturned   <377269,0> -> <0,0>
-	// d0 exit gasLeft=<377269,0>
-	// d0 CallLeftOverRefunded   <0,0> -> <377269,0>
-	// d0 TxRefunds              <377269,0> -> <380069,0>
-	// d0 TxLeftOverReturned     <380069,0> -> <0,0>
+	// d1 CallOpCode x10         <385000,0> -> <4249,0>
+	// d1 enter DELEGATECALL gas=<267708,0>
+	// d2 CallInitialBalance     <0,0> -> <267708,0>
+	// d2 CallOpCode x2          <267708,0> -> <267702,0>
+	// d2 CallOpCode             <267702,0> -> <267602,97920>
+	// d2 CallOpCode x1          <267602,97920> -> <267602,97920>
+	// d2 CallLeftOverReturned   <267602,97920> -> <0,0>
+	// d1 exit gasLeft=<267602,97920>
+	// d1 CallLeftOverRefunded   <4249,0> -> <271851,97920>
+	// d1 StateGasRepaid         <271851,97920> -> <369771,0>
+	// d1 CallOpCode x2          <369771,0> -> <369769,0>
+	// d1 CallLeftOverReturned   <369769,0> -> <0,0>
+	// d0 exit gasLeft=<369769,0>
+	// d0 CallLeftOverRefunded   <0,0> -> <369769,0>
+	// d0 TxRefunds              <369769,0> -> <375815,0>
+	// d0 TxLeftOverReturned     <375815,0> -> <0,0>
 }
 
-// A contract creation: the transaction pays the account creation as part of its
-// two-dimensional intrinsic charge, hands its gas to the init frame, and the
-// init frame pays the code deposit in both dimensions.
+// A contract creation: the transaction charges the account creation at runtime
+// once the destination is known, hands its gas to the init frame, and the init
+// frame pays the code deposit in both dimensions.
 func Example_create() {
 	runTraced(nil, traceCreateMsg(400_000, deploy3))
 	// Output:
 	// d0 TxInitialBalance       <0,0> -> <400000,0>
-	// d0 TxIntrinsicGas         <400000,0> -> <192330,0>
+	// d0 TxIntrinsicGas         <400000,0> -> <375930,0>
+	// d0 TxRuntimeGas           <375930,0> -> <192330,0>
 	// d0 TxGasForwarded         <192330,0> -> <0,0>
 	// d0 enter CREATE gas=<192330,0>
 	// d1 CallInitialBalance     <0,0> -> <192330,0>
@@ -477,58 +474,58 @@ func Example_create() {
 }
 
 // A failed creation refunds both the state gas charged inside the init frame
-// (on revert) and the account-creation state gas pre-paid in the transaction's
-// intrinsic charge.
+// (on revert) and the account-creation state gas charged at runtime before it.
 func Example_createFailed() {
 	runTraced(nil, traceCreateMsg(400_000, concat(setSlot0, opRevert)))
 	// Output:
 	// d0 TxInitialBalance       <0,0> -> <400000,0>
-	// d0 TxIntrinsicGas         <400000,0> -> <192274,0>
+	// d0 TxIntrinsicGas         <400000,0> -> <375874,0>
+	// d0 TxRuntimeGas           <375874,0> -> <192274,0>
 	// d0 TxGasForwarded         <192274,0> -> <0,0>
 	// d0 enter CREATE gas=<192274,0>
 	// d1 CallInitialBalance     <0,0> -> <192274,0>
-	// d1 CallOpCode x6          <192274,0> -> <89342,0>
-	// d1 RefundRevertedState    <89342,0> -> <187262,0>
-	// d1 CallLeftOverReturned   <187262,0> -> <0,0>
-	// d0 exit gasLeft=<187262,0>
-	// d0 CallLeftOverRefunded   <0,0> -> <187262,0>
-	// d0 TxRefundAccountCreation <187262,0> -> <187262,183600>
-	// d0 TxRefunds              <370862,0> -> <370862,0>
-	// d0 TxLeftOverReturned     <370862,0> -> <0,0>
+	// d1 CallOpCode x6          <192274,0> -> <82242,0>
+	// d1 RefundRevertedState    <82242,0> -> <180162,0>
+	// d1 CallLeftOverReturned   <180162,0> -> <0,0>
+	// d0 exit gasLeft=<180162,0>
+	// d0 CallLeftOverRefunded   <0,0> -> <180162,0>
+	// d0 RefundAccountCreation  <180162,0> -> <363762,0>
+	// d0 TxRefunds              <363762,0> -> <363762,0>
+	// d0 TxLeftOverReturned     <363762,0> -> <0,0>
 	// tx failed: execution reverted
 }
 
-// A runtime recipient charge that the prepaid authorization refund cannot fund
-// halts before the call frame is entered. The authorization state is rolled
-// back, and the synthetic top-level frame reports the whole entry-to-exit burn
-// in CallFailedExecution rather than returning a leftover.
+// A runtime authorization charge leaves too little execution gas for the
+// top-level delegation-target access, so the transaction halts before the call
+// frame is entered and the applied authorization is rolled back.
 func Example_haltedBeforeFrame() {
 	authority, auth := traceAuth("0101010101010101010101010101010101010101010101010101010101010101", "0x00000000000000000000000000000000000000d1")
 	const (
 		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxAuthTupleRegularGas
-		authState          = uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
+		indicatorState     = uint64(params.AuthorizationCreationSize) * params.CostPerStateByte
+		extra              = 1_000
 	)
 	msg := newTestMessage()
 	msg.To = &authority
-	msg.GasLimit = intrinsicExecution + authState
+	msg.GasLimit = intrinsicExecution + params.AccountWriteAmsterdam + indicatorState + extra
 	msg.SetCodeAuthorizations = []types.SetCodeAuthorization{auth}
 	runTraced(map[common.Address]traceAccount{authority: {balance: big.NewInt(1)}}, msg)
 	// Output:
-	// d0 TxInitialBalance       <0,0> -> <241606,0>
-	// d0 TxIntrinsicGas         <241606,0> -> <0,0>
-	// d0 RefundAuthorization    <0,0> -> <0,183600>
-	// d0 TxGasForwarded         <0,183600> -> <0,0>
-	// d0 enter CALL gas=<0,183600>
-	// d1 CallInitialBalance     <0,0> -> <0,183600>
-	// d1 CallFailedExecution    <0,183600> -> <0,0>
+	// d0 TxInitialBalance       <0,0> -> <68006,0>
+	// d0 TxIntrinsicGas         <68006,0> -> <45190,0>
+	// d0 TxRuntimeGas           <45190,0> -> <1000,0>
+	// d0 TxGasForwarded         <1000,0> -> <0,0>
+	// d0 enter CALL gas=<1000,0>
+	// d1 CallInitialBalance     <0,0> -> <1000,0>
+	// d1 CallFailedExecution    <1000,0> -> <0,0>
 	// d0 exit gasLeft=<0,0>
 	// d0 TxRefunds              <0,0> -> <0,0>
 	// tx failed: out of gas
 }
 
-// An authorization for an already existing authority credits the prepaid
-// account-creation state gas into the transaction's reservoir, then the called
-// contract halts inside its frame.
+// An authorization for an already existing authority charges ACCOUNT_WRITE and
+// the indicator bytes at runtime, then the called contract halts inside its
+// frame.
 func Example_authorizedThenHalted() {
 	authority, auth := traceAuth("0202020202020202020202020202020202020202020202020202002020202020", "0xde1e8a7e")
 	msg := traceCallMsg(traceCallee, 0, 400_000, nil)
@@ -539,17 +536,14 @@ func Example_authorizedThenHalted() {
 	}, msg)
 	// Output:
 	// d0 TxInitialBalance       <0,0> -> <400000,0>
-	// d0 TxIntrinsicGas         <400000,0> -> <158394,0>
-	// d0 RefundAuthorization    <158394,0> -> <158394,183600>
-	// d0 TxGasForwarded         <158394,183600> -> <0,0>
-	// d0 enter CALL gas=<158394,183600>
-	// d1 CallInitialBalance     <0,0> -> <158394,183600>
-	// d1 CallOpCode x1          <158394,183600> -> <158394,183600>
-	// d1 CallFailedExecution    <158394,183600> -> <0,183600>
-	// d1 CallLeftOverReturned   <0,183600> -> <0,0>
-	// d0 exit gasLeft=<0,183600>
-	// d0 CallLeftOverRefunded   <0,0> -> <0,183600>
-	// d0 TxRefunds              <183600,0> -> <183600,0>
-	// d0 TxLeftOverReturned     <183600,0> -> <0,0>
+	// d0 TxIntrinsicGas         <400000,0> -> <377184,0>
+	// d0 TxRuntimeGas           <377184,0> -> <332994,0>
+	// d0 TxGasForwarded         <332994,0> -> <0,0>
+	// d0 enter CALL gas=<332994,0>
+	// d1 CallInitialBalance     <0,0> -> <332994,0>
+	// d1 CallOpCode x1          <332994,0> -> <332994,0>
+	// d1 CallFailedExecution    <332994,0> -> <0,0>
+	// d0 exit gasLeft=<0,0>
+	// d0 TxRefunds              <0,0> -> <0,0>
 	// tx failed: invalid opcode: INVALID
 }

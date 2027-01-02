@@ -496,17 +496,21 @@ const (
 	// transaction data. This change will always be a negative change.
 	GasChangeTxDataFloor GasChangeReason = 19
 
-	// GasChangeRefundAccountCreation represents the cancellation of a
-	// pre-charged account-creation cost when no account is created inside a
-	// frame.
+	// GasChangeRefundAccountCreation cancels a pre-charged account-creation
+	// cost when no account is created, either inside a frame or at the
+	// transaction boundary.
 	GasChangeRefundAccountCreation GasChangeReason = 20
 
 	// GasChangeTxRuntimeGas is the gas charged for the state-dependent costs of
-	// the transaction per EIP-2780. It always precedes top-level frame entry,
-	// but follows intrinsic gas only on paths that emit an intrinsic event; it
-	// is emitted by a covered recipient charge in the transaction transition.
-	// At most one per transaction.
+	// the transaction per EIP-2780, including authorization, recipient and
+	// top-level creation charges. It always precedes top-level frame entry and
+	// follows intrinsic gas; one event is emitted per runtime charge.
 	GasChangeTxRuntimeGas GasChangeReason = 21
+
+	// GasChangeAccountCreation represents the conditional account-creation
+	// state cost charged in the creating frame when a CREATE/CREATE2 is about
+	// to create a new account (EIP-8037).
+	GasChangeAccountCreation GasChangeReason = 22
 
 	// GasChangeRefundRevertedState is the state-gas refilled into a frame's budget
 	// when it reverts, because the state creations it paid for are rolled back
@@ -524,25 +528,11 @@ const (
 	// after GasChangeCallLeftOverRefunded; not emitted when nothing is owed.
 	GasChangeStateGasRepaid GasChangeReason = 25
 
-	// GasChangeRefundAuthorization is the net unused part of the EIP-7702
-	// authorization state-gas prepayment charged with the intrinsic gas,
-	// including the prepayment of tuples that are rejected without applying a
-	// delegation. It is emitted at most once, when applying the authorizations
-	// changes the balance, and always before the top-level recipient charge.
-	//
-	// Kept clear of upstream's low reason range.
-	GasChangeRefundAuthorization GasChangeReason = 0xFE
-
-	// GasChangeTxRecipientRefund is the cancellation of the EIP-2780 recipient
-	// charge when the top-level transfer is rejected before dispatch because a
-	// frame callback invalidated the sender's balance. Kept clear of upstream's
-	// low reason range.
+	// GasChangeTxRecipientRefund is the cancellation of the EIP-2780 runtime
+	// charges when the top-level transfer is rejected before dispatch because
+	// a frame callback invalidated the sender's balance. Kept clear of
+	// upstream's low reason range.
 	GasChangeTxRecipientRefund GasChangeReason = 0xFD
-
-	// GasChangeTxRefundAccountCreation is the transaction-boundary cancellation
-	// of the top-level account-creation charge when no account is created.
-	// Kept clear of upstream's low reason range.
-	GasChangeTxRefundAccountCreation GasChangeReason = 0xFC
 
 	// GasChangeIgnored is a special value that can be used to indicate that the gas change should be ignored as
 	// it will be "manually" tracked by a direct emit of the gas change event.

@@ -231,7 +231,7 @@ func TestSendTx(t *testing.T) {
 func testSendTx(t *testing.T, withLocal bool) {
 	b := initBackend(t, withLocal)
 
-	txA := pricedSetCodeTx(0, 250000, uint256.NewInt(params.GWei), uint256.NewInt(params.GWei), key, []unsignedAuth{{nonce: 0, key: key}})
+	txA := pricedSetCodeTx(0, 300000, uint256.NewInt(params.GWei), uint256.NewInt(params.GWei), key, []unsignedAuth{{nonce: 0, key: key}})
 	if err := b.SendTx(context.Background(), txA); err != nil {
 		t.Fatalf("Failed to submit tx: %v", err)
 	}
