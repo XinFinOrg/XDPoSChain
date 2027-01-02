@@ -20,13 +20,14 @@ import (
 )
 
 // validatorsMatch reports whether an epoch-switch header's validator list
-// matches the list this node derives. From TIPValidatorOrderBlock on, the order
-// has to match too: it is the next epoch's leader schedule, so a permutation of
-// the right set would let the proposer choose who leads which round. Below the
-// fork the lists are compared as sets, the rule those headers were accepted
-// under, so a full sync replays them unchanged.
-func validatorsMatch(config *params.ChainConfig, number *big.Int, expected, actual []common.Address) bool {
-	if config.IsTIPValidatorOrder(number) {
+// matches the list this node derives. On a subnet, and from
+// TIPValidatorOrderBlock on elsewhere, the order has to match too: it is the
+// next epoch's leader schedule, so a permutation of the right set would let the
+// proposer choose who leads which round. Below the fork the lists are compared
+// as sets, the rule those headers were accepted under, so a full sync replays
+// them unchanged.
+func (x *XDPoS_v2) validatorsMatch(config *params.ChainConfig, number *big.Int, expected, actual []common.Address) bool {
+	if x.config.IsSubnet || config.IsTIPValidatorOrder(number) {
 		return slices.Equal(expected, actual)
 	}
 	return utils.CompareSignersLists(expected, actual)
@@ -45,6 +46,11 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 
 	if header.Number == nil {
 		return utils.ErrUnknownBlock
+	}
+	// The layout is part of the block hash, so a subnet only accepts subnet
+	// headers and any other chain only legacy ones.
+	if header.Subnet != x.config.IsSubnet {
+		return utils.ErrInvalidHeaderLayout
 	}
 
 	if len(header.Validator) == 0 {
@@ -164,7 +170,7 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 		if fullVerify {
 			verifiedNodes, verifyErr = x.VerifyEpochSwitchMasternodes(chain, header, round)
 		} else {
-			verifiedNodes, verifyErr = x.verifyEpochSwitchCandidates(chain, header, round)
+			verifiedNodes, verifyErr = x.verifyEpochSwitchCandidates(chain, header, parents, round)
 		}
 		if verifyErr != nil {
 			if !snapshotUnavailable(verifyErr) || (fullVerify && !x.HeaderOnFastSyncAnchor(header)) {
@@ -180,7 +186,7 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 			log.Warn("[verifyHeader] Validators shall not have values in non-epochSwitch block", "Hash", header.Hash(), "Number", header.Number, "header.Validators", header.Validators)
 			return utils.ErrInvalidFieldInNonEpochSwitch
 		}
-		if len(header.Penalties) != 0 {
+		if len(header.Penalties) != 0 && !x.config.IsSubnet {
 			log.Warn("[verifyHeader] Penalties shall not have values in non-epochSwitch block", "Hash", header.Hash(), "Number", header.Number, "header.Penalties", header.Penalties)
 			return utils.ErrInvalidFieldInNonEpochSwitch
 		}
@@ -216,6 +222,17 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 		return utils.ErrNotItsTurn
 	}
 
+	// Check subnet fields after the seal and leader turn so a forged or
+	// off-turn block after a gap block cannot return ErrGapSnapshotUnavailable
+	// and trigger pruned-ancestor rebuilds. An epoch switch can still return it
+	// from calcMasternodes above, before its seal is checked against the
+	// validators it lists itself; insertChain bounds that with its finality gate.
+	if x.config.IsSubnet {
+		if err := x.verifySubnetHeader(chain, header, fullVerify); err != nil {
+			return err
+		}
+	}
+
 	// Only a full verification is a verdict worth remembering: the cache does not record the
 	// level a header was checked at, and every caller that consults it treats a hit as a
 	// pass. Remembering a reduced check would therefore let a later full verification of the
@@ -241,7 +258,7 @@ func (x *XDPoS_v2) VerifyEpochSwitchMasternodes(chain consensus.ChainReader, hea
 		return nil, err
 	}
 	validatorsAddress := common.ExtractAddressFromBytes(header.Validators)
-	if !validatorsMatch(chain.Config(), header.Number, localMasterNodes, validatorsAddress) {
+	if !x.validatorsMatch(chain.Config(), header.Number, localMasterNodes, validatorsAddress) {
 		for i, addr := range localMasterNodes {
 			log.Warn("[verifyHeader] localMasterNodes", "i", i, "addr", addr.Hex())
 		}
@@ -250,8 +267,10 @@ func (x *XDPoS_v2) VerifyEpochSwitchMasternodes(chain consensus.ChainReader, hea
 		}
 		return nil, utils.ErrValidatorsNotLegit
 	}
+	// A subnet epoch switch carries no penalties, which verifySubnetHeader
+	// enforces.
 	penaltiesAddress := common.ExtractAddressFromBytes(header.Penalties)
-	if !utils.CompareSignersLists(localPenalties, penaltiesAddress) {
+	if !x.config.IsSubnet && !utils.CompareSignersLists(localPenalties, penaltiesAddress) {
 		for i, addr := range localPenalties {
 			log.Warn("[verifyHeader] localPenalties", "i", i, "addr", addr.Hex())
 		}
@@ -282,7 +301,22 @@ func (x *XDPoS_v2) VerifyEpochSwitchMasternodes(chain consensus.ChainReader, hea
 // verification skips the checkpoint signer lists. The comparison would
 // authenticate nothing, and it would reject an honest switch while a forged
 // switch header is still the stored canonical one.
-func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, header *types.Header, round types.Round) ([]common.Address, error) {
+func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, header *types.Header, parents []*types.Header, round types.Round) ([]common.Address, error) {
+	if x.config.IsSubnet {
+		// On a subnet, penalties live in the gap block snapshot rather than the
+		// epoch switch header; derive=false reads only cached/stored snapshots
+		// so reduced verification never opens state or runs HookPenalty.
+		snap, err := x.subnetGapSnapshotForEpochSwitch(chain, header.Number.Uint64(), header.ParentHash, parents, false)
+		if err != nil {
+			return nil, err
+		}
+		maxMasternodes := x.config.V2.Config(uint64(round)).MaxMasternodes
+		expected := subnetMasternodes(snap.NextEpochCandidates, snap.NextEpochPenalties, maxMasternodes)
+		if !x.validatorsMatch(chain.Config(), header.Number, expected, common.ExtractAddressFromBytes(header.Validators)) {
+			return nil, utils.ErrValidatorsNotLegit
+		}
+		return expected, nil
+	}
 	penalties := common.ExtractAddressFromBytes(header.Penalties)
 	// calcMasternodes never assigns penalties to the first v2 block.
 	firstV2 := header.Number.Cmp(new(big.Int).Add(x.config.V2.SwitchBlock, big.NewInt(1))) == 0
@@ -301,7 +335,7 @@ func (x *XDPoS_v2) verifyEpochSwitchCandidates(chain consensus.ChainReader, head
 	if maxMasternodes := x.config.V2.Config(uint64(round)).MaxMasternodes; len(expected) > maxMasternodes {
 		expected = expected[:maxMasternodes]
 	}
-	if !validatorsMatch(chain.Config(), header.Number, expected, common.ExtractAddressFromBytes(header.Validators)) {
+	if !x.validatorsMatch(chain.Config(), header.Number, expected, common.ExtractAddressFromBytes(header.Validators)) {
 		return nil, utils.ErrValidatorsNotLegit
 	}
 	return expected, nil

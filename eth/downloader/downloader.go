@@ -274,6 +274,13 @@ type fastSyncPivotTrust interface {
 	TrustFastSyncPivot(header *types.Header) error
 }
 
+// subnetPivotGapSnapshotBuilder is implemented by a chain that derives the V2
+// gap snapshot of a subnet fast-sync pivot directly from its synced state and
+// the locally committed history 1..P-1, avoiding unpinned P+1 headers.
+type subnetPivotGapSnapshotBuilder interface {
+	BuildPivotGapSnapshot(statedb *state.StateDB, header *types.Header) (*engine_v2.SnapshotV2, error)
+}
+
 // New creates a new downloader to fetch hashes and blocks from remote peers.
 func New(stateDb ethdb.Database, mux *event.TypeMux, chain BlockChain, lightchain LightChain, dropPeer peerDropFn, handleProposedBlock proposeBlockHandlerFn) *Downloader {
 	if lightchain == nil {
@@ -2710,7 +2717,7 @@ func (d *Downloader) syncGapPivots(P *fetchResult, gapNumbers []uint64, pendingG
 		if !ok {
 			return fmt.Errorf("gap pivot block hash %d not found", gapNum)
 		}
-		if err := d.storeGapSnapshot(gapNum, gapHash, root); err != nil {
+		if err := d.storeGapSnapshot(gapNum, gapHash, root, P.Header); err != nil {
 			return err
 		}
 		syncedGaps[gapNum] = true
@@ -2724,6 +2731,10 @@ func (d *Downloader) syncGapPivots(P *fetchResult, gapNumbers []uint64, pendingG
 // lists gap blocks strictly below the pivot, and commitPivotBlock does not
 // execute the pivot block, so without this step the pivot's already-synced
 // state would never yield a snapshot before full sync begins at P+1.
+//
+// On a subnet, P+1 lies above the pinned pivot and is not authenticated by
+// d.pivotHash; penalties are computed from the committed local history 1..P-1
+// via BuildPivotGapSnapshot instead of reading an unpinned P+1 header.
 func (d *Downloader) generatePivotGapSnapshot(header *types.Header) error {
 	chainCfg := d.blockchain.Config()
 	if chainCfg == nil || chainCfg.XDPoS == nil {
@@ -2733,7 +2744,28 @@ func (d *Downloader) generatePivotGapSnapshot(header *types.Header) error {
 	if !cfg.IsGapBlock(header.Number.Uint64()) || cfg.BlockConsensusVersion(header.Number) != params.ConsensusEngineVersion2 {
 		return nil
 	}
-	return d.storeGapSnapshot(header.Number.Uint64(), header.Hash(), header.Root)
+	if chainCfg.IsSubnet() {
+		builder, ok := d.blockchain.(subnetPivotGapSnapshotBuilder)
+		if !ok {
+			return fmt.Errorf("subnet gap pivot %d (%s): chain cannot derive snapshot from local history", header.Number, header.Hash().Hex())
+		}
+		statedb, err := state.NewWithChainConfig(header.Root, state.NewDatabase(d.stateDB), chainCfg)
+		if err != nil {
+			log.Error("Failed to create state for gap pivot snapshot", "number", header.Number, "root", header.Root, "err", err)
+			return err
+		}
+		snap, err := builder.BuildPivotGapSnapshot(statedb, header)
+		if err != nil {
+			log.Error("Failed to generate snapshot for subnet gap pivot", "number", header.Number, "hash", header.Hash().Hex(), "err", err)
+			return err
+		}
+		if err := engine_v2.StoreSnapshot(snap, d.stateDB); err != nil {
+			return err
+		}
+		log.Info("Gap pivot snapshot generated", "number", header.Number, "hash", header.Hash().Hex(), "candidates", len(snap.NextEpochCandidates))
+		return nil
+	}
+	return d.storeGapSnapshot(header.Number.Uint64(), header.Hash(), header.Root, header)
 }
 
 // verifyPivotEpochSwitches runs the full consensus check on the epoch-switch headers at or
@@ -2865,13 +2897,13 @@ func (d *Downloader) branchFrom(base, head *types.Header) []common.Hash {
 
 // storeGapSnapshot opens the already-synced state trie at root and persists
 // the derived V2 masternode snapshot for the gap block.
-func (d *Downloader) storeGapSnapshot(number uint64, hash, root common.Hash) error {
+func (d *Downloader) storeGapSnapshot(number uint64, hash, root common.Hash, pivot *types.Header) error {
 	statedb, err := state.NewWithChainConfig(root, state.NewDatabase(d.stateDB), d.blockchain.Config())
 	if err != nil {
 		log.Error("Failed to create state for gap pivot snapshot", "number", number, "root", root, "err", err)
 		return err
 	}
-	snap, err := d.generateSnapshot(statedb, number, hash)
+	snap, err := d.generateSnapshot(statedb, number, hash, pivot)
 	if err != nil {
 		// Abort fast sync instead of persisting an empty or partial
 		// snapshot that would permanently mask the gap. A normal chain
@@ -3204,9 +3236,27 @@ func (d *Downloader) requestTTL() time.Duration {
 }
 
 // generateSnapshot derives the masternode snapshot of a gap block from the
-// given state, stores it and returns it.
-func (d *Downloader) generateSnapshot(statedb *state.StateDB, number uint64, hash common.Hash) (*engine_v2.SnapshotV2, error) {
-	snap, err := engine_v2.BuildSnapshotFromState(statedb, number, hash)
+// given state, stores it and returns it. pivot is the sync pivot the gap block
+// is strictly below (so number+1 <= pivot.Number).
+//
+// For a subnet gap block strictly below the pivot, number+1 is hash-bound to
+// pivot and its published Penalties field supplies the snapshot's next-epoch
+// penalties without re-walking older bodies; when the pivot itself is a gap
+// block, generatePivotGapSnapshot computes penalties from 1..P-1 instead.
+func (d *Downloader) generateSnapshot(statedb *state.StateDB, number uint64, hash common.Hash, pivot *types.Header) (*engine_v2.SnapshotV2, error) {
+	var (
+		snap *engine_v2.SnapshotV2
+		err  error
+	)
+	if d.blockchain != nil && d.blockchain.Config().IsSubnet() {
+		next := d.localAncestor(pivot, number+1)
+		if next == nil || next.ParentHash != hash {
+			return nil, fmt.Errorf("subnet gap pivot %d (%s): the next block, which publishes the penalties, is not available locally", number, hash.Hex())
+		}
+		snap, err = engine_v2.BuildSubnetSnapshotFromState(statedb, number, hash, common.ExtractAddressFromBytes(next.Penalties))
+	} else {
+		snap, err = engine_v2.BuildSnapshotFromState(statedb, number, hash)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -34,6 +34,7 @@ import (
 	engine_v2 "github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/engines/engine_v2"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
+	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	eth "github.com/XinFinOrg/XDPoSChain/eth/protocols/eth"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
@@ -129,6 +130,9 @@ type downloadTester struct {
 	// trustPivotErr, when non-nil, is what that call returns.
 	trustedPivots []trustedPivotRecord
 	trustPivotErr error
+
+	// buildPivotGapSnapshot overrides BuildPivotGapSnapshot in subnet gap-pivot tests.
+	buildPivotGapSnapshot func(statedb *state.StateDB, header *types.Header) (*engine_v2.SnapshotV2, error)
 
 	lock sync.RWMutex
 }
@@ -543,6 +547,14 @@ func (dl *downloadTester) TrustFastSyncPivot(header *types.Header) error {
 
 	dl.trustedPivots = append(dl.trustedPivots, trustedPivotRecord{hash: header.Hash(), committed: committed})
 	return dl.trustPivotErr
+}
+
+// BuildPivotGapSnapshot implements subnetPivotGapSnapshotBuilder for tests.
+func (dl *downloadTester) BuildPivotGapSnapshot(statedb *state.StateDB, header *types.Header) (*engine_v2.SnapshotV2, error) {
+	if dl.buildPivotGapSnapshot == nil {
+		return nil, errors.New("pivot gap snapshot builder not configured")
+	}
+	return dl.buildPivotGapSnapshot(statedb, header)
 }
 
 // newPeer registers a new block download source into the downloader.

@@ -160,8 +160,10 @@ func TestGetPenalties(t *testing.T) {
 	header2699 := blockchain.GetHeaderByNumber(2699)
 	header1801 := blockchain.GetHeaderByNumber(1801)
 
-	penalty2699 := adaptor.EngineV2.GetPenalties(blockchain, header2699)
-	penalty1801 := adaptor.EngineV2.GetPenalties(blockchain, header1801)
+	penalty2699, err := adaptor.EngineV2.GetPenalties(blockchain, header2699)
+	assert.NoError(t, err)
+	penalty1801, err := adaptor.EngineV2.GetPenalties(blockchain, header1801)
+	assert.NoError(t, err)
 
 	assert.Equal(t, 1, len(penalty2699))
 	assert.Equal(t, 1, len(penalty1801))

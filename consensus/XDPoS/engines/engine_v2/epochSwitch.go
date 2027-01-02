@@ -119,6 +119,10 @@ func standbynodesFromSnapshot(snap *SnapshotV2, masternodes, penalties []common.
 
 // IsEpochSwitchAtRound() is used by miner to check whether it mines a block in the same epoch with parent
 func (x *XDPoS_v2) isEpochSwitchAtRound(round types.Round, parentHeader *types.Header) (bool, uint64, error) {
+	if x.config.IsSubnet {
+		isEpochSwitch, epochNum := x.subnetIsEpochSwitch(parentHeader.Number.Uint64() + 1)
+		return isEpochSwitch, epochNum, nil
+	}
 	epochNum := x.config.V2.SwitchEpoch + uint64(round)/x.config.Epoch
 	// if parent is last v1 block and this is first v2 block, this is treated as epoch switch
 	if parentHeader.Number.Cmp(x.config.V2.SwitchBlock) == 0 {
@@ -140,6 +144,10 @@ func (x *XDPoS_v2) isEpochSwitchAtRound(round types.Round, parentHeader *types.H
 }
 
 func (x *XDPoS_v2) GetCurrentEpochSwitchBlock(chain consensus.ChainReader, blockNum *big.Int) (uint64, uint64, error) {
+	if x.config.IsSubnet {
+		num := blockNum.Uint64()
+		return num - num%x.config.Epoch, num / x.config.Epoch, nil
+	}
 	header := chain.GetHeaderByNumber(blockNum.Uint64())
 	if header == nil {
 		return 0, 0, fmt.Errorf("header %d not found", blockNum.Uint64())
@@ -156,6 +164,10 @@ func (x *XDPoS_v2) GetCurrentEpochSwitchBlock(chain consensus.ChainReader, block
 }
 
 func (x *XDPoS_v2) IsEpochSwitch(header *types.Header) (bool, uint64, error) {
+	if x.config.IsSubnet {
+		isEpochSwitch, epochNum := x.subnetIsEpochSwitch(header.Number.Uint64())
+		return isEpochSwitch, epochNum, nil
+	}
 	// Return true directly if we are examing the last v1 block. This could happen if the calling function is examing parent block
 	if header.Number.Cmp(x.config.V2.SwitchBlock) == 0 {
 		log.Info("[IsEpochSwitch] examing last v1 block")

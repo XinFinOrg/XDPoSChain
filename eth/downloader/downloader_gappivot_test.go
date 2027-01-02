@@ -401,6 +401,148 @@ func TestFastSyncPivotOnV2GapBlockEmptyCandidatesAborts(t *testing.T) {
 	}
 }
 
+// TestGeneratePivotGapSnapshotSubnet verifies that when fast sync lands on a
+// subnet V2 gap block pivot P, generatePivotGapSnapshot derives P's snapshot
+// from P's synced state and pinned local history via BuildPivotGapSnapshot
+// rather than trusting an unpinned P+1 header, and fails cleanly on builder error.
+func TestGeneratePivotGapSnapshotSubnet(t *testing.T) {
+	t.Parallel()
+
+	const subnetCandidatesSlot, validatorsStateSlot = 7, 1
+	slotHash := common.BigToHash(new(big.Int).SetUint64(subnetCandidatesSlot))
+	subnetStorage := map[common.Hash]common.Hash{
+		slotHash: common.BigToHash(new(big.Int).SetUint64(uint64(len(testMasternodes)))),
+	}
+	for i, candidate := range testMasternodes {
+		subnetStorage[state.GetLocDynamicArrAtElement(slotHash, uint64(i), 1)] = candidate.Hash()
+		capLoc := new(big.Int).Add(state.GetLocMappingAtKey(candidate.Hash(), validatorsStateSlot), common.Big1)
+		subnetStorage[common.BigToHash(capLoc)] = common.BigToHash(big.NewInt(int64(len(testMasternodes)-i) * 1000))
+	}
+
+	localPenalties := []common.Address{testMasternodes[2]}
+	forgedPenalties := []common.Address{testMasternodes[0], testMasternodes[1]}
+
+	setup := func(t *testing.T) (*downloadTester, *types.Header, *types.Header) {
+		t.Helper()
+		gspec := &core.Genesis{
+			Alloc: types.GenesisAlloc{
+				testAddress:                      {Balance: big.NewInt(1000000000000000000)},
+				common.MasternodeVotingSMCBinary: {Balance: new(big.Int), Storage: subnetStorage},
+			},
+			Config: testChainConfig,
+		}
+		db := rawdb.NewMemoryDatabase()
+		genesis := gspec.MustCommit(db)
+
+		tester := newTesterWithGenesis(genesis, db)
+		cfg := params.TestXDPoSMockChainConfig.Clone()
+		cfg.XDPoS.Epoch = 900
+		cfg.XDPoS.Gap = 450
+		cfg.XDPoS.IsSubnet = true
+		cfg.XDPoS.V2.SwitchBlock = big.NewInt(0)
+		cfg.TIPValidatorOrderBlock = big.NewInt(0)
+		tester.configOverride = cfg
+
+		// Seed the synced pivot state trie into the tester's stateDB.
+		gspec.MustCommit(tester.downloader.stateDB)
+
+		pivotHeader := &types.Header{
+			ParentHash: genesis.Hash(),
+			Number:     big.NewInt(450),
+			Root:       genesis.Root(),
+			Subnet:     true,
+		}
+		forgedNext := &types.Header{
+			ParentHash: pivotHeader.Hash(),
+			Number:     big.NewInt(451),
+			Penalties:  types.PackAddresses(forgedPenalties),
+			Subnet:     true,
+		}
+		tester.ownHashes = append(tester.ownHashes, pivotHeader.Hash(), forgedNext.Hash())
+		tester.ownHeaders[pivotHeader.Hash()] = pivotHeader
+		tester.ownHeaders[forgedNext.Hash()] = forgedNext
+		return tester, pivotHeader, forgedNext
+	}
+
+	t.Run("derives_from_local_history_ignoring_unpinned_next_header", func(t *testing.T) {
+		t.Parallel()
+		tester, pivotHeader, _ := setup(t)
+		defer tester.terminate()
+
+		tester.buildPivotGapSnapshot = func(statedb *state.StateDB, header *types.Header) (*engine_v2.SnapshotV2, error) {
+			return engine_v2.BuildSubnetSnapshotFromState(statedb, header.Number.Uint64(), header.Hash(), localPenalties)
+		}
+		if err := tester.downloader.generatePivotGapSnapshot(pivotHeader); err != nil {
+			t.Fatalf("generatePivotGapSnapshot failed: %v", err)
+		}
+		blob, err := rawdb.ReadXdposV2Snapshot(tester.downloader.stateDB, pivotHeader.Hash())
+		if err != nil || len(blob) == 0 {
+			t.Fatalf("subnet gap pivot snapshot not stored: %v", err)
+		}
+		var snap engine_v2.SnapshotV2
+		if err := json.Unmarshal(blob, &snap); err != nil {
+			t.Fatalf("decode subnet snapshot: %v", err)
+		}
+		if !slices.Equal(snap.NextEpochCandidates, testMasternodes) {
+			t.Errorf("candidates = %v, want %v", snap.NextEpochCandidates, testMasternodes)
+		}
+		if !slices.Equal(snap.NextEpochPenalties, localPenalties) {
+			t.Errorf("penalties = %v, want %v (must ignore forged P+1 %v)", snap.NextEpochPenalties, localPenalties, forgedPenalties)
+		}
+	})
+
+	t.Run("gap_block_below_pivot_reads_penalties_from_its_child", func(t *testing.T) {
+		t.Parallel()
+		tester, gapHeader, next := setup(t)
+		defer tester.terminate()
+
+		// The child is not an ancestor of this pivot, so nothing authenticates its penalties.
+		unrelated := &types.Header{ParentHash: common.HexToHash("0xdead"), Number: big.NewInt(452), Subnet: true}
+		if err := tester.downloader.storeGapSnapshot(450, gapHeader.Hash(), gapHeader.Root, unrelated); err == nil {
+			t.Fatal("storeGapSnapshot accepted a pivot that does not descend from the gap block")
+		}
+		if has, err := rawdb.HasXdposV2Snapshot(tester.downloader.stateDB, gapHeader.Hash()); err != nil || has {
+			t.Fatalf("snapshot for gap block 450: has=%v err=%v, want not stored", has, err)
+		}
+
+		pivot := &types.Header{ParentHash: next.Hash(), Number: big.NewInt(452), Subnet: true}
+		if err := tester.downloader.storeGapSnapshot(450, gapHeader.Hash(), gapHeader.Root, pivot); err != nil {
+			t.Fatalf("storeGapSnapshot failed: %v", err)
+		}
+		blob, err := rawdb.ReadXdposV2Snapshot(tester.downloader.stateDB, gapHeader.Hash())
+		if err != nil {
+			t.Fatalf("read subnet snapshot: %v", err)
+		}
+		var snap engine_v2.SnapshotV2
+		if err := json.Unmarshal(blob, &snap); err != nil {
+			t.Fatalf("decode subnet snapshot: %v", err)
+		}
+		if want := common.ExtractAddressFromBytes(next.Penalties); !slices.Equal(snap.NextEpochPenalties, want) {
+			t.Errorf("penalties = %v, want %v", snap.NextEpochPenalties, want)
+		}
+		if !slices.Equal(snap.NextEpochCandidates, testMasternodes) {
+			t.Errorf("candidates = %v, want %v", snap.NextEpochCandidates, testMasternodes)
+		}
+	})
+
+	t.Run("builder_error_aborts_without_storing", func(t *testing.T) {
+		t.Parallel()
+		tester, pivotHeader, _ := setup(t)
+		defer tester.terminate()
+
+		wantErr := errors.New("missing local history below pivot")
+		tester.buildPivotGapSnapshot = func(_ *state.StateDB, _ *types.Header) (*engine_v2.SnapshotV2, error) {
+			return nil, wantErr
+		}
+		if err := tester.downloader.generatePivotGapSnapshot(pivotHeader); !errors.Is(err, wantErr) {
+			t.Fatalf("generatePivotGapSnapshot error = %v, want %v", err, wantErr)
+		}
+		if has, err := rawdb.HasXdposV2Snapshot(tester.downloader.stateDB, pivotHeader.Hash()); err != nil || has {
+			t.Fatalf("snapshot for pivot 450: has=%v err=%v, want not stored", has, err)
+		}
+	})
+}
+
 // TestFastSyncResumesWithStoredGapSnapshots interrupts a pinned fast sync between
 // deriving its gap snapshots and committing the pivot, by failing the write of
 // the anchor. The next cycle has to complete over the snapshots that are already
@@ -490,18 +632,18 @@ func TestStoreGapSnapshotAttachesChainConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen unconfigured state: %v", err)
 	}
-	if _, err := tester.downloader.generateSnapshot(unconfigured, 450, gapHash); !errors.Is(err, engine_v2.ErrMissingChainConfig) {
+	if _, err := tester.downloader.generateSnapshot(unconfigured, 450, gapHash, nil); !errors.Is(err, engine_v2.ErrMissingChainConfig) {
 		t.Fatalf("generateSnapshot without chain config = %v, want %v", err, engine_v2.ErrMissingChainConfig)
 	}
 
-	if err := tester.downloader.storeGapSnapshot(450, gapHash, root); err != nil {
+	if err := tester.downloader.storeGapSnapshot(450, gapHash, root, nil); err != nil {
 		t.Fatalf("storeGapSnapshot with chain config failed: %v", err)
 	}
 	assertGapSnapshot(t, tester, 450, gapHash)
 
 	otherHash := common.HexToHash("0x4501")
 	tester.downloader.blockchain = nilConfigChain{BlockChain: tester.downloader.blockchain}
-	if err := tester.downloader.storeGapSnapshot(450, otherHash, root); err == nil || !strings.Contains(err.Error(), "missing chain config") {
+	if err := tester.downloader.storeGapSnapshot(450, otherHash, root, nil); err == nil || !strings.Contains(err.Error(), "missing chain config") {
 		t.Fatalf("storeGapSnapshot with nil chain config = %v, want missing chain config error", err)
 	}
 	if has, err := rawdb.HasXdposV2Snapshot(tester.downloader.stateDB, otherHash); err != nil || has {

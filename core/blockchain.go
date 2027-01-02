@@ -1276,6 +1276,21 @@ func (bc *BlockChain) FastSyncCommitHead(hash common.Hash) error {
 	return nil
 }
 
+// BuildPivotGapSnapshot derives the V2 gap snapshot of a fast-sync pivot block
+// from its synced state and the locally stored ancestors below the pivot. On a
+// subnet, computing penalties from the pinned history 1..P-1 avoids trusting an
+// unpinned P+1 header above the pivot.
+func (bc *BlockChain) BuildPivotGapSnapshot(statedb *state.StateDB, header *types.Header) (*engine_v2.SnapshotV2, error) {
+	if statedb == nil || header == nil || header.Number == nil {
+		return nil, fmt.Errorf("cannot build pivot gap snapshot: missing state or header")
+	}
+	engine, ok := bc.engine.(*XDPoS.XDPoS)
+	if !ok || engine.EngineV2 == nil {
+		return nil, fmt.Errorf("cannot build pivot gap snapshot: consensus engine is not XDPoS v2")
+	}
+	return engine.EngineV2.BuildGapSnapshot(newAncestryReader(bc, header), statedb, header)
+}
+
 // TrustFastSyncPivot records a pivot whose hash the downloader has checked
 // against the operator-supplied value. Epoch-switch headers at or below it
 // are authenticated by that hash chain.
@@ -1304,6 +1319,9 @@ func (bc *BlockChain) TrustFastSyncPivot(header *types.Header) error {
 // block. A branch that diverges above the gap block shares the canonical
 // snapshot and is checked against it. Finality keeps an honest reorg from
 // reaching the gap block.
+//
+// On a subnet the engine finds the snapshot by hash along the switch's own
+// parents, so that check does not apply.
 func (bc *BlockChain) guardUnanchoredEpochSwitches(blocks types.Blocks) error {
 	engine, ok := bc.engine.(*XDPoS.XDPoS)
 	if !ok || engine.EngineV2 == nil || bc.chainConfig.XDPoS == nil || bc.chainConfig.XDPoS.V2 == nil || bc.chainConfig.XDPoS.V2.SwitchBlock == nil {
@@ -1323,19 +1341,21 @@ func (bc *BlockChain) guardUnanchoredEpochSwitches(blocks types.Blocks) error {
 		if !isSwitch {
 			continue
 		}
-		if batch == nil {
-			batch = make(map[common.Hash]*types.Header, len(blocks))
-			for _, b := range blocks {
-				batch[b.Hash()] = b.Header()
+		if !bc.chainConfig.IsSubnet() {
+			if batch == nil {
+				batch = make(map[common.Hash]*types.Header, len(blocks))
+				for _, b := range blocks {
+					batch[b.Hash()] = b.Header()
+				}
 			}
-		}
-		if gapNumber, ok := bc.chainConfig.XDPoS.GapBlockNumber(header.Number.Uint64()); ok {
-			offCanonical, err := bc.gapOffCanonical(header, gapNumber, batch)
-			if err != nil {
-				return fmt.Errorf("epoch switch #%d: %w", header.Number.Uint64(), err)
-			}
-			if offCanonical {
-				return fmt.Errorf("epoch switch #%d: %w: its gap block %d is not canonical", header.Number.Uint64(), consensus.ErrGapSnapshotUnavailable, gapNumber)
+			if gapNumber, ok := bc.chainConfig.XDPoS.GapBlockNumber(header.Number.Uint64()); ok {
+				offCanonical, err := bc.gapOffCanonical(header, gapNumber, batch)
+				if err != nil {
+					return fmt.Errorf("epoch switch #%d: %w", header.Number.Uint64(), err)
+				}
+				if offCanonical {
+					return fmt.Errorf("epoch switch #%d: %w: its gap block %d is not canonical", header.Number.Uint64(), consensus.ErrGapSnapshotUnavailable, gapNumber)
+				}
 			}
 		}
 		if err := engine.EngineV2.CheckEpochSwitchMasternodes(bc, header); err != nil {
@@ -2948,7 +2968,7 @@ func (bc *BlockChain) adoptHead(block *types.Block, current *types.Header, snap 
 			return fmt.Errorf("failed to open the state of gap block %d (%s) for the masternode update: %w",
 				block.NumberU64(), block.Hash().Hex(), err)
 		}
-		derived, err := bc.nextEpochSnapshotOf(statedb, block.NumberU64(), block.Hash())
+		derived, err := bc.nextEpochSnapshotOf(statedb, block.Header())
 		if err != nil {
 			return err
 		}
@@ -3270,7 +3290,7 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	// which is why the derivation happens now rather than after the commit.
 	var snap *engine_v2.SnapshotV2
 	if canonical && bc.needsNextEpochSnapshot(block.Number()) {
-		derived, err := bc.nextEpochSnapshotOf(state, block.NumberU64(), block.Hash())
+		derived, err := bc.nextEpochSnapshotOf(state, block.Header())
 		if err != nil {
 			return NonStatTy, err
 		}
@@ -3715,17 +3735,46 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 	// every header passed: those are this import's results, and running again would repeat it.
 	verificationDone := false
 	if num := chain[0].NumberU64(); num > 0 {
-		if parent := bc.GetHeader(chain[0].ParentHash(), num-1); parent != nil && !bc.HasState(parent.Root) {
+		if parent := bc.GetHeader(chain[0].ParentHash(), num-1); bc.ancestorNeedsRebuild(parent) {
 			if probeErr := bc.verifyAgainstCanonicalChain(verifier, headers, seals); probeErr != nil {
 				before := bc.CurrentBlock()
-				headTd, tdErr := bc.headTd(before)
-				if tdErr != nil {
-					return 0, nil, nil, tdErr
+				var shouldRebuild bool
+				if bc.chainConfig.IsSubnet() {
+					// On a subnet the rebuild is not gated on this batch outweighing the head
+					// when the probe failed for want of a gap snapshot:
+					// the block after a gap block verifies its NextValidators against the
+					// snapshot built from that gap block's state, and full sync cuts a fork
+					// right after every gap block and right before every epoch switch
+					// (splitBlocksForVerification). The segment right above a stateless gap
+					// block can therefore be lighter than the head while the heavier tip sits
+					// in a later segment, which is only fetched once this one is imported;
+					// gating here would fail the same segment on every retry. The ancestors are
+					// imported through insertChain, which keeps them as a side chain unless they
+					// outweigh the head, so fork choice is unchanged. Any other probe failure,
+					// such as a bad seal, is left to the verification below, so a junk block
+					// on a stateless side block cannot make this node re-execute its
+					// ancestors. A parent without a total difficulty record is left there too:
+					// the verification reports the missing record the way every other read of
+					// it does. A parent below the canonical committed block is skipped as well,
+					// canonical or not, and so is a sibling of that block: a new child of either
+					// forks below finality and can never be adopted. The seal check does not
+					// cover an epoch switch here, because it is verified against the
+					// validators the header lists itself.
+					if parentNum := parent.Number.Uint64(); errors.Is(probeErr, consensus.ErrGapSnapshotUnavailable) && bc.GetTd(parent.Hash(), parentNum) != nil {
+						committed, ok := bc.canonicalCommittedNumber()
+						shouldRebuild = !ok || parentNum > committed || (parentNum == committed && bc.GetCanonicalHash(parentNum) == parent.Hash())
+					}
+				} else {
+					headTd, tdErr := bc.headTd(before)
+					if tdErr != nil {
+						return 0, nil, nil, tdErr
+					}
+					// Ancestors that could not take the head are left alone: rebuilt, they would only
+					// be a side chain, and the batch goes on to the verification below, which reports
+					// what it fails on.
+					shouldRebuild = bc.prunedSegmentCanTakeHead(parent, bc.GetTd(parent.Hash(), parent.Number.Uint64()), headTd, before)
 				}
-				// Ancestors that could not take the head are left alone: rebuilt, they would only
-				// be a side chain, and the batch goes on to the verification below, which reports
-				// what it fails on.
-				if bc.prunedSegmentCanTakeHead(parent, bc.GetTd(parent.Hash(), parent.Number.Uint64()), headTd, before) {
+				if shouldRebuild {
 					rebuiltEvents, rebuiltLogs, rebuildErr := bc.reimportPrunedAncestors(parent)
 					// The rebuild imports the ancestors through the normal path, so it can move the
 					// head before this batch is verified. Its head event is left to the deferred
@@ -4529,6 +4578,25 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ve
 	return it.index, events, logs, nil
 }
 
+// ancestorNeedsRebuild reports whether a stored ancestor header lacks execution
+// artifacts required to verify a descendant: normally its state trie root, plus
+// stored receipts for unexecuted non-canonical sidechain blocks on pre-TIPSigning
+// subnets (whose comeback check validates receipt status even if the state root
+// happens to resolve through a canonical block at a different height).
+func (bc *BlockChain) ancestorNeedsRebuild(h *types.Header) bool {
+	if h == nil {
+		return false
+	}
+	if !bc.HasState(h.Root) {
+		return true
+	}
+	return bc.chainConfig.IsSubnet() &&
+		!bc.chainConfig.IsTIPSigning(h.Number) &&
+		h.Number.Sign() > 0 &&
+		!bc.HasExecutedBlock(h.Hash(), h.Number.Uint64()) &&
+		bc.GetCanonicalHash(h.Number.Uint64()) != h.Hash()
+}
+
 // reimportPrunedAncestors re-executes from and the stored ancestors behind it that carry no
 // state, so that a block on top of the rebuilt range has a state to be verified and executed
 // against.
@@ -4537,8 +4605,9 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator, ve
 // from is the caller asking for the ancestors of a block it does not hold: a record of this
 // node rather than anything about the blocks, reported as a local condition.
 //
-// The caller decides whether the range is worth rebuilding, with prunedSegmentCanTakeHead: a
-// range that could not take the head would only be taken as a side chain.
+// The caller decides whether the range is worth rebuilding, with prunedSegmentCanTakeHead
+// (or, on a subnet, the ErrGapSnapshotUnavailable finality gate in insertChain): a range that
+// could not take the head would only be taken as a side chain.
 //
 // insertChain calls this before verifying a batch, when verifying that batch against the chain
 // as it stands failed and the reason can be the stored ancestors it sits on: XDPoS reads
@@ -4555,7 +4624,7 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header) (events []inte
 	if from == nil {
 		return nil, nil, localConditionf("segment has no stored ancestor")
 	}
-	if bc.HasState(from.Root) {
+	if !bc.ancestorNeedsRebuild(from) {
 		return nil, nil, nil
 	}
 	// Gather all the pruned hashes (full blocks may be memory heavy)
@@ -4564,7 +4633,7 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header) (events []inte
 		numbers []uint64
 	)
 	parent := from
-	for parent != nil && !bc.HasState(parent.Root) {
+	for parent != nil && bc.ancestorNeedsRebuild(parent) {
 		hashes = append(hashes, parent.Hash())
 		numbers = append(numbers, parent.Number.Uint64())
 
@@ -4597,16 +4666,10 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header) (events []inte
 		// memory here.
 		if len(blocks) >= prunedAncestorsImportChunk || memory > 64*1024*1024 {
 			log.Info("Importing heavy sidechain segment", "blocks", len(blocks), "start", blocks[0].NumberU64(), "end", block.NumberU64())
-			// The seal check stays off: VerifyHeaders runs before this batch
-			// executes the gap block that stores the snapshot. Epoch switches
-			// whose validator list cannot be checked are refused first.
-			if err := bc.guardUnanchoredEpochSwitches(blocks); err != nil {
-				return nil, nil, err
-			}
 			// insertChain also reports a block that fails verification or body
 			// validation in the middle of the segment: abort the sidechain import
 			// instead of continuing with a state that can only be rebuilt partially.
-			if _, _, _, err := bc.insertChain(blocks, false); err != nil {
+			if _, _, err := bc.insertPrunedSegment(blocks); err != nil {
 				return nil, nil, err
 			}
 			blocks, memory = blocks[:0], 0
@@ -4624,20 +4687,54 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header) (events []inte
 		return nil, nil, nil
 	}
 	log.Info("Importing sidechain segment", "start", blocks[0].NumberU64(), "end", blocks[len(blocks)-1].NumberU64())
-	// See the heavy-segment import above: the validator list is checked before
-	// the seal-free execution.
-	if err := bc.guardUnanchoredEpochSwitches(blocks); err != nil {
-		return nil, nil, err
-	}
 	// The error of a partially imported segment is propagated as well, see the comment on the
 	// heavy segment import above. Unlike those chunks, the last segment keeps its events and
 	// logs: it is the end of this rebuild, not a chunk dropped to stay within the memory
 	// allowance.
-	_, events, logs, err = bc.insertChain(blocks, false)
+	events, logs, err = bc.insertPrunedSegment(blocks)
 	if err != nil {
 		return nil, nil, err
 	}
 	return events, logs, nil
+}
+
+// insertPrunedSegment executes stored blocks that carry no state. Their seals
+// stay unchecked, because VerifyHeaders would run before the segment executes
+// the gap block that stores the snapshot, so epoch switches whose validator list
+// cannot be checked are refused first. The caller holds chainmu. Events and logs
+// of the blocks imported before a failure are returned with the error.
+//
+// A subnet derives the snapshot of a gap block off the canonical chain from that
+// block's state, so there the segment is cut after every gap block: an epoch
+// switch in the same segment could not be checked before its gap block ran.
+func (bc *BlockChain) insertPrunedSegment(blocks types.Blocks) (events []interface{}, logs []*types.Log, err error) {
+	for len(blocks) > 0 {
+		end := len(blocks)
+		if bc.chainConfig.IsSubnet() {
+			if i := slices.IndexFunc(blocks, bc.isGapBlock); i >= 0 {
+				end = i + 1
+			}
+		}
+		if err := bc.guardUnanchoredEpochSwitches(blocks[:end]); err != nil {
+			return events, logs, err
+		}
+		_, partEvents, partLogs, err := bc.insertChain(blocks[:end], false)
+		// One import raises a single head event, for the highest block: see withChainHeadEvent.
+		if slices.ContainsFunc(partEvents, isChainHeadEvent) {
+			events = slices.DeleteFunc(events, isChainHeadEvent)
+		}
+		events, logs = append(events, partEvents...), append(logs, partLogs...)
+		if err != nil {
+			return events, logs, err
+		}
+		blocks = blocks[end:]
+	}
+	return events, logs, nil
+}
+
+func isChainHeadEvent(event interface{}) bool {
+	_, ok := event.(ChainHeadEvent)
+	return ok
 }
 
 func (bc *BlockChain) InsertBlock(block *types.Block) error {
@@ -4860,26 +4957,19 @@ func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 b
 		// the segment is executed and the head it produces is adopted - so it takes the same
 		// mutex the import entry points take: neither caller of getResultBlock holds it yet,
 		// PrepareBlock never taking it and insertBlock taking it only afterwards.
-		// Seals stay unverified for the same reason as the pruned-ancestor rebuild: the
-		// gap snapshot is written by executing this batch. The validator list is checked first.
-		// insertChain reports blocks failing in the middle of the segment as well, and
+		// insertPrunedSegment reports blocks failing in the middle of the segment as well, and
 		// the block cannot be calculated on a torn state, so the error is propagated.
 		// It is returned unwrapped so that the callers see the original sentinel.
 		// Its events and logs are kept out of the local scope on purpose: the segment can
 		// move the head, and the caller has to be able to post them whether or not this
 		// call gets past the error below.
-		// The guard runs under the same mutex as the insert, as in
-		// reimportPrunedAncestors: it reads the canonical chain and the gap snapshots,
-		// and a concurrent import could reorg them between the check and the
-		// seal-free execution it authorises.
+		// The mutex also covers the epoch-switch guard in there: it reads the canonical
+		// chain and the gap snapshots, and a concurrent import could reorg them between
+		// the check and the seal-free execution it authorises.
 		if !bc.chainmu.TryLock() {
 			return nil, nil, nil, false, ErrChainStopped
 		}
-		if err := bc.guardUnanchoredEpochSwitches(winner); err != nil {
-			bc.chainmu.Unlock()
-			return nil, nil, nil, false, err
-		}
-		_, nestedEvents, nestedLogs, err = bc.insertChain(winner, false)
+		nestedEvents, nestedLogs, err = bc.insertPrunedSegment(winner)
 		bc.chainmu.Unlock()
 		if err != nil {
 			return nil, nestedEvents, nestedLogs, false, err
@@ -5609,7 +5699,7 @@ func (bc *BlockChain) reorgLocked(oldHead, newHead *types.Header, committed *typ
 			// this node, not of the blocks.
 			return nil, nil, localConditionf("failed to open state of gap block %d (%s) for the masternode update: %w", header.Number.Uint64(), header.Hash().Hex(), err)
 		}
-		snap, err := bc.nextEpochSnapshotOf(statedb, header.Number.Uint64(), header.Hash())
+		snap, err := bc.nextEpochSnapshotOf(statedb, header)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -6020,8 +6110,21 @@ func (bc *BlockChain) needsNextEpochSnapshot(number *big.Int) bool {
 // read fails the derivation instead of producing a set that belongs to another
 // block. The ready line is not logged here: deriving is not yet storing, and it
 // is writeHeadBlock that reports the set once its batch is on disk.
-func (bc *BlockChain) nextEpochSnapshotOf(statedb *state.StateDB, number uint64, hash common.Hash) (*engine_v2.SnapshotV2, error) {
-	snap, err := engine_v2.BuildSnapshotFromState(statedb, number, hash)
+//
+// A subnet also computes the penalties of the next epoch here, from the blocks
+// before the gap block, which the engine reaches through the header: they are
+// published with the candidates in the block after the gap block.
+func (bc *BlockChain) nextEpochSnapshotOf(statedb *state.StateDB, header *types.Header) (*engine_v2.SnapshotV2, error) {
+	number, hash := header.Number.Uint64(), header.Hash()
+	var (
+		snap *engine_v2.SnapshotV2
+		err  error
+	)
+	if engine, ok := bc.engine.(*XDPoS.XDPoS); ok && engine.EngineV2 != nil {
+		snap, err = engine.EngineV2.BuildGapSnapshot(bc, statedb, header)
+	} else {
+		snap, err = engine_v2.BuildSnapshotFromState(statedb, number, hash)
+	}
 	if err != nil {
 		// The set is read off state this node committed itself, so the failure is a condition
 		// of this node rather than a fault of the blocks: reported as local so the downloader
