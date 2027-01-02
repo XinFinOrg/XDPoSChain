@@ -35,6 +35,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/core/types/bal"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/crypto/keccak"
@@ -71,7 +72,7 @@ func (noopConsensusEngine) VerifySeal(chain consensus.ChainReader, header *types
 func (noopConsensusEngine) Prepare(chain consensus.ChainReader, header *types.Header) error {
 	return nil
 }
-func (noopConsensusEngine) Finalize(chain consensus.ChainReader, header *types.Header, state vm.StateDB, parentState *state.StateDB, txs []*types.Transaction, uncles []*types.Header, receipts []*types.Receipt) (*types.Block, error) {
+func (noopConsensusEngine) Finalize(chain consensus.ChainReader, header *types.Header, state vm.StateDB, parentState *state.StateDB, txs []*types.Transaction, uncles []*types.Header, receipts []*types.Receipt, blockAccessList *bal.ConstructionBlockAccessList) (*types.Block, error) {
 	return nil, nil
 }
 func (noopConsensusEngine) Seal(chain consensus.ChainReader, block *types.Block, stop <-chan struct{}) (*types.Block, error) {
@@ -608,7 +609,7 @@ func TestStateProcessorSpecialApplyTransactionsUseChainConfig(t *testing.T) {
 			if err := tt.validate(blockchain, block.Number(), statedb.Copy(), tokenAddr); err == nil {
 				t.Fatal("expected direct special apply validation error")
 			}
-			_, _, _, err = blockchain.Processor().Process(block, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
+			_, _, _, _, err = blockchain.Processor().Process(block, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
 			if err == nil {
 				t.Fatal("expected processing error")
 			}
@@ -651,7 +652,7 @@ func TestStateProcessorDoesNotDeleteBlockSignersAtGenesisTIPSigning(t *testing.T
 	}
 	rootBefore := statedb.IntermediateRoot(false)
 	block := blockchain.GetBlockByNumber(0)
-	if _, _, _, err := blockchain.Processor().Process(block, statedb, nil, vm.Config{}, map[common.Address]*big.Int{}); err != nil {
+	if _, _, _, _, err := blockchain.Processor().Process(block, statedb, nil, vm.Config{}, map[common.Address]*big.Int{}); err != nil {
 		t.Fatalf("process failed: %v", err)
 	}
 	if !statedb.Exist(common.BlockSignersBinary) {
@@ -672,7 +673,7 @@ type finalizeCapturingEngine struct {
 	parentHasSigners bool
 }
 
-func (e *finalizeCapturingEngine) Finalize(chain consensus.ChainReader, header *types.Header, state vm.StateDB, parentState *state.StateDB, txs []*types.Transaction, uncles []*types.Header, receipts []*types.Receipt) (*types.Block, error) {
+func (e *finalizeCapturingEngine) Finalize(chain consensus.ChainReader, header *types.Header, state vm.StateDB, parentState *state.StateDB, txs []*types.Transaction, uncles []*types.Header, receipts []*types.Receipt, blockAccessList *bal.ConstructionBlockAccessList) (*types.Block, error) {
 	e.called = true
 	e.stateHasSigners = state.Exist(common.BlockSignersBinary)
 	e.parentHasSigners = parentState.Exist(common.BlockSignersBinary)
@@ -709,7 +710,7 @@ func TestProcessSnapshotsParentStateBeforeBlockLevelHooks(t *testing.T) {
 	engine := &finalizeCapturingEngine{}
 	processor := NewStateProcessor(config, blockchain, engine)
 	block := GenerateBadBlock(t, gspec.ToBlock(), noopConsensusEngine{}, nil, config)
-	if _, _, _, err := processor.Process(block, statedb, nil, vm.Config{}, map[common.Address]*big.Int{}); err != nil {
+	if _, _, _, _, err := processor.Process(block, statedb, nil, vm.Config{}, map[common.Address]*big.Int{}); err != nil {
 		t.Fatalf("process failed: %v", err)
 	}
 	if !engine.called {
@@ -758,7 +759,7 @@ func TestProcessBlockNoValidatorSnapshotsParentStateBeforeBlockLevelHooks(t *tes
 	if err != nil {
 		t.Fatalf("failed to get state: %v", err)
 	}
-	if _, _, _, err := processor.ProcessBlockNoValidator(stopped, stoppedState, nil, vm.Config{}, map[common.Address]*big.Int{}); !errors.Is(err, ErrStopPreparingBlock) {
+	if _, _, _, _, err := processor.ProcessBlockNoValidator(stopped, stoppedState, nil, vm.Config{}, map[common.Address]*big.Int{}); !errors.Is(err, ErrStopPreparingBlock) {
 		t.Fatalf("the stopped calculation reported %v, want %v", err, ErrStopPreparingBlock)
 	}
 	if engine.called {
@@ -778,7 +779,7 @@ func TestProcessBlockNoValidatorSnapshotsParentStateBeforeBlockLevelHooks(t *tes
 		t.Fatalf("failed to get state: %v", err)
 	}
 	calculating := &CalculatedBlock{block: block}
-	if _, _, _, err := processor.ProcessBlockNoValidator(calculating, statedb, nil, vm.Config{}, map[common.Address]*big.Int{}); err != nil {
+	if _, _, _, _, err := processor.ProcessBlockNoValidator(calculating, statedb, nil, vm.Config{}, map[common.Address]*big.Int{}); err != nil {
 		t.Fatalf("process failed: %v", err)
 	}
 	if !engine.called {
@@ -826,7 +827,7 @@ type stopOnFinalizeEngine struct {
 	calculated *CalculatedBlock
 }
 
-func (e *stopOnFinalizeEngine) Finalize(chain consensus.ChainReader, header *types.Header, state vm.StateDB, parentState *state.StateDB, txs []*types.Transaction, uncles []*types.Header, receipts []*types.Receipt) (*types.Block, error) {
+func (e *stopOnFinalizeEngine) Finalize(chain consensus.ChainReader, header *types.Header, state vm.StateDB, parentState *state.StateDB, txs []*types.Transaction, uncles []*types.Header, receipts []*types.Receipt, blockAccessList *bal.ConstructionBlockAccessList) (*types.Block, error) {
 	e.calculated.stop.Store(true)
 	return nil, errors.New("finalize failed")
 }
@@ -841,7 +842,7 @@ func TestProcessReturnsFinalizeError(t *testing.T) {
 	blockchain, statedb, block := newFinalizeTestRig(t, config)
 	processor := NewStateProcessor(config, blockchain, failingFinalizeEngine{})
 
-	receipts, logs, usedGas, err := processor.Process(block, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
+	receipts, logs, usedGas, _, err := processor.Process(block, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
 	if err == nil {
 		t.Fatal("Process reported success despite a Finalize failure")
 	}
@@ -867,7 +868,7 @@ func TestProcessBlockNoValidatorReturnsFinalizeError(t *testing.T) {
 	processor := NewStateProcessor(config, blockchain, failingFinalizeEngine{})
 	calculating := &CalculatedBlock{block: block}
 
-	receipts, logs, usedGas, err := processor.ProcessBlockNoValidator(calculating, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
+	receipts, logs, usedGas, _, err := processor.ProcessBlockNoValidator(calculating, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
 	if err == nil {
 		t.Fatal("ProcessBlockNoValidator reported success despite a Finalize failure")
 	}
@@ -892,7 +893,7 @@ func TestProcessBlockNoValidatorReportsStopOverFinalizeError(t *testing.T) {
 	calculating := &CalculatedBlock{block: block}
 	processor := NewStateProcessor(config, blockchain, &stopOnFinalizeEngine{calculated: calculating})
 
-	receipts, logs, usedGas, err := processor.ProcessBlockNoValidator(calculating, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
+	receipts, logs, usedGas, _, err := processor.ProcessBlockNoValidator(calculating, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
 	if !errors.Is(err, ErrStopPreparingBlock) {
 		t.Fatalf("a stopped calculation reported %v, want %v", err, ErrStopPreparingBlock)
 	}
@@ -935,7 +936,7 @@ func TestProcessReportsMulticall3InstallToTheTracer(t *testing.T) {
 	}
 	processor := NewStateProcessor(config, blockchain, noopConsensusEngine{})
 	block := GenerateBadBlock(t, gspec.ToBlock(), noopConsensusEngine{}, nil, config)
-	if _, _, _, err := processor.Process(block, statedb, nil, vm.Config{Tracer: hooks}, map[common.Address]*big.Int{}); err != nil {
+	if _, _, _, _, err := processor.Process(block, statedb, nil, vm.Config{Tracer: hooks}, map[common.Address]*big.Int{}); err != nil {
 		t.Fatalf("process failed: %v", err)
 	}
 	if !slices.Contains(codeChanges, params.Multicall3Address) {
@@ -1001,7 +1002,7 @@ func TestProcessRunsBlockLevelHooksBeforeTheFirstTransaction(t *testing.T) {
 		},
 	}
 	processor := NewStateProcessor(config, blockchain, noopConsensusEngine{})
-	if _, _, _, err := processor.Process(block, statedb, nil, vm.Config{Tracer: hooks}, map[common.Address]*big.Int{}); err != nil {
+	if _, _, _, _, err := processor.Process(block, statedb, nil, vm.Config{Tracer: hooks}, map[common.Address]*big.Int{}); err != nil {
 		t.Fatalf("process failed: %v", err)
 	}
 	if multicall3CodeLen == 0 {
@@ -1334,7 +1335,7 @@ func TestApplyTransactionWithEVMTracer(t *testing.T) {
 			evm := vm.NewEVM(vmContext, statedb, nil, blockchain.Config(), vmConfig)
 
 			// Apply transaction
-			_, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, blockNumber, blockHash, signedTx, evm, big.NewInt(0))
+			_, _, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, blockNumber, blockHash, signedTx, evm, big.NewInt(0))
 			// NOTE: Some special transactions (like BlockSignersBinary or XDCXAddrBinary)
 			// may fail in test environment due to missing configuration or state, but
 			// the tracer should still be called at the beginning of ApplyTransactionWithEVM.
@@ -1428,7 +1429,7 @@ func TestApplyTransactionWithEVMStateChangeHooks(t *testing.T) {
 	}
 
 	gasPool := NewGasPool(1000000)
-	_, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, big.NewInt(1), genesis.Hash(), signedTx, evmenv, nil)
+	_, _, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, big.NewInt(1), genesis.Hash(), signedTx, evmenv, nil)
 	if err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
@@ -1475,7 +1476,7 @@ func TestApplyTransactionWithEVMNilGasPool(t *testing.T) {
 	vmContext := NewEVMBlockContext(blockchain.CurrentBlock(), blockchain, nil)
 	evmenv := vm.NewEVM(vmContext, statedb, nil, blockchain.Config(), vm.Config{})
 
-	receipt, gasUsed, tokenFeeUsed, err := ApplyTransactionWithEVM(msg, nil, statedb, big.NewInt(1), genesis.Hash(), signedTx, evmenv, nil)
+	receipt, gasUsed, tokenFeeUsed, _, err := ApplyTransactionWithEVM(msg, nil, statedb, big.NewInt(1), genesis.Hash(), signedTx, evmenv, nil)
 	if err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
@@ -1573,7 +1574,7 @@ func TestApplyTransactionWithEVMOnTxStartUsesExecutionGasPrice(t *testing.T) {
 	vmContext := NewEVMBlockContext(blockchain.CurrentBlock(), blockchain, nil)
 	evmenv := vm.NewEVM(vmContext, statedb, nil, blockchain.Config(), vm.Config{Tracer: hooks})
 
-	_, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, big.NewInt(1), genesis.Hash(), signedTx, evmenv, nil)
+	_, _, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, big.NewInt(1), genesis.Hash(), signedTx, evmenv, nil)
 	if err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
@@ -1658,7 +1659,7 @@ func TestApplyTransactionWithEVMRejectsValueOverflow(t *testing.T) {
 	vmContext := NewEVMBlockContext(blockchain.CurrentBlock(), blockchain, nil)
 	evmenv := vm.NewEVM(vmContext, statedb, nil, blockchain.Config(), vm.Config{})
 	gasPool := NewGasPool(1000000)
-	_, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, big.NewInt(1), genesis.Hash(), signedTx, evmenv, nil)
+	_, _, _, _, err = ApplyTransactionWithEVM(msg, gasPool, statedb, big.NewInt(1), genesis.Hash(), signedTx, evmenv, nil)
 	if !errors.Is(err, types.ErrUint256Overflow) {
 		t.Fatalf("expected %v, got %v", types.ErrUint256Overflow, err)
 	}
@@ -1681,11 +1682,11 @@ func TestProcessParentBlockHash(t *testing.T) {
 
 		vmContext := NewEVMBlockContext(header, nil, &coinbase)
 		evm := vm.NewEVM(vmContext, statedb, nil, chainConfig, vm.Config{})
-		ProcessParentBlockHash(header.ParentHash, evm)
+		ProcessParentBlockHash(header.ParentHash, evm, nil)
 
 		vmContext = NewEVMBlockContext(parent, nil, &coinbase)
 		evm = vm.NewEVM(vmContext, statedb, nil, chainConfig, vm.Config{})
-		ProcessParentBlockHash(parent.ParentHash, evm)
+		ProcessParentBlockHash(parent.ParentHash, evm, nil)
 
 		// make sure that the state is correct
 		if have := getParentBlockHash(statedb, 1); have != hashA {
@@ -1722,7 +1723,7 @@ func TestProcessParentBlockHashPragueGuard(t *testing.T) {
 		Random:      &random,
 	}
 	evm := vm.NewEVM(blockContext, statedb, nil, &config, vm.Config{})
-	ProcessParentBlockHash(common.Hash{0x01}, evm)
+	ProcessParentBlockHash(common.Hash{0x01}, evm, nil)
 
 	if code := statedb.GetCode(params.HistoryStorageAddress); len(code) != 0 {
 		t.Fatalf("unexpected history contract code predeploy: %x", code)
@@ -1739,7 +1740,7 @@ func TestProcessParentBlockHashPragueGuard(t *testing.T) {
 		}
 	}()
 	statedb.SetCode(params.HistoryStorageAddress, []byte{0x01})
-	ProcessParentBlockHash(common.Hash{0x01}, evm)
+	ProcessParentBlockHash(common.Hash{0x01}, evm, nil)
 	if code := statedb.GetCode(params.HistoryStorageAddress); len(code) != 1 || code[0] != 0x01 {
 		t.Fatalf("history contract code changed below Prague: %x", code)
 	}
@@ -2033,7 +2034,7 @@ func TestApplyTransactionWithEVMKeepsCoinbaseFeeRecipientAtTIPTRC21ActivationBlo
 	evmenv := vm.NewEVM(vmContext, statedb, nil, blockchain.Config(), vm.Config{})
 	gasPool := NewGasPool(1_000_000)
 
-	_, gasUsed, tokenFeeUsed, err := ApplyTransactionWithEVM(msg, gasPool, statedb, blockNumber, genesis.Hash(), signedTx, evmenv, big.NewInt(1_000_000_000_000))
+	_, gasUsed, tokenFeeUsed, _, err := ApplyTransactionWithEVM(msg, gasPool, statedb, blockNumber, genesis.Hash(), signedTx, evmenv, big.NewInt(1_000_000_000_000))
 	if err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
@@ -2150,7 +2151,7 @@ func TestBaseFeeBurnFromDedicatedFork(t *testing.T) {
 			}, chain, &coinbase)
 			evmenv := vm.NewEVM(vmContext, statedb, nil, chain.Config(), vm.Config{})
 			senderBefore := statedb.GetBalance(sender)
-			_, gasUsed, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1_000_000), statedb, blockNumber, genesis.Hash(), signedTx, evmenv, nil)
+			_, gasUsed, _, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1_000_000), statedb, blockNumber, genesis.Hash(), signedTx, evmenv, nil)
 			if err != nil {
 				t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 			}
@@ -2221,7 +2222,7 @@ func TestBaseFeeBurnFeeCases(t *testing.T) {
 			BaseFee:    headerBaseFee,
 		}, chain, &coinbase)
 		evmenv := vm.NewEVM(vmContext, statedb, nil, chain.Config(), vmCfg)
-		_, gasUsed, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1_000_000), statedb, blockNumber, genesis.Hash(), tx, evmenv, balanceFee)
+		_, gasUsed, _, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1_000_000), statedb, blockNumber, genesis.Hash(), tx, evmenv, balanceFee)
 		if err != nil {
 			t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 		}
@@ -2392,7 +2393,7 @@ func TestBaseFeeBurnZeroTipDoesNotTouchEmptyOwner(t *testing.T) {
 		BaseFee:    baseFee,
 	}, chain, &coinbase)
 	evmenv := vm.NewEVM(evmContext, statedb, nil, config, vm.Config{})
-	if _, _, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1_000_000), statedb, blockNumber, genesis.Hash(), signed, evmenv, nil); err != nil {
+	if _, _, _, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1_000_000), statedb, blockNumber, genesis.Hash(), signed, evmenv, nil); err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
 	if got := statedb.GetState(owner, slot); got != stored {
@@ -2481,7 +2482,7 @@ func TestBaseFeeBurnTIPTRC21ActivationBoundary(t *testing.T) {
 			senderBefore := statedb.GetBalance(sender)
 			ownerBefore := statedb.GetBalance(owner)
 			coinbaseBefore := statedb.GetBalance(coinbase)
-			_, gasUsed, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1_000_000), statedb, blockNumber, genesis.Hash(), signedTx, evmenv, nil)
+			_, gasUsed, _, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1_000_000), statedb, blockNumber, genesis.Hash(), signedTx, evmenv, nil)
 			if err != nil {
 				t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 			}
@@ -2620,7 +2621,7 @@ func TestProcessParentBlockHashBackfillMissingHistory(t *testing.T) {
 		Random:      &random,
 	}
 	evm := vm.NewEVM(blockContext, statedb, nil, &config, vm.Config{})
-	ProcessParentBlockHash(common.Hash{0x01}, evm)
+	ProcessParentBlockHash(common.Hash{0x01}, evm, nil)
 
 	if have := getParentBlockHash(statedb, 1); have != available[1] {
 		t.Fatalf("expected hash at slot 1, have %v", have)
@@ -2660,7 +2661,7 @@ func TestProcessParentBlockHashCodeMismatchPanics(t *testing.T) {
 			t.Fatal("expected panic on history storage code mismatch")
 		}
 	}()
-	ProcessParentBlockHash(common.Hash{0x01}, evm)
+	ProcessParentBlockHash(common.Hash{0x01}, evm, nil)
 }
 
 func getParentBlockHash(statedb *state.StateDB, number uint64) common.Hash {
@@ -2760,15 +2761,15 @@ func TestApplyTransactionForReplayKeepsTheNonEVMTxLog(t *testing.T) {
 			// The same transaction, once through the replay and once through block processing.
 			replayState := statedb.Copy()
 			replayEVM := vm.NewEVM(NewEVMBlockContext(blockchain.CurrentBlock(), blockchain, nil), replayState, nil, config, vm.Config{})
-			replayState.SetTxContext(signedTx.Hash(), 0)
+			replayState.SetTxContext(signedTx.Hash(), 0, 1)
 			if err := ApplyTransactionForReplay(msg, NewGasPool(1000000), blockNum, signedTx, replayEVM, nil); err != nil {
 				t.Fatalf("ApplyTransactionForReplay failed: %v", err)
 			}
 
 			evmState := statedb.Copy()
 			evmEVM := vm.NewEVM(NewEVMBlockContext(blockchain.CurrentBlock(), blockchain, nil), evmState, nil, config, vm.Config{})
-			evmState.SetTxContext(signedTx.Hash(), 0)
-			if _, _, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1000000), evmState, blockNum, genesis.Hash(), signedTx, evmEVM, nil); err != nil {
+			evmState.SetTxContext(signedTx.Hash(), 0, 1)
+			if _, _, _, _, err := ApplyTransactionWithEVM(msg, NewGasPool(1000000), evmState, blockNum, genesis.Hash(), signedTx, evmEVM, nil); err != nil {
 				t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 			}
 
@@ -2934,15 +2935,15 @@ func TestApplyTransactionForReplayMirrorsBlockProcessing(t *testing.T) {
 
 	replayState := f.statedb.Copy()
 	setCoinbaseOwner(replayState)
-	replayState.SetTxContext(f.tx.Hash(), 0)
+	replayState.SetTxContext(f.tx.Hash(), 0, 1)
 	if err := ApplyTransactionForReplay(f.msg, NewGasPool(1000000), f.header.Number, f.tx, newEVM(replayState), nil); err != nil {
 		t.Fatalf("ApplyTransactionForReplay failed: %v", err)
 	}
 
 	evmState := f.statedb.Copy()
 	setCoinbaseOwner(evmState)
-	evmState.SetTxContext(f.tx.Hash(), 0)
-	if _, _, _, err := ApplyTransactionWithEVM(f.msg, NewGasPool(1000000), evmState, f.header.Number, f.genesisHash, f.tx, newEVM(evmState), nil); err != nil {
+	evmState.SetTxContext(f.tx.Hash(), 0, 1)
+	if _, _, _, _, err := ApplyTransactionWithEVM(f.msg, NewGasPool(1000000), evmState, f.header.Number, f.genesisHash, f.tx, newEVM(evmState), nil); err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
 
@@ -2987,14 +2988,14 @@ func TestApplyTransactionForReplayAppliesHistoricalBalanceBypass(t *testing.T) {
 	}
 
 	replayState := f.statedb.Copy()
-	replayState.SetTxContext(f.tx.Hash(), 0)
+	replayState.SetTxContext(f.tx.Hash(), 0, 1)
 	if err := ApplyTransactionForReplay(f.msg, NewGasPool(1000000), f.header.Number, f.tx, newEVM(replayState), nil); err != nil {
 		t.Fatalf("ApplyTransactionForReplay failed: %v", err)
 	}
 
 	evmState := f.statedb.Copy()
-	evmState.SetTxContext(f.tx.Hash(), 0)
-	if _, _, _, err := ApplyTransactionWithEVM(f.msg, NewGasPool(1000000), evmState, f.header.Number, f.genesisHash, f.tx, newEVM(evmState), nil); err != nil {
+	evmState.SetTxContext(f.tx.Hash(), 0, 1)
+	if _, _, _, _, err := ApplyTransactionWithEVM(f.msg, NewGasPool(1000000), evmState, f.header.Number, f.genesisHash, f.tx, newEVM(evmState), nil); err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
 
@@ -3104,7 +3105,7 @@ func TestNativeRoutesFinaliseTheStateTheEVMCarries(t *testing.T) {
 			to:        common.BlockSignersBinary,
 			wantNonce: 1,
 			apply: func(evm *vm.EVM, statedb *state.StateDB, msg *Message, tx *types.Transaction) error {
-				_, _, _, err := ApplySignTransaction(msg, cfg, statedb, f.header.Number, f.genesisHash, tx, 0, evm)
+				_, _, _, _, err := ApplySignTransaction(msg, cfg, statedb, f.header.Number, f.genesisHash, tx, 0, evm)
 				return err
 			},
 		},
@@ -3113,7 +3114,7 @@ func TestNativeRoutesFinaliseTheStateTheEVMCarries(t *testing.T) {
 			to:        common.TradingStateAddrBinary,
 			wantNonce: 0,
 			apply: func(evm *vm.EVM, statedb *state.StateDB, msg *Message, tx *types.Transaction) error {
-				_, _, _, err := ApplyEmptyTransaction(msg, cfg, statedb, f.header.Number, f.genesisHash, tx, 0, evm)
+				_, _, _, _, err := ApplyEmptyTransaction(msg, cfg, statedb, f.header.Number, f.genesisHash, tx, 0, evm)
 				return err
 			},
 		},
@@ -3128,7 +3129,7 @@ func TestNativeRoutesFinaliseTheStateTheEVMCarries(t *testing.T) {
 			probeState.SelfDestruct(burnt)
 			probeState.AddBalance(burnt, big.NewInt(9), tracing.BalanceChangeUnspecified)
 			probeTx, probeMsg := newNativeTx(0, tc.to)
-			probeState.SetTxContext(probeTx.Hash(), 0)
+			probeState.SetTxContext(probeTx.Hash(), 0, 1)
 			probeEvents := &nativeRouteFinalisationChanges{}
 			if err := tc.apply(newEVM(state.NewHookedState(probeState, probeEvents.hooks())), probeState, probeMsg, probeTx); err != nil {
 				t.Fatalf("%s failed on the probe state: %v", tc.name, err)
@@ -3145,7 +3146,7 @@ func TestNativeRoutesFinaliseTheStateTheEVMCarries(t *testing.T) {
 
 			hookedState := f.statedb.Copy()
 			hookedEvents := &nativeRouteFinalisationChanges{}
-			hookedState.SetTxContext(tx.Hash(), 0)
+			hookedState.SetTxContext(tx.Hash(), 0, 1)
 			if err := tc.apply(newEVM(state.NewHookedState(hookedState, hookedEvents.hooks())), hookedState, msg, tx); err != nil {
 				t.Fatalf("%s failed on the hooked state: %v", tc.name, err)
 			}
@@ -3157,7 +3158,7 @@ func TestNativeRoutesFinaliseTheStateTheEVMCarries(t *testing.T) {
 			}
 
 			plainState := f.statedb.Copy()
-			plainState.SetTxContext(tx.Hash(), 0)
+			plainState.SetTxContext(tx.Hash(), 0, 1)
 			if err := tc.apply(newEVM(plainState), plainState, msg, tx); err != nil {
 				t.Fatalf("%s failed on the plain state: %v", tc.name, err)
 			}
@@ -3269,14 +3270,14 @@ func TestApplyTransactionForReplayPaysTheTRC21FeeOfAFailedTransaction(t *testing
 	}
 
 	replayState := statedb.Copy()
-	replayState.SetTxContext(tx.Hash(), 0)
+	replayState.SetTxContext(tx.Hash(), 0, 1)
 	if err := ApplyTransactionForReplay(msg, NewGasPool(params.TxGas), header.Number, tx, newEVM(replayState), feeCapacity); err != nil {
 		t.Fatalf("ApplyTransactionForReplay failed: %v", err)
 	}
 
 	evmState := statedb.Copy()
-	evmState.SetTxContext(tx.Hash(), 0)
-	if _, _, _, err := ApplyTransactionWithEVM(msg, NewGasPool(params.TxGas), evmState, header.Number, header.Hash(), tx, newEVM(evmState), feeCapacity); err != nil {
+	evmState.SetTxContext(tx.Hash(), 0, 1)
+	if _, _, _, _, err := ApplyTransactionWithEVM(msg, NewGasPool(params.TxGas), evmState, header.Number, header.Hash(), tx, newEVM(evmState), feeCapacity); err != nil {
 		t.Fatalf("ApplyTransactionWithEVM failed: %v", err)
 	}
 
@@ -3389,7 +3390,7 @@ func TestProcessAmsterdamBlockGasSplit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("state: %v", err)
 		}
-		receipts, _, used, err := blockchain.Processor().Process(limited, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
+		receipts, _, used, _, err := blockchain.Processor().Process(limited, statedb, nil, vm.Config{}, map[common.Address]*big.Int{})
 		return receipts, used, err
 	}
 

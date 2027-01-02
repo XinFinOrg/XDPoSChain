@@ -166,6 +166,10 @@ func (s *stateObject) getState(key common.Hash) (common.Hash, common.Hash) {
 }
 
 func (s *stateObject) GetCommittedState(key common.Hash) common.Hash {
+	// Record slot access regardless of whether the storage slot exists.
+	if s.db.stateAccessList != nil {
+		s.db.stateAccessList.StorageRead(s.address, key)
+	}
 	// If we have a pending write or clean cached, return that
 	if value, pending := s.pendingStorage[key]; pending {
 		return value
@@ -231,6 +235,13 @@ func (s *stateObject) setState(key common.Hash, value common.Hash, origin common
 // committed later. It is invoked at the end of every transaction.
 func (s *stateObject) finalise() {
 	for key, value := range s.dirtyStorage {
+		// Aggregate storage writes into the block-level access list before the
+		// comparison below, so a later transaction restoring a slot to its
+		// block-start value is still recorded.
+		if s.db.stateAccessList != nil {
+			s.db.stateAccessList.StorageWrite(s.db.blockAccessIndex, s.address, key, value)
+		}
+
 		// If the slot is different from its original value, move it into the
 		// pending area to be committed at the end of the block.
 		if value != s.originStorage[key] {
@@ -473,6 +484,13 @@ func (s *stateObject) SetCode(codeHash common.Hash, code []byte) []byte {
 		prevHash = crypto.Keccak256Hash(s.code)
 	}
 	prevCode := slices.Clone(s.code)
+	// Only BAL recording needs the uncached previous code; keep pre-Amsterdam
+	// DB access and tracer prevCode unchanged.
+	if s.db.stateAccessList != nil && len(prevCode) == 0 && prevHash != types.EmptyCodeHash {
+		if code, err := s.db.db.ContractCode(s.address, prevHash); err == nil {
+			prevCode = slices.Clone(code)
+		}
+	}
 	s.db.journal.setCode(s.address, prevHash, prevCode)
 	s.setCode(codeHash, code)
 	return prevCode

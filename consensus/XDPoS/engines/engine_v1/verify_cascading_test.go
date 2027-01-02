@@ -47,22 +47,24 @@ func newCheckpointVerifyFixture(t *testing.T, hook func(consensus.ChainReader, *
 	engine.HookPenaltyTIPSigning = hook
 
 	parent := &types.Header{
-		Number:     big.NewInt(1799),
-		Difficulty: big.NewInt(1),
-		GasLimit:   1200000000,
-		UncleHash:  utils.UncleHash,
-		Extra:      make([]byte, utils.ExtraVanity+utils.ExtraSeal),
-		BaseFee:    params.BaseFeeForBlock(cfg, big.NewInt(1799)),
+		Number:              big.NewInt(1799),
+		Difficulty:          big.NewInt(1),
+		GasLimit:            1200000000,
+		UncleHash:           utils.UncleHash,
+		Extra:               make([]byte, utils.ExtraVanity+utils.ExtraSeal),
+		BaseFee:             params.BaseFeeForBlock(cfg, big.NewInt(1799)),
+		BlockAccessListHash: &types.EmptyBlockAccessListHash,
 	}
 	header := &types.Header{
-		Number:     big.NewInt(1800),
-		ParentHash: parent.Hash(),
-		Difficulty: big.NewInt(1),
-		GasLimit:   1200000000,
-		Time:       parent.Time,
-		UncleHash:  utils.UncleHash,
-		Extra:      make([]byte, utils.ExtraVanity+utils.ExtraSeal),
-		BaseFee:    params.BaseFeeForBlock(cfg, big.NewInt(1800)),
+		Number:              big.NewInt(1800),
+		ParentHash:          parent.Hash(),
+		Difficulty:          big.NewInt(1),
+		GasLimit:            1200000000,
+		Time:                parent.Time,
+		UncleHash:           utils.UncleHash,
+		Extra:               make([]byte, utils.ExtraVanity+utils.ExtraSeal),
+		BaseFee:             params.BaseFeeForBlock(cfg, big.NewInt(1800)),
+		BlockAccessListHash: &types.EmptyBlockAccessListHash,
 	}
 	signers := []common.Address{{1}, {2}, {3}}
 	engine.recents.Add(parent.Hash(), newSnapshot(engine.config, engine.signatures, 1799, parent.Hash(), signers))

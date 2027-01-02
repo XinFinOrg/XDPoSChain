@@ -74,7 +74,7 @@ func (p *statePrefetcher) Prefetch(block *types.Block, statedb *state.StateDB, c
 		if err != nil {
 			return // Also invalid block, bail out
 		}
-		statedb.SetTxContext(tx.Hash(), i)
+		statedb.SetTxContext(tx.Hash(), i, uint32(i+1))
 		coinbaseOwner := statedb.GetCandidateOwner(evm.Context.Coinbase)
 
 		// We attempt to apply a transaction. The goal is not to execute

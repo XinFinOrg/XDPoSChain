@@ -33,6 +33,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/core/types/bal"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/log"
@@ -160,12 +161,38 @@ func ApplyEIP7997HardFork(config *params.ChainConfig, statedb vm.StateDB, blockN
 // performs before the first transaction: the statedb mutations, then the
 // parent hash history write. The caller owns the EVM; the DAO fork stays out,
 // as upstream core.PreExecution leaves it out (ethereum/go-ethereum#34812).
-func ApplyBlockLevelHooks(parentHash common.Hash, evm *vm.EVM) {
+//
+// Once Amsterdam is active the changes made here are recorded in the block
+// access list at block access index 0 and returned; otherwise nil is returned.
+func ApplyBlockLevelHooks(parentHash common.Hash, evm *vm.EVM) *bal.ConstructionBlockAccessList {
 	config, blockNumber := evm.ChainConfig(), evm.Context.BlockNumber
+	var blockAccessList *bal.ConstructionBlockAccessList
+	if config.IsAmsterdam(blockNumber) {
+		blockAccessList = bal.NewConstructionBlockAccessList()
+		evm.StateDB.Prepare(evm.GetRules(), common.Address{}, common.Address{}, nil, nil, nil)
+		evm.StateDB.SetTxContext(common.Hash{}, 0, 0)
+	}
 	ApplyTIPSigningHardFork(config, evm.StateDB, blockNumber)
 	ApplyMulticall3HardFork(config, evm.StateDB, blockNumber)
 	ApplyEIP7997HardFork(config, evm.StateDB, blockNumber)
-	ProcessParentBlockHash(parentHash, evm)
+	if blockAccessList != nil {
+		blockAccessList.Merge(evm.StateDB.Finalise(config.IsEIP158(blockNumber)))
+	}
+	ProcessParentBlockHash(parentHash, evm, blockAccessList)
+	return blockAccessList
+}
+
+// RecordBlockLevelChanges closes another block-level scope at index 0 for state
+// changes made after ApplyBlockLevelHooks, such as miner-side XDCX settlement,
+// so they land at the index the import path records them at.
+func RecordBlockLevelChanges(evm *vm.EVM) *bal.ConstructionBlockAccessList {
+	config, blockNumber := evm.ChainConfig(), evm.Context.BlockNumber
+	if !config.IsAmsterdam(blockNumber) {
+		return nil
+	}
+	evm.StateDB.Prepare(evm.GetRules(), common.Address{}, common.Address{}, nil, nil, nil)
+	evm.StateDB.SetTxContext(common.Hash{}, 0, 0)
+	return evm.StateDB.Finalise(config.IsEIP158(blockNumber))
 }
 
 // Process processes the state changes according to the Ethereum rules by running
@@ -176,9 +203,9 @@ func ApplyBlockLevelHooks(parentHash common.Hash, evm *vm.EVM) {
 // returns the amount of gas that was used in the process. If any of the
 // transactions failed to execute due to insufficient gas it will return an error.
 // A Finalize failure is returned too, with the receipts, logs and gas discarded.
-func (p *StateProcessor) Process(block *types.Block, statedb *state.StateDB, tradingState *tradingstate.TradingStateDB, cfg vm.Config, tokensFee map[common.Address]*big.Int) (types.Receipts, []*types.Log, uint64, error) {
+func (p *StateProcessor) Process(block *types.Block, statedb *state.StateDB, tradingState *tradingstate.TradingStateDB, cfg vm.Config, tokensFee map[common.Address]*big.Int) (types.Receipts, []*types.Log, uint64, *bal.BlockAccessList, error) {
 	if err := statedb.EnsureChainConfig(p.config); err != nil {
-		return nil, nil, 0, err
+		return nil, nil, 0, nil, err
 	}
 	var (
 		receipts    = make([]*types.Receipt, 0, len(block.Transactions()))
@@ -188,6 +215,10 @@ func (p *StateProcessor) Process(block *types.Block, statedb *state.StateDB, tra
 		allLogs     []*types.Log
 		gp          = NewGasPool(block.GasLimit())
 	)
+	var blockAccessList *bal.ConstructionBlockAccessList
+	if p.config.IsAmsterdam(blockNumber) {
+		blockAccessList = bal.NewConstructionBlockAccessList()
+	}
 
 	var tracingStateDB = vm.StateDB(statedb)
 	if hooks := cfg.Tracer; hooks != nil {
@@ -207,7 +238,7 @@ func (p *StateProcessor) Process(block *types.Block, statedb *state.StateDB, tra
 	context := NewEVMBlockContext(header, p.bc, nil)
 	evm := vm.NewEVM(context, tracingStateDB, tradingState, p.config, cfg)
 	signer := types.MakeSigner(p.config, blockNumber)
-	ApplyBlockLevelHooks(block.ParentHash(), evm)
+	blockAccessList.Merge(ApplyBlockLevelHooks(block.ParentHash(), evm))
 	InitSignerInTransactions(p.config, header, block.Transactions())
 	balanceUpdated := map[common.Address]*big.Int{}
 	totalFeeUsed := big.NewInt(0)
@@ -218,25 +249,25 @@ func (p *StateProcessor) Process(block *types.Block, statedb *state.StateDB, tra
 		if p.config.IsDenylist(block.Number()) {
 			// check if sender is in denylist
 			if common.IsInDenylist(tx.From()) {
-				return nil, nil, 0, fmt.Errorf("block contains transaction with sender in denylist: %v", tx.From().Hex())
+				return nil, nil, 0, nil, fmt.Errorf("block contains transaction with sender in denylist: %v", tx.From().Hex())
 			}
 			// check if receiver is in denylist
 			if common.IsInDenylist(tx.To()) {
-				return nil, nil, 0, fmt.Errorf("block contains transaction with receiver in denylist: %v", tx.To().Hex())
+				return nil, nil, 0, nil, fmt.Errorf("block contains transaction with receiver in denylist: %v", tx.To().Hex())
 			}
 		}
 		// validate minFee slot for XDCZ
 		if tx.IsXDCZApplyTransaction(p.config) {
 			copyState := statedb.Copy()
 			if err := ValidateXDCZApplyTransaction(p.bc, block.Number(), copyState, common.BytesToAddress(tx.Data()[4:])); err != nil {
-				return nil, nil, 0, err
+				return nil, nil, 0, nil, err
 			}
 		}
 		// validate balance slot, token decimal for XDCX
 		if tx.IsXDCXApplyTransaction(p.config) {
 			copyState := statedb.Copy()
 			if err := ValidateXDCXApplyTransaction(p.bc, block.Number(), copyState, common.BytesToAddress(tx.Data()[4:])); err != nil {
-				return nil, nil, 0, err
+				return nil, nil, 0, nil, err
 			}
 		}
 
@@ -248,16 +279,17 @@ func (p *StateProcessor) Process(block *types.Block, statedb *state.StateDB, tra
 		}
 		msg, err := TransactionToMessage(tx, signer, balanceFee, blockNumber, header.BaseFee, p.config)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, 0, nil, err
 		}
-		statedb.SetTxContext(tx.Hash(), i)
+		statedb.SetTxContext(tx.Hash(), i, uint32(i+1))
 
-		receipt, gas, tokenFeeUsed, err := ApplyTransactionWithEVM(msg, gp, statedb, blockNumber, blockHash, tx, evm, balanceFee)
+		receipt, gas, tokenFeeUsed, txBal, err := ApplyTransactionWithEVM(msg, gp, statedb, blockNumber, blockHash, tx, evm, balanceFee)
 		if err != nil {
-			return nil, nil, 0, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
+			return nil, nil, 0, nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
 		}
 		receipts = append(receipts, receipt)
 		allLogs = append(allLogs, receipt.Logs...)
+		blockAccessList.Merge(txBal)
 		if tokenFeeUsed {
 			fee := params.GetGasFee(block.Header().Number.Uint64(), gas, p.config)
 			tokensFee[*tx.To()] = new(big.Int).Sub(tokensFee[*tx.To()], fee)
@@ -265,19 +297,32 @@ func (p *StateProcessor) Process(block *types.Block, statedb *state.StateDB, tra
 			totalFeeUsed = totalFeeUsed.Add(totalFeeUsed, fee)
 		}
 	}
-	tracingStateDB.UpdateTRC21Fee(balanceUpdated, totalFeeUsed)
-
+	if blockAccessList != nil {
+		rules := p.config.Rules(blockNumber)
+		tracingStateDB.Prepare(rules, common.Address{}, common.Address{}, nil, nil, nil)
+		tracingStateDB.SetTxContext(common.Hash{}, 0, uint32(len(block.Transactions())+1))
+		tracingStateDB.UpdateTRC21Fee(balanceUpdated, totalFeeUsed)
+		blockAccessList.Merge(tracingStateDB.Finalise(true))
+		tracingStateDB.Prepare(rules, common.Address{}, common.Address{}, nil, nil, nil)
+		tracingStateDB.SetTxContext(common.Hash{}, 0, uint32(len(block.Transactions())+1))
+	} else {
+		tracingStateDB.UpdateTRC21Fee(balanceUpdated, totalFeeUsed)
+	}
 	// Finalize the block, applying any consensus engine specific extras (e.g. block rewards)
-	if _, err := p.engine.Finalize(p.bc, header, tracingStateDB, parentState, block.Transactions(), block.Uncles(), receipts); err != nil {
-		return nil, nil, 0, fmt.Errorf("%w: %w", ErrFinalize, err)
+	if _, err := p.engine.Finalize(p.bc, header, tracingStateDB, parentState, block.Transactions(), block.Uncles(), receipts, blockAccessList); err != nil {
+		return nil, nil, 0, nil, fmt.Errorf("%w: %w", ErrFinalize, err)
 	}
 
-	return receipts, allLogs, gp.Used(), nil
+	var encoded *bal.BlockAccessList
+	if blockAccessList != nil {
+		encoded = blockAccessList.ToEncodingObj()
+	}
+	return receipts, allLogs, gp.Used(), encoded, nil
 }
 
-func (p *StateProcessor) ProcessBlockNoValidator(cBlock *CalculatedBlock, statedb *state.StateDB, tradingState *tradingstate.TradingStateDB, cfg vm.Config, tokensFee map[common.Address]*big.Int) (types.Receipts, []*types.Log, uint64, error) {
+func (p *StateProcessor) ProcessBlockNoValidator(cBlock *CalculatedBlock, statedb *state.StateDB, tradingState *tradingstate.TradingStateDB, cfg vm.Config, tokensFee map[common.Address]*big.Int) (types.Receipts, []*types.Log, uint64, *bal.BlockAccessList, error) {
 	if err := statedb.EnsureChainConfig(p.config); err != nil {
-		return nil, nil, 0, err
+		return nil, nil, 0, nil, err
 	}
 	block := cBlock.block
 	var (
@@ -288,6 +333,10 @@ func (p *StateProcessor) ProcessBlockNoValidator(cBlock *CalculatedBlock, stated
 		allLogs     []*types.Log
 		gp          = NewGasPool(block.GasLimit())
 	)
+	var blockAccessList *bal.ConstructionBlockAccessList
+	if p.config.IsAmsterdam(blockNumber) {
+		blockAccessList = bal.NewConstructionBlockAccessList()
+	}
 
 	var tracingStateDB = vm.StateDB(statedb)
 	if hooks := cfg.Tracer; hooks != nil {
@@ -303,7 +352,7 @@ func (p *StateProcessor) ProcessBlockNoValidator(cBlock *CalculatedBlock, stated
 	// stop arriving during the hooks is caught below them, so all three run
 	// where the baseline ran two and skipped the EIP-2935 write.
 	if cBlock.stop.Load() {
-		return nil, nil, 0, ErrStopPreparingBlock
+		return nil, nil, 0, nil, ErrStopPreparingBlock
 	}
 	// See Process: the snapshot Finalize hands to HookReward predates the
 	// block level hooks, matching the miner's work.parentState.
@@ -312,13 +361,13 @@ func (p *StateProcessor) ProcessBlockNoValidator(cBlock *CalculatedBlock, stated
 	context := NewEVMBlockContext(header, p.bc, nil)
 	evm := vm.NewEVM(context, tracingStateDB, tradingState, p.config, cfg)
 	signer := types.MakeSigner(p.config, blockNumber)
-	ApplyBlockLevelHooks(block.ParentHash(), evm)
+	blockAccessList.Merge(ApplyBlockLevelHooks(block.ParentHash(), evm))
 	InitSignerInTransactions(p.config, header, block.Transactions())
 	balanceUpdated := map[common.Address]*big.Int{}
 	totalFeeUsed := big.NewInt(0)
 
 	if cBlock.stop.Load() {
-		return nil, nil, 0, ErrStopPreparingBlock
+		return nil, nil, 0, nil, ErrStopPreparingBlock
 	}
 
 	// Iterate over and process the individual transactions
@@ -328,25 +377,25 @@ func (p *StateProcessor) ProcessBlockNoValidator(cBlock *CalculatedBlock, stated
 		if p.config.IsDenylist(block.Number()) {
 			// check if sender is in denylist
 			if common.IsInDenylist(tx.From()) {
-				return nil, nil, 0, fmt.Errorf("block contains transaction with sender in denylist: %v", tx.From().Hex())
+				return nil, nil, 0, nil, fmt.Errorf("block contains transaction with sender in denylist: %v", tx.From().Hex())
 			}
 			// check if receiver is in denylist
 			if common.IsInDenylist(tx.To()) {
-				return nil, nil, 0, fmt.Errorf("block contains transaction with receiver in denylist: %v", tx.To().Hex())
+				return nil, nil, 0, nil, fmt.Errorf("block contains transaction with receiver in denylist: %v", tx.To().Hex())
 			}
 		}
 		// validate minFee slot for XDCZ
 		if tx.IsXDCZApplyTransaction(p.config) {
 			copyState := statedb.Copy()
 			if err := ValidateXDCZApplyTransaction(p.bc, block.Number(), copyState, common.BytesToAddress(tx.Data()[4:])); err != nil {
-				return nil, nil, 0, err
+				return nil, nil, 0, nil, err
 			}
 		}
 		// validate balance slot, token decimal for XDCX
 		if tx.IsXDCXApplyTransaction(p.config) {
 			copyState := statedb.Copy()
 			if err := ValidateXDCXApplyTransaction(p.bc, block.Number(), copyState, common.BytesToAddress(tx.Data()[4:])); err != nil {
-				return nil, nil, 0, err
+				return nil, nil, 0, nil, err
 			}
 		}
 		var balanceFee *big.Int
@@ -357,16 +406,17 @@ func (p *StateProcessor) ProcessBlockNoValidator(cBlock *CalculatedBlock, stated
 		}
 		msg, err := TransactionToMessage(tx, signer, balanceFee, blockNumber, header.BaseFee, p.config)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, 0, nil, err
 		}
-		statedb.SetTxContext(tx.Hash(), i)
+		statedb.SetTxContext(tx.Hash(), i, uint32(i+1))
 
-		receipt, gas, tokenFeeUsed, err := ApplyTransactionWithEVM(msg, gp, statedb, blockNumber, blockHash, tx, evm, balanceFee)
+		receipt, gas, tokenFeeUsed, txBal, err := ApplyTransactionWithEVM(msg, gp, statedb, blockNumber, blockHash, tx, evm, balanceFee)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, 0, nil, err
 		}
+		blockAccessList.Merge(txBal)
 		if cBlock.stop.Load() {
-			return nil, nil, 0, ErrStopPreparingBlock
+			return nil, nil, 0, nil, ErrStopPreparingBlock
 		}
 		receipts[i] = receipt
 		allLogs = append(allLogs, receipt.Logs...)
@@ -377,19 +427,33 @@ func (p *StateProcessor) ProcessBlockNoValidator(cBlock *CalculatedBlock, stated
 			totalFeeUsed = totalFeeUsed.Add(totalFeeUsed, fee)
 		}
 	}
-	tracingStateDB.UpdateTRC21Fee(balanceUpdated, totalFeeUsed)
+	if blockAccessList != nil {
+		rules := p.config.Rules(blockNumber)
+		tracingStateDB.Prepare(rules, common.Address{}, common.Address{}, nil, nil, nil)
+		tracingStateDB.SetTxContext(common.Hash{}, 0, uint32(len(block.Transactions())+1))
+		tracingStateDB.UpdateTRC21Fee(balanceUpdated, totalFeeUsed)
+		blockAccessList.Merge(tracingStateDB.Finalise(true))
+		tracingStateDB.Prepare(rules, common.Address{}, common.Address{}, nil, nil, nil)
+		tracingStateDB.SetTxContext(common.Hash{}, 0, uint32(len(block.Transactions())+1))
+	} else {
+		tracingStateDB.UpdateTRC21Fee(balanceUpdated, totalFeeUsed)
+	}
 
 	// Finalize the block, applying any consensus engine specific extras (e.g. block rewards)
-	if _, err := p.engine.Finalize(p.bc, header, tracingStateDB, parentState, block.Transactions(), block.Uncles(), receipts); err != nil {
+	if _, err := p.engine.Finalize(p.bc, header, tracingStateDB, parentState, block.Transactions(), block.Uncles(), receipts, blockAccessList); err != nil {
 		// A calculation another entry point stopped is abandoned, not failed: the
 		// stop must win over the engine's error or getResultBlock records a bad
 		// block. A stop raised after Finalize returns is not re-checked.
 		if cBlock.stop.Load() {
-			return nil, nil, 0, ErrStopPreparingBlock
+			return nil, nil, 0, nil, ErrStopPreparingBlock
 		}
-		return nil, nil, 0, fmt.Errorf("%w: %w", ErrFinalize, err)
+		return nil, nil, 0, nil, fmt.Errorf("%w: %w", ErrFinalize, err)
 	}
-	return receipts, allLogs, gp.Used(), nil
+	var encoded *bal.BlockAccessList
+	if blockAccessList != nil {
+		encoded = blockAccessList.ToEncodingObj()
+	}
+	return receipts, allLogs, gp.Used(), encoded, nil
 }
 
 // txRoute describes how a transaction is handled while a block is processed.
@@ -459,19 +523,18 @@ func IsEmptyTransactionRoute(config *params.ChainConfig, blockNumber *big.Int, t
 //
 // The sign and empty routes hand in evm.StateDB as well, even though they never enter the
 // EVM: no account self-destructs on those paths, so the hooked state reports no extra event.
-func finaliseTxState(config *params.ChainConfig, statedb vm.StateDB, blockNumber *big.Int) []byte {
+func finaliseTxState(config *params.ChainConfig, statedb vm.StateDB, blockNumber *big.Int) ([]byte, *bal.ConstructionBlockAccessList) {
 	if config.IsByzantium(blockNumber) {
-		statedb.Finalise(true)
-		return nil
+		return nil, statedb.Finalise(true)
 	}
-	return statedb.IntermediateRoot(config.IsEIP158(blockNumber)).Bytes()
+	return statedb.IntermediateRoot(config.IsEIP158(blockNumber)).Bytes(), nil
 }
 
 // ApplyTransactionWithEVM attempts to apply a transaction to the given state database
 // and uses the input parameters for its environment similar to ApplyTransaction. However,
 // this method takes an already created EVM instance as input. A nil gas pool is created
 // from msg.GasLimit, the same way ApplyMessage handles single-transaction calls.
-func ApplyTransactionWithEVM(msg *Message, gp *GasPool, statedb *state.StateDB, blockNumber *big.Int, blockHash common.Hash, tx *types.Transaction, evm *vm.EVM, balanceFee *big.Int) (receipt *types.Receipt, gasUsed uint64, tokenFeeUsed bool, err error) {
+func ApplyTransactionWithEVM(msg *Message, gp *GasPool, statedb *state.StateDB, blockNumber *big.Int, blockHash common.Hash, tx *types.Transaction, evm *vm.EVM, balanceFee *big.Int) (receipt *types.Receipt, gasUsed uint64, tokenFeeUsed bool, bal *bal.ConstructionBlockAccessList, err error) {
 	// Do not panic if the gas pool is nil. This is allowed when executing
 	// a single transaction via RPC invocation.
 	if gp == nil {
@@ -502,19 +565,29 @@ func ApplyTransactionWithEVM(msg *Message, gp *GasPool, statedb *state.StateDB, 
 
 	// Apply the transaction to the current state (included in the env)
 	coinbaseOwner := statedb.GetCandidateOwner(evm.Context.Coinbase)
+	if evm.GetRules().IsAmsterdam {
+		statedb.BeginBlockAccessList()
+	}
 	result, err := ApplyMessage(evm, msg, gp, coinbaseOwner)
 	if err != nil {
-		return nil, 0, false, err
+		statedb.DiscardBlockAccessList()
+		return nil, 0, false, nil, err
 	}
 
+	// Finalise the TRC21 fee payment in the transaction's single access-list
+	// scope so one item budget covers both scopes and a rejection leaves the
+	// journal revertible.
+	feeBeforeFinalise := balanceFee != nil && result.Failed() && evm.GetRules().IsAmsterdam && config.IsByzantium(blockNumber)
+	if feeBeforeFinalise {
+		statedb.PayFeeWithTRC21TxFail(msg.From, *to)
+	}
 	// Update the state with pending changes. evm.StateDB, not statedb: see finaliseTxState.
-	root := finaliseTxState(config, evm.StateDB, blockNumber)
-
-	if balanceFee != nil && result.Failed() {
+	root, txBal := finaliseTxState(config, evm.StateDB, blockNumber)
+	if balanceFee != nil && result.Failed() && !feeBeforeFinalise {
 		statedb.PayFeeWithTRC21TxFail(msg.From, *to)
 	}
 
-	return MakeReceipt(evm, result, statedb, blockNumber, blockHash, tx, gp.CumulativeUsed(), root), result.UsedGas, balanceFee != nil, nil
+	return MakeReceipt(evm, result, statedb, blockNumber, blockHash, tx, gp.CumulativeUsed(), root), result.UsedGas, balanceFee != nil, txBal, nil
 }
 
 // MakeReceipt generates the receipt object for a transaction given its execution result.
@@ -551,7 +624,7 @@ func MakeReceipt(evm *vm.EVM, result *ExecutionResult, statedb *state.StateDB, b
 // and uses the input parameters for its environment. It returns the receipt
 // for the transaction, gas used and an error if the transaction failed,
 // indicating the block was invalid.
-func ApplyTransaction(tokensFee map[common.Address]*big.Int, evm *vm.EVM, gp *GasPool, statedb *state.StateDB, header *types.Header, tx *types.Transaction) (*types.Receipt, uint64, bool, error) {
+func ApplyTransaction(tokensFee map[common.Address]*big.Int, evm *vm.EVM, gp *GasPool, statedb *state.StateDB, header *types.Header, tx *types.Transaction) (*types.Receipt, uint64, bool, *bal.ConstructionBlockAccessList, error) {
 	var balanceFee *big.Int
 	if tx.To() != nil {
 		if value, ok := tokensFee[*tx.To()]; ok {
@@ -562,7 +635,7 @@ func ApplyTransaction(tokensFee map[common.Address]*big.Int, evm *vm.EVM, gp *Ga
 	signer := types.MakeSigner(evm.ChainConfig(), header.Number)
 	msg, err := TransactionToMessage(tx, signer, balanceFee, header.Number, header.BaseFee, evm.ChainConfig())
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, nil, err
 	}
 	return ApplyTransactionWithEVM(msg, gp, statedb, header.Number, header.Hash(), tx, evm, balanceFee)
 }
@@ -573,11 +646,21 @@ func ApplyTransaction(tokensFee map[common.Address]*big.Int, evm *vm.EVM, gp *Ga
 // the log it records go to statedb. statedb therefore has to be the *state.StateDB behind
 // evm.StateDB: block processing hands in the pair it built the EVM from, and pairing the
 // EVM with a foreign statedb would split those two effects across two states.
-func ApplySignTransaction(msg *Message, config *params.ChainConfig, statedb *state.StateDB, blockNumber *big.Int, blockHash common.Hash, tx *types.Transaction, cumulativeGas uint64, evm *vm.EVM) (receipt *types.Receipt, gasUsed uint64, tokenFeeUsed bool, err error) {
+func ApplySignTransaction(msg *Message, config *params.ChainConfig, statedb *state.StateDB, blockNumber *big.Int, blockHash common.Hash, tx *types.Transaction, cumulativeGas uint64, evm *vm.EVM) (receipt *types.Receipt, gasUsed uint64, tokenFeeUsed bool, bal *bal.ConstructionBlockAccessList, err error) {
 	// Update the state with pending changes
-	root := finaliseTxState(config, evm.StateDB, blockNumber)
+	root, _ := finaliseTxState(config, evm.StateDB, blockNumber)
+	rules := evm.GetRules()
+	if rules.IsAmsterdam {
+		evm.StateDB.Prepare(rules, msg.From, evm.Context.Coinbase, tx.To(), nil, nil)
+	}
 	if err := applySignTransactionNonce(msg, config, statedb, blockNumber, tx); err != nil {
-		return nil, 0, false, err
+		statedb.DiscardBlockAccessList()
+		return nil, 0, false, nil, err
+	}
+	// The sign route never enters the EVM, so its nonce journal entry is
+	// finalised here to record the change in the transaction's access list.
+	if rules.IsAmsterdam {
+		bal = evm.StateDB.Finalise(true)
 	}
 	// Create a new receipt for the transaction, storing the intermediate root and gas used by the tx
 	// based on the eip phase, we're passing whether the root touch-delete accounts.
@@ -592,7 +675,7 @@ func ApplySignTransaction(msg *Message, config *params.ChainConfig, statedb *sta
 	receipt.BlockHash = blockHash
 	receipt.BlockNumber = blockNumber
 	receipt.TransactionIndex = uint(statedb.TxIndex())
-	return receipt, 0, false, nil
+	return receipt, 0, false, bal, nil
 }
 
 // ApplyEmptyTransaction handles a transaction to one of the XDCX system addresses: it
@@ -600,9 +683,9 @@ func ApplySignTransaction(msg *Message, config *params.ChainConfig, statedb *sta
 // without touching any account. evm must not be nil; the state it finalises is
 // evm.StateDB (see finaliseTxState) and the log it records goes to statedb, so statedb has
 // to be the *state.StateDB behind evm.StateDB, the way ApplySignTransaction documents it.
-func ApplyEmptyTransaction(msg *Message, config *params.ChainConfig, statedb *state.StateDB, blockNumber *big.Int, blockHash common.Hash, tx *types.Transaction, cumulativeGas uint64, evm *vm.EVM) (receipt *types.Receipt, gasUsed uint64, tokenFeeUsed bool, err error) {
+func ApplyEmptyTransaction(msg *Message, config *params.ChainConfig, statedb *state.StateDB, blockNumber *big.Int, blockHash common.Hash, tx *types.Transaction, cumulativeGas uint64, evm *vm.EVM) (receipt *types.Receipt, gasUsed uint64, tokenFeeUsed bool, bal *bal.ConstructionBlockAccessList, err error) {
 	// Update the state with pending changes
-	root := finaliseTxState(config, evm.StateDB, blockNumber)
+	root, _ := finaliseTxState(config, evm.StateDB, blockNumber)
 	// Create a new receipt for the transaction, storing the intermediate root and gas used by the tx
 	// based on the eip phase, we're passing whether the root touch-delete accounts.
 	receipt = types.NewReceipt(root, false, cumulativeGas)
@@ -616,7 +699,7 @@ func ApplyEmptyTransaction(msg *Message, config *params.ChainConfig, statedb *st
 	receipt.BlockHash = blockHash
 	receipt.BlockNumber = blockNumber
 	receipt.TransactionIndex = uint(statedb.TxIndex())
-	return receipt, 0, false, nil
+	return receipt, 0, false, nil, nil
 }
 
 // Errors a caller of ApplyTransactionForReplay can pick out with errors.Is. Both say how
@@ -697,16 +780,19 @@ func ApplyTransactionForReplay(msg *Message, gp *GasPool, blockNumber *big.Int, 
 		// ApplySignTransaction finalises the pending state, bumps the sender nonce and only
 		// then records its log; the receipt and its bloom are block processing artefacts.
 		// Keep the same order here so a replay cannot drift from block processing.
-		finaliseTxState(config, evm.StateDB, blockNumber)
+		_, _ = finaliseTxState(config, evm.StateDB, blockNumber)
 		if err := applySignTransactionNonce(msg, config, statedb, blockNumber, tx); err != nil {
 			return err
+		}
+		if evm.GetRules().IsAmsterdam {
+			statedb.Finalise(true)
 		}
 		addNonEVMTxLog(statedb, common.BlockSignersBinary, blockNumber)
 		return nil
 	case routeEmpty:
 		// ApplyEmptyTransaction changes nothing but the finalisation of the pending state
 		// and the log it records for the transaction.
-		finaliseTxState(config, evm.StateDB, blockNumber)
+		_, _ = finaliseTxState(config, evm.StateDB, blockNumber)
 		addNonEVMTxLog(statedb, *tx.To(), blockNumber)
 		return nil
 	}
@@ -714,15 +800,22 @@ func ApplyTransactionForReplay(msg *Message, gp *GasPool, blockNumber *big.Int, 
 	applyHistoricalBalanceBypass(statedb, blockNumber, msg.From)
 
 	coinbaseOwner := statedb.GetCandidateOwner(evm.Context.Coinbase)
+	if evm.GetRules().IsAmsterdam {
+		statedb.BeginBlockAccessList()
+	}
 	result, err := ApplyMessage(evm, msg, gp, coinbaseOwner)
 	if err != nil {
+		statedb.DiscardBlockAccessList()
 		return err
 	}
 
 	// Update the state with pending changes, mirroring ApplyTransactionWithEVM.
-	finaliseTxState(config, evm.StateDB, blockNumber)
-
-	if balanceFee != nil && result.Failed() {
+	feeBeforeFinalise := balanceFee != nil && result.Failed() && evm.GetRules().IsAmsterdam && config.IsByzantium(blockNumber)
+	if feeBeforeFinalise {
+		statedb.PayFeeWithTRC21TxFail(msg.From, *tx.To())
+	}
+	_, _ = finaliseTxState(config, evm.StateDB, blockNumber)
+	if balanceFee != nil && result.Failed() && !feeBeforeFinalise {
 		statedb.PayFeeWithTRC21TxFail(msg.From, *tx.To())
 	}
 	return nil
@@ -808,7 +901,7 @@ func systemCallGasBudget(evm *vm.EVM) (gasLimit uint64, gasBudget vm.GasBudget) 
 // the activation block, but any Prague-active call re-runs the deploy and the
 // backfill if the code went missing. It is a no-op unless Prague is active at the
 // block being processed.
-func ProcessParentBlockHash(prevHash common.Hash, evm *vm.EVM) {
+func ProcessParentBlockHash(prevHash common.Hash, evm *vm.EVM, blockAccessList *bal.ConstructionBlockAccessList) {
 	blockNumber := evm.Context.BlockNumber
 	if !evm.ChainConfig().IsPrague(blockNumber) {
 		return
@@ -881,12 +974,17 @@ func ProcessParentBlockHash(prevHash common.Hash, evm *vm.EVM) {
 		Data:      prevHash.Bytes(),
 	}
 	evm.SetTxContext(NewEVMTxContext(msg))
+	evm.StateDB.Prepare(evm.GetRules(), common.Address{}, common.Address{}, nil, nil, nil)
+	evm.StateDB.SetTxContext(common.Hash{}, 0, 0)
 	evm.StateDB.AddAddressToAccessList(params.HistoryStorageAddress)
 	_, _, err := evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560)
 	if err != nil {
 		panic(err)
 	}
-	evm.StateDB.Finalise(true)
+	sysBal := evm.StateDB.Finalise(true)
+	if blockAccessList != nil && evm.GetRules().IsAmsterdam {
+		blockAccessList.Merge(sysBal)
+	}
 }
 
 func historyStorageKey(number uint64) common.Hash {
@@ -902,4 +1000,18 @@ func onSystemCallStart(tracer *tracing.Hooks, ctx *tracing.VMContext) {
 	} else if tracer.OnSystemCallStart != nil {
 		tracer.OnSystemCallStart()
 	}
+}
+
+// WithBlockAccessList returns a copy of the block carrying list as its block
+// access list and its hash in the header. It is used for locally produced
+// blocks (mining, chain generation and simulation).
+func WithBlockAccessList(block *types.Block, list *bal.ConstructionBlockAccessList) *types.Block {
+	if list == nil {
+		return block
+	}
+	enc := list.ToEncodingObj()
+	hash := enc.Hash()
+	header := block.Header()
+	header.BlockAccessListHash = &hash
+	return block.WithSeal(header).WithAccessListUnsafe(enc)
 }

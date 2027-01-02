@@ -212,7 +212,7 @@ func (b *freshStateTraceBackend) StateAtTransaction(ctx context.Context, block *
 		// the TRC21 fee handling are the production ones. The replay finalises the pending
 		// state itself, the way block processing does, so there is nothing left to commit
 		// here.
-		statedb.SetTxContext(tx.Hash(), idx)
+		statedb.SetTxContext(tx.Hash(), idx, uint32(idx+1))
 		if err := core.ApplyTransactionForReplay(msg, core.NewGasPool(msg.GasLimit), block.Number(), tx, evm, balance); err != nil {
 			// An EVM this replay cannot use is a problem of this caller, not of the
 			// transaction: report it as it is instead of blaming the transaction.
@@ -262,7 +262,7 @@ func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block
 		// the TRC21 fee handling are the production ones. The replay finalises the pending
 		// state itself, the way block processing does, so there is nothing left to commit
 		// here.
-		statedb.SetTxContext(tx.Hash(), idx)
+		statedb.SetTxContext(tx.Hash(), idx, uint32(idx+1))
 		if err := core.ApplyTransactionForReplay(msg, core.NewGasPool(msg.GasLimit), block.Number(), tx, evm, balance); err != nil {
 			// An EVM this replay cannot use is a problem of this caller, not of the
 			// transaction: report it as it is instead of blaming the transaction.

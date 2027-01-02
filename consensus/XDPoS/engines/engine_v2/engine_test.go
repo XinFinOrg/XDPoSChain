@@ -105,7 +105,7 @@ func TestFinalizeToleratesAlreadyMinedRound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("state: %v", err)
 	}
-	if _, err := x.Finalize(chain, header, statedb, statedb, nil, nil, nil); err != nil {
+	if _, err := x.Finalize(chain, header, statedb, statedb, nil, nil, nil, nil); err != nil {
 		t.Fatalf("Finalize rejected an already-mined round: %v", err)
 	}
 	if entries, err := os.ReadDir(common.StoreRewardFolder); err != nil {
@@ -161,7 +161,7 @@ func TestFinalizeToleratesYourturnBookkeepingError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("state: %v", err)
 	}
-	if _, err := x.Finalize(chain, header, statedb, statedb, nil, nil, nil); err != nil {
+	if _, err := x.Finalize(chain, header, statedb, statedb, nil, nil, nil, nil); err != nil {
 		t.Fatalf("Finalize failed on a yourturn bookkeeping error: %v", err)
 	}
 }

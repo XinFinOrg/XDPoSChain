@@ -30,6 +30,7 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/common/hexutil"
+	"github.com/XinFinOrg/XDPoSChain/core/types/bal"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
 )
 
@@ -86,6 +87,9 @@ type Header struct {
 
 	// BaseFee was added by EIP-1559 and is ignored in legacy headers.
 	BaseFee *big.Int `json:"baseFeePerGas" rlp:"optional"`
+
+	// BlockAccessListHash was added by EIP-7928 and is ignored in legacy headers.
+	BlockAccessListHash *common.Hash `json:"blockAccessListHash,omitempty" rlp:"optional"`
 }
 
 // field type overrides for gencodec
@@ -130,7 +134,7 @@ func (h *Header) HashNoNonce() common.Hash {
 
 // HashNoNonce returns the hash which is used as input for the proof-of-work search.
 func (h *Header) HashNoValidator() common.Hash {
-	return rlpHash([]interface{}{
+	enc := []interface{}{
 		h.ParentHash,
 		h.UncleHash,
 		h.Coinbase,
@@ -149,7 +153,14 @@ func (h *Header) HashNoValidator() common.Hash {
 		h.Validators,
 		[]byte{},
 		h.Penalties,
-	})
+	}
+	if h.BlockAccessListHash != nil {
+		if h.BaseFee != nil {
+			enc = append(enc, h.BaseFee)
+		}
+		enc = append(enc, h.BlockAccessListHash)
+	}
+	return rlpHash(enc)
 }
 
 var headerSize = common.StorageSize(reflect.TypeOf(Header{}).Size())
@@ -259,6 +270,7 @@ type Block struct {
 	header       *Header
 	uncles       []*Header
 	transactions Transactions
+	accessList   *bal.BlockAccessList
 
 	// caches
 	hash atomic.Pointer[common.Hash]
@@ -374,6 +386,10 @@ func CopyHeader(h *Header) *Header {
 		cpy.Penalties = make([]byte, len(h.Penalties))
 		copy(cpy.Penalties, h.Penalties)
 	}
+	if h.BlockAccessListHash != nil {
+		cpy.BlockAccessListHash = new(common.Hash)
+		*cpy.BlockAccessListHash = *h.BlockAccessListHash
+	}
 	return &cpy
 }
 
@@ -417,8 +433,9 @@ func (b *Block) Body() *Body {
 // Accessors for body data. These do not return a copy because the content
 // of the body slices does not affect the cached hash/size in block.
 
-func (b *Block) Uncles() []*Header          { return b.uncles }
-func (b *Block) Transactions() Transactions { return b.transactions }
+func (b *Block) Uncles() []*Header                { return b.uncles }
+func (b *Block) Transactions() Transactions       { return b.transactions }
+func (b *Block) AccessList() *bal.BlockAccessList { return b.accessList }
 
 func (b *Block) Transaction(hash common.Hash) *Transaction {
 	for _, transaction := range b.transactions {
@@ -461,6 +478,14 @@ func (b *Block) BaseFee() *big.Int {
 		return nil
 	}
 	return new(big.Int).Set(b.header.BaseFee)
+}
+
+func (b *Block) BlockAccessListHash() *common.Hash {
+	if b.header.BlockAccessListHash == nil {
+		return nil
+	}
+	hash := *b.header.BlockAccessListHash
+	return &hash
 }
 
 func (b *Block) HashNoNonce() common.Hash {
@@ -516,6 +541,7 @@ func (b *Block) WithSeal(header *Header) *Block {
 		header:       CopyHeader(header),
 		transactions: b.transactions,
 		uncles:       b.uncles,
+		accessList:   b.accessList,
 	}
 }
 
@@ -526,11 +552,29 @@ func (b *Block) WithBody(body Body) *Block {
 		header:       b.header,
 		transactions: slices.Clone(body.Transactions),
 		uncles:       make([]*Header, len(body.Uncles)),
+		accessList:   b.accessList,
 	}
 	for i := range body.Uncles {
 		block.uncles[i] = CopyHeader(body.Uncles[i])
 	}
 	return block
+}
+
+// WithAccessList returns a copy of the block with the given access list embedded.
+func (b *Block) WithAccessList(accessList *bal.BlockAccessList) *Block {
+	return b.WithAccessListUnsafe(accessList.Copy())
+}
+
+// WithAccessListUnsafe returns a copy of the block with the given access list
+// embedded. Note that the access list is not deep-copied; use WithAccessList
+// if the provided list may be modified by other actors.
+func (b *Block) WithAccessListUnsafe(accessList *bal.BlockAccessList) *Block {
+	return &Block{
+		header:       b.header,
+		transactions: b.transactions,
+		uncles:       b.uncles,
+		accessList:   accessList,
+	}
 }
 
 // Hash returns the keccak256 hash of b's header.

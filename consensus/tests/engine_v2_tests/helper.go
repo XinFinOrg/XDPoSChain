@@ -1025,10 +1025,10 @@ func createBlockFromHeader(bc *core.BlockChain, customHeader *types.Header, txs 
 
 		var receipts types.Receipts
 		for i, tx := range txs {
-			statedb.SetTxContext(tx.Hash(), i)
+			statedb.SetTxContext(tx.Hash(), i, uint32(i+1))
 			blockContext := core.NewEVMBlockContext(&header, bc, &header.Coinbase)
 			evm := vm.NewEVM(blockContext, statedb, nil, bc.Config(), vm.Config{})
-			receipt, _, _, err := core.ApplyTransaction(nil, evm, gp, statedb, &header, tx)
+			receipt, _, _, _, err := core.ApplyTransaction(nil, evm, gp, statedb, &header, tx)
 			if err != nil {
 				return nil, fmt.Errorf("%v when applying transaction", err)
 			}

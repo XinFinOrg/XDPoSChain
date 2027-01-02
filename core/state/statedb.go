@@ -18,6 +18,7 @@
 package state
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"math/big"
@@ -28,6 +29,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/core/types/bal"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/log"
 	"github.com/XinFinOrg/XDPoSChain/params"
@@ -35,6 +37,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/trie"
 	"github.com/XinFinOrg/XDPoSChain/trie/trienode"
 	"github.com/XinFinOrg/XDPoSChain/trie/triestate"
+	"github.com/holiman/uint256"
 )
 
 type mutationType int
@@ -127,6 +130,16 @@ type StateDB struct {
 
 	// Per-transaction access list
 	accessList *accessList
+
+	// Per-transaction state access footprint for EIP-7928
+	stateAccessList *bal.ConstructionBlockAccessList
+	// Optional item cap for the open access list scope, enforced by Finalise
+	// before it mutates state or clears the journal.
+	balItemLimit         *uint64
+	balItemLimitExceeded bool
+
+	// Block access index (0 for pre-execution, 1..n for transactions, n+1 for post-execution)
+	blockAccessIndex uint32
 
 	// Transient storage
 	transientStorage transientStorage
@@ -290,6 +303,8 @@ func (s *StateDB) Reset(root common.Hash) error {
 	s.preimages = make(map[common.Hash][]byte)
 	s.clearJournalAndRefund()
 	s.accessList = newAccessList()
+	s.stateAccessList = nil
+	s.blockAccessIndex = 0
 	return nil
 }
 
@@ -364,6 +379,11 @@ func (s *StateDB) Exist(addr common.Address) bool {
 func (s *StateDB) Empty(addr common.Address) bool {
 	so := s.getStateObject(addr)
 	return so == nil || so.empty()
+}
+
+// Touch accesses the specific account without returning anything.
+func (s *StateDB) Touch(addr common.Address) {
+	s.getStateObject(addr)
 }
 
 // GetBalance retrieves the balance from the given address or 0 if object not found
@@ -744,6 +764,13 @@ func (s *StateDB) deleteStateObject(addr common.Address) {
 func (s *StateDB) DeleteAddress(addr common.Address) {
 	stateObject := s.getStateObject(addr)
 	if stateObject != nil {
+		if s.stateAccessList != nil {
+			// Stash the pre-state so Finalise can record the removal even
+			// though the object is dropped from s.stateObjects immediately.
+			s.journal.stashBalance(addr, stateObject.Balance())
+			s.journal.stashNonce(addr, stateObject.Nonce())
+			s.journal.stashCode(addr, bytes.Clone(stateObject.Code()))
+		}
 		s.journal.deleteAddress(stateObject)
 
 		// Mirror the self-destruct path: drop the cached object, replace a
@@ -769,6 +796,10 @@ func (s *StateDB) DeleteAddress(addr common.Address) {
 // getStateObject retrieves a state object given by the address, returning nil if
 // the object is not found or was deleted in this execution context.
 func (s *StateDB) getStateObject(addr common.Address) *stateObject {
+	// Record state access regardless of whether the account exists.
+	if s.stateAccessList != nil {
+		s.stateAccessList.AccountRead(addr)
+	}
 	// Prefer live objects if any is available
 	if obj := s.stateObjects[addr]; obj != nil {
 		return obj
@@ -896,6 +927,7 @@ func (s *StateDB) Copy() *StateDB {
 		refund:               s.refund,
 		thash:                s.thash,
 		txIndex:              s.txIndex,
+		blockAccessIndex:     s.blockAccessIndex,
 		logs:                 make(map[common.Hash][]*types.Log, len(s.logs)),
 		logSize:              s.logSize,
 		preimages:            maps.Clone(s.preimages),
@@ -926,6 +958,9 @@ func (s *StateDB) Copy() *StateDB {
 	// in the middle of a transaction.
 	state.accessList = s.accessList.Copy()
 	state.transientStorage = s.transientStorage.Copy()
+	if s.stateAccessList != nil {
+		state.stateAccessList = s.stateAccessList.Copy()
+	}
 
 	return state
 }
@@ -948,10 +983,28 @@ func (s *StateDB) GetRefund() uint64 {
 // Finalise finalises the state by removing the destructed objects and clears
 // the journal as well as the refunds. Finalise, however, will not push any updates
 // into the tries just yet. Only IntermediateRoot or Commit will do that.
-func (s *StateDB) Finalise(deleteEmptyObjects bool) {
-	for addr := range s.journal.dirties {
+func (s *StateDB) Finalise(deleteEmptyObjects bool) *bal.ConstructionBlockAccessList {
+	if s.balItemLimit != nil && s.pendingBlockAccessListItems(deleteEmptyObjects) > *s.balItemLimit {
+		s.balItemLimitExceeded = true
+		return nil
+	}
+	var blockAccessList *bal.ConstructionBlockAccessList
+	if s.stateAccessList != nil {
+		blockAccessList = s.stateAccessList
+	}
+	for addr, state := range s.journal.mutations {
 		obj, exist := s.stateObjects[addr]
 		if !exist {
+			// RIPEMD160 (0x03) gets an extra dirty marker for a historical
+			// mainnet consensus exception (at block 1714175, in tx
+			// 0x1237f737031e40bcde4a8b7e717b2d15e3ecadfe49bb1bbc71ee9deb09c6fcf2)
+			// around empty-account touch/revert handling. That marker survives
+			// journal revert, so the account may remain in s.journal.mutations
+			// even though its state object was rolled back and no longer exists.
+			//
+			// DeleteAddress removes the object before Finalise; its stashed
+			// pre-state still records the removal here.
+			s.recordAccessListChanges(addr, state)
 			continue
 		}
 
@@ -963,6 +1016,7 @@ func (s *StateDB) Finalise(deleteEmptyObjects bool) {
 			// account falls through to the self-destruct branch below and is
 			// removed with the rest of the destructed set.
 			s.preserveDestructedBalance(obj)
+			s.recordAccessListChanges(addr, state)
 			continue
 		}
 		if obj.selfDestructed || (deleteEmptyObjects && obj.empty()) {
@@ -986,9 +1040,53 @@ func (s *StateDB) Finalise(deleteEmptyObjects bool) {
 			obj.finalise()
 			s.markUpdate(addr)
 		}
+		s.recordAccessListChanges(addr, state)
 	}
 	// Invalidate journal because reverting across transactions is not allowed.
 	s.clearJournalAndRefund()
+	// The access list built during this scope has been handed off to the caller,
+	// which merges it into the block-level list by adopting the account objects
+	// rather than copying them. Dereferencing it explicitly avoids any following
+	// mutations affecting the external BAL.
+	s.stateAccessList = nil
+	return blockAccessList
+}
+
+// recordAccessListChanges aggregates the net metadata changes of a touched
+// account into the per-transaction block access list.
+func (s *StateDB) recordAccessListChanges(addr common.Address, state *journalMutationState) {
+	// No list means we are outside a transaction scope (e.g, PostExecution
+	// without a preceding Prepare), skip BAL recording.
+	if s.stateAccessList == nil {
+		return
+	}
+	var (
+		balance = new(big.Int)
+		nonce   uint64
+	)
+	obj := s.stateObjects[addr] // nil when the account was removed
+	if obj != nil {
+		balance, nonce = obj.Balance(), obj.Nonce()
+	}
+	if state.balanceSet && balance.Cmp(state.balance) != 0 {
+		balance256, overflow := uint256.FromBig(balance)
+		if overflow {
+			balance256 = new(uint256.Int).SetAllOne()
+		}
+		s.stateAccessList.BalanceChange(s.blockAccessIndex, addr, balance256)
+	}
+	if state.nonceSet && nonce != state.nonce {
+		s.stateAccessList.NonceChange(addr, s.blockAccessIndex, nonce)
+	}
+	if state.codeSet {
+		var code []byte
+		if obj != nil {
+			code = obj.Code()
+		}
+		if !bytes.Equal(code, state.code) {
+			s.stateAccessList.CodeChange(addr, s.blockAccessIndex, code)
+		}
+	}
 }
 
 // preserveDestructedBalance implements the EIP-8246 finalisation of an account
@@ -1099,9 +1197,10 @@ func (s *StateDB) IntermediateRoot(deleteEmptyObjects bool) common.Hash {
 // SetTxContext sets the current transaction hash and index which are
 // used when the EVM emits new state logs. It should be invoked before
 // transaction execution.
-func (s *StateDB) SetTxContext(thash common.Hash, ti int) {
+func (s *StateDB) SetTxContext(thash common.Hash, ti int, blockAccessIndex uint32) {
 	s.thash = thash
 	s.txIndex = ti
+	s.blockAccessIndex = blockAccessIndex
 }
 
 func (s *StateDB) clearJournalAndRefund() {
@@ -1354,6 +1453,87 @@ func (s *StateDB) Commit(block uint64, deleteEmptyObjects bool) (common.Hash, er
 	return root, nil
 }
 
+// BeginBlockAccessList opens the per-transaction block access list. Prepare
+// keeps an already open list so reads before it are recorded.
+func (s *StateDB) BeginBlockAccessList() {
+	s.stateAccessList = bal.NewConstructionBlockAccessList()
+}
+
+// DiscardBlockAccessList drops an open per-transaction block access list
+// without finalising the state journal.
+func (s *StateDB) DiscardBlockAccessList() {
+	s.stateAccessList = nil
+}
+
+// DiscardRevertedTransaction drops a reverted transaction's block access list
+// and journal mutation markers that survive RevertToSnapshot.
+func (s *StateDB) DiscardRevertedTransaction() {
+	s.stateAccessList = nil
+	if len(s.journal.entries) == 0 {
+		clear(s.journal.mutations)
+	}
+}
+
+// SetBlockAccessListLimit caps the item count the next Finalise may record in
+// the open block access list. When the open scope exceeds limit, Finalise
+// leaves state, journal and access list untouched, returns nil and sets the
+// exceeded flag for the caller to check.
+func (s *StateDB) SetBlockAccessListLimit(limit uint64) {
+	s.balItemLimit = &limit
+	s.balItemLimitExceeded = false
+}
+
+// ClearBlockAccessListLimit disables the limit and clears the exceeded flag.
+func (s *StateDB) ClearBlockAccessListLimit() {
+	s.balItemLimit = nil
+	s.balItemLimitExceeded = false
+}
+
+// BlockAccessListLimitExceeded reports whether the last limited Finalise
+// rejected the scope for exceeding its item limit.
+func (s *StateDB) BlockAccessListLimitExceeded() bool {
+	return s.balItemLimitExceeded
+}
+
+// pendingBlockAccessListItems returns an upper bound on the items Finalise
+// would record in the open block access list. It overcounts accounts that may
+// end up with no recorded change so a rejected scope can never exceed a
+// caller's item limit.
+func (s *StateDB) pendingBlockAccessListItems(deleteEmptyObjects bool) uint64 {
+	if s.stateAccessList == nil {
+		return 0
+	}
+	count := s.stateAccessList.ItemCount()
+	for addr := range s.journal.mutations {
+		acc, seen := s.stateAccessList.Accounts[addr]
+		if !seen {
+			count++
+		}
+		obj := s.stateObjects[addr]
+		if obj == nil {
+			continue
+		}
+		if obj.selfDestructed && obj.selfDestructedPreserveBalance && obj.Balance().Sign() != 0 {
+			continue
+		}
+		if obj.selfDestructed || (deleteEmptyObjects && obj.empty()) {
+			continue
+		}
+		for key := range obj.dirtyStorage {
+			if acc != nil {
+				if _, ok := acc.StorageWrites[key]; ok {
+					continue
+				}
+				if _, ok := acc.StorageReads[key]; ok {
+					continue
+				}
+			}
+			count++
+		}
+	}
+	return count
+}
+
 // Prepare handles the preparatory steps for executing a state transition with.
 // This method must be invoked before state transition.
 //
@@ -1392,6 +1572,10 @@ func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, d
 	}
 	// Reset transient storage at the beginning of transaction execution
 	s.transientStorage = newTransientStorage()
+
+	if rules.IsAmsterdam && s.stateAccessList == nil {
+		s.stateAccessList = bal.NewConstructionBlockAccessList()
+	}
 }
 
 // AddAddressToAccessList adds the given address to the access list

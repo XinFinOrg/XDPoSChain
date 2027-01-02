@@ -120,13 +120,13 @@ func traceNonEVMTxOnce(t *testing.T, tc nonEVMRouteCase, tracerName string) (jso
 		t.Fatalf("failed to create the %s: %v", tracerName, err)
 	}
 
-	statedb.SetTxContext(tx.Hash(), 0)
+	statedb.SetTxContext(tx.Hash(), 0, 1)
 	// Hand the EVM a hooked state, the way the production trace path does: the tracer
 	// hooks see the state changes, and the entry point below finalises that same state,
 	// not the plain one behind it.
 	hookedState := state.NewHookedState(statedb, tracer.Hooks)
 	evm := vm.NewEVM(blockCtx, hookedState, nil, &config, vm.Config{Tracer: tracer.Hooks, NoBaseFee: true})
-	receipt, _, _, err := core.ApplyTransactionWithEVM(msg, core.NewGasPool(msg.GasLimit), statedb, blockNumber, common.Hash{}, tx, evm, nil)
+	receipt, _, _, _, err := core.ApplyTransactionWithEVM(msg, core.NewGasPool(msg.GasLimit), statedb, blockNumber, common.Hash{}, tx, evm, nil)
 	if err != nil {
 		t.Fatalf("%s: ApplyTransactionWithEVM failed: %v", tracerName, err)
 	}

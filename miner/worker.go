@@ -39,6 +39,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/core/types/bal"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/event"
@@ -79,6 +80,8 @@ var (
 	maxGasTip          = big.NewInt(50_000 * params.GWei)
 )
 
+var errBlockAccessListLimitReached = errors.New("block access list item limit reached")
+
 // Agent can register themself with the worker
 type Agent interface {
 	Work() chan<- *Work
@@ -110,10 +113,17 @@ type Work struct {
 
 	Block *types.Block // the new block
 
-	header   *types.Header
-	txs      []*types.Transaction
-	receipts []*types.Receipt
-	uncles   map[common.Hash]*types.Header
+	header           *types.Header
+	txs              []*types.Transaction
+	receipts         []*types.Receipt
+	uncles           map[common.Hash]*types.Header
+	bal              *bal.ConstructionBlockAccessList
+	terminalBal      *bal.ConstructionBlockAccessList
+	balItems         uint64 // item count of the merged bal
+	balItemReserve   uint64 // item headroom reserved after an over-limit finalization
+	preTerminalState *state.StateDB
+	terminalBalances map[common.Address]*big.Int
+	terminalFeeUsed  *big.Int
 
 	createdAt time.Time
 }
@@ -179,9 +189,10 @@ type worker struct {
 	unconfirmed *unconfirmedBlocks // set of locally mined blocks pending canonicalness confirmations
 
 	// atomic status counters
-	mining      int32
-	atWork      int32
-	announceTxs bool
+	mining         int32
+	atWork         int32
+	announceTxs    bool
+	balItemReserve atomic.Uint64
 
 	// lastParentBlockCommit and lastParentBlockRound remember the parent and the
 	// round of the last work committed for sealing. A round that loses its votes
@@ -472,7 +483,16 @@ func (w *worker) update() {
 				// Only update the snapshot if any new transactions were added
 				// to the pending block
 				if tcount != w.current.tcount {
-					w.updateSnapshot()
+					var err error
+					if w.current.bal != nil {
+						err = w.finalizeWork(w.current, nil)
+						if err != nil {
+							log.Error("Failed to finalize pending work", "err", err)
+						}
+					}
+					if err == nil {
+						w.updateSnapshot()
+					}
 				}
 				w.currentMu.Unlock()
 			} else {
@@ -694,6 +714,7 @@ func (w *worker) updateSnapshot() {
 		w.current.receipts,
 		trie.NewStackTrie(nil),
 	)
+	w.snapshotBlock = core.WithBlockAccessList(w.snapshotBlock, w.current.accessList())
 	w.snapshotReceipts = copyReceipts(w.current.receipts)
 	w.snapshotState = w.current.state.Copy()
 }
@@ -725,21 +746,29 @@ func (w *worker) makeCurrent(parent *types.Block, header *types.Header) error {
 		}
 	}
 
+	var blockAccessList, terminalBal *bal.ConstructionBlockAccessList
+	if w.chainConfig.IsAmsterdam(header.Number) {
+		blockAccessList = bal.NewConstructionBlockAccessList()
+		terminalBal = bal.NewConstructionBlockAccessList()
+	}
 	work := &Work{
-		config:       w.chainConfig,
-		signer:       types.MakeSigner(w.chainConfig, header.Number),
-		state:        state,
-		size:         uint64(header.Size()),
-		parentState:  state.Copy(),
-		tradingState: XDCxState,
-		lendingState: lendingState,
-		ancestors:    mapset.NewSet[common.Hash](),
-		family:       mapset.NewSet[common.Hash](),
-		header:       header,
-		gasPool:      core.NewGasPool(header.GasLimit),
-		evm:          vm.NewEVM(core.NewEVMBlockContext(header, w.chain, &header.Coinbase), state, XDCxState, w.chainConfig, vm.Config{}),
-		uncles:       make(map[common.Hash]*types.Header),
-		createdAt:    time.Now(),
+		config:         w.chainConfig,
+		signer:         types.MakeSigner(w.chainConfig, header.Number),
+		state:          state,
+		size:           uint64(header.Size()),
+		parentState:    state.Copy(),
+		tradingState:   XDCxState,
+		lendingState:   lendingState,
+		ancestors:      mapset.NewSet[common.Hash](),
+		family:         mapset.NewSet[common.Hash](),
+		header:         header,
+		gasPool:        core.NewGasPool(header.GasLimit),
+		evm:            vm.NewEVM(core.NewEVMBlockContext(header, w.chain, &header.Coinbase), state, XDCxState, w.chainConfig, vm.Config{}),
+		uncles:         make(map[common.Hash]*types.Header),
+		bal:            blockAccessList,
+		terminalBal:    terminalBal,
+		balItemReserve: w.balItemReserve.Load(),
+		createdAt:      time.Now(),
 	}
 
 	// Keep track of transactions which return errors so they can be removed
@@ -923,7 +952,7 @@ func (w *worker) commitNewWork() {
 	if w.chainConfig.DAOForkSupport && w.chainConfig.DAOForkBlock != nil && w.chainConfig.DAOForkBlock.Cmp(header.Number) == 0 {
 		misc.ApplyDAOHardFork(work.state)
 	}
-	core.ApplyBlockLevelHooks(header.ParentHash, work.evm)
+	work.bal.Merge(core.ApplyBlockLevelHooks(header.ParentHash, work.evm))
 	// won't grasp txs at checkpoint
 	var (
 		txs                                                                  *transactionsByPriceAndNonce
@@ -1070,6 +1099,9 @@ func (w *worker) commitNewWork() {
 			specialTxs = append(specialTxs, txStateRoot)
 		}
 	}
+	if work.bal != nil {
+		work.bal.Merge(core.RecordBlockLevelChanges(work.evm))
+	}
 	work.commitTransactions(w.mux, feeCapacity, txs, specialTxs, w.chain, &w.pendingLogsFeed)
 	commitEnd := time.Now()
 
@@ -1079,7 +1111,7 @@ func (w *worker) commitNewWork() {
 	)
 
 	// Create the new block to seal with the consensus engine
-	if work.Block, err = w.engine.Finalize(w.chain, header, work.state, work.parentState, work.txs, uncles, work.receipts); err != nil {
+	if err := w.finalizeWork(work, uncles); err != nil {
 		log.Error("Failed to finalize block for sealing", "err", err)
 		return
 	}
@@ -1112,8 +1144,57 @@ func (w *worker) commitNewWork() {
 	w.updateSnapshot()
 }
 
+// finalizeWork applies the block finalization phase to work and refreshes its
+// block with the resulting access list.
+func (w *worker) finalizeWork(work *Work, uncles []*types.Header) error {
+	if work.bal != nil {
+		work.state.Prepare(work.config.Rules(work.header.Number), common.Address{}, common.Address{}, nil, nil, nil)
+		work.state.SetTxContext(common.Hash{}, 0, uint32(work.tcount+1))
+	}
+	block, err := w.engine.Finalize(w.chain, work.header, work.state, work.parentState, work.txs, uncles, work.receipts, work.terminalBal)
+	if err != nil {
+		if work.bal != nil {
+			work.state.DiscardBlockAccessList()
+		}
+		return err
+	}
+	list := work.accessList()
+	if list != nil {
+		if err := list.ToEncodingObj().ValidateSize(block.GasLimit()); err != nil {
+			limit := block.GasLimit() / params.BALItemCost
+			if items := list.ItemCount(); items > limit {
+				target := work.balItemReserve + items - limit
+				for {
+					old := w.balItemReserve.Load()
+					if old >= target || w.balItemReserve.CompareAndSwap(old, target) {
+						break
+					}
+				}
+			}
+			return err
+		}
+	}
+	work.Block = core.WithBlockAccessList(block, list)
+	return nil
+}
+
 func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Address]*big.Int, txs *transactionsByPriceAndNonce, specialTxs types.Transactions, bc *core.BlockChain, pendingLogsFeed *event.Feed) {
+	startTcount := w.tcount
+	var (
+		prevState       *state.StateDB
+		prevTerminalBal *bal.ConstructionBlockAccessList
+	)
+	if w.bal != nil && w.preTerminalState != nil {
+		prevState = w.state
+		prevTerminalBal = w.terminalBal
+		w.state = w.preTerminalState.Copy()
+		w.evm.StateDB = w.state
+		w.terminalBal = bal.NewConstructionBlockAccessList()
+	}
 	gp := w.gasPool
+	if w.bal != nil {
+		w.balItems = w.bal.ItemCount()
+	}
 	// EIP-2780 lowers the minimal gas a transaction can carry after Amsterdam.
 	isAmsterdam := w.config.IsAmsterdam(w.header.Number)
 	minTxGas := params.TxGas
@@ -1195,7 +1276,7 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 			}
 		}
 		// Start executing the transaction
-		w.state.SetTxContext(hash, w.tcount)
+		w.state.SetTxContext(hash, w.tcount, uint32(w.tcount+1))
 
 		nonce := w.state.GetNonce(from)
 		if nonce != tx.Nonce() && !tx.IsSkipNonceTransaction() {
@@ -1211,6 +1292,8 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 		case errors.Is(err, core.ErrNonceTooHigh):
 			// Reorg notification data race between the transaction pool and miner, skip account =
 			log.Trace("Skipping account with special transaction hight nonce", "sender", from, "nonce", tx.Nonce(), "to", to)
+		case errors.Is(err, errBlockAccessListLimitReached):
+			log.Debug("Skipping special transaction, block access list item limit reached", "hash", hash, "sender", from)
 		case errors.Is(err, nil):
 			// Everything ok, collect the logs and shift in the next transaction from the same account
 			coalescedLogs = append(coalescedLogs, logs...)
@@ -1333,7 +1416,7 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 			continue
 		}
 		// Start executing the transaction
-		w.state.SetTxContext(hash, w.tcount)
+		w.state.SetTxContext(hash, w.tcount, uint32(w.tcount+1))
 		logs, tokenFeeUsed, gas, err := w.commitTransaction(balanceFee, tx, gp)
 		switch {
 		case errors.Is(err, core.ErrGasLimitReached):
@@ -1357,6 +1440,10 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 			w.tcount++
 			txs.Shift()
 
+		case errors.Is(err, errBlockAccessListLimitReached):
+			log.Debug("Block access list item limit reached", "hash", tx.Hash().Hex())
+			txs.Pop()
+
 		case errors.Is(err, types.ErrTxTypeNotSupported):
 			// Pop the unsupported transaction without shifting in the next from the account
 			log.Trace("Skipping unsupported transaction type", "sender", from, "type", tx.Type())
@@ -1375,7 +1462,32 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 			totalFeeUsed = totalFeeUsed.Add(totalFeeUsed, fee)
 		}
 	}
-	w.state.UpdateTRC21Fee(balanceUpdated, totalFeeUsed)
+	if w.bal != nil {
+		if prevState != nil && w.tcount == startTcount {
+			w.state = prevState
+			w.evm.StateDB = w.state
+			w.terminalBal = prevTerminalBal
+		} else {
+			w.preTerminalState = w.state.Copy()
+			if w.terminalBalances == nil {
+				w.terminalBalances = make(map[common.Address]*big.Int)
+			}
+			for addr, value := range balanceUpdated {
+				w.terminalBalances[addr] = new(big.Int).Set(value)
+			}
+			if w.terminalFeeUsed == nil {
+				w.terminalFeeUsed = new(big.Int)
+			}
+			w.terminalFeeUsed.Add(w.terminalFeeUsed, totalFeeUsed)
+			rules := w.config.Rules(w.header.Number)
+			w.state.Prepare(rules, common.Address{}, common.Address{}, nil, nil, nil)
+			w.state.SetTxContext(common.Hash{}, 0, uint32(w.tcount+1))
+			w.state.UpdateTRC21Fee(w.terminalBalances, w.terminalFeeUsed)
+			w.terminalBal.Merge(w.state.Finalise(true))
+		}
+	} else {
+		w.state.UpdateTRC21Fee(balanceUpdated, totalFeeUsed)
+	}
 	// make a copy, the state caches the logs and these logs get "upgraded" from pending to mined
 	// logs by filling in the block hash when the block was mined by the local miner. This can
 	// cause a race condition if a log was "upgraded" before the PendingLogsEvent is processed.
@@ -1397,15 +1509,63 @@ func (w *Work) commitTransactions(mux *event.TypeMux, balanceFee map[common.Addr
 	}
 }
 
+// accessList returns the work's access list with post-transaction entries moved
+// to the index after the final transaction.
+func (w *Work) accessList() *bal.ConstructionBlockAccessList {
+	if w.bal == nil {
+		return nil
+	}
+	list := w.bal.Copy()
+	if w.terminalBal != nil && len(w.terminalBal.Accounts) > 0 {
+		list.Merge(w.terminalBal.ReindexedCopy(uint32(w.tcount + 1)))
+	}
+	return list
+}
+
+func (w *Work) balItemLimit() uint64 {
+	limit := w.header.GasLimit / params.BALItemCost
+	if w.balItemReserve >= limit {
+		return 0
+	}
+	return limit - w.balItemReserve
+}
+
 func (w *Work) commitTransaction(balanceFee map[common.Address]*big.Int, tx *types.Transaction, gp *core.GasPool) ([]*types.Log, bool, uint64, error) {
+	isSignRoute := core.IsSignTransactionRoute(w.config, w.header.Number, tx)
+	isEmptyRoute := core.IsEmptyTransactionRoute(w.config, w.header.Number, tx)
+	if w.bal != nil && isSignRoute {
+		if w.balItems+1 > w.balItemLimit() {
+			return nil, false, 0, errBlockAccessListLimitReached
+		}
+	}
 	snap := w.state.Snapshot()
 	gpSnap := gp.Snapshot()
+	limited := false
+	if w.bal != nil && !isSignRoute && !isEmptyRoute {
+		remaining := uint64(0)
+		if limit := w.balItemLimit(); w.balItems < limit {
+			remaining = limit - w.balItems
+		}
+		w.state.SetBlockAccessListLimit(remaining)
+		limited = true
+	}
 
-	receipt, gas, tokenFeeUsed, err := core.ApplyTransaction(balanceFee, w.evm, gp, w.state, w.header, tx)
+	receipt, gas, tokenFeeUsed, txBal, err := core.ApplyTransaction(balanceFee, w.evm, gp, w.state, w.header, tx)
+	exceeded := limited && w.state.BlockAccessListLimitExceeded()
+	if limited {
+		w.state.ClearBlockAccessListLimit()
+	}
+	if exceeded {
+		err = errBlockAccessListLimitReached
+	}
 	if err != nil {
 		w.state.RevertToSnapshot(snap)
+		w.state.DiscardRevertedTransaction()
 		gp.Set(gpSnap)
 		return nil, false, 0, err
+	}
+	if w.bal != nil {
+		w.balItems += w.bal.Merge(txBal)
 	}
 	w.header.GasUsed = gp.Used()
 	w.txs = append(w.txs, tx)

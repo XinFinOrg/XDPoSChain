@@ -22,6 +22,7 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/core/types/bal"
 )
 
 // failStateValidator fails state validation for a single block number, so a batch can be made to
@@ -33,11 +34,11 @@ type failStateValidator struct {
 	failErr    error
 }
 
-func (v *failStateValidator) ValidateState(block *types.Block, statedb *state.StateDB, receipts types.Receipts, usedGas uint64) error {
+func (v *failStateValidator) ValidateState(block *types.Block, statedb *state.StateDB, receipts types.Receipts, usedGas uint64, blockAccessList *bal.BlockAccessList) error {
 	if block.NumberU64() == v.failNumber {
 		return v.failErr
 	}
-	return v.Validator.ValidateState(block, statedb, receipts, usedGas)
+	return v.Validator.ValidateState(block, statedb, receipts, usedGas, blockAccessList)
 }
 
 // TestInsertChainAnnouncesThePrefixOfAFailedBatch covers the head event of a batch that fails after

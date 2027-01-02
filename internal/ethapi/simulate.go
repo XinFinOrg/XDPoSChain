@@ -36,6 +36,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/core/types/bal"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/internal/ethapi/override"
 	"github.com/XinFinOrg/XDPoSChain/params"
@@ -244,10 +245,11 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 	traceTransfers := sim.traceTransfers && !sim.chainConfig.IsAmsterdam(header.Number)
 
 	var (
-		gp          = core.NewGasPool(blockContext.GasLimit)
-		txes        = make([]*types.Transaction, len(block.Calls))
-		callResults = make([]simCallResult, len(block.Calls))
-		receipts    = make([]*types.Receipt, len(block.Calls))
+		gp              = core.NewGasPool(blockContext.GasLimit)
+		txes            = make([]*types.Transaction, len(block.Calls))
+		callResults     = make([]simCallResult, len(block.Calls))
+		receipts        = make([]*types.Receipt, len(block.Calls))
+		blockAccessList *bal.ConstructionBlockAccessList
 		// Block hash will be repaired after execution.
 		tracer   = newTracer(traceTransfers, blockContext.BlockNumber.Uint64(), common.Hash{}, common.Hash{}, 0)
 		vmConfig = &vm.Config{
@@ -255,6 +257,9 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 			Tracer:    tracer.Hooks(),
 		}
 	)
+	if sim.chainConfig.IsAmsterdam(header.Number) {
+		blockAccessList = bal.NewConstructionBlockAccessList()
+	}
 	var tracingStateDB = vm.StateDB(sim.state)
 	if hooks := tracer.Hooks(); hooks != nil {
 		tracingStateDB = state.NewHookedState(sim.state, hooks)
@@ -269,7 +274,7 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 		return nil, nil, err
 	}
 	// Block level state changes, applied the way block processing does.
-	core.ApplyBlockLevelHooks(header.ParentHash, evm)
+	blockAccessList.Merge(core.ApplyBlockLevelHooks(header.ParentHash, evm))
 	for i, call := range block.Calls {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -279,6 +284,7 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 		}
 		tx := call.ToTransaction(types.DynamicFeeTxType)
 		txes[i] = tx
+		sim.state.SetTxContext(tx.Hash(), i, uint32(i+1))
 		tracer.reset(tx.Hash(), uint(i))
 		// EoA check is always skipped, even in validation mode.
 		msg := call.ToMessage(sim.b, header.BaseFee, !sim.validate)
@@ -293,7 +299,7 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 		// Update the state with pending changes.
 		var root []byte
 		if sim.chainConfig.IsByzantium(blockContext.BlockNumber) {
-			tracingStateDB.Finalise(true)
+			blockAccessList.Merge(tracingStateDB.Finalise(true))
 		} else {
 			root = sim.state.IntermediateRoot(sim.chainConfig.IsEIP158(blockContext.BlockNumber)).Bytes()
 		}
@@ -324,6 +330,7 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 	header.Root = sim.state.IntermediateRoot(true)
 	header.GasUsed = gp.Used()
 	b := types.NewBlock(header, &types.Body{Transactions: txes}, receipts, trie.NewStackTrie(nil))
+	b = core.WithBlockAccessList(b, blockAccessList)
 	repairLogs(callResults, b.Hash())
 	return b, callResults, nil
 }

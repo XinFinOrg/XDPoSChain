@@ -103,6 +103,9 @@ func sigHash(header *types.Header) (hash common.Hash) {
 	if header.BaseFee != nil {
 		enc = append(enc, header.BaseFee)
 	}
+	if header.BlockAccessListHash != nil {
+		enc = append(enc, header.BlockAccessListHash)
+	}
 	if err := rlp.Encode(hasher, enc); err != nil {
 		panic("rlp.Encode fail: " + err.Error())
 	}

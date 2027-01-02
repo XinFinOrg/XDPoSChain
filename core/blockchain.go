@@ -42,6 +42,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/tracing"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/core/types/bal"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
 	"github.com/XinFinOrg/XDPoSChain/event"
@@ -233,6 +234,7 @@ type ResultProcessBlock struct {
 	lendingState *lendingstate.LendingStateDB
 	proctime     time.Duration
 	usedGas      uint64
+	accessList   *bal.BlockAccessList
 }
 
 // trieGcEntry is one entry of the trie garbage collector's queue: the state root to dereference
@@ -1187,6 +1189,7 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64) error {
 	delFn := func(db ethdb.KeyValueWriter, hash common.Hash, num uint64) {
 		// Ignore the error here since light client won't hit this path
 		frozen, _ := bc.db.Ancients()
+		rawdb.DeleteAccessList(db, hash, num)
 		if num+1 <= frozen {
 			// Truncate all relative data(header, total difficulty, body, receipt
 			// and canonical hash) from ancient store.
@@ -3291,6 +3294,7 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 	if err := blockBatch.Write(); err != nil {
 		log.Crit("Failed to write block into disk", "err", err)
 	}
+	bc.blockCache.Add(block.Hash(), block)
 	// Commit all cached state changes into underlying memory database.
 	//
 	// A commit this node's own trie database refuses is a condition of this node and not of the
@@ -4159,7 +4163,7 @@ func (bc *BlockChain) processBlock(block *types.Block, parent *types.Header, sta
 		return nil, err
 	}
 	feeCapacity := statedb.GetTRC21FeeCapacityFromStateWithCache(parent.Root)
-	receipts, logs, usedGas, err := bc.processor.Process(block, statedb, tradingState, vmCfg, feeCapacity)
+	receipts, logs, usedGas, blockAccessList, err := bc.processor.Process(block, statedb, tradingState, vmCfg, feeCapacity)
 	if err != nil {
 		if classifyInsertErr(err).badBlock {
 			bc.reportBlock(block, receipts, err)
@@ -4170,10 +4174,13 @@ func (bc *BlockChain) processBlock(block *types.Block, parent *types.Header, sta
 
 	vstart := time.Now()
 	// Validate the state using the default validator
-	err = bc.validator.ValidateState(block, statedb, receipts, usedGas)
+	err = bc.validator.ValidateState(block, statedb, receipts, usedGas, blockAccessList)
 	if err != nil {
 		bc.reportBlock(block, receipts, err)
 		return nil, err
+	}
+	if blockAccessList != nil && bc.chainConfig.IsAmsterdam(block.Number()) {
+		block = block.WithAccessListUnsafe(blockAccessList)
 	}
 	vtime := time.Since(vstart)
 	proctime := time.Since(startTime) // processing + validation
@@ -4980,7 +4987,7 @@ func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 b
 	} else {
 		vmCfg.Tracer = nil
 	}
-	receipts, logs, usedGas, err := bc.processor.ProcessBlockNoValidator(calculatedBlock, statedb, tradingState, vmCfg, feeCapacity)
+	receipts, logs, usedGas, blockAccessList, err := bc.processor.ProcessBlockNoValidator(calculatedBlock, statedb, tradingState, vmCfg, feeCapacity)
 	process := time.Since(bstart)
 	if err != nil {
 		if !errors.Is(err, ErrStopPreparingBlock) && classifyInsertErr(err).badBlock {
@@ -4989,11 +4996,12 @@ func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 b
 		return nil, nestedEvents, nestedLogs, false, err
 	}
 	// Validate the state using the default validator
-	err = bc.Validator().ValidateState(block, statedb, receipts, usedGas)
+	err = bc.Validator().ValidateState(block, statedb, receipts, usedGas, blockAccessList)
 	if err != nil {
 		bc.reportBlock(block, receipts, err)
 		return nil, nestedEvents, nestedLogs, false, err
 	}
+	encodedAccessList := blockAccessList
 	// A stop after the execution must reach the tracer as an error, so an aborted attempt
 	// does not publish a successful record for a block this call will not store. A block a
 	// batch already stored under this claim is the exception: the execution is complete and
@@ -5005,7 +5013,7 @@ func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 b
 	proctime := time.Since(bstart)
 	log.Debug("Calculate new block", "number", block.Number(), "hash", block.Hash(), "uncles", len(block.Uncles()),
 		"txs", len(block.Transactions()), "gas", block.GasUsed(), "elapsed", common.PrettyDuration(time.Since(bstart)), "process", process)
-	result := &ResultProcessBlock{receipts: receipts, logs: logs, state: statedb, tradingState: tradingState, lendingState: lendingState, proctime: proctime, usedGas: usedGas}
+	result := &ResultProcessBlock{receipts: receipts, logs: logs, state: statedb, tradingState: tradingState, lendingState: lendingState, proctime: proctime, usedGas: usedGas, accessList: encodedAccessList}
 	if publishResult {
 		bc.resultProcess.Add(key, result)
 	}
@@ -5262,7 +5270,11 @@ func (bc *BlockChain) insertBlock(block *types.Block) (events []interface{}, coa
 			coalescedLogs = append(coalescedLogs, blockLogs...)
 			return events, coalescedLogs, nil
 		}
-		status, writeErr := bc.writeBlockWithState(block, result.receipts, result.state, result.tradingState, result.lendingState)
+		writeBlock := block
+		if result.accessList != nil {
+			writeBlock = block.WithAccessListUnsafe(result.accessList)
+		}
+		status, writeErr := bc.writeBlockWithState(writeBlock, result.receipts, result.state, result.tradingState, result.lendingState)
 		if writeErr != nil {
 			return events, coalescedLogs, writeErr
 		}

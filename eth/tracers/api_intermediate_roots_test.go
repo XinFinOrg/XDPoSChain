@@ -70,8 +70,8 @@ func replayIntermediateRoots(t *testing.T, backend *testBackend, config *params.
 		if err != nil {
 			t.Fatalf("failed to build the message of transaction %d: %v", i, err)
 		}
-		statedb.SetTxContext(tx.Hash(), i)
-		receipt, _, _, err := core.ApplyTransactionWithEVM(msg, core.NewGasPool(msg.GasLimit), statedb, block.Number(), block.Hash(), tx, evm, balance)
+		statedb.SetTxContext(tx.Hash(), i, uint32(i+1))
+		receipt, _, _, _, err := core.ApplyTransactionWithEVM(msg, core.NewGasPool(msg.GasLimit), statedb, block.Number(), block.Hash(), tx, evm, balance)
 		if err != nil {
 			t.Fatalf("replay of transaction %d failed: %v", i, err)
 		}
@@ -82,7 +82,7 @@ func replayIntermediateRoots(t *testing.T, backend *testBackend, config *params.
 	// transaction, exactly like chain generation does, and check the result against the
 	// root the block carries. Without this the expectation would only prove that the two
 	// replay paths agree with each other.
-	final, err := backend.engine.Finalize(backend.chain, block.Header(), statedb, statedb.Copy(), block.Transactions(), block.Uncles(), receipts)
+	final, err := backend.engine.Finalize(backend.chain, block.Header(), statedb, statedb.Copy(), block.Transactions(), block.Uncles(), receipts, nil)
 	if err != nil {
 		t.Fatalf("failed to finalise the replayed block: %v", err)
 	}

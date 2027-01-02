@@ -589,7 +589,7 @@ func TestEIP7708TransferForkGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create the state: %v", err)
 	}
-	sdb.SetTxContext(txHash, 0)
+	sdb.SetTxContext(txHash, 0, 1)
 	sdb.SetBalance(from, big.NewInt(4), tracing.BalanceChangeUnspecified)
 
 	Transfer(sdb, from, to, uint256.NewInt(1), &params.Rules{})

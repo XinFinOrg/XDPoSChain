@@ -36,7 +36,7 @@ func FuzzPrecompiledContracts(f *testing.F) {
 			return
 		}
 		inWant := string(input)
-		RunPrecompiledContract(nil, p, input, NewGasBudget(gas, 0), nil)
+		RunPrecompiledContract(nil, p, common.Address{}, input, NewGasBudget(gas, 0), nil)
 		if inHave := string(input); inWant != inHave {
 			t.Errorf("Precompiled %v modified input data", a)
 		}

@@ -574,7 +574,7 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 			// N.B: This should never happen while tracing canon blocks, only when tracing bad blocks.
 			return roots, nil
 		}
-		statedb.SetTxContext(tx.Hash(), i)
+		statedb.SetTxContext(tx.Hash(), i, uint32(i+1))
 		// Replay through the block processing entry point so routing, the coinbase owner fee
 		// and the historical balance bypass all match the block that is being traced. Every
 		// transaction gets a root, including the nonce-less ones that leave the state as is.
@@ -795,8 +795,8 @@ txloop:
 			failed = err
 			break txloop
 		}
-		statedb.SetTxContext(tx.Hash(), i)
-		if _, _, _, err := core.ApplyTransactionWithEVM(msg, core.NewGasPool(msg.GasLimit), statedb, header.Number, header.Hash(), tx, evm, balance); err != nil {
+		statedb.SetTxContext(tx.Hash(), i, uint32(i+1))
+		if _, _, _, _, err := core.ApplyTransactionWithEVM(msg, core.NewGasPool(msg.GasLimit), statedb, header.Number, header.Hash(), tx, evm, balance); err != nil {
 			failed = err
 			break txloop
 		}
@@ -1035,8 +1035,8 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 	}
 
 	// Call SetTxContext to clear out the statedb access list
-	statedb.SetTxContext(txctx.TxHash, txctx.TxIndex)
-	_, _, _, err = core.ApplyTransactionWithEVM(message, core.NewGasPool(message.GasLimit), statedb, vmctx.BlockNumber, txctx.BlockHash, tx, evm, balance)
+	statedb.SetTxContext(txctx.TxHash, txctx.TxIndex, uint32(txctx.TxIndex+1))
+	_, _, _, _, err = core.ApplyTransactionWithEVM(message, core.NewGasPool(message.GasLimit), statedb, vmctx.BlockNumber, txctx.BlockHash, tx, evm, balance)
 	if err != nil {
 		return nil, fmt.Errorf("tracing failed: %w", err)
 	}

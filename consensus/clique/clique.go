@@ -34,6 +34,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/misc"
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/core/types/bal"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/crypto/keccak"
@@ -167,6 +168,9 @@ func sigHash(header *types.Header) (hash common.Hash) {
 	}
 	if header.BaseFee != nil {
 		enc = append(enc, header.BaseFee)
+	}
+	if header.BlockAccessListHash != nil {
+		enc = append(enc, header.BlockAccessListHash)
 	}
 	if err := rlp.Encode(hasher, enc); err != nil {
 		panic("rlp.Encode fail: " + err.Error())
@@ -344,6 +348,9 @@ func (c *Clique) verifyCascadingFields(chain consensus.ChainReader, header *type
 	number := header.Number.Uint64()
 	if number == 0 {
 		return nil
+	}
+	if err := misc.VerifyBlockAccessListHash(chain.Config(), header); err != nil {
+		return err
 	}
 	// Ensure that the block's timestamp isn't too close to it's parent
 	var parent *types.Header
@@ -585,7 +592,10 @@ func (c *Clique) Prepare(chain consensus.ChainReader, header *types.Header) erro
 
 // Finalize implements consensus.Engine, ensuring no uncles are set, nor block
 // rewards given, and returns the final block.
-func (c *Clique) Finalize(chain consensus.ChainReader, header *types.Header, state vm.StateDB, parentState *state.StateDB, txs []*types.Transaction, uncles []*types.Header, receipts []*types.Receipt) (*types.Block, error) {
+func (c *Clique) Finalize(chain consensus.ChainReader, header *types.Header, state vm.StateDB, parentState *state.StateDB, txs []*types.Transaction, uncles []*types.Header, receipts []*types.Receipt, blockAccessList *bal.ConstructionBlockAccessList) (*types.Block, error) {
+	if blockAccessList != nil {
+		blockAccessList.Merge(state.Finalise(chain.Config().IsEIP158(header.Number)))
+	}
 	// No block rewards in PoA, so the state remains as is and uncles are dropped
 	header.Root = state.IntermediateRoot(chain.Config().IsEIP158(header.Number))
 	header.UncleHash = types.CalcUncleHash(nil)

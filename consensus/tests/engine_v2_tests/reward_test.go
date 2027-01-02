@@ -324,7 +324,7 @@ func TestFinalizeAfterUpgrade(t *testing.T) {
 	parentstatedb, err := blockchain.StateAt(header2699.Root)
 	assert.Nil(t, err)
 
-	blockAfterFinalize, err := adaptor.Finalize(blockchain, header2700, statedb, parentstatedb, nil, nil, nil)
+	blockAfterFinalize, err := adaptor.Finalize(blockchain, header2700, statedb, parentstatedb, nil, nil, nil, nil)
 	assert.Nil(t, err)
 
 	_, err = blockchain.WriteBlockWithState(blockAfterFinalize, nil, statedb, nil, nil)
