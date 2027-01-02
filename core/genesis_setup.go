@@ -133,6 +133,9 @@ func resolveSetupStoredConfigResult(db ethdb.Database, ghash common.Hash, stored
 	if err != nil {
 		return nil, nil, err
 	}
+	// The subnet names take no part in the semantic comparison, but the stored
+	// config is what XDPoS_networkInformation reports after a restart.
+	resolvedEqual = resolvedEqual && equalSubnetMetadata(storedCfg, newCfg)
 	writeResolvedConfig := (!resolvedEqual || persistResolvedConfig) && persistCanonical
 	writeOverrideMarker := state.legacyStoredOverride && !state.markerPresent
 	if writeResolvedConfig || writeOverrideMarker {
@@ -149,6 +152,13 @@ func resolveSetupStoredConfigResult(db ethdb.Database, ghash common.Hash, stored
 		logPersistedChainConfig(persistReason, ghash, newCfg, writeOverrideMarker)
 	}
 	return newCfg, nil, nil
+}
+
+func equalSubnetMetadata(a, b *params.ChainConfig) bool {
+	if a.XDPoS == nil || b.XDPoS == nil {
+		return a.XDPoS == b.XDPoS
+	}
+	return a.XDPoS.NetworkName == b.XDPoS.NetworkName && a.XDPoS.Denom == b.XDPoS.Denom
 }
 
 // loadStartupHead loads and validates startup head-header metadata from the database.

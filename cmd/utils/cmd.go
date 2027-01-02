@@ -259,8 +259,10 @@ func ImportChain(chain *core.BlockChain, fn string) error {
 			}
 			// A subnet batch spanning both a gap block and its epoch switch stops
 			// locally at the epoch switch after committing the gap block and its
-			// snapshot; advance past the committed prefix and continue.
-			if failindex > 0 && chain.Config().IsSubnet() && errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
+			// snapshot; advance past the committed prefix and continue. A batch
+			// consumed to its end failed to rebuild its stored ancestors instead,
+			// and has to be reported.
+			if failindex > 0 && failindex < len(missing) && chain.Config().IsSubnet() && errors.Is(err, consensus.ErrGapSnapshotUnavailable) {
 				missing = missing[failindex:]
 				continue
 			}

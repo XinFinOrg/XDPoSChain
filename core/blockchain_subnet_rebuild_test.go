@@ -31,7 +31,7 @@ import (
 func TestPrunedSegmentTd(t *testing.T) {
 	chain, blocks := newInsertChainTester(t, nil, 6, 3)
 	parent, batch := blocks[2].Header(), blocks[3:]
-	parentTd := chain.GetTd(parent.Hash(), parent.Number.Uint64())
+	parentTd := new(big.Int).Set(chain.GetTd(parent.Hash(), parent.Number.Uint64()))
 	withBatch := new(big.Int).Set(parentTd)
 	for _, block := range batch {
 		withBatch.Add(withBatch, block.Difficulty())
