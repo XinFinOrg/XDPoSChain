@@ -176,8 +176,10 @@ func AttachConsensusV1Hooks(adaptor *XDPoS.XDPoS, bc *core.BlockChain, chainConf
 				}
 				// Check signer signed?
 				for _, tx := range signingTxs {
-					blkHash := common.BytesToHash(tx.Data()[len(tx.Data())-32:])
-					from := *tx.From()
+					blkHash, from, ok := tx.SigningTxInfo()
+					if !ok {
+						continue
+					}
 					if mapBlockHash[blkHash] {
 						for j, addr := range penComebacks {
 							if from == addr {

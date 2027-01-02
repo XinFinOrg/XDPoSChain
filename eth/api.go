@@ -69,5 +69,5 @@ func (api *EthereumAPI) GetOwnerByCoinbase(ctx context.Context, coinbase common.
 	if err != nil {
 		return common.Address{}, err
 	}
-	return statedb.GetOwner(coinbase), nil
+	return statedb.GetCandidateOwner(coinbase), nil
 }

@@ -128,7 +128,7 @@ func newCandidateState(t *testing.T, candidates []common.Address, caps []*big.In
 // slot, such as 7 for the subnet validator contract.
 func newCandidateStateAt(t *testing.T, slot uint64, candidates []common.Address, caps []*big.Int) *state.StateDB {
 	t.Helper()
-	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+	statedb, err := state.NewWithChainConfig(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()), params.TestXDPoSMockChainConfig)
 	if err != nil {
 		t.Fatalf("create state: %v", err)
 	}
@@ -362,6 +362,19 @@ func TestBuildSnapshotFromStateRejectsEmptyCandidates(t *testing.T) {
 	}
 }
 
+func TestBuildSnapshotFromStateRejectsNilChainConfig(t *testing.T) {
+	if _, err := BuildSnapshotFromState(nil, 1350, common.Hash{0xaa}); !errors.Is(err, ErrMissingChainConfig) {
+		t.Fatalf("nil statedb err = %v, want ErrMissingChainConfig", err)
+	}
+	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+	if err != nil {
+		t.Fatalf("create state: %v", err)
+	}
+	if _, err := BuildSnapshotFromState(statedb, 1350, common.Hash{0xaa}); !errors.Is(err, ErrMissingChainConfig) {
+		t.Fatalf("nil chainConfig err = %v, want ErrMissingChainConfig", err)
+	}
+}
+
 // failingReadDB fails every read once armed, simulating a database whose trie
 // nodes are unreadable (partially pruned or corrupt voting contract storage).
 type failingReadDB struct {
@@ -390,7 +403,7 @@ func (db *failingReadDB) Has(key []byte) (bool, error) {
 // permanently mask the hole.
 func TestBuildSnapshotFromStateReturnsStateReadError(t *testing.T) {
 	disk := rawdb.NewMemoryDatabase()
-	statedb, err := state.New(types.EmptyRootHash, state.NewDatabase(disk))
+	statedb, err := state.NewWithChainConfig(types.EmptyRootHash, state.NewDatabase(disk), params.TestXDPoSMockChainConfig)
 	if err != nil {
 		t.Fatalf("create state: %v", err)
 	}
@@ -413,7 +426,7 @@ func TestBuildSnapshotFromStateReturnsStateReadError(t *testing.T) {
 
 	// Reopen the committed state over a database whose reads will fail.
 	db := &failingReadDB{Database: disk}
-	statedb, err = state.New(root, state.NewDatabase(db))
+	statedb, err = state.NewWithChainConfig(root, state.NewDatabase(db), params.TestXDPoSMockChainConfig)
 	if err != nil {
 		t.Fatalf("reopen state: %v", err)
 	}

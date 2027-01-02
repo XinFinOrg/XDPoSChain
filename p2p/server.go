@@ -1369,6 +1369,8 @@ func (srv *Server) setupConnWithIP(fd net.Conn, flags connFlag, dialDest *enode.
 	if err != nil {
 		if !c.is(inboundConn) {
 			markDialError(err)
+		} else {
+			markServeError(err)
 		}
 		c.close(err)
 	}
@@ -1388,7 +1390,7 @@ func (srv *Server) setupConn(c *conn, dialDest *enode.Node) error {
 	if dialDest != nil {
 		dialPubkey := new(ecdsa.PublicKey)
 		if err := dialDest.Load((*enode.Secp256k1)(dialPubkey)); err != nil {
-			err = errors.New("dial destination doesn't have a secp256k1 public key")
+			err = fmt.Errorf("%w: dial destination doesn't have a secp256k1 public key", errEncHandshakeError)
 			srv.log.Trace("Setting up connection failed", "addr", c.fd.RemoteAddr(), "conn", c.flags, "err", err)
 			return err
 		}
@@ -1398,7 +1400,7 @@ func (srv *Server) setupConn(c *conn, dialDest *enode.Node) error {
 	remoteNode, err := c.doEncHandshake(srv.PrivateKey)
 	if err != nil {
 		srv.log.Trace("Failed RLPx handshake", "addr", c.fd.RemoteAddr(), "conn", c.flags, "err", err)
-		return err
+		return fmt.Errorf("%w: %w", errEncHandshakeError, err)
 	}
 	if dialDest != nil {
 		c.node = dialDest

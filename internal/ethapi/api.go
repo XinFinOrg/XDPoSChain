@@ -1200,7 +1200,7 @@ func applyMessage(ctx context.Context, b Backend, args TransactionArgs, state *s
 	if err := args.CallDefaults(available, blockContext.BaseFee, b.ChainConfig().ChainID); err != nil {
 		return nil, err
 	}
-	msg := args.ToMessage(b, header.BaseFee, true)
+	msg := args.ToMessage(b, header.BaseFee, true).SkipExecutionGasCapCheck()
 	msg.BalanceTokenFee = new(big.Int).SetUint64(msg.GasLimit)
 	msg.BalanceTokenFee.Mul(msg.BalanceTokenFee, msg.GasPrice)
 	// Lower the basefee to 0 to avoid breaking EVM
@@ -2590,8 +2590,14 @@ func GetSignersFromBlocks(b Backend, blockNumber uint64, blockHash common.Hash, 
 				}
 			}
 			for _, signtx := range signTxs {
-				blkHash := common.BytesToHash(signtx.Data()[len(signtx.Data())-32:])
-				from, _ := types.Sender(signer, signtx)
+				_, blkHash, ok := types.ParseSignTxPayload(signtx.Data())
+				if !ok {
+					continue
+				}
+				from, err := types.Sender(signer, signtx)
+				if err != nil {
+					continue
+				}
 				if blkHash == blockHash && mapMN[from] {
 					addrs = append(addrs, from)
 					delete(mapMN, from)

@@ -184,8 +184,10 @@ func AttachConsensusV2Hooks(adaptor *XDPoS.XDPoS, bc *core.BlockChain, chainConf
 					// Check signer signed?
 					// TODO: check here needs dedup?
 					for _, tx := range signingTxs {
-						blkHash := common.BytesToHash(tx.Data()[len(tx.Data())-32:])
-						from := *tx.From()
+						blkHash, from, ok := tx.SigningTxInfo()
+						if !ok {
+							continue
+						}
 						if mapBlockHash[blkHash] {
 							for j, addr := range penComebacks {
 								if from == addr {
@@ -264,8 +266,10 @@ func AttachConsensusV2Hooks(adaptor *XDPoS.XDPoS, bc *core.BlockChain, chainConf
 					}
 					// Count the distinct signed blocks of each signer.
 					for _, tx := range signingTxs {
-						blkHash := common.BytesToHash(tx.Data()[len(tx.Data())-32:])
-						from := *tx.From()
+						blkHash, from, ok := tx.SigningTxInfo()
+						if !ok {
+							continue
+						}
 						if !mapBlockHash[blkHash] {
 							continue
 						}
@@ -604,8 +608,10 @@ func GetSigningTxCount(c *XDPoS.XDPoS, chain consensus.ChainReader, header *type
 			signingTxs = c.CacheSigningTxs(h.Hash(), block.Transactions())
 		}
 		for _, tx := range signingTxs {
-			blkHash := common.BytesToHash(tx.Data()[len(tx.Data())-32:])
-			from := *tx.From()
+			blkHash, from, ok := tx.SigningTxInfo()
+			if !ok {
+				continue
+			}
 			data[blkHash] = append(data[blkHash], from)
 		}
 		// prevent overflow

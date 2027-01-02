@@ -357,7 +357,7 @@ func (args *TransactionArgs) ToMessage(b AccountBackend, baseFee *big.Int, skipN
 			}
 		}
 	}
-	return &core.Message{
+	msg := &core.Message{
 		From:                  addr,
 		To:                    args.To,
 		Value:                 (*big.Int)(args.Value),
@@ -369,9 +369,11 @@ func (args *TransactionArgs) ToMessage(b AccountBackend, baseFee *big.Int, skipN
 		Data:                  args.data(),
 		AccessList:            accessList,
 		SetCodeAuthorizations: args.AuthorizationList,
-		SkipNonceChecks:       skipNonceCheck,
-		SkipTransactionChecks: true,
 	}
+	if skipNonceCheck {
+		msg.SkipNonceCheck()
+	}
+	return msg.SkipEOACheck().SkipGasLimitCapCheck()
 }
 
 // ToTransaction converts the arguments to a transaction.

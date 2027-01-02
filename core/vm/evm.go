@@ -319,11 +319,7 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 	exitGas := gas.Exit(err)
 	if err != nil {
 		evm.StateDB.RevertToSnapshot(snapshot)
-		if err != ErrExecutionReverted {
-			if evm.Config.Tracer.HasGasHook() {
-				evm.Config.Tracer.EmitGasChange(gas.AsTracing(), exitGas.AsTracing(), tracing.GasChangeCallFailedExecution)
-			}
-		}
+		evm.traceFrameExit(gas, exitGas, err)
 		// TODO: consider clearing up unused snapshots:
 		//} else {
 		//	evm.StateDB.DiscardSnapshot(snapshot)
@@ -374,11 +370,7 @@ func (evm *EVM) CallCode(caller common.Address, addr common.Address, input []byt
 	exitGas := gas.Exit(err)
 	if err != nil {
 		evm.StateDB.RevertToSnapshot(snapshot)
-		if err != ErrExecutionReverted {
-			if evm.Config.Tracer.HasGasHook() {
-				evm.Config.Tracer.EmitGasChange(gas.AsTracing(), exitGas.AsTracing(), tracing.GasChangeCallFailedExecution)
-			}
-		}
+		evm.traceFrameExit(gas, exitGas, err)
 	}
 	return ret, exitGas, err
 }
@@ -419,11 +411,7 @@ func (evm *EVM) DelegateCall(originCaller common.Address, caller common.Address,
 	exitGas := gas.Exit(err)
 	if err != nil {
 		evm.StateDB.RevertToSnapshot(snapshot)
-		if err != ErrExecutionReverted {
-			if evm.Config.Tracer.HasGasHook() {
-				evm.Config.Tracer.EmitGasChange(gas.AsTracing(), exitGas.AsTracing(), tracing.GasChangeCallFailedExecution)
-			}
-		}
+		evm.traceFrameExit(gas, exitGas, err)
 	}
 	return ret, exitGas, err
 }
@@ -484,13 +472,23 @@ func (evm *EVM) StaticCall(caller common.Address, addr common.Address, input []b
 	exitGas := gas.Exit(err)
 	if err != nil {
 		evm.StateDB.RevertToSnapshot(snapshot)
-		if err != ErrExecutionReverted {
-			if evm.Config.Tracer.HasGasHook() {
-				evm.Config.Tracer.EmitGasChange(gas.AsTracing(), exitGas.AsTracing(), tracing.GasChangeCallFailedExecution)
-			}
-		}
+		evm.traceFrameExit(gas, exitGas, err)
 	}
 	return ret, exitGas, err
+}
+
+// traceFrameExit reports the budget change a failing frame applies on its way out:
+// a halt burns the gas left, a revert refills the state-gas its rolled back state
+// creations had paid for. Pre-EIP-8037 a revert moves nothing and stays silent.
+func (evm *EVM) traceFrameExit(gas, exitGas GasBudget, err error) {
+	if !evm.Config.Tracer.HasGasHook() {
+		return
+	}
+	if err != ErrExecutionReverted {
+		evm.Config.Tracer.EmitGasChange(gas.AsTracing(), exitGas.AsTracing(), tracing.GasChangeCallFailedExecution)
+	} else if gas != exitGas {
+		evm.Config.Tracer.EmitGasChange(gas.AsTracing(), exitGas.AsTracing(), tracing.GasChangeRefundRevertedState)
+	}
 }
 
 // create creates a new contract using code as deployment code.
@@ -584,11 +582,7 @@ func (evm *EVM) create(caller common.Address, code []byte, gas GasBudget, value 
 		evm.StateDB.RevertToSnapshot(snapshot)
 
 		exit := contract.Gas.Exit(err)
-		if err != ErrExecutionReverted {
-			if evm.Config.Tracer.HasGasHook() {
-				evm.Config.Tracer.EmitGasChange(contract.Gas.AsTracing(), exit.AsTracing(), tracing.GasChangeCallFailedExecution)
-			}
-		}
+		evm.traceFrameExit(contract.Gas, exit, err)
 		return ret, address, exit, false, err
 	}
 	// Either success, or pre-Homestead ErrCodeStoreOutOfGas (gas preserved).
@@ -690,9 +684,7 @@ func (evm *EVM) ChainConfig() *params.ChainConfig { return evm.chainConfig }
 
 func (evm *EVM) captureBegin(depth int, typ OpCode, from common.Address, to common.Address, input []byte, startGas GasBudget, value *big.Int) {
 	tracer := evm.Config.Tracer
-	if tracer.OnEnter != nil {
-		tracer.OnEnter(depth, byte(typ), from, to, input, startGas.ExecutionGas, value)
-	}
+	tracer.EmitEnter(depth, byte(typ), from, to, input, startGas.AsTracing(), value)
 	if tracer.HasGasHook() {
 		tracer.EmitGasChange(tracing.Gas{}, startGas.AsTracing(), tracing.GasChangeCallInitialBalance)
 	}
@@ -710,9 +702,7 @@ func (evm *EVM) captureEnd(depth int, startGas GasBudget, leftOverGas GasBudget,
 	if !evm.chainRules.IsHomestead && errors.Is(err, ErrCodeStoreOutOfGas) {
 		reverted = false
 	}
-	if tracer.OnExit != nil {
-		tracer.OnExit(depth, ret, startGas.ExecutionGas-leftOverGas.ExecutionGas, VMErrorFromErr(err), reverted)
-	}
+	tracer.EmitExit(depth, ret, startGas.AsTracing(), leftOverGas.AsTracing(), VMErrorFromErr(err), reverted)
 }
 
 // CaptureTopFrameHalt emits a balanced top-level frame for a transaction that
@@ -720,22 +710,28 @@ func (evm *EVM) captureEnd(depth int, startGas GasBudget, leftOverGas GasBudget,
 // charge cannot be paid. The frame is entered with entryGas and exits with
 // exitGas, so live tracers always see one top-level OnEnter/OnExit pair.
 func (evm *EVM) CaptureTopFrameHalt(typ OpCode, from common.Address, to common.Address, input []byte, entryGas, exitGas GasBudget, value *big.Int, err error) {
-	if evm.Config.Tracer == nil {
+	tracer := evm.Config.Tracer
+	if tracer == nil {
 		return
 	}
-	evm.captureBegin(0, typ, from, to, input, entryGas, value)
-	// Compare tracing balances; usage counters can differ even when balances match.
-	if evm.Config.Tracer.HasGasHook() {
-		// Report the state rollback separately from the execution-gas burn.
-		rolledBack := tracing.Gas{Execution: entryGas.ExecutionGas, State: exitGas.StateGas}
-		if prior := entryGas.AsTracing(); prior != rolledBack {
-			evm.Config.Tracer.EmitGasChange(prior, rolledBack, tracing.GasChangeRefundRevertedState)
-		}
-		if rolledBack.Execution != exitGas.ExecutionGas {
-			evm.Config.Tracer.EmitGasChange(rolledBack, exitGas.AsTracing(), tracing.GasChangeCallFailedExecution)
-		}
+	entry := entryGas.AsTracing()
+	exit := exitGas.AsTracing()
+	if entry != (tracing.Gas{}) {
+		tracer.EmitGasChange(entry, tracing.Gas{}, tracing.GasChangeTxGasForwarded)
 	}
-	evm.captureEnd(0, entryGas, exitGas, nil, err)
+	tracer.EmitEnter(0, byte(typ), from, to, input, entry, value)
+	tracer.EmitGasChange(tracing.Gas{}, entry, tracing.GasChangeCallInitialBalance)
+	if entry != exit {
+		tracer.EmitGasChange(entry, exit, tracing.GasChangeCallFailedExecution)
+	}
+	handover := !exitGas.IsZero()
+	if handover {
+		tracer.EmitGasChange(exit, tracing.Gas{}, tracing.GasChangeCallLeftOverReturned)
+	}
+	tracer.EmitExit(0, nil, entry, exit, VMErrorFromErr(err), true)
+	if handover {
+		tracer.EmitGasChange(tracing.Gas{}, exit, tracing.GasChangeCallLeftOverRefunded)
+	}
 }
 
 // GetVMContext provides context about the block being executed as well as state

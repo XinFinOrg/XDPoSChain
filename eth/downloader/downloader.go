@@ -2749,7 +2749,7 @@ func (d *Downloader) generatePivotGapSnapshot(header *types.Header) error {
 		if !ok {
 			return fmt.Errorf("subnet gap pivot %d (%s): chain cannot derive snapshot from local history", header.Number, header.Hash().Hex())
 		}
-		statedb, err := state.New(header.Root, state.NewDatabase(d.stateDB))
+		statedb, err := state.NewWithChainConfig(header.Root, state.NewDatabase(d.stateDB), chainCfg)
 		if err != nil {
 			log.Error("Failed to create state for gap pivot snapshot", "number", header.Number, "root", header.Root, "err", err)
 			return err
@@ -2898,7 +2898,7 @@ func (d *Downloader) branchFrom(base, head *types.Header) []common.Hash {
 // storeGapSnapshot opens the already-synced state trie at root and persists
 // the derived V2 masternode snapshot for the gap block.
 func (d *Downloader) storeGapSnapshot(number uint64, hash, root common.Hash, pivot *types.Header) error {
-	statedb, err := state.New(root, state.NewDatabase(d.stateDB))
+	statedb, err := state.NewWithChainConfig(root, state.NewDatabase(d.stateDB), d.blockchain.Config())
 	if err != nil {
 		log.Error("Failed to create state for gap pivot snapshot", "number", number, "root", root, "err", err)
 		return err

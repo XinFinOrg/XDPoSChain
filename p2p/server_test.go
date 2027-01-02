@@ -24,6 +24,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/internal/testlog"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/metrics"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 	"github.com/XinFinOrg/XDPoSChain/p2p/rlpx"
@@ -602,6 +604,9 @@ func TestServerSetupConn(t *testing.T) {
 			if !errors.Is(test.tt.closeErr, test.wantCloseErr) {
 				t.Errorf("test %d: close error mismatch: got %q, want %q", i, test.tt.closeErr, test.wantCloseErr)
 			}
+			if test.tt.encHandshakeErr != nil && !errors.Is(test.tt.closeErr, errEncHandshakeError) {
+				t.Errorf("test %d: close error %q does not wrap %q", i, test.tt.closeErr, errEncHandshakeError)
+			}
 			if test.tt.calls != test.wantCalls {
 				t.Errorf("test %d: calls mismatch: got %q, want %q", i, test.tt.calls, test.wantCalls)
 			}
@@ -894,4 +899,118 @@ func TestServerStartQUICBindFailure(t *testing.T) {
 	}
 	// Stop must be a safe no-op.
 	srv.Stop()
+}
+
+func TestMain(m *testing.M) {
+	metrics.Enable()
+	os.Exit(m.Run())
+}
+
+func TestServerSetupConnDialEncHandshakeMetric(t *testing.T) {
+	srvkey := newkey()
+	clientpub := &newkey().PublicKey
+	encErr := errors.New("read error")
+
+	newServer := func(t *testing.T, tt *setupTransport) *Server {
+		t.Helper()
+		cfg := Config{
+			PrivateKey:  srvkey,
+			MaxPeers:    10,
+			NoDial:      true,
+			NoDiscovery: true,
+			Protocols:   []Protocol{discard},
+			Logger:      testlog.Logger(t, log.LvlTrace),
+		}
+		srv := &Server{
+			Config:       cfg,
+			newTransport: func(fd net.Conn, dialDest *ecdsa.PublicKey) transport { return tt },
+			log:          cfg.Logger,
+		}
+		if err := srv.Start(); err != nil {
+			t.Fatalf("couldn't start server: %v", err)
+		}
+		t.Cleanup(srv.Stop)
+		return srv
+	}
+
+	t.Run("doEncHandshake error increments dialEncHandshakeError", func(t *testing.T) {
+		tt := &setupTransport{pubkey: clientpub, encHandshakeErr: encErr}
+		srv := newServer(t, tt)
+		p1, p2 := net.Pipe()
+		defer p1.Close()
+		defer p2.Close()
+
+		before := dialEncHandshakeError.Snapshot().Count()
+		err := srv.SetupConn(p1, dynDialedConn, enode.NewV4(clientpub, nil, 0, 0))
+		if !errors.Is(err, errEncHandshakeError) {
+			t.Fatalf("SetupConn error %q does not wrap errEncHandshakeError", err)
+		}
+		if !errors.Is(err, encErr) {
+			t.Fatalf("SetupConn error %q does not preserve underlying error %q", err, encErr)
+		}
+		if got := dialEncHandshakeError.Snapshot().Count(); got != before+1 {
+			t.Fatalf("dialEncHandshakeError count = %d, want %d", got, before+1)
+		}
+	})
+
+	t.Run("inbound doEncHandshake error does not increment dialEncHandshakeError", func(t *testing.T) {
+		tt := &setupTransport{pubkey: clientpub, encHandshakeErr: encErr}
+		srv := newServer(t, tt)
+		p1, p2 := net.Pipe()
+		defer p1.Close()
+		defer p2.Close()
+
+		before := dialEncHandshakeError.Snapshot().Count()
+		err := srv.SetupConn(p1, inboundConn, nil)
+		if !errors.Is(err, errEncHandshakeError) {
+			t.Fatalf("SetupConn error %q does not wrap errEncHandshakeError", err)
+		}
+		if got := dialEncHandshakeError.Snapshot().Count(); got != before {
+			t.Fatalf("dialEncHandshakeError count = %d, want %d for inbound conn", got, before)
+		}
+	})
+
+	t.Run("doEncHandshake DiscReason stays extractable via errors.As", func(t *testing.T) {
+		tt := &setupTransport{pubkey: clientpub, encHandshakeErr: DiscTooManyPeers}
+		srv := newServer(t, tt)
+		p1, p2 := net.Pipe()
+		defer p1.Close()
+		defer p2.Close()
+
+		beforeTooMany := dialTooManyPeers.Snapshot().Count()
+		beforeEnc := dialEncHandshakeError.Snapshot().Count()
+		err := srv.SetupConn(p1, dynDialedConn, enode.NewV4(clientpub, nil, 0, 0))
+		var reason DiscReason
+		if !errors.As(err, &reason) || reason != DiscTooManyPeers {
+			t.Fatalf("SetupConn error %q did not preserve DiscTooManyPeers", err)
+		}
+		if !errors.Is(err, errEncHandshakeError) {
+			t.Fatalf("SetupConn error %q does not wrap errEncHandshakeError", err)
+		}
+		if got := dialTooManyPeers.Snapshot().Count(); got != beforeTooMany+1 {
+			t.Fatalf("dialTooManyPeers count = %d, want %d", got, beforeTooMany+1)
+		}
+		if got := dialEncHandshakeError.Snapshot().Count(); got != beforeEnc {
+			t.Fatalf("dialEncHandshakeError count = %d, want %d (DiscReason takes precedence)", got, beforeEnc)
+		}
+	})
+
+	t.Run("missing secp256k1 pubkey increments dialEncHandshakeError", func(t *testing.T) {
+		tt := &setupTransport{pubkey: clientpub}
+		srv := newServer(t, tt)
+		p1, p2 := net.Pipe()
+		defer p1.Close()
+		defer p2.Close()
+
+		var rec enr.Record
+		noKeyNode := enode.SignNull(&rec, randomID())
+		before := dialEncHandshakeError.Snapshot().Count()
+		err := srv.SetupConn(p1, dynDialedConn, noKeyNode)
+		if !errors.Is(err, errEncHandshakeError) {
+			t.Fatalf("SetupConn error %q does not wrap errEncHandshakeError", err)
+		}
+		if got := dialEncHandshakeError.Snapshot().Count(); got != before+1 {
+			t.Fatalf("dialEncHandshakeError count = %d, want %d", got, before+1)
+		}
+	})
 }

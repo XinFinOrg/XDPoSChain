@@ -572,9 +572,157 @@ func TestUDPv5_findnodeCall(t *testing.T) {
 	if !reflect.DeepEqual(response, nodes) {
 		t.Fatalf("wrong nodes in response")
 	}
+}
 
-	// TODO: check invalid IPs
-	// TODO: check invalid/unsigned record
+func TestUDPv5_requestENRWithoutAddress(t *testing.T) {
+	testshort.Skip(t)
+	test := newUDPV5Test(t)
+	defer test.close()
+
+	test.pipe.mu.Lock()
+	queued := len(test.pipe.queue)
+	test.pipe.mu.Unlock()
+
+	node := enode.NewV4(&newkey().PublicKey, nil, 30303, 30303).WithHostname("bootnode.example")
+	if _, err := test.udp.RequestENR(node); !errors.Is(err, errNoAddress) {
+		t.Fatalf("RequestENR error: have %v, want %v", err, errNoAddress)
+	}
+
+	test.pipe.mu.Lock()
+	sent := len(test.pipe.queue) - queued
+	test.pipe.mu.Unlock()
+	if sent != 0 {
+		t.Fatalf("%d packets were sent to a node without an address", sent)
+	}
+}
+
+// BadIdentityScheme mocks an identity scheme not supported by the test node.
+type BadIdentityScheme struct{}
+
+func (s BadIdentityScheme) Verify(r *enr.Record, sig []byte) error { return nil }
+func (s BadIdentityScheme) NodeAddr(r *enr.Record) []byte {
+	var id enode.ID
+	r.Load(enr.WithEntry("badaddr", &id))
+	return id[:]
+}
+
+// This test covers invalid NODES responses for the FINDNODE call in a single table-driven test.
+func TestUDPv5_findnodeCall_InvalidNodes(t *testing.T) {
+	t.Parallel()
+	test := newUDPV5Test(t)
+	defer test.close()
+
+	// Build a v4 record with an empty signature, a valid endpoint and the
+	// requested distance matching its ID.
+	var signedV4 enr.Record
+	signedV4.Set(enr.IP(intIP(1)))
+	signedV4.Set(enr.UDP(30303))
+	if err := enode.SignV4(&signedV4, test.localkey); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := rlp.EncodeToBytes(&signedV4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var elems []rlp.RawValue
+	if err := rlp.DecodeBytes(raw, &elems); err != nil {
+		t.Fatal(err)
+	}
+	emptySig, err := rlp.EncodeToBytes([]byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	elems[0] = emptySig
+	raw, err = rlp.EncodeToBytes(elems)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unsignedV4 enr.Record
+	if err := rlp.DecodeBytes(raw, &unsignedV4); err != nil {
+		t.Fatal(err)
+	}
+
+	remote := test.getNode(test.remotekey, test.remoteaddr).Node()
+	for i, tt := range []struct {
+		name     string
+		ip       enr.Entry
+		port     enr.Entry
+		sign     func(r *enr.Record, id enode.ID) *enode.Node
+		record   *enr.Record
+		distance int
+	}{
+		{
+			name: "invalid ip (unspecified 0.0.0.0)",
+			ip:   enr.IP(net.IPv4zero),
+		},
+		{
+			name: "invalid udp port (<=1024)",
+			port: enr.UDP(1024),
+		},
+		{
+			name: "invalid record, unsupported identity scheme",
+			sign: func(r *enr.Record, id enode.ID) *enode.Node {
+				r.Set(enr.ID("bad"))
+				r.Set(enr.WithEntry("badaddr", id))
+				r.SetSig(BadIdentityScheme{}, []byte{})
+				n, _ := enode.New(BadIdentityScheme{}, r)
+				return n
+			},
+		},
+		{
+			name:     "invalid record, empty v4 signature",
+			record:   &unsignedV4,
+			distance: enode.LogDist(remote.ID(), enode.PubkeyToIDV4(&test.localkey.PublicKey)),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Build ENR node for test.
+			var (
+				distance = 230
+				id       = idAtDistance(remote.ID(), distance)
+				r        enr.Record
+			)
+			if tt.record != nil {
+				distance = tt.distance
+				r = *tt.record
+			} else {
+				r.Set(enr.IP(intIP(i)))
+				if tt.ip != nil {
+					r.Set(tt.ip)
+				}
+				r.Set(enr.UDP(30303))
+				if tt.port != nil {
+					r.Set(tt.port)
+				}
+				r = *enode.SignNull(&r, id).Record()
+				if tt.sign != nil {
+					r = *tt.sign(&r, id).Record()
+				}
+			}
+
+			// Launch findnode request.
+			var (
+				done = make(chan error, 1)
+				got  []*enode.Node
+			)
+			go func() {
+				var err error
+				got, err = test.udp.findnode(remote, []uint{uint(distance)})
+				done <- err
+			}()
+
+			// Handle request.
+			test.waitPacketOut(func(p *v5wire.Findnode, _ *net.UDPAddr, _ v5wire.Nonce) {
+				test.packetIn(&v5wire.Nodes{ReqID: p.ReqID, RespCount: 1, Nodes: []*enr.Record{&r}})
+			})
+			if err := <-done; err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(got) != 0 {
+				t.Fatalf("expected 0 nodes, got %d", len(got))
+			}
+		})
+	}
 }
 
 // This test checks that pending calls are re-sent when a handshake happens.

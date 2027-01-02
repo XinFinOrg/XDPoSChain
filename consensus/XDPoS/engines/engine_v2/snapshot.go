@@ -281,6 +281,10 @@ type GapStateReader interface {
 // state yields no masternode candidates.
 var ErrNoCandidates = errors.New("no masternode candidates in state")
 
+// ErrMissingChainConfig is returned by the gap snapshot builders when statedb
+// is nil or has no attached chain config.
+var ErrMissingChainConfig = errors.New("missing chain config in state")
+
 // BuildSnapshotFromState derives a gap block snapshot from the state committed
 // at that block. The ordering must stay identical to the one
 // core.BlockChain.UpdateM1At applies for the v1 era: a different equal-stake
@@ -288,6 +292,9 @@ var ErrNoCandidates = errors.New("no masternode candidates in state")
 // Downloader.generateSnapshot must delegate here instead of reimplementing the
 // derivation.
 func BuildSnapshotFromState(statedb *state.StateDB, number uint64, hash common.Hash) (*SnapshotV2, error) {
+	if statedb == nil || statedb.ChainConfig() == nil {
+		return nil, ErrMissingChainConfig
+	}
 	return buildSnapshotFromCandidates(statedb, statedb.GetCandidates(), number, hash)
 }
 
@@ -324,6 +331,9 @@ var ErrTooManySubnetPenalties = errors.New("too many subnet next-epoch penalties
 // BuildSubnetSnapshotFromState and XDPoS_v2.BuildGapSnapshot, go through here so
 // the producer and the receivers apply the same bound.
 func buildSubnetSnapshot(statedb *state.StateDB, number uint64, hash common.Hash) (*SnapshotV2, error) {
+	if statedb == nil || statedb.ChainConfig() == nil {
+		return nil, ErrMissingChainConfig
+	}
 	candidates := statedb.GetSubnetCandidates()
 	if len(candidates) > types.MaxHeaderAddresses {
 		return nil, fmt.Errorf("%w: gap block %d (%s) has %d, limit %d", ErrTooManySubnetCandidates, number, hash.Hex(), len(candidates), types.MaxHeaderAddresses)

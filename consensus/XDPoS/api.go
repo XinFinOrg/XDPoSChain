@@ -918,8 +918,10 @@ func (api *API) GetSigningTxCountByEpoch(epochBlockNum rpc.BlockNumber) (map[com
 			signingTxs = api.XDPoS.CacheSigningTxs(h.Hash(), block.Transactions())
 		}
 		for _, tx := range signingTxs {
-			blkHash := common.BytesToHash(tx.Data()[len(tx.Data())-32:])
-			from := *tx.From()
+			blkHash, from, ok := tx.SigningTxInfo()
+			if !ok {
+				continue
+			}
 			sigData[blkHash] = append(sigData[blkHash], from)
 		}
 		return nil

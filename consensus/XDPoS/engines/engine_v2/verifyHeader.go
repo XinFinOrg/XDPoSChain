@@ -191,7 +191,12 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 			log.Warn("[verifyHeader] Penalties shall not have values in non-epochSwitch block", "Hash", header.Hash(), "Number", header.Number, "header.Penalties", header.Penalties)
 			return utils.ErrInvalidFieldInNonEpochSwitch
 		}
-		masterNodes = x.GetMasternodes(chain, header)
+		epochSwitchInfo, err := x.getEpochSwitchInfo(chain, parents, header.ParentHash)
+		if err != nil {
+			log.Error("[verifyHeader] error when getting epoch switch info", "Hash", header.Hash(), "Number", header.Number, "Error", err)
+			return err
+		}
+		masterNodes = epochSwitchInfo.Masternodes
 	}
 
 	verified, validatorAddress, err := verifySignature(sigHash(header), header.Validator, masterNodes, nil)

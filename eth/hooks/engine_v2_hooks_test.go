@@ -8,9 +8,11 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
@@ -190,5 +192,100 @@ func TestGetSigningTxCountFailsOnMissingHeader(t *testing.T) {
 	_, _, _, err = GetSigningTxCount(engine, chain, header, nil)
 	if !errors.Is(err, consensus.ErrMissingHistoryBlock) {
 		t.Fatalf("err = %v, want %v", err, consensus.ErrMissingHistoryBlock)
+	}
+}
+
+func TestGetSigningTxCountSkipsUnsignedSigningTx(t *testing.T) {
+	config := params.TestXDPoSMockChainConfig.Clone()
+	config.XDPoS.Epoch = 30
+	config.XDPoS.Gap = 15
+	config.XDPoS.V2.SwitchEpoch = 30
+	config.XDPoS.V2.SwitchBlock = big.NewInt(900)
+
+	engine, err := XDPoS.New(config, rawdb.NewMemoryDatabase())
+	if err != nil {
+		t.Fatalf("failed to create XDPoS engine: %v", err)
+	}
+	t.Cleanup(func() { _ = engine.Close() })
+
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("failed to generate signer key: %v", err)
+	}
+	validSigner := crypto.PubkeyToAddress(key.PublicKey)
+	var zeroAddr common.Address
+
+	// Build headers 30..90 so GetSigningTxCount walks two epoch switches (60 and 30)
+	// and reaches the signer aggregation loop over rewarded epoch [31, 59], which
+	// contains one MergeSignRange slot at block 45. Include the zero address in the
+	// checkpoint masternode set so an unsigned tx falling back to common.Address{}
+	// would be credited if SigningTxInfo did not skip it.
+	checkpointExtra := make([]byte, 0, utils.ExtraVanity+2*common.AddressLength+utils.ExtraSeal)
+	checkpointExtra = append(checkpointExtra, make([]byte, utils.ExtraVanity)...)
+	checkpointExtra = append(checkpointExtra, validSigner[:]...)
+	checkpointExtra = append(checkpointExtra, zeroAddr[:]...)
+	checkpointExtra = append(checkpointExtra, make([]byte, utils.ExtraSeal)...)
+
+	headersByNum := make(map[uint64]*types.Header, 61)
+	headersByHash := make(map[common.Hash]*types.Header, 61)
+	var parentHash common.Hash
+	for n := uint64(30); n <= 90; n++ {
+		h := &types.Header{
+			Number:     new(big.Int).SetUint64(n),
+			ParentHash: parentHash,
+		}
+		if n == 30 {
+			h.Extra = checkpointExtra
+		}
+		headersByNum[n] = h
+		headersByHash[h.Hash()] = h
+		parentHash = h.Hash()
+	}
+
+	chain := &missingBodyChain{config: config, headers: headersByHash}
+	target := headersByNum[45]
+	signData := append([]byte{}, common.FromHex(common.SignMethod)...)
+	signData = append(signData, common.LeftPadBytes(target.Number.Bytes(), 32)...)
+	signData = append(signData, common.LeftPadBytes(target.Hash().Bytes(), 32)...)
+
+	unsigned := types.NewTransaction(0, common.BlockSignersBinary, big.NewInt(0), 200_000, big.NewInt(0), signData)
+	validUnsigned := types.NewTransaction(1, common.BlockSignersBinary, big.NewInt(0), 200_000, big.NewInt(0), signData)
+	validSigned, err := types.SignTx(validUnsigned, types.NewEIP155Signer(config.ChainID), key)
+	if err != nil {
+		t.Fatalf("failed to sign tx: %v", err)
+	}
+
+	for n := uint64(31); n <= 89; n++ {
+		if n == 46 {
+			cached := engine.CacheSigningTxs(headersByNum[n].Hash(), []*types.Transaction{unsigned, validSigned})
+			if len(cached) != 2 {
+				t.Fatalf("precondition: expected 2 cached signing txs, got %d", len(cached))
+			}
+			continue
+		}
+		engine.CacheSigningTxs(headersByNum[n].Hash(), nil)
+	}
+
+	signers, signSlots, _, err := GetSigningTxCount(engine, chain, headersByNum[90], nil)
+	if err != nil {
+		t.Fatalf("GetSigningTxCount returned unexpected error on unsigned cached sign tx: %v", err)
+	}
+	if signSlots != 1 {
+		t.Fatalf("signSlots = %d, want 1", signSlots)
+	}
+	mnSigners := signers[MasterNodeBeneficiary]
+	if len(mnSigners) != 1 {
+		t.Fatalf("expected 1 credited masternode signer, got %d (%v)", len(mnSigners), mnSigners)
+	}
+	if got := mnSigners[validSigner]; got == nil || got.Sign != 1 {
+		t.Fatalf("valid signer %s credit = %+v, want Sign=1", validSigner.Hex(), got)
+	}
+	if _, credited := mnSigners[zeroAddr]; credited {
+		t.Fatal("unsigned signing tx unexpectedly credited zero address")
+	}
+	for _, beneficiary := range []Beneficiary{ProtectorNodeBeneficiary, ObserverNodeBeneficiary} {
+		if len(signers[beneficiary]) != 0 {
+			t.Fatalf("expected 0 credited signers for beneficiary %v, got %d", beneficiary, len(signers[beneficiary]))
+		}
 	}
 }

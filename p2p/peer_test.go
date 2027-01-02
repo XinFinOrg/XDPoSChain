@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/metrics"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 )
@@ -61,22 +62,22 @@ func uintID(i uint16) enode.ID {
 // newNode creates a node record with the given address.
 func newNode(id enode.ID, addr string) *enode.Node {
 	var r enr.Record
-	if addr != "" {
-		// Set the port if present.
-		if strings.Contains(addr, ":") {
-			hs, ps, err := net.SplitHostPort(addr)
-			if err != nil {
-				panic(fmt.Errorf("invalid address %q", addr))
-			}
-			port, err := strconv.Atoi(ps)
-			if err != nil {
-				panic(fmt.Errorf("invalid port in %q", addr))
-			}
-			r.Set(enr.TCP(port))
-			r.Set(enr.UDP(port))
-			addr = hs
+	// Set the port if present.
+	if strings.Contains(addr, ":") {
+		hs, ps, err := net.SplitHostPort(addr)
+		if err != nil {
+			panic(fmt.Errorf("invalid address %q", addr))
 		}
-		// Set the IP.
+		port, err := strconv.Atoi(ps)
+		if err != nil {
+			panic(fmt.Errorf("invalid port in %q", addr))
+		}
+		r.Set(enr.TCP(port))
+		r.Set(enr.UDP(port))
+		addr = hs
+	}
+	// Set the IP.
+	if addr != "" {
 		ip := net.ParseIP(addr)
 		if ip == nil {
 			panic(fmt.Errorf("invalid IP %q", addr))
@@ -87,6 +88,10 @@ func newNode(id enode.ID, addr string) *enode.Node {
 }
 
 func testPeer(protos []Protocol) (func(), *conn, *Peer, <-chan error) {
+	return testPeerWithFlags(protos, 0)
+}
+
+func testPeerWithFlags(protos []Protocol, flags connFlag) (func(), *conn, *Peer, <-chan error) {
 	var (
 		fd1, fd2   = net.Pipe()
 		key1, key2 = newkey(), newkey()
@@ -94,7 +99,7 @@ func testPeer(protos []Protocol) (func(), *conn, *Peer, <-chan error) {
 		t2         = newTestTransport(&key1.PublicKey, fd2, &key1.PublicKey)
 	)
 
-	c1 := &conn{fd: fd1, node: newNode(uintID(1), ""), transport: t1}
+	c1 := &conn{fd: fd1, node: newNode(uintID(1), ""), transport: t1, flags: flags}
 	c2 := &conn{fd: fd2, node: newNode(uintID(2), ""), transport: t2}
 	for _, p := range protos {
 		c1.caps = append(c1.caps, p.cap())
@@ -110,6 +115,36 @@ func testPeer(protos []Protocol) (func(), *conn, *Peer, <-chan error) {
 
 	closer := func() { c2.close(errors.New("close func called")) }
 	return closer, c2, peer, errc
+}
+
+func TestPeerInfoENROnlyForSignedV4Records(t *testing.T) {
+	peer := NewPeer(uintID(1), "test", nil)
+
+	var nullRec enr.Record
+	nullRec.Set(enr.TCP(30303))
+	nullRec.SetSeq(42)
+	peer.rw.node = enode.SignNull(&nullRec, uintID(1))
+	if info := peer.Info(); info.ENR != "" {
+		t.Fatalf("null record exported as ENR: %q", info.ENR)
+	}
+
+	key := newkey()
+	var signedRec enr.Record
+	signedRec.Set(enr.IP{127, 0, 0, 1})
+	signedRec.Set(enr.UDP(30303))
+	signedRec.Set(enr.TCP(30303))
+	signedRec.SetSeq(5)
+	if err := enode.SignV4(&signedRec, key); err != nil {
+		t.Fatal(err)
+	}
+	signedNode, err := enode.New(enode.ValidSchemes, &signedRec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer.rw.node = signedNode
+	if info := peer.Info(); info.ENR != signedNode.String() {
+		t.Fatalf("signed v4 record ENR mismatch: have %q, want %q", info.ENR, signedNode.String())
+	}
 }
 
 func TestPeerProtoReadMsg(t *testing.T) {
@@ -390,5 +425,134 @@ func TestMatchProtocols(t *testing.T) {
 				continue
 			}
 		}
+	}
+}
+
+func stubPeerLiveTick(t *testing.T) (chan time.Time, <-chan struct{}) {
+	t.Helper()
+	tick := make(chan time.Time, 1)
+	ready := make(chan struct{})
+	orig := peerLiveTick
+	peerLiveTick = func() (<-chan time.Time, func()) {
+		close(ready)
+		return tick, func() {}
+	}
+	t.Cleanup(func() { peerLiveTick = orig })
+	isolateMeters(t, &serve1MinSuccessMeter, &dial1MinSuccessMeter)
+	return tick, ready
+}
+
+func waitMeterCount(t *testing.T, meter *metrics.Meter, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := meter.Snapshot().Count()
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("meter count = %d, want %d", got, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func stopTestPeer(t *testing.T, peer *Peer, errc <-chan error) {
+	t.Helper()
+	peer.Disconnect(DiscQuitting)
+	select {
+	case <-errc:
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer did not stop")
+	}
+}
+
+func TestPeerLiveOneMinuteMetrics(t *testing.T) {
+	tests := []struct {
+		name  string
+		flags connFlag
+		serve bool
+	}{
+		{"inbound", inboundConn, true},
+		{"outbound", dynDialedConn, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tick, ready := stubPeerLiveTick(t)
+			serveBefore := serve1MinSuccessMeter.Snapshot().Count()
+			dialBefore := dial1MinSuccessMeter.Snapshot().Count()
+
+			closer, _, peer, errc := testPeerWithFlags(nil, tt.flags)
+			defer closer()
+
+			select {
+			case <-ready:
+			case <-time.After(5 * time.Second):
+				t.Fatal("peer did not start the liveness timer")
+			}
+			if got := serve1MinSuccessMeter.Snapshot().Count(); got != serveBefore {
+				t.Fatalf("serve 1min meter = %d before the deadline, want %d", got, serveBefore)
+			}
+			if got := dial1MinSuccessMeter.Snapshot().Count(); got != dialBefore {
+				t.Fatalf("dial 1min meter = %d before the deadline, want %d", got, dialBefore)
+			}
+
+			tick <- time.Now()
+			serveWant, dialWant := serveBefore, dialBefore
+			var want *metrics.Meter
+			wantCount := int64(0)
+			if tt.serve {
+				serveWant++
+				want, wantCount = serve1MinSuccessMeter, serveWant
+			} else {
+				dialWant++
+				want, wantCount = dial1MinSuccessMeter, dialWant
+			}
+			waitMeterCount(t, want, wantCount)
+			time.Sleep(20 * time.Millisecond)
+			if got := serve1MinSuccessMeter.Snapshot().Count(); got != serveWant {
+				t.Errorf("serve 1min meter = %d, want %d", got, serveWant)
+			}
+			if got := dial1MinSuccessMeter.Snapshot().Count(); got != dialWant {
+				t.Errorf("dial 1min meter = %d, want %d", got, dialWant)
+			}
+			stopTestPeer(t, peer, errc)
+		})
+	}
+}
+
+func TestPeerLiveOneMinuteMetricsEarlyDisconnect(t *testing.T) {
+	tests := []struct {
+		name  string
+		flags connFlag
+	}{
+		{"inbound", inboundConn},
+		{"outbound", dynDialedConn},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tick, ready := stubPeerLiveTick(t)
+			serveBefore := serve1MinSuccessMeter.Snapshot().Count()
+			dialBefore := dial1MinSuccessMeter.Snapshot().Count()
+
+			closer, _, peer, errc := testPeerWithFlags(nil, tt.flags)
+			defer closer()
+
+			select {
+			case <-ready:
+			case <-time.After(5 * time.Second):
+				t.Fatal("peer did not start the liveness timer")
+			}
+
+			stopTestPeer(t, peer, errc)
+			tick <- time.Now()
+			time.Sleep(20 * time.Millisecond)
+			if got := serve1MinSuccessMeter.Snapshot().Count(); got != serveBefore {
+				t.Errorf("serve 1min meter = %d, want %d after early disconnect", got, serveBefore)
+			}
+			if got := dial1MinSuccessMeter.Snapshot().Count(); got != dialBefore {
+				t.Errorf("dial 1min meter = %d, want %d after early disconnect", got, dialBefore)
+			}
+		})
 	}
 }

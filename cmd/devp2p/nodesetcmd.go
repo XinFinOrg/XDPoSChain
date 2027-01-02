@@ -113,6 +113,14 @@ func nodesetFilter(ctx *cli.Context) error {
 
 	// Load nodes and apply filters.
 	ns := loadNodesJSON(ctx.Args().First())
+	if limit == 0 {
+		writeNodesJSON("-", nodeSet{})
+		return nil
+	}
+	ns, err = resolveNodesetHostnames(ns)
+	if err != nil {
+		return err
+	}
 	result := make(nodeSet)
 	for id, n := range ns {
 		if filter(n) {
@@ -124,6 +132,25 @@ func nodesetFilter(ctx *cli.Context) error {
 	}
 	writeNodesJSON("-", result)
 	return nil
+}
+
+// resolveNodesetHostnames resolves hostname-only entries so IP-based filters see the
+// address the entry currently points at, and pins that address in the output by
+// dropping the hostname. An entry that cannot be resolved is an error instead of a
+// silent drop from the filtered output.
+func resolveNodesetHostnames(ns nodeSet) (nodeSet, error) {
+	for id, n := range ns {
+		if n.N == nil {
+			return nil, fmt.Errorf("node %v: missing record", id)
+		}
+		resolved, err := resolveNodeHostname(n.N)
+		if err != nil {
+			return nil, fmt.Errorf("node %v: %w", id, err)
+		}
+		n.N = resolved.WithHostname("")
+		ns[id] = n
+	}
+	return ns, nil
 }
 
 type nodeFilter func(nodeJSON) bool

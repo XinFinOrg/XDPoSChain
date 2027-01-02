@@ -28,6 +28,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -701,60 +702,116 @@ func TestClientSubscriptionChannelClose(t *testing.T) {
 	}
 }
 
-// This test checks that Client doesn't lock up when a single subscriber
-// doesn't read subscription events.
+// This test checks that Client keeps delivering notifications and answering
+// calls when a subscriber reads slowly.
 func TestClientNotificationStorm(t *testing.T) {
 	t.Parallel()
 
 	server := newTestServer()
 	defer server.Stop()
 
-	doTest := func(count int, wantError bool) {
-		client := DialInProc(server)
-		defer client.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
+	const count = 8000
+	client := DialInProc(server)
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 
-		// Subscribe on the server. It will start sending many notifications
-		// very quickly.
-		nc := make(chan int)
-		sub, err := client.Subscribe(ctx, "nftest", nc, "someSubscription", count, 0)
-		if err != nil {
-			t.Fatal("can't subscribe:", err)
-		}
-		defer sub.Unsubscribe()
+	// Subscribe on the server. It will start sending many notifications
+	// very quickly.
+	nc := make(chan int)
+	sub, err := client.Subscribe(ctx, "nftest", nc, "someSubscription", count, 0)
+	if err != nil {
+		t.Fatal("can't subscribe:", err)
+	}
+	defer sub.Unsubscribe()
 
-		// Process each notification, try to run a call in between each of them.
-		for i := 0; i < count; i++ {
-			select {
-			case val := <-nc:
-				if val != i {
-					t.Fatalf("(%d/%d) unexpected value %d", i, count, val)
-				}
-			case err := <-sub.Err():
-				if wantError && err != ErrSubscriptionQueueOverflow {
-					t.Fatalf("(%d/%d) got error %q, want %q", i, count, err, ErrSubscriptionQueueOverflow)
-				} else if !wantError {
-					t.Fatalf("(%d/%d) got unexpected error %q", i, count, err)
-				}
-				return
+	// Process each notification, try to run a call in between each of them.
+	for i := 0; i < count; i++ {
+		select {
+		case val := <-nc:
+			if val != i {
+				t.Fatalf("(%d/%d) unexpected value %d", i, count, val)
 			}
-			var r int
-			err := client.CallContext(ctx, &r, "nftest_echo", i)
-			if err != nil {
-				if !wantError {
-					t.Fatalf("(%d/%d) call error: %v", i, count, err)
-				}
-				return
-			}
+		case err := <-sub.Err():
+			t.Fatalf("(%d/%d) got unexpected error %q", i, count, err)
+		case <-ctx.Done():
+			t.Fatalf("(%d/%d) context error: %v", i, count, ctx.Err())
 		}
-		if wantError {
-			t.Fatalf("didn't get expected error")
+		var r int
+		if err := client.CallContext(ctx, &r, "nftest_echo", i); err != nil {
+			t.Fatalf("(%d/%d) call error: %v", i, count, err)
 		}
 	}
+}
 
-	doTest(8000, false)
-	doTest(24000, true)
+// This test checks that Client reports queue overflow when a subscriber does
+// not read subscription events.
+func TestClientNotificationStormOverflow(t *testing.T) {
+	t.Parallel()
+
+	server := newTestServer()
+	defer server.Stop()
+
+	client := DialInProc(server)
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	nc := make(chan int)
+	sub, err := client.Subscribe(ctx, "nftest", nc, "someSubscription", maxClientSubscriptionBuffer+4000, 0)
+	if err != nil {
+		t.Fatal("can't subscribe:", err)
+	}
+	defer sub.Unsubscribe()
+
+	select {
+	case err := <-sub.Err():
+		if !errors.Is(err, ErrSubscriptionQueueOverflow) {
+			t.Fatalf("got error %q, want %q", err, ErrSubscriptionQueueOverflow)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("subscription did not report queue overflow")
+	}
+}
+
+func TestClientSubscriptionQueueOverflow(t *testing.T) {
+	t.Parallel()
+
+	sub := newClientSubscription(new(Client), "nftest", reflect.ValueOf(make(chan int)))
+	stop := make(chan struct{})
+	defer close(stop)
+
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		for i := 0; i <= maxClientSubscriptionBuffer; i++ {
+			select {
+			case sub.in <- json.RawMessage(strconv.Itoa(i)):
+			case <-stop:
+				return
+			}
+		}
+	}()
+
+	errc := make(chan error, 1)
+	go func() {
+		_, err := sub.forward()
+		errc <- err
+	}()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, ErrSubscriptionQueueOverflow) {
+			t.Fatalf("forward error = %v, want %v", err, ErrSubscriptionQueueOverflow)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("forward did not report queue overflow")
+	}
+	select {
+	case <-sent:
+	case <-time.After(30 * time.Second):
+		t.Fatal("producer did not send all notifications")
+	}
 }
 
 func TestClientSetHeader(t *testing.T) {

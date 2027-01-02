@@ -146,7 +146,7 @@ func runIntermediateRootsForkCase(t *testing.T, tipXDCXBlock *big.Int, followerN
 	owner := common.HexToAddress("0x0000000000000000000000000000000000000b0b")
 	tradingState := common.TradingStateAddrBinary
 
-	// Seed the candidate-owner mapping so statedb.GetOwner(coinbase) resolves to owner:
+	// Seed the candidate-owner mapping so statedb.GetCandidateOwner(coinbase) resolves to owner:
 	// block processing credits the block fee to that owner, and the replay must do the same.
 	ownerSlot := state.GetLocMappingAtKey(coinbase.Hash(), 1) // slotValidatorMapping["validatorsState"]
 	genesis := &core.Genesis{

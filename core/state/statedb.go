@@ -1426,15 +1426,6 @@ func (s *StateDB) SlotInAccessList(addr common.Address, slot common.Hash) (addre
 	return s.accessList.Contains(addr, slot)
 }
 
-func (s *StateDB) GetOwner(candidate common.Address) common.Address {
-	slot := slotValidatorMapping["validatorsState"]
-	// validatorsState[_candidate].owner;
-	locValidatorsState := GetLocMappingAtKey(candidate.Hash(), slot)
-	locCandidateOwner := locValidatorsState.Add(locValidatorsState, new(big.Int).SetUint64(uint64(0)))
-	ret := s.GetState(common.MasternodeVotingSMCBinary, common.BigToHash(locCandidateOwner))
-	return common.HexToAddress(ret.Hex())
-}
-
 // copySet returns a deep-copied set.
 func copySet[k comparable](set map[k][]byte) map[k][]byte {
 	copied := make(map[k][]byte, len(set))

@@ -393,9 +393,21 @@ func (g GasBudget) Exit(err error) GasBudget {
 // refund routed through a child would leave the caller short of execution gas
 // compared to the same refund made inline, which GAS and the 63/64 forwarding
 // base can observe.
-func (g *GasBudget) Absorb(child GasBudget) {
+func (g *GasBudget) Absorb(child GasBudget, logger *tracing.Hooks) {
+	prior := *g
 	g.absorb(child)
+	merged := *g
 	g.repaySpill()
+
+	if !logger.HasGasHook() {
+		return
+	}
+	if prior.AsTracing() != merged.AsTracing() {
+		logger.EmitGasChange(prior.AsTracing(), merged.AsTracing(), tracing.GasChangeCallLeftOverRefunded)
+	}
+	if merged.AsTracing() != g.AsTracing() {
+		logger.EmitGasChange(merged.AsTracing(), g.AsTracing(), tracing.GasChangeStateGasRepaid)
+	}
 }
 
 func (g *GasBudget) absorb(child GasBudget) {
@@ -419,6 +431,10 @@ func (g *GasBudget) repaySpill() {
 // transaction's running budget without repaying Spilled: at the transaction
 // boundary the reservoir and execution gas are both refunded to the sender, and
 // a halted frame burns only the execution dimension.
-func (g *GasBudget) AbsorbTransaction(child GasBudget) {
+func (g *GasBudget) AbsorbTransaction(child GasBudget, logger *tracing.Hooks) {
+	prior := *g
 	g.absorb(child)
+	if logger.HasGasHook() && prior.AsTracing() != g.AsTracing() {
+		logger.EmitGasChange(prior.AsTracing(), g.AsTracing(), tracing.GasChangeCallLeftOverRefunded)
+	}
 }

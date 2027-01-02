@@ -350,8 +350,6 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int) (*core.Mess
 		Data:                  data,
 		AccessList:            accessList,
 		SetCodeAuthorizations: authList,
-		SkipNonceChecks:       false,
-		SkipTransactionChecks: false,
 	}
 	return msg, nil
 }

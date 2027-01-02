@@ -44,6 +44,7 @@ var (
 	errClockWarp        = errors.New("reply deadline too far in the future")
 	errClosed           = errors.New("socket closed")
 	errLowPort          = errors.New("low port")
+	errNoAddress        = errors.New("node has no address")
 
 	// ErrTimeout is returned when a discovery RPC does not receive a reply in time.
 	ErrTimeout = errors.New("RPC timeout")
@@ -339,6 +340,12 @@ func (t *UDPv4) findnode(toid enode.ID, toaddr *net.UDPAddr, target v4wire.Pubke
 
 // RequestENR sends ENRRequest to the given node and waits for a response.
 func (t *UDPv4) RequestENR(n *enode.Node) (*enode.Node, error) {
+	if !n.IPAddr().IsValid() || n.IPAddr().IsUnspecified() {
+		// A node without a usable address must not be contacted directly, e.g. a
+		// hostname node whose DNS lookup failed. Sending to it would write to the
+		// unspecified address. Resolve falls back to a lookup by node ID.
+		return nil, errNoAddress
+	}
 	addr := &net.UDPAddr{IP: n.IP(), Port: n.UDP()}
 	t.ensureBond(n.ID(), addr)
 

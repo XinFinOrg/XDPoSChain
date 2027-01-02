@@ -2,17 +2,25 @@ package eth
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"math/big"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/XinFinOrg/XDPoSChain/XDCx"
+	"github.com/XinFinOrg/XDPoSChain/XDCxlending"
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
+	"github.com/XinFinOrg/XDPoSChain/eth/ethconfig"
+	"github.com/XinFinOrg/XDPoSChain/eth/filters"
 	"github.com/XinFinOrg/XDPoSChain/eth/util"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/node"
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
@@ -216,6 +224,87 @@ func TestSetupGenesisBlockIsIdempotentForTestnet(t *testing.T) {
 	if cfg1.XDPoS.V2.SwitchBlock.Cmp(cfg2.XDPoS.V2.SwitchBlock) != 0 {
 		t.Fatalf("switch block changed across SetupGenesisBlock calls: first %v second %v", cfg1.XDPoS.V2.SwitchBlock, cfg2.XDPoS.V2.SwitchBlock)
 	}
+}
+
+func TestFilterSystemConfigCarriesQueryLimits(t *testing.T) {
+	got := filterSystemConfig(&ethconfig.Config{
+		FilterLogCacheSize: 17,
+		LogQueryLimit:      123,
+		RangeLimit:         456,
+	})
+	want := filters.Config{
+		LogCacheSize:  17,
+		LogQueryLimit: 123,
+		RangeLimit:    456,
+	}
+	if got != want {
+		t.Fatalf("unexpected filter system config: have %+v want %+v", got, want)
+	}
+}
+
+func TestFilterSystemRegistrationCarriesQueryLimits(t *testing.T) {
+	const (
+		logQueryLimit = 2
+		rangeLimit    = 3
+	)
+	dir := t.TempDir()
+	n, err := node.New(&node.Config{Name: "geth", DataDir: dir})
+	if err != nil {
+		t.Fatalf("can't create node: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := n.Close(); err != nil {
+			t.Errorf("can't close node: %v", err)
+		}
+	})
+	xdcx, err := XDCx.New(n, &XDCx.Config{DataDir: filepath.Join(dir, "XDCx")})
+	if err != nil {
+		t.Fatalf("can't create XDCx service: %v", err)
+	}
+	ethService, err := New(n, &ethconfig.Config{
+		Genesis:            newSetHeadGenesis(),
+		FilterLogCacheSize: 17,
+		LogQueryLimit:      logQueryLimit,
+		RangeLimit:         rangeLimit,
+	}, xdcx, XDCxlending.New(n, xdcx))
+	if err != nil {
+		t.Fatalf("can't create eth service: %v", err)
+	}
+	if err := n.Start(); err != nil {
+		t.Fatalf("can't start node: %v", err)
+	}
+
+	var filterAPI *filters.FilterAPI
+	for _, api := range ethService.APIs() {
+		if service, ok := api.Service.(*filters.FilterAPI); ok {
+			filterAPI = service
+			break
+		}
+	}
+	if filterAPI == nil {
+		t.Fatal("eth service did not register a filter API")
+	}
+
+	checkLimitError := func(name string, crit filters.FilterCriteria, wantMessage string) {
+		t.Helper()
+		_, err := filterAPI.GetLogs(context.Background(), crit)
+		if err == nil {
+			t.Fatalf("%s: expected error, got nil", name)
+		}
+		codeErr, ok := err.(interface{ ErrorCode() int })
+		if !ok || codeErr.ErrorCode() != -32602 {
+			t.Fatalf("%s: error code = %v, want -32602 (err=%v)", name, codeErr, err)
+		}
+		if !strings.Contains(err.Error(), wantMessage) {
+			t.Fatalf("%s: error %q does not contain %q", name, err, wantMessage)
+		}
+	}
+	checkLimitError("log query limit",
+		filters.FilterCriteria{Addresses: make([]common.Address, logQueryLimit+1)},
+		"exceed max addresses or topics per search position")
+	checkLimitError("range limit",
+		filters.FilterCriteria{FromBlock: big.NewInt(0), ToBlock: big.NewInt(rangeLimit + 1)},
+		fmt.Sprintf("exceed maximum block range %d", rangeLimit))
 }
 
 // removeXDPoSV2FromRawConfig removes the v2 section from raw XDPoS config JSON

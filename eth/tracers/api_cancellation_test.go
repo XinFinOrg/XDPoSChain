@@ -88,10 +88,10 @@ func traceLoopContract(ctx context.Context, t *testing.T, api *API, backend *tes
 		GasFeeCap: header.BaseFee,
 		GasTipCap: big.NewInt(0),
 		Value:     big.NewInt(0),
-		// The skipped checks are the EIP-7825 gas cap being bypassed on purpose
-		// and the sender being an EOA, which the funded sender above is.
-		SkipTransactionChecks: true,
 	}
+	// The skipped checks are the EIP-7825 gas cap being bypassed on purpose
+	// and the sender being an EOA, which the funded sender above is.
+	message.SkipEOACheck().SkipGasLimitCapCheck()
 	tx := types.NewTx(&types.LegacyTx{
 		Nonce:    0,
 		To:       &contract,

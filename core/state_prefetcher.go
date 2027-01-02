@@ -75,7 +75,7 @@ func (p *statePrefetcher) Prefetch(block *types.Block, statedb *state.StateDB, c
 			return // Also invalid block, bail out
 		}
 		statedb.SetTxContext(tx.Hash(), i)
-		coinbaseOwner := statedb.GetOwner(evm.Context.Coinbase)
+		coinbaseOwner := statedb.GetCandidateOwner(evm.Context.Coinbase)
 
 		// We attempt to apply a transaction. The goal is not to execute
 		// the transaction successfully, rather to warm up touched data slots.

@@ -136,6 +136,12 @@ func (gp *GasPool) CumulativeUsed() uint64 {
 	return gp.cumulativeUsed
 }
 
+// CumulativeExecution returns the cumulative execution-dimension gas consumed
+// (EIP-8037).
+func (gp *GasPool) CumulativeExecution() uint64 {
+	return gp.cumulativeExecution
+}
+
 // Used returns the amount of consumed gas.
 func (gp *GasPool) Used() uint64 {
 	// After 8037, return max(sum_execution, sum_state)

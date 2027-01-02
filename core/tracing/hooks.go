@@ -112,11 +112,34 @@ type (
 	// see [OnSystemCallStartHook] and [OnSystemCallEndHook] for more information.
 	ExitHook = func(depth int, output []byte, gasUsed uint64, err error, reverted bool)
 
+	// EnterHookV2 is the multi-dimensional successor to EnterHook: gas is the
+	// frame's complete entry budget rather than its execution dimension alone.
+	// Transaction execution keeps State zero before Amsterdam, while direct EVM
+	// entry points may carry a caller-supplied State budget. If both hooks are
+	// set, only V2 is invoked; register at most one.
+	EnterHookV2 = func(depth int, typ byte, from common.Address, to common.Address, input []byte, gas Gas, value *big.Int)
+
+	// ExitHookV2 is the multi-dimensional successor to ExitHook. It reports the
+	// budget the frame leaves behind instead of the gas it used: under EIP-8037 a
+	// frame can be refilled more state-gas than it charged, so its state usage can
+	// be negative and does not fit ExitHook's unsigned difference. Usage is the
+	// difference against the gas reported by the matching EnterHookV2. If both
+	// hooks are set, only V2 is invoked; register at most one.
+	ExitHookV2 = func(depth int, output []byte, gasLeft Gas, err error, reverted bool)
+
 	// OpcodeHook is invoked just prior to the execution of an opcode.
 	OpcodeHook = func(pc uint64, op byte, gas, cost uint64, scope OpContext, rData []byte, depth int, err error)
 
 	// FaultHook is invoked when an error occurs during the execution of an opcode.
 	FaultHook = func(pc uint64, op byte, gas, cost uint64, scope OpContext, depth int, err error)
+
+	// OpcodeHookV2 is the multi-dimensional successor to OpcodeHook: gas and cost
+	// are vectors. If both hooks are set, only V2 is invoked; register at most one.
+	OpcodeHookV2 = func(pc uint64, op byte, gas, cost Gas, scope OpContext, rData []byte, depth int, err error)
+
+	// FaultHookV2 is the multi-dimensional successor to FaultHook. See OpcodeHookV2
+	// for how the two dimensions relate.
+	FaultHookV2 = func(pc uint64, op byte, gas, cost Gas, scope OpContext, depth int, err error)
 
 	// GasChangeHook reports execution gas changes. Transaction settlement
 	// values can include execution-plus-state leftovers, including leftovers
@@ -212,9 +235,13 @@ type Hooks struct {
 	OnTxStart     TxStartHook
 	OnTxEnd       TxEndHook
 	OnEnter       EnterHook
+	OnEnterV2     EnterHookV2
 	OnExit        ExitHook
+	OnExitV2      ExitHookV2
 	OnOpcode      OpcodeHook
+	OnOpcodeV2    OpcodeHookV2
 	OnFault       FaultHook
+	OnFaultV2     FaultHookV2
 	OnGasChange   GasChangeHook
 	OnGasChangeV2 GasChangeHookV2
 	// Chain events
@@ -256,6 +283,79 @@ func (h *Hooks) EmitGasChange(old, new Gas, reason GasChangeReason) {
 	}
 	if h.OnGasChange != nil {
 		h.OnGasChange(old.Execution, new.Execution, reason)
+	}
+}
+
+// EmitEnter dispatches a frame-entry event, preferring the multi-dimensional
+// hook and falling back to the execution dimension for the single-dimensional one.
+func (h *Hooks) EmitEnter(depth int, typ byte, from common.Address, to common.Address, input []byte, gas Gas, value *big.Int) {
+	if h == nil {
+		return
+	}
+	if h.OnEnterV2 != nil {
+		h.OnEnterV2(depth, typ, from, to, input, gas, value)
+		return
+	}
+	if h.OnEnter != nil {
+		h.OnEnter(depth, typ, from, to, input, gas.Execution, value)
+	}
+}
+
+// EmitExit dispatches a frame-exit event. The multi-dimensional hook receives the
+// leftover budget; the single-dimensional one keeps receiving the execution gas
+// the frame consumed, derived from the entry budget.
+func (h *Hooks) EmitExit(depth int, output []byte, gas, gasLeft Gas, err error, reverted bool) {
+	if h == nil {
+		return
+	}
+	if h.OnExitV2 != nil {
+		h.OnExitV2(depth, output, gasLeft, err, reverted)
+		return
+	}
+	if h.OnExit != nil {
+		var used uint64
+		if gas.Execution > gasLeft.Execution {
+			used = gas.Execution - gasLeft.Execution
+		}
+		h.OnExit(depth, output, used, err, reverted)
+	}
+}
+
+// HasOpcodeHook reports whether an opcode hook is registered.
+func (h *Hooks) HasOpcodeHook() bool {
+	return h != nil && (h.OnOpcodeV2 != nil || h.OnOpcode != nil)
+}
+
+// EmitOpcode dispatches an opcode event.
+func (h *Hooks) EmitOpcode(pc uint64, op byte, gas, cost Gas, scope OpContext, rData []byte, depth int, err error) {
+	if h == nil {
+		return
+	}
+	if h.OnOpcodeV2 != nil {
+		h.OnOpcodeV2(pc, op, gas, cost, scope, rData, depth, err)
+		return
+	}
+	if h.OnOpcode != nil {
+		h.OnOpcode(pc, op, gas.Execution, cost.Execution, scope, rData, depth, err)
+	}
+}
+
+// HasFaultHook reports whether a fault hook is registered.
+func (h *Hooks) HasFaultHook() bool {
+	return h != nil && (h.OnFaultV2 != nil || h.OnFault != nil)
+}
+
+// EmitFault dispatches an opcode fault event.
+func (h *Hooks) EmitFault(pc uint64, op byte, gas, cost Gas, scope OpContext, depth int, err error) {
+	if h == nil {
+		return
+	}
+	if h.OnFaultV2 != nil {
+		h.OnFaultV2(pc, op, gas, cost, scope, depth, err)
+		return
+	}
+	if h.OnFault != nil {
+		h.OnFault(pc, op, gas.Execution, cost.Execution, scope, depth, err)
 	}
 }
 
@@ -322,8 +422,9 @@ const (
 	BalanceChangeRevert BalanceChangeReason = 15
 )
 
-// Gas is the multi-dimensional gas vector introduced by EIP-8037. State is
-// always zero before Amsterdam.
+// Gas is the multi-dimensional gas vector introduced by EIP-8037. Transaction
+// execution keeps State zero before Amsterdam, while direct EVM entry points
+// may carry a caller-supplied State budget.
 type Gas struct {
 	Execution uint64
 	State     uint64
@@ -361,13 +462,15 @@ const (
 	// GasChangeCallInitialBalance is the initial balance for the call which will be equal to the gasLimit of the call. There is only
 	// one such gas change per call.
 	GasChangeCallInitialBalance GasChangeReason = 5
-	// GasChangeCallLeftOverReturned is the amount of gas left over that will be returned to the caller, this change will always
-	// be a negative change as we "drain" left over gas towards 0. If there was no gas left at the end of execution, no such even
-	// will be emitted.
+	// GasChangeCallLeftOverReturned is recorded on the callee: its leftover leaving
+	// it for the caller, always down to 0. Emitted before the callee's OnExit; not
+	// emitted when no gas is left. The caller books the same transfer as
+	// GasChangeCallLeftOverRefunded.
 	GasChangeCallLeftOverReturned GasChangeReason = 6
-	// GasChangeCallLeftOverRefunded is the amount of gas that will be refunded to the call after the child call execution it
-	// executed completed. This value is always positive as we are giving gas back to the you, the left over gas of the child.
-	// If there was no gas left to be refunded, no such even will be emitted.
+	// GasChangeCallLeftOverRefunded is recorded on the caller: the callee's
+	// leftover arriving, always an increase. Emitted after the callee's OnExit;
+	// not emitted when nothing is refunded. For the top-level frame the caller is
+	// the transaction itself.
 	GasChangeCallLeftOverRefunded GasChangeReason = 7
 	// GasChangeCallContractCreation is the amount of gas that will be burned for a CREATE.
 	GasChangeCallContractCreation GasChangeReason = 8
@@ -381,8 +484,13 @@ const (
 	// GasChangeCallPrecompiledContract is the amount of gas that will be charged for a precompiled contract execution.
 	GasChangeCallPrecompiledContract GasChangeReason = 12
 	// GasChangeCallStorageColdAccess is the amount of gas that will be charged for a cold storage access as controlled by EIP2929 rules.
+	//
+	// Deprecated: no longer emitted. Cold accesses are charged while computing an
+	// opcode's dynamic gas and are reported by its GasChangeCallOpCode event.
 	GasChangeCallStorageColdAccess GasChangeReason = 13
-	// GasChangeCallFailedExecution is the burning of the remaining gas when the execution failed without a revert.
+	// GasChangeCallFailedExecution is the whole movement of a halted frame: the
+	// execution gas it burns and the state-gas refilled by rolling its state
+	// back. A revert reports that refill as GasChangeRefundRevertedState instead.
 	GasChangeCallFailedExecution GasChangeReason = 14
 	// GasChangeTxDataFloor is the amount of extra gas the transaction has to pay to reach the minimum gas requirement for the
 	// transaction data. This change will always be a negative change.
@@ -400,12 +508,21 @@ const (
 	// At most one per transaction.
 	GasChangeTxRuntimeGas GasChangeReason = 21
 
-	// GasChangeRefundRevertedState is the net state-gas adjustment when the
-	// top-level pre-execution phase is rolled back by a halt (EIP-8037): the
-	// reservoir refill of state gas the phase had paid for, and the reversal of
-	// earlier state refunds. Nested frames keep their whole halt movement,
-	// including any reservoir refill, under GasChangeCallFailedExecution.
+	// GasChangeRefundRevertedState is the state-gas refilled into a frame's budget
+	// when it reverts, because the state creations it paid for are rolled back
+	// (EIP-8037).
 	GasChangeRefundRevertedState GasChangeReason = 23
+
+	// GasChangeTxGasForwarded is the transaction's whole budget being handed to its
+	// top-level frame, which reports the receiving side as GasChangeCallInitialBalance.
+	// Deeper frames are funded by their caller's opcode instead.
+	GasChangeTxGasForwarded GasChangeReason = 24
+
+	// GasChangeStateGasRepaid is state-gas moved from a frame's reservoir back to
+	// its gas_left when a child merges, repaying execution gas the frame had lent
+	// to state charges that the child then refilled (EIP-8037). Emitted right
+	// after GasChangeCallLeftOverRefunded; not emitted when nothing is owed.
+	GasChangeStateGasRepaid GasChangeReason = 25
 
 	// GasChangeRefundAuthorization is the net unused part of the EIP-7702
 	// authorization state-gas prepayment charged with the intrinsic gas,

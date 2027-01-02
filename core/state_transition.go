@@ -270,17 +270,50 @@ type Message struct {
 	AccessList            types.AccessList
 	SetCodeAuthorizations []types.SetCodeAuthorization
 
-	// When SkipNonceChecks is true, the message nonce is not checked against the
+	// When skipNonceCheck is true, the message nonce is not checked against the
 	// account nonce in state.
-	// This field will be set to true for operations like RPC eth_call.
-	SkipNonceChecks bool
+	skipNonceCheck bool
 
-	// When set, the message is not treated as a transaction, and certain
-	// transaction-specific checks are skipped:
-	//
-	// - From is not verified to be an EOA
-	// - GasLimit is not checked against the protocol defined tx gaslimit
-	SkipTransactionChecks bool
+	// When skipEOACheck is true, the message sender is not verified to be an EOA.
+	skipEOACheck bool
+
+	// When skipGasLimitCapCheck is true, the message gas limit is not checked
+	// against the protocol defined tx gaslimit cap (EIP-7825, or EIP-8037 after
+	// Amsterdam).
+	skipGasLimitCapCheck bool
+
+	// When skipExecutionGasCap is true, the whole gas limit is available for
+	// execution after Amsterdam, instead of capping it at params.MaxTxGas and
+	// moving the remainder into the EIP-8037 state gas reservoir.
+	skipExecutionGasCap bool
+}
+
+// SkipNonceCheck disables the check of the message nonce against the account
+// nonce in state.
+func (msg *Message) SkipNonceCheck() *Message {
+	msg.skipNonceCheck = true
+	return msg
+}
+
+// SkipEOACheck disables the check that the message sender is an EOA.
+func (msg *Message) SkipEOACheck() *Message {
+	msg.skipEOACheck = true
+	return msg
+}
+
+// SkipGasLimitCapCheck disables the check of the message gas limit against the
+// protocol defined tx gaslimit cap.
+func (msg *Message) SkipGasLimitCapCheck() *Message {
+	msg.skipGasLimitCapCheck = true
+	return msg
+}
+
+// SkipExecutionGasCapCheck lifts the params.MaxTxGas cap on the execution gas
+// of the message after Amsterdam, so that the whole gas limit can be spent on
+// execution.
+func (msg *Message) SkipExecutionGasCapCheck() *Message {
+	msg.skipExecutionGasCap = true
+	return msg
 }
 
 // TransactionToMessage converts a transaction into a Message.
@@ -296,8 +329,6 @@ func TransactionToMessage(tx *types.Transaction, s types.Signer, balanceFee, blo
 		Data:                  tx.Data(),
 		AccessList:            tx.AccessList(),
 		SetCodeAuthorizations: tx.SetCodeAuthorizations(),
-		SkipNonceChecks:       false,
-		SkipTransactionChecks: false,
 		BalanceTokenFee:       balanceFee,
 	}
 
@@ -437,9 +468,13 @@ func (st *stateTransition) buyGas() error {
 	isAmsterdam := st.evm.ChainConfig().IsAmsterdam(st.evm.Context.BlockNumber)
 
 	// Reserve the gas budget in the block gas pool
+	executionGas := st.msg.GasLimit
+	if isAmsterdam && !st.msg.skipExecutionGasCap {
+		executionGas = min(executionGas, params.MaxTxGas)
+	}
 	var err error
 	if isAmsterdam {
-		err = st.gp.CheckGasAmsterdam(min(st.msg.GasLimit, params.MaxTxGas), st.msg.GasLimit)
+		err = st.gp.CheckGasAmsterdam(executionGas, st.msg.GasLimit)
 	} else {
 		err = st.gp.CheckGasLegacy(st.msg.GasLimit)
 	}
@@ -447,8 +482,9 @@ func (st *stateTransition) buyGas() error {
 		return err
 	}
 
-	// After Amsterdam we limit the execution gas to 16M, the data gas to the transaction limit.
-	st.gasRemaining = vm.NewTxGasBudget(st.msg.GasLimit, isAmsterdam)
+	// After Amsterdam we limit the execution gas to 16M, the data gas to the
+	// transaction limit, unless the message lifts the execution cap.
+	st.gasRemaining = vm.NewGasBudget(executionGas, st.msg.GasLimit-executionGas)
 
 	if st.evm.Config.Tracer.HasGasHook() {
 		st.evm.Config.Tracer.EmitGasChange(tracing.Gas{}, st.gasRemaining.AsTracing(), tracing.GasChangeTxInitialBalance)
@@ -463,7 +499,7 @@ func (st *stateTransition) buyGas() error {
 func (st *stateTransition) preCheck(rules params.Rules) error {
 	// Only check transactions that are not fake
 	msg := st.msg
-	if !msg.SkipNonceChecks {
+	if !msg.skipNonceCheck {
 		// Make sure this transaction's nonce is correct.
 		stNonce := st.state.GetNonce(msg.From)
 		if msgNonce := msg.Nonce; stNonce < msgNonce {
@@ -477,12 +513,14 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 				msg.From.Hex(), stNonce)
 		}
 	}
-	if !msg.SkipTransactionChecks {
+	if !msg.skipGasLimitCapCheck {
 		// Verify tx gas limit does not exceed the EIP-8037 total cap, or the
 		// EIP-7825 cap before it.
 		if err := CheckGasLimitCap(msg.GasLimit, rules); err != nil {
 			return err
 		}
+	}
+	if !msg.skipEOACheck {
 		// Make sure the sender is an EOA
 		code := st.state.GetCode(msg.From)
 		_, delegated := types.ParseDelegation(code)
@@ -603,7 +641,7 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 		}
 		// In Amsterdam, the transaction gas limit is allowed to exceed
 		// params.MaxTxGas, but the calldata floor cost is capped by it.
-		if rules.IsAmsterdam && max(cost.ExecutionGas, floorDataGas) > params.MaxTxGas {
+		if rules.IsAmsterdam && !msg.skipExecutionGasCap && max(cost.ExecutionGas, floorDataGas) > params.MaxTxGas {
 			return nil, fmt.Errorf("%w: execution intrinsic cost %v, floor: %v", ErrFloorDataGas, cost.ExecutionGas, floorDataGas)
 		}
 	}
@@ -636,15 +674,18 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 			return nil, err
 		}
 		// Execute the transaction's creation.
-		ret, _, result, creation, vmerr = st.evm.Create(msg.From, msg.Data, st.gasRemaining.ForwardAll(), value)
-		st.gasRemaining.AbsorbTransaction(result)
+		prior := st.gasRemaining
+		child := st.gasRemaining.ForwardAll()
+		st.traceBudgetChange(prior, tracing.GasChangeTxGasForwarded)
+		ret, _, result, creation, vmerr = st.evm.Create(msg.From, msg.Data, child, value)
+		st.gasRemaining.AbsorbTransaction(result, st.evm.Config.Tracer)
 
 		// If the contract creation failed, or the destination was pre-existing,
 		// refund the account-creation state gas pre-charged in IntrinsicGas.
-		// Like upstream #35173, the tx-level refund emits no gas-change event:
-		// there is no Contract frame here, unlike the opcode refund paths.
 		if rules.IsAmsterdam && !creation {
+			prior = st.gasRemaining
 			st.gasRemaining.RefundStateToReservoir(params.AccountCreationSize * st.evm.Context.CostPerStateByte)
+			st.traceBudgetChange(prior, tracing.GasChangeTxRefundAccountCreation)
 		}
 	} else {
 		// Increment the nonce for the next transaction.
@@ -709,8 +750,11 @@ func (st *stateTransition) execute(owner common.Address) (*ExecutionResult, erro
 			}
 			// Execute the transaction's call.
 			to := st.to()
-			ret, result, vmerr = st.evm.Call(msg.From, to, msg.Data, st.gasRemaining.ForwardAll(), value)
-			st.gasRemaining.AbsorbTransaction(result)
+			prior := st.gasRemaining
+			child := st.gasRemaining.ForwardAll()
+			st.traceBudgetChange(prior, tracing.GasChangeTxGasForwarded)
+			ret, result, vmerr = st.evm.Call(msg.From, to, msg.Data, child, value)
+			st.gasRemaining.AbsorbTransaction(result, st.evm.Config.Tracer)
 			vm.SettleTopFrameCall(rules, st.evm.Config.Tracer, &st.gasRemaining, charge, st.state, to, vmerr)
 		}
 	}
@@ -944,6 +988,16 @@ func (st *stateTransition) applyAuthorizations(rules params.Rules, auths []types
 	preDelegated := make(map[common.Address]bool)
 	for _, auth := range auths {
 		st.applyAuthorization(rules, &auth, preDelegated)
+	}
+}
+
+// traceBudgetChange reports a change to the transaction's own gas budget. These
+// happen outside any EVM frame, which emits no events of its own for them.
+func (st *stateTransition) traceBudgetChange(prior vm.GasBudget, reason tracing.GasChangeReason) {
+	if st.evm.Config.Tracer.HasGasHook() {
+		if pt, rt := prior.AsTracing(), st.gasRemaining.AsTracing(); pt != rt {
+			st.evm.Config.Tracer.EmitGasChange(pt, rt, reason)
+		}
 	}
 }
 
