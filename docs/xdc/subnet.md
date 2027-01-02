@@ -67,6 +67,10 @@ Mounting a subnet genesis at `/work/genesis.json` with `NETWORK` unset (or
   in `$DATA_DIR/.validator-wallet` and verified against the keystore on
   restarts; genesis initialization is gated on `$DATA_DIR/.genesis-initialized`;
   and `XDC` is launched via `exec` so `SIGTERM` flushes state cleanly.
+- **Sync mode:** fast sync on a subnet, as on every XDPoS network, needs a
+  pinned pivot (`--fastsyncpivotnumber`, `--fastsyncpivothash`,
+  `--fastsyncpivotroot`). The script does not pass these flags, so
+  `SYNC_MODE=fast` falls back to a full sync from genesis.
 
 ## Cross-Repo Contract Spec (Downstream Migration)
 
