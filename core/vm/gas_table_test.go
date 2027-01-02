@@ -1099,3 +1099,205 @@ func TestCallVariantGasEIP2929BindingPosition(t *testing.T) {
 		})
 	}
 }
+
+func TestCallVariantGasEIP2929RestoresGasOnError(t *testing.T) {
+	coldCost := params.ColdAccountAccessCostEIP2929 - params.WarmStorageReadCostEIP2929
+	target := common.HexToAddress("0xaa")
+	zero := new(uint256.Int)
+	one := uint256.NewInt(1)
+
+	tests := []struct {
+		name       string
+		gasFunc    gasFunc
+		startGas   uint64
+		value      *uint256.Int
+		memorySize uint64
+		readOnly   bool
+		wantErr    error
+	}{
+		{
+			name:     "call ErrOutOfGas on value transfer",
+			gasFunc:  gasCallEIP2929,
+			startGas: coldCost + params.CallValueTransferGas - 1,
+			value:    one,
+			wantErr:  ErrOutOfGas,
+		},
+		{
+			name:     "call ErrWriteProtection",
+			gasFunc:  gasCallEIP2929,
+			startGas: 100_000,
+			value:    one,
+			readOnly: true,
+			wantErr:  ErrWriteProtection,
+		},
+		{
+			name:       "call ErrGasUintOverflow",
+			gasFunc:    gasCallEIP2929,
+			startGas:   100_000,
+			value:      zero,
+			memorySize: 0x1fffffffe1,
+			wantErr:    ErrGasUintOverflow,
+		},
+		{
+			name:     "call ErrOutOfGas on coldCost",
+			gasFunc:  gasCallEIP2929,
+			startGas: coldCost - 1,
+			value:    zero,
+			wantErr:  ErrOutOfGas,
+		},
+		{
+			name:     "callcode ErrOutOfGas on coldCost",
+			gasFunc:  gasCallCodeEIP2929,
+			startGas: coldCost - 1,
+			value:    zero,
+			wantErr:  ErrOutOfGas,
+		},
+		{
+			name:       "callcode ErrGasUintOverflow",
+			gasFunc:    gasCallCodeEIP2929,
+			startGas:   100_000,
+			value:      zero,
+			memorySize: 0x1fffffffe1,
+			wantErr:    ErrGasUintOverflow,
+		},
+		{
+			name:     "delegatecall ErrOutOfGas on coldCost",
+			gasFunc:  gasDelegateCallEIP2929,
+			startGas: coldCost - 1,
+			value:    zero,
+			wantErr:  ErrOutOfGas,
+		},
+		{
+			name:       "delegatecall ErrGasUintOverflow",
+			gasFunc:    gasDelegateCallEIP2929,
+			startGas:   100_000,
+			value:      zero,
+			memorySize: 0x1fffffffe1,
+			wantErr:    ErrGasUintOverflow,
+		},
+		{
+			name:     "staticcall ErrOutOfGas on coldCost",
+			gasFunc:  gasStaticCallEIP2929,
+			startGas: coldCost - 1,
+			value:    zero,
+			wantErr:  ErrOutOfGas,
+		},
+		{
+			name:       "staticcall ErrGasUintOverflow",
+			gasFunc:    gasStaticCallEIP2929,
+			startGas:   100_000,
+			value:      zero,
+			memorySize: 0x1fffffffe1,
+			wantErr:    ErrGasUintOverflow,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			statedb := newCallGasTestStateDB(t)
+			statedb.SetCode(target, []byte{byte(STOP)})
+			evm := newCallGasTestEVM(t, statedb, params.Rules{IsEIP150: true, IsEIP158: true, IsBerlin: true})
+			evm.readOnly = tt.readOnly
+
+			wantGas := NewGasBudget(tt.startGas, 0)
+			contract := NewContract(common.Address{}, common.Address{}, new(uint256.Int), wantGas, nil)
+			stack := callGasTestStack(1000, target, tt.value)
+			defer returnStack(stack)
+
+			_, err := tt.gasFunc(evm, contract, stack, NewMemory(), tt.memorySize)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tt.wantErr)
+			}
+			if contract.Gas != wantGas {
+				t.Fatalf("contract.Gas = %+v, want %+v", contract.Gas, wantGas)
+			}
+		})
+	}
+}
+
+func TestCallVariantGasEIP2929FailedExecutionTracerNoGap(t *testing.T) {
+	caller := common.HexToAddress("0xc0de")
+	target := common.HexToAddress("0xaa")
+	// CALL(gas=0, addr=target, value=1, inOffset=0, inSize=0, outOffset=0, outSize=0)
+	code := []byte{
+		byte(PUSH1), 0x00,
+		byte(PUSH1), 0x00,
+		byte(PUSH1), 0x00,
+		byte(PUSH1), 0x00,
+		byte(PUSH1), 0x01,
+		byte(PUSH20),
+	}
+	code = append(code, target.Bytes()...)
+	code = append(code, byte(PUSH1), 0x00, byte(CALL), byte(STOP))
+
+	tests := []struct {
+		name          string
+		startGas      uint64
+		static        bool
+		wantErr       error
+		wantFailedOld uint64
+	}{
+		{
+			name:          "ErrOutOfGas",
+			startGas:      11_620, // 7xPUSH (21) + constant CALL (100) = 121 -> 11499 remaining before dynamicGas
+			wantErr:       ErrOutOfGas,
+			wantFailedOld: 11_499,
+		},
+		{
+			name:          "ErrWriteProtection",
+			startGas:      100_000, // 7xPUSH (21) + constant CALL (100) = 121 -> 99879 remaining before dynamicGas
+			static:        true,
+			wantErr:       ErrOutOfGas, // interpreter maps CALL dynamicGas ErrWriteProtection under ErrOutOfGas
+			wantFailedOld: 99_879,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			statedb := newCallGasTestStateDB(t)
+			statedb.SetCode(caller, code)
+			statedb.SetCode(target, []byte{byte(STOP)})
+			statedb.AddBalance(caller, big.NewInt(10), tracing.BalanceChangeUnspecified)
+
+			chainConfig := *params.TestChainConfig
+			chainConfig.PragueBlock = nil
+			chainConfig.OsakaBlock = nil
+			chainConfig.AmsterdamBlock = nil
+
+			var events []gasEvent
+			evm := NewEVM(BlockContext{
+				BlockNumber: big.NewInt(0),
+				CanTransfer: func(StateDB, common.Address, *uint256.Int) bool { return true },
+				Transfer:    func(StateDB, common.Address, common.Address, *uint256.Int, *params.Rules) {},
+			}, statedb, nil, &chainConfig, Config{Tracer: &tracing.Hooks{
+				OnGasChange: func(old, new uint64, reason tracing.GasChangeReason) {
+					events = append(events, ev(old, new, reason))
+				},
+			}})
+
+			var err error
+			if tt.static {
+				_, _, err = evm.StaticCall(common.Address{}, caller, nil, NewGasBudget(tt.startGas, 0))
+			} else {
+				_, _, err = evm.Call(common.Address{}, caller, nil, NewGasBudget(tt.startGas, 0), new(uint256.Int))
+			}
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tt.wantErr)
+			}
+
+			var failed *gasEvent
+			for i := range events {
+				if events[i].reason == tracing.GasChangeCallFailedExecution {
+					failed = &events[i]
+					break
+				}
+			}
+			if failed == nil {
+				t.Fatalf("expected GasChangeCallFailedExecution event in %+v", events)
+			}
+			if failed.old != tt.wantFailedOld || failed.new != 0 {
+				t.Fatalf("GasChangeCallFailedExecution = (%d -> %d), want (%d -> 0)", failed.old, failed.new, tt.wantFailedOld)
+			}
+		})
+	}
+}

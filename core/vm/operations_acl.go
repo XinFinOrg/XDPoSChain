@@ -158,6 +158,10 @@ func gasEip2929AccountCheck(evm *EVM, contract *Contract, stack *Stack, mem *Mem
 
 func makeCallVariantGasCallEIP2929(oldCalculator gasFunc, addressPosition int) gasFunc {
 	return func(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
+		gasCopy := contract.Gas
+		// Charges below are temporary so oldCalculator prices the reduced budget.
+		defer func() { contract.Gas = gasCopy }()
+
 		addr := common.Address(stack.Back(addressPosition).Bytes20())
 		warmAccess := evm.StateDB.AddressInAccessList(addr)
 		// The warm part is already a constant cost, so charge only the difference
@@ -175,8 +179,6 @@ func makeCallVariantGasCallEIP2929(oldCalculator gasFunc, addressPosition int) g
 		}
 		// The charges above use GasChangeIgnored: they sit inside the interpreter's
 		// opcode event, which reports the opcode's whole budget movement exactly once.
-		contract.Gas.ExecutionGas += coldCost
-		contract.Gas.UsedExecutionGas -= coldCost
 
 		gas := gasCost.ExecutionGas
 		var overflow bool
