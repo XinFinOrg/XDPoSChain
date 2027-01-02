@@ -7,8 +7,10 @@ import (
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
+	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/utils"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/log"
+	"github.com/XinFinOrg/XDPoSChain/params"
 )
 
 // errEpochSwitchHeaderNotFound reports that getEpochSwitchInfo, or one of its recursive
@@ -155,6 +157,42 @@ func (x *XDPoS_v2) GetCurrentEpochSwitchBlock(chain consensus.ChainReader, block
 	return currentCheckpointNumber, epochNum, nil
 }
 
+// isV2EpochSwitch evaluates the XDPoS V2 epoch-switch rule from already-decoded
+// V2 extra fields. parentIsSwitchBlock is true when the parent is V2.SwitchBlock
+// (the first V2 block).
+func isV2EpochSwitch(cfg *params.XDPoSConfig, round types.Round, quorumCert *types.QuorumCert) (isSwitch, parentIsSwitchBlock bool) {
+	if cfg == nil || cfg.Epoch == 0 || cfg.V2 == nil || cfg.V2.SwitchBlock == nil {
+		return false, false
+	}
+	if quorumCert == nil || quorumCert.ProposedBlockInfo == nil || quorumCert.ProposedBlockInfo.Number == nil {
+		return false, false
+	}
+	if quorumCert.ProposedBlockInfo.Number.Cmp(cfg.V2.SwitchBlock) == 0 {
+		return true, true
+	}
+	epochStartRound := round - round%types.Round(cfg.Epoch)
+	return quorumCert.ProposedBlockInfo.Round < epochStartRound, false
+}
+
+// IsV2EpochSwitchExtra reports whether a block at number with extraBytes is an
+// XDPoS V2 epoch-switch block based solely on its decoded V2 extra fields
+// (without mutating engine caches). Non-V2 heights or malformed inputs return
+// false.
+func IsV2EpochSwitchExtra(cfg *params.XDPoSConfig, number uint64, extraBytes []byte) bool {
+	if cfg == nil || cfg.Epoch == 0 || cfg.V2 == nil || cfg.V2.SwitchBlock == nil {
+		return false
+	}
+	if cfg.V2.SwitchBlock.Sign() >= 0 && (!cfg.V2.SwitchBlock.IsUint64() || number <= cfg.V2.SwitchBlock.Uint64()) {
+		return false
+	}
+	var extra types.ExtraFields_v2
+	if err := utils.DecodeBytesExtraFields(extraBytes, &extra); err != nil {
+		return false
+	}
+	isSwitch, _ := isV2EpochSwitch(cfg, extra.Round, extra.QuorumCert)
+	return isSwitch
+}
+
 func (x *XDPoS_v2) IsEpochSwitch(header *types.Header) (bool, uint64, error) {
 	// Return true directly if we are examing the last v1 block. This could happen if the calling function is examing parent block
 	if header.Number.Cmp(x.config.V2.SwitchBlock) == 0 {
@@ -167,24 +205,27 @@ func (x *XDPoS_v2) IsEpochSwitch(header *types.Header) (bool, uint64, error) {
 		log.Error("[IsEpochSwitch] decode header error", "err", err, "header", header, "extra", common.Bytes2Hex(header.Extra))
 		return false, 0, err
 	}
-	parentRound := quorumCert.ProposedBlockInfo.Round
-	epochStartRound := round - round%types.Round(x.config.Epoch)
 	epochNum := x.config.V2.SwitchEpoch + uint64(round)/x.config.Epoch
+	isSwitch, parentIsSwitchBlock := isV2EpochSwitch(x.config, round, quorumCert)
 	// if parent is last v1 block and this is first v2 block, this is treated as epoch switch
-	if quorumCert.ProposedBlockInfo.Number.Cmp(x.config.V2.SwitchBlock) == 0 {
+	if parentIsSwitchBlock {
 		log.Info("[IsEpochSwitch] true, parent equals V2.SwitchBlock", "round", round, "number", header.Number.Uint64(), "hash", header.Hash())
 		return true, epochNum, nil
 	}
-	log.Trace("[IsEpochSwitch]", "is", parentRound < epochStartRound, "parentRound", parentRound, "round", round, "number", header.Number.Uint64(), "epochNum", epochNum, "hash", header.Hash().Hex())
+	var parentRound types.Round
+	if quorumCert != nil && quorumCert.ProposedBlockInfo != nil {
+		parentRound = quorumCert.ProposedBlockInfo.Round
+	}
+	log.Trace("[IsEpochSwitch]", "is", isSwitch, "parentRound", parentRound, "round", round, "number", header.Number.Uint64(), "epochNum", epochNum, "hash", header.Hash().Hex())
 	// if isEpochSwitch, add to cache
-	if parentRound < epochStartRound {
+	if isSwitch {
 		x.round2epochBlockInfo.Add(round, &types.BlockInfo{
 			Hash:   header.Hash(),
 			Number: header.Number,
 			Round:  round,
 		})
 	}
-	return parentRound < epochStartRound, epochNum, nil
+	return isSwitch, epochNum, nil
 }
 
 // GetEpochSwitchInfoBetween get epoch switch between begin and end headers

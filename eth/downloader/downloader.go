@@ -2324,13 +2324,14 @@ func (d *Downloader) importBlockResults(results []*fetchResult) error {
 	// the gap block itself is being executed: for v2 it travels in the batch
 	// that carries the chain markers of that block, for v1 the masternode
 	// refresh (UpdateMasternodes) stores it right after the head is written.
-	// The v1 validators check reads the state of the block before the epoch
-	// switch as well, and a block's state exists only once it has been executed.
-	// VerifyHeaders verifies the whole batch up-front (its results channel is
-	// fully buffered), so it would race ahead and try to verify the epoch-switch
-	// block before the gap block - or the block before it - in the same batch has
-	// been executed, failing to find the snapshot or the state. Split the batch
-	// so both are executed and written before the following blocks are verified.
+	// The v1 validators check also reads the state of the block before the epoch
+	// switch, and v2 HookPenalty reads preceding blocks and signing transactions
+	// from the chain. VerifyHeaders verifies the whole batch up-front (its
+	// results channel is fully buffered), so it would race ahead and try to
+	// verify the epoch-switch block before the gap block or preceding blocks in
+	// the same batch have been executed and persisted. Split the batch at gap
+	// blocks and both V1 and round-shifted V2 epoch switches so those
+	// prerequisites are written before the following blocks are verified.
 	//
 	// "Up-front" is XDPoS.VerifyHeaders: it buffers the results channel for the
 	// whole batch and the engine feeds every header into it before InsertChain
@@ -2416,17 +2417,13 @@ func (d *Downloader) handoffProposedBlock(before *types.Header) {
 // segment having been executed.
 //
 // A gap block (a block at offset Epoch-Gap within its epoch) writes the snapshot
-// the epoch-switch block's verification reads, and the v1 validators check of an
-// epoch-switch block reads the state of the block before it, which is written
-// when that block is executed. Inserting one segment at a time therefore
-// guarantees both are in place before the next segment's headers are verified.
-// The batch is cut right after every gap block and right before every
-// epoch-switch block; the latter applies to any schedule, since the v1
-// validators check runs on the epoch switches whatever the gap offset is. It is
-// not narrowed to the blocks below V2.SwitchBlock: doing so would only save one
-// InsertChain per epoch on the v2 side, where the header check reads the snapshot
-// of the gap block and not the state of the block before it, and that is not worth
-// a version test in a splitter whose other cut is version-blind as well.
+// the epoch-switch block's verification reads, the v1 validators check of an
+// epoch-switch block reads the state of the block before it, and v2 HookPenalty
+// reads preceding blocks and signing transactions from the chain. Inserting one
+// segment at a time therefore guarantees those prerequisites are in place before
+// the next segment's headers are verified.
+// The batch is cut right before every V1 (number % epoch == 0) or V2
+// (round-boundary crossing) epoch-switch block, and right after every gap block.
 // For non-XDPoS chains (or when there is nothing to split) the whole batch is
 // returned as a single segment.
 func (d *Downloader) splitBlocksForVerification(blocks []*types.Block) [][]*types.Block {
@@ -2439,11 +2436,39 @@ func (d *Downloader) splitBlocksForVerification(blocks []*types.Block) [][]*type
 		return [][]*types.Block{blocks}
 	}
 	trigger, hasGap := cfg.XDPoS.GapTrigger()
+	var (
+		hasV2           = cfg.XDPoS.V2 != nil && cfg.XDPoS.V2.SwitchBlock != nil
+		v2SwitchBlock64 uint64
+		v2AlwaysActive  bool
+	)
+	if hasV2 {
+		switch {
+		case cfg.XDPoS.V2.SwitchBlock.Sign() < 0:
+			v2AlwaysActive = true
+		case cfg.XDPoS.V2.SwitchBlock.IsUint64():
+			v2SwitchBlock64 = cfg.XDPoS.V2.SwitchBlock.Uint64()
+		default:
+			// SwitchBlock > MaxUint64: no uint64 block number can reach V2.
+			hasV2 = false
+		}
+	}
 
 	var segments [][]*types.Block
 	start := 0
 	for i, block := range blocks {
 		number := block.NumberU64()
+		// Cut right before each epoch-switch block (V1 height boundary or V2
+		// round-shifted boundary), so preceding blocks and state are committed
+		// before its header is verified. Checked before the gap-block cut so a
+		// V2 epoch switch landing on a gap block is isolated into its own segment.
+		isEpochSwitch := number%epoch == 0
+		if !isEpochSwitch && i > start && hasV2 && (v2AlwaysActive || number > v2SwitchBlock64) {
+			isEpochSwitch = engine_v2.IsV2EpochSwitchExtra(cfg.XDPoS, number, block.Extra())
+		}
+		if i > start && isEpochSwitch {
+			segments = append(segments, blocks[start:i])
+			start = i
+		}
 		// Cut right after each gap block, but never after the very last block
 		// (that would just create an empty trailing segment). GapTrigger answers
 		// false for every schedule the startup gate refuses, so those have no gap
@@ -2452,15 +2477,6 @@ func (d *Downloader) splitBlocksForVerification(blocks []*types.Block) [][]*type
 		if hasGap && number%epoch == trigger && i < len(blocks)-1 {
 			segments = append(segments, blocks[start:i+1])
 			start = i + 1
-			continue
-		}
-		// Cut right before each epoch-switch block, so the block before it - the
-		// state the v1 validators check reads - is executed before its header is
-		// verified. This one cuts before the last block as well: its parent is in
-		// the same batch.
-		if i > start && number%epoch == 0 {
-			segments = append(segments, blocks[start:i])
-			start = i
 		}
 	}
 	return append(segments, blocks[start:])
