@@ -340,8 +340,10 @@ func GetRewardForCheckpoint(c *XDPoS.XDPoS, chain consensus.ChainReader, header 
 			}
 		}
 		for _, tx := range signingTxs {
-			blkHash := common.BytesToHash(tx.Data()[len(tx.Data())-32:])
-			from := *tx.From()
+			blkHash, from, ok := tx.SigningTxInfo()
+			if !ok {
+				continue
+			}
 			data[blkHash] = append(data[blkHash], from)
 		}
 	}
