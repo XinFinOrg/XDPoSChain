@@ -124,8 +124,8 @@ func TestGasTracingV2MatchesV1(t *testing.T) {
 			parent: callChild,
 			child:  {byte(PUSH1), 0x01, byte(POP), byte(STOP)},
 		}
-		// Six PUSHes and GAS, then CALL: the cold child costs 2600 on top of
-		// the 95859 it gets forwarded. The child hands its leftover back, the
+		// Six PUSHes and GAS, then CALL: the cold child costs 3000 on top of
+		// the 95465 it gets forwarded. The child hands its leftover back, the
 		// caller is refunded, and the frame then closes at zero.
 		want := []gasEvent{
 			ev(0, 100_000, tracing.GasChangeCallInitialBalance),
@@ -136,16 +136,16 @@ func TestGasTracingV2MatchesV1(t *testing.T) {
 			ev(99_988, 99_985, tracing.GasChangeCallOpCode),
 			ev(99_985, 99_982, tracing.GasChangeCallOpCode),
 			ev(99_982, 99_980, tracing.GasChangeCallOpCode),
-			ev(99_980, 1_521, tracing.GasChangeCallOpCode),
-			ev(0, 95_859, tracing.GasChangeCallInitialBalance),
-			ev(95_859, 95_856, tracing.GasChangeCallOpCode),
-			ev(95_856, 95_854, tracing.GasChangeCallOpCode),
-			ev(95_854, 95_854, tracing.GasChangeCallOpCode),
-			ev(95_854, 0, tracing.GasChangeCallLeftOverReturned),
-			ev(1_521, 97_375, tracing.GasChangeCallLeftOverRefunded),
-			ev(97_375, 97_373, tracing.GasChangeCallOpCode),
-			ev(97_373, 97_373, tracing.GasChangeCallOpCode),
-			ev(97_373, 0, tracing.GasChangeCallLeftOverReturned),
+			ev(99_980, 1_515, tracing.GasChangeCallOpCode),
+			ev(0, 95_465, tracing.GasChangeCallInitialBalance),
+			ev(95_465, 95_462, tracing.GasChangeCallOpCode),
+			ev(95_462, 95_460, tracing.GasChangeCallOpCode),
+			ev(95_460, 95_460, tracing.GasChangeCallOpCode),
+			ev(95_460, 0, tracing.GasChangeCallLeftOverReturned),
+			ev(1_515, 96_975, tracing.GasChangeCallLeftOverRefunded),
+			ev(96_975, 96_973, tracing.GasChangeCallOpCode),
+			ev(96_973, 96_973, tracing.GasChangeCallOpCode),
+			ev(96_973, 0, tracing.GasChangeCallLeftOverReturned),
 		}
 		checkGasEvents(t, "V1", runGasEvents(t, code, parent, false), want)
 		checkGasEvents(t, "V2", runGasEvents(t, code, parent, true), want)

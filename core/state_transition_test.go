@@ -360,7 +360,8 @@ func TestApplyMessageAccessListAmsterdam(t *testing.T) {
 		base = params.TxGas + 2*params.TxAccessListAddressGas + 3*params.TxAccessListStorageKeyGas
 		// EIP-2780 replaces the flat 21,000 with the resource-based base of a
 		// zero-value call: 12,000 for the sender and 3,000 for the recipient.
-		amsterdamBase = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + 2*params.TxAccessListAddressGas + 3*params.TxAccessListStorageKeyGas
+		// EIP-8038 re-prices the access-list entries.
+		amsterdamBase = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + 2*params.TxAccessListAddressGasAmsterdam + 3*params.TxAccessListStorageKeyGasAmsterdam
 		// EIP-7981 adds (2*20 + 3*32) bytes * 4 tokens * 16 gas.
 		amsterdamIntrinsic = amsterdamBase + (2*common.AddressLength+3*common.HashLength)*params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976
 		// 256 non-zero calldata bytes push the floor above the intrinsic cost,

@@ -148,7 +148,8 @@ func TestIntrinsicGasAccessListAmsterdam(t *testing.T) {
 		}
 		// 2 addresses and 3 storage keys under EIP-2930.
 		berlinBase    = params.TxGas + 2*params.TxAccessListAddressGas + 3*params.TxAccessListStorageKeyGas
-		amsterdamBase = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + 2*params.TxAccessListAddressGas + 3*params.TxAccessListStorageKeyGas
+		amsterdamBase = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam +
+			2*params.TxAccessListAddressGasAmsterdam + 3*params.TxAccessListStorageKeyGasAmsterdam
 		// EIP-7981 adds (2*20 + 3*32) bytes * 4 tokens * 16 gas.
 		amsterdamExtra = (2*common.AddressLength + 3*common.HashLength) * params.TxTokenPerNonZeroByte * params.TxCostFloorPerToken7976
 
@@ -239,11 +240,16 @@ func TestAccessListTokenPrice(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			// The Berlin run also pays the EIP-2930 base charge, and the two
-			// runs differ in their base cost, so both cancel out here.
-			charge := (amsterdamGas.ExecutionGas - berlinGas.ExecutionGas) - (intrinsicBase.ExecutionGas - berlinBase.ExecutionGas)
+			// Both runs carry their own EIP-2930 per-entry base price (Berlin
+			// 2,400/1,900, Amsterdam 2,900/2,000), so strip that difference
+			// to compare only the EIP-7981 token charge with the floor's.
+			addresses := uint64(len(tt.accessList))
+			storageKeys := uint64(tt.accessList.StorageKeys())
+			berlinBaseCharge := addresses*params.TxAccessListAddressGas + storageKeys*params.TxAccessListStorageKeyGas
+			amsterdamBaseCharge := addresses*params.TxAccessListAddressGasAmsterdam + storageKeys*params.TxAccessListStorageKeyGasAmsterdam
+			charge := (amsterdamGas.ExecutionGas - berlinGas.ExecutionGas) - (intrinsicBase.ExecutionGas - berlinBase.ExecutionGas) - (amsterdamBaseCharge - berlinBaseCharge)
 			if want := floor - floorBase; charge != want {
-				t.Fatalf("access list charge = %d in intrinsic gas, %d in floor data gas", charge, want)
+				t.Fatalf("access list token charge = %d in intrinsic gas, %d in floor data gas", charge, want)
 			}
 		})
 	}
@@ -325,7 +331,8 @@ func TestIntrinsicGasEIP2780(t *testing.T) {
 }
 
 // TestIntrinsicGasAuthExecutionGas pins the EIP-8037/EIP-8038 authorization
-// tuple cost: 7,816 execution gas plus the 143-byte state prepayment.
+// tuple cost: ACCOUNT_WRITE (9,000) plus the 7,816 base, plus the 143-byte
+// state prepayment.
 func TestIntrinsicGasAuthExecutionGas(t *testing.T) {
 	t.Parallel()
 
@@ -336,14 +343,14 @@ func TestIntrinsicGasAuthExecutionGas(t *testing.T) {
 		auths = []types.SetCodeAuthorization{{}}
 		noVal = uint256.NewInt(0)
 	)
-	if params.TxAuthTupleRegularGas != 7_816 {
-		t.Fatalf("auth execution gas = %d, want 7816", params.TxAuthTupleRegularGas)
+	if params.TxAuthTupleRegularGas != 7_816 || params.AccountWriteAmsterdam != 9_000 {
+		t.Fatalf("auth execution gas = %d + %d, want 7816 + 9000", params.TxAuthTupleRegularGas, params.AccountWriteAmsterdam)
 	}
 	got, err := IntrinsicGas(nil, nil, auths, from, &to, noVal, rules, params.CostPerStateByte)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if want := params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxAuthTupleRegularGas; got.ExecutionGas != want {
+	if want := params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.AccountWriteAmsterdam + params.TxAuthTupleRegularGas; got.ExecutionGas != want {
 		t.Fatalf("execution gas = %d, want %d", got.ExecutionGas, want)
 	}
 	if want := uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte; got.StateGas != want {

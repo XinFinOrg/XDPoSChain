@@ -88,14 +88,9 @@ func validate(jt JumpTable) JumpTable {
 	return jt
 }
 
-// newAmsterdamInstructionSet builds the Amsterdam instruction set.
-//
-// The table is intentionally incomplete with respect to upstream go-ethereum:
-// upstream's Amsterdam instruction set is Osaka plus EIP-7843 (SLOTNUM),
-// EIP-8024, EIP-8037 (state gas metering) and EIP-8038 (state access repricing),
-// and this table carries EIP-7843, EIP-8024 and EIP-8037. EIP-8038 reprices
-// state access, so it cannot be enabled without the repricing tables, and that
-// port stays with #2730. SLOTNUM reports the block number, which is what this
+// newAmsterdamInstructionSet builds the Amsterdam instruction set: Osaka plus
+// EIP-7843 (SLOTNUM), EIP-8024, and EIP-8037/EIP-8038 (state-gas metering and
+// state-access repricing). SLOTNUM reports the block number, which is what this
 // chain defines a slot to be (docs/adr/0006-define-slot-number-as-block-number.md).
 // The rest of upstream Amsterdam sits outside the instruction set: EIP-7954
 // raises the code and initcode size limits, and moves with the fork separately.
@@ -104,9 +99,9 @@ func validate(jt JumpTable) JumpTable {
 // from block zero do reach the table.
 func newAmsterdamInstructionSet() JumpTable {
 	instructionSet := newOsakaInstructionSet()
-	enable7843(&instructionSet) // EIP-7843 (SLOTNUM opcode)
-	enable8024(&instructionSet) // EIP-8024 (Backward compatible SWAPN, DUPN, EXCHANGE)
-	enable8037(&instructionSet) // EIP-8037 (State creation gas cost increase)
+	enable7843(&instructionSet)        // EIP-7843 (SLOTNUM opcode)
+	enable8024(&instructionSet)        // EIP-8024 (Backward compatible SWAPN, DUPN, EXCHANGE)
+	enable8037And8038(&instructionSet) // EIP-8037 (state-gas metering) + EIP-8038 (state-access repricing)
 	return validate(instructionSet)
 }
 

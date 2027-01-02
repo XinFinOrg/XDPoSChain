@@ -263,7 +263,7 @@ func TestCallRecipientOOGRejectsAuthorizations(t *testing.T) {
 	// prepayment. After the auth refund the recipient is delegated, but its
 	// cold delegation-target access can no longer be paid.
 	var (
-		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxAuthTupleRegularGas
+		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.AccountWriteAmsterdam + params.TxAuthTupleRegularGas
 		authState          = uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
 		gas                = intrinsicExecution + authState
 	)
@@ -690,7 +690,7 @@ func TestCallRecipientFailedCallKeepsAuthorizationRefund(t *testing.T) {
 	// precompile halts because 1,000 execution gas cannot pay its 3,000 cost.
 	var (
 		ecrecover          = common.BytesToAddress([]byte{1})
-		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxValueCost2780 + params.TxAuthTupleRegularGas
+		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxValueCost2780 + params.AccountWriteAmsterdam + params.TxAuthTupleRegularGas
 		authRefund         = uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
 		gas                = intrinsicExecution + authRefund + 1_000
 	)
@@ -720,8 +720,13 @@ func TestCallRecipientFailedCallKeepsAuthorizationRefund(t *testing.T) {
 	if gp.cumulativeState != 0 {
 		t.Errorf("state gas = %d, want 0 (creation undone, auth refund kept)", gp.cumulativeState)
 	}
-	if want := gas - authRefund; gp.cumulativeExecution != want || res.UsedGas != want {
-		t.Errorf("execution gas = %d, receipt = %d, want %d", gp.cumulativeExecution, res.UsedGas, want)
+	// The ACCOUNT_WRITE surcharge is refunded through the EIP-3529 refund
+	// counter, so the receipt is lower than the pre-refund execution charge by
+	// the capped refund while the block pool keeps the pre-refund figure.
+	wantExec := gas - authRefund
+	wantRefund := min(wantExec/params.RefundQuotientEIP3529, params.AccountWriteAmsterdam)
+	if gp.cumulativeExecution != wantExec || res.UsedGas != wantExec-wantRefund {
+		t.Errorf("execution gas = %d, receipt = %d, want %d/%d", gp.cumulativeExecution, res.UsedGas, wantExec, wantExec-wantRefund)
 	}
 	if !statedb.Empty(ecrecover) {
 		t.Errorf("recipient has state after the failed call")
@@ -770,7 +775,7 @@ func TestCallRecipientOOGReversesAuthorizationHooks(t *testing.T) {
 		t.Fatalf("failed to sign authorization: %v", err)
 	}
 	var (
-		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.TxAuthTupleRegularGas
+		intrinsicExecution = params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam + params.AccountWriteAmsterdam + params.TxAuthTupleRegularGas
 		authState          = uint64(params.AccountCreationSize+params.AuthorizationCreationSize) * params.CostPerStateByte
 		gas                = intrinsicExecution + authState
 	)
@@ -855,9 +860,10 @@ func TestCallRecipientOOGReversesAuthorizationHooks(t *testing.T) {
 }
 
 // TestCallRecipientHaltKeepsAuthorizationRefund pins that a top-level halt
-// keeps an authorization refund in the state reservoir: the halt burns only
-// the execution dimension, so a 1,000,000-gas transaction with one wrong-chain-ID
-// authorization settles 781,210 gas instead of the full limit.
+// keeps an authorization refund: the halt burns only the execution dimension and
+// the ACCOUNT_WRITE surcharge is refunded to the refund counter, so a
+// 1,000,000-gas transaction with one wrong-chain-ID authorization settles
+// 772,210 gas instead of the full limit.
 func TestCallRecipientHaltKeepsAuthorizationRefund(t *testing.T) {
 	const gas = 1_000_000
 	config := eip8037CreateConfig()
@@ -896,8 +902,8 @@ func TestCallRecipientHaltKeepsAuthorizationRefund(t *testing.T) {
 	if gp.cumulativeExecution != gas-authRefund {
 		t.Errorf("execution gas = %d, want %d (the refund survives the halt)", gp.cumulativeExecution, gas-authRefund)
 	}
-	if res.UsedGas != gas-authRefund {
-		t.Errorf("receipt gas = %d, want %d", res.UsedGas, gas-authRefund)
+	if res.UsedGas != gas-authRefund-params.AccountWriteAmsterdam {
+		t.Errorf("receipt gas = %d, want %d", res.UsedGas, gas-authRefund-params.AccountWriteAmsterdam)
 	}
 }
 
@@ -921,7 +927,7 @@ func TestCallRecipientWarmDelegation(t *testing.T) {
 		t.Fatalf("execution error = %v", res.Err)
 	}
 	want := params.TxBaseCost2780 + params.ColdAccountAccessAmsterdam +
-		params.TxAccessListAddressGas + common.AddressLength*params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976 +
+		params.TxAccessListAddressGasAmsterdam + common.AddressLength*params.TxTokenPerNonZeroByte*params.TxCostFloorPerToken7976 +
 		params.WarmAccountAccessAmsterdam
 	if gp.cumulativeExecution != want {
 		t.Errorf("execution gas = %d, want %d", gp.cumulativeExecution, want)
@@ -1006,7 +1012,7 @@ func TestCallHaltKeepsAuthorizationIndicator(t *testing.T) {
 	if gp.cumulativeState != indicator {
 		t.Errorf("state gas = %d, want %d (only the indicator)", gp.cumulativeState, indicator)
 	}
-	if want := uint64(gas) - creation; res.UsedGas != want {
+	if want := uint64(gas) - creation - params.AccountWriteAmsterdam; res.UsedGas != want {
 		t.Errorf("receipt gas = %d, want %d", res.UsedGas, want)
 	}
 	if code := statedb.GetCode(authority); !bytes.Equal(code, types.AddressToDelegation(auth.Address)) {
