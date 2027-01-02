@@ -31,12 +31,12 @@ import (
 	"github.com/holiman/uint256"
 )
 
-// pendingBlockNumber returns the height a pooled transaction is priced at: it
-// can only be included from the next block onwards, so gas schedule lookups
-// resolve the fork tier one past the given head number. A nil input means no
-// head is known and resolves to nil. Admission validation and the local
-// tracker's price floor must both go through here so they cannot drift apart.
-func pendingBlockNumber(number *big.Int) *big.Int {
+// PendingBlockNumber returns the height a pooled transaction is evaluated at:
+// it can only be included from the next block onwards, so fork and gas schedule
+// lookups resolve one past the given head number. A nil input means no head is
+// known and resolves to nil. Admission validation, RPC submission, legacypool,
+// and the local tracker all go through here so they cannot drift apart.
+func PendingBlockNumber(number *big.Int) *big.Int {
 	if number == nil {
 		return nil
 	}
@@ -130,13 +130,18 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	}
 	// Special transactions are exempt from the gas price checks below, but the
 	// execution side still charges intrinsic and floor gas unless it routes them
-	// to ApplySignTransaction
-	if tx.IsSpecialTransaction() {
+	// to ApplySignTransaction. Whether a tx is special depends on the block it
+	// lands in; the earliest is the one after head.
+	pendingNumber := PendingBlockNumber(head.Number)
+	if tx.IsSpecialTransaction(opts.Config, pendingNumber) {
 		if opts.NotSigner(from) {
 			return fmt.Errorf("%w: %s", ErrSpecialTxNotFromSigner, from.Hex())
 		}
-		if core.IsSignTransactionRoute(opts.Config, pendingBlockNumber(head.Number), tx) {
-			return nil
+		if core.IsSignTransactionRoute(opts.Config, pendingNumber, tx) {
+			// A sign transaction has to be valid for the next block under the
+			// rules block validation applies from TIPSignTxRules on; the
+			// sender rule is NotSigner above.
+			return core.CheckSignTxFields(opts.Config, pendingNumber, tx)
 		}
 		if err := validateIntrinsicAndFloor(tx, from, value, rules); err != nil {
 			return err
@@ -276,7 +281,7 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 	)
 	// A pooled tx can only be included from the next block onwards, so gas
 	// schedule lookups below resolve the fork tier at that height.
-	pendingNumber := pendingBlockNumber(number)
+	pendingNumber := PendingBlockNumber(number)
 	if to != nil {
 		if value, ok := opts.Trc21FeeCapacity[*to]; ok {
 			feeCapacity = value
@@ -333,7 +338,7 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 	}
 
 	// Validate gas price
-	if !tx.IsSpecialTransaction() {
+	if !tx.IsSpecialTransaction(opts.Config, pendingNumber) {
 		minGasPrice := params.GetMinGasPrice(pendingNumber, opts.Config)
 		if tx.GasPriceIntCmp(minGasPrice) < 0 {
 			return ErrUnderMinGasPrice

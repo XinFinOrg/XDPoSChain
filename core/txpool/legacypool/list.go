@@ -353,7 +353,11 @@ func (l *list) Contains(nonce uint64) bool {
 //
 // If the new transaction is accepted into the list, the lists' cost and gas
 // thresholds are also potentially updated.
-func (l *list) Add(tx *types.Transaction, priceBump uint64) (bool, *types.Transaction) {
+//
+// isSpecial classifies a transaction for the replacement rules below. The list
+// has no chain context, and whether a tx is special depends on the block it
+// lands in (see types.IsSpecialTx), so the caller supplies it.
+func (l *list) Add(tx *types.Transaction, priceBump uint64, isSpecial func(*types.Transaction) bool) (bool, *types.Transaction) {
 	base := new(uint256.Int).Set(l.totalcost)
 	// If there's an older better transaction, abort
 	old := l.txs.Get(tx.Nonce())
@@ -361,21 +365,22 @@ func (l *list) Add(tx *types.Transaction, priceBump uint64) (bool, *types.Transa
 		// A transaction already occupies this nonce; decide whether the incoming
 		// one may replace it. Cases by (old, new) kind:
 		//
-		//   new special               -> replace: a special (block-signing/randomize)
-		//                                 tx always claims its nonce, evicting whatever
-		//                                 is there, bypassing the price-bump rules.
-		//                                 These txs are typically generated with a 0
-		//                                 gas price and are consensus-critical, so they
-		//                                 must never be blocked by a same-nonce tx.
+		//   new special               -> replace: a special tx, as classified by
+		//                                 isSpecial, always claims its nonce,
+		//                                 evicting whatever is there, bypassing the
+		//                                 price-bump rules. These txs are typically
+		//                                 generated with a 0 gas price and are
+		//                                 consensus-critical, so they must never be
+		//                                 blocked by a same-nonce tx.
 		//   old special, new regular  -> reject: a regular tx must not evict a pending
 		//                                 special tx.
 		//   old regular, new regular  -> replace only if the new tx beats the old on
 		//                                 both fee cap and tip by at least priceBump%.
 		//
 		// In every accepted case we fall through to the cost accounting below.
-		if tx.IsSpecialTransaction() {
+		if isSpecial(tx) {
 			// new special: always wins its nonce, no further checks.
-		} else if old.IsSpecialTransaction() {
+		} else if isSpecial(old) {
 			// old special, new regular: protect the pending special tx.
 			return false, nil
 		} else {

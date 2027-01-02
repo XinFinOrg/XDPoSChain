@@ -121,6 +121,16 @@ type ChainConfig struct {
 	// epoch's leader schedule. Headers below this block keep the set check, so
 	// the chain history replays unchanged.
 	TIPValidatorOrderBlock *big.Int `json:"tipValidatorOrderBlock,omitempty"`
+	// TIPRandomizeDisableBlock ends the special treatment of the randomize
+	// contract (0x90). Its secrets and openings are only read by XDPoS v1, so
+	// from this block nodes stop creating randomize txs, and a tx to 0x90 is a
+	// regular contract call that pays gas like any other.
+	TIPRandomizeDisableBlock *big.Int `json:"tipRandomizeDisableBlock,omitempty"`
+	// TIPSignTxRulesBlock makes the sign transaction rules part of block
+	// validation: from this block on, a transaction to BlockSigners must be a
+	// legacy sign call from a current candidate for a recent merge block, with at
+	// most one per sender per block. See core.SignTxRules.
+	TIPSignTxRulesBlock *big.Int `json:"tipSignTxRulesBlock,omitempty"`
 
 	TRC21IssuerSMC         common.Address `json:"trc21IssuerSMC,omitempty"`
 	XDCXListingSMC         common.Address `json:"xdcxListingSMC,omitempty"`
@@ -847,6 +857,23 @@ func (c *ChainConfig) checkConfigForkOrder(withHints, skipXDPoSSchedule bool) er
 				return fmt.Errorf("invalid chain config: %w", err)
 			}
 		}
+		if c.TIPRandomizeDisableBlock != nil && c.XDPoS.V2.SwitchBlock.Sign() >= 0 {
+			// XDPoS v1 checkpoints (up through V2.SwitchBlock when SwitchBlock > 0)
+			// still derive validator ordering from the randomize contract, and
+			// CreateTransactionSign stops emitting secrets/openings for any
+			// checkpoint at or after TIPRandomizeDisableBlock. Require the fork
+			// strictly after V2.SwitchBlock whenever a v1 era exists, while
+			// allowing block 0 on v2-from-genesis chains (SwitchBlock == 0).
+			if c.XDPoS.V2.SwitchBlock.Sign() > 0 {
+				if c.TIPRandomizeDisableBlock.Cmp(c.XDPoS.V2.SwitchBlock) <= 0 {
+					return fmt.Errorf("invalid chain config: %w: XDPoS.V2.SwitchBlock %v >= TIPRandomizeDisableBlock %v: declare TIPRandomizeDisableBlock after XDPoS.V2.SwitchBlock%s",
+						ErrWrongForkSwitchOrder, c.XDPoS.V2.SwitchBlock, c.TIPRandomizeDisableBlock, unsetHint("TIPRandomizeDisableBlock"))
+				}
+			} else if c.TIPRandomizeDisableBlock.Sign() < 0 {
+				return fmt.Errorf("invalid chain config: %w: TIPRandomizeDisableBlock %v < 0: declare TIPRandomizeDisableBlock at or after 0%s",
+					ErrWrongForkSwitchOrder, c.TIPRandomizeDisableBlock, unsetHint("TIPRandomizeDisableBlock"))
+			}
+		}
 	}
 	return nil
 }
@@ -994,6 +1021,12 @@ func (c *ChainConfig) String() string {
 	if c.TIPValidatorOrderBlock != nil {
 		result += fmt.Sprintf(", TIPValidatorOrder: %v", c.TIPValidatorOrderBlock)
 	}
+	if c.TIPRandomizeDisableBlock != nil {
+		result += fmt.Sprintf(", TIPRandomizeDisable: %v", c.TIPRandomizeDisableBlock)
+	}
+	if c.TIPSignTxRulesBlock != nil {
+		result += fmt.Sprintf(", TIPSignTxRules: %v", c.TIPSignTxRulesBlock)
+	}
 	if c.PragueBlock != nil {
 		result += fmt.Sprintf(", Prague: %v", c.PragueBlock)
 	}
@@ -1088,6 +1121,8 @@ func (c *ChainConfig) Description() string {
 	banner += fmt.Sprintf("  - TIPProportionalReward:       %-8v\n", c.TIPProportionalRewardBlock)
 	banner += fmt.Sprintf("  - TIPFoundationWallet:         %-8v\n", c.TIPFoundationWalletBlock)
 	banner += fmt.Sprintf("  - TIPValidatorOrder:           %-8v\n", c.TIPValidatorOrderBlock)
+	banner += fmt.Sprintf("  - TIPRandomizeDisable:         %-8v\n", c.TIPRandomizeDisableBlock)
+	banner += fmt.Sprintf("  - TIPSignTxRules:              %-8v\n", c.TIPSignTxRulesBlock)
 	banner += fmt.Sprintf("  - Prague:                      %-8v\n", c.PragueBlock)
 	banner += fmt.Sprintf("  - Osaka:                       %-8v\n", c.OsakaBlock)
 	banner += fmt.Sprintf("  - Amsterdam:                   %-8v\n", c.AmsterdamBlock)
@@ -1128,7 +1163,7 @@ func (c *ChainConfig) GatherForks() []uint64 {
 // ActiveForks returns the list of active forks at the given block height.
 // The returned list is sorted in ascending ASCII order.
 func (c *ChainConfig) ActiveForks(block *big.Int) []string {
-	activeForks := make([]string, 0, 39)
+	activeForks := make([]string, 0, 40)
 	if c.IsAmsterdam(block) {
 		activeForks = append(activeForks, "Amsterdam")
 	}
@@ -1218,6 +1253,12 @@ func (c *ChainConfig) ActiveForks(block *big.Int) []string {
 	}
 	if c.IsTIPRandomize(block) {
 		activeForks = append(activeForks, "TIPRandomize")
+	}
+	if c.IsTIPRandomizeDisable(block) {
+		activeForks = append(activeForks, "TIPRandomizeDisable")
+	}
+	if c.IsTIPSignTxRules(block) {
+		activeForks = append(activeForks, "TIPSignTxRules")
 	}
 	if c.IsTIPSigning(block) {
 		activeForks = append(activeForks, "TIPSigning")
