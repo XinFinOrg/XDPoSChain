@@ -491,6 +491,40 @@ func TestGeneratePivotGapSnapshotSubnet(t *testing.T) {
 		}
 	})
 
+	t.Run("gap_block_below_pivot_reads_penalties_from_its_child", func(t *testing.T) {
+		t.Parallel()
+		tester, gapHeader, next := setup(t)
+		defer tester.terminate()
+
+		// The child is not an ancestor of this pivot, so nothing authenticates its penalties.
+		unrelated := &types.Header{ParentHash: common.HexToHash("0xdead"), Number: big.NewInt(452), Subnet: true}
+		if err := tester.downloader.storeGapSnapshot(450, gapHeader.Hash(), gapHeader.Root, unrelated); err == nil {
+			t.Fatal("storeGapSnapshot accepted a pivot that does not descend from the gap block")
+		}
+		if has, err := rawdb.HasXdposV2Snapshot(tester.downloader.stateDB, gapHeader.Hash()); err != nil || has {
+			t.Fatalf("snapshot for gap block 450: has=%v err=%v, want not stored", has, err)
+		}
+
+		pivot := &types.Header{ParentHash: next.Hash(), Number: big.NewInt(452), Subnet: true}
+		if err := tester.downloader.storeGapSnapshot(450, gapHeader.Hash(), gapHeader.Root, pivot); err != nil {
+			t.Fatalf("storeGapSnapshot failed: %v", err)
+		}
+		blob, err := rawdb.ReadXdposV2Snapshot(tester.downloader.stateDB, gapHeader.Hash())
+		if err != nil {
+			t.Fatalf("read subnet snapshot: %v", err)
+		}
+		var snap engine_v2.SnapshotV2
+		if err := json.Unmarshal(blob, &snap); err != nil {
+			t.Fatalf("decode subnet snapshot: %v", err)
+		}
+		if want := common.ExtractAddressFromBytes(next.Penalties); !slices.Equal(snap.NextEpochPenalties, want) {
+			t.Errorf("penalties = %v, want %v", snap.NextEpochPenalties, want)
+		}
+		if !slices.Equal(snap.NextEpochCandidates, testMasternodes) {
+			t.Errorf("candidates = %v, want %v", snap.NextEpochCandidates, testMasternodes)
+		}
+	})
+
 	t.Run("builder_error_aborts_without_storing", func(t *testing.T) {
 		t.Parallel()
 		tester, pivotHeader, _ := setup(t)

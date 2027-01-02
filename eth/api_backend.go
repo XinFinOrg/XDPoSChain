@@ -685,7 +685,7 @@ func (b *EthAPIBackend) GetMasternodesCap(checkpoint uint64) map[common.Address]
 		return nil
 	}
 
-	candicates := statedb.GetCandidates()
+	candicates := statedb.GetCandidatesFor(b.ChainConfig().IsSubnet())
 
 	masternodesCap := map[common.Address]*big.Int{}
 	for _, candicate := range candicates {

@@ -226,6 +226,17 @@ func TestSubnetEthNewStartupGapSnapshotRepair(t *testing.T) {
 	if !slices.Equal(got.NextEpochCandidates, want.NextEpochCandidates) || !slices.Equal(got.NextEpochPenalties, want.NextEpochPenalties) {
 		t.Fatalf("repaired snapshot mismatch:\n got=%+v\nwant=%+v", got, want)
 	}
+
+	// The subnet validator contract keeps its candidates in another slot.
+	caps := backend.APIBackend.GetMasternodesCap(0)
+	if len(caps) != len(h.nodes) {
+		t.Fatalf("GetMasternodesCap(0) = %v, want the %d subnet candidates", caps, len(h.nodes))
+	}
+	for _, n := range h.nodes {
+		if c := caps[n.addr]; c == nil || c.Sign() <= 0 {
+			t.Errorf("GetMasternodesCap(0)[%s] = %v, want its stake", n.addr.Hex(), c)
+		}
+	}
 }
 
 // TestSubnetEthNewSetHeadRollbackAcrossGapBlock exercises --set-head rollback
