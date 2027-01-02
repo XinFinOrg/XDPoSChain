@@ -50,6 +50,7 @@ var chainConfigDigestCoveredFields = []string{
 	"TIPProportionalRewardBlock",
 	"TIPFoundationWalletBlock",
 	"TIPRandomizeBlock",
+	"TIPRandomizeDisableBlock",
 	"TIPSigningBlock",
 	"TIPTRC21FeeBlock",
 	"TIPUpgradePenaltyBlock",
@@ -482,10 +483,10 @@ func TestHashChainConfigSemanticGoldenVectors(t *testing.T) {
 		cfg  *params.ChainConfig
 		want string
 	}{
-		{name: "nil", cfg: nil, want: "0a6361b3a802f55cd5ae06101c88a1e216320fe11cc0cfe1d791eed08a1200fd"},
-		{name: "testnet", cfg: params.TestnetChainConfig.Clone(), want: "d10d5352e1e21c7c82bdc4898f6e2ddb0494169e5acb97532f9190e316614abf"},
-		{name: "mainnet", cfg: params.XDCMainnetChainConfig.Clone(), want: "be7fa0376e15eee89864e3aa6f951e12daa0438374d535b2e1461a1ea37c5237"},
-		{name: "testnet-berlin-drift", cfg: testnetBerlinDrift, want: "c6444076be30c8a6c05528f08aaa6e3818d40eabacb932beb6395e7533393d36"},
+		{name: "nil", cfg: nil, want: "e545d395bb3fd971f91bf9a2b6722831df704efae6c1aa9da0989ed0970b77bb"},
+		{name: "testnet", cfg: params.TestnetChainConfig.Clone(), want: "b8eed1ec06202d21a343c6b0f605a6456be32c65d138495a316a39b22c5d6dda"},
+		{name: "mainnet", cfg: params.XDCMainnetChainConfig.Clone(), want: "dbb0c59a52ba92777c18ce150d9a665baee5f744d190844155b8cd24d59511c3"},
+		{name: "testnet-berlin-drift", cfg: testnetBerlinDrift, want: "390cf0c3f47d49a364f3041ecc4d5dcad6957e4d6f05ffe61a85dcc620318380"},
 	}
 
 	for _, test := range tests {
