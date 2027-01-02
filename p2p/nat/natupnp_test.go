@@ -239,7 +239,7 @@ func TestUPNPAddMapping(t *testing.T) {
 		}
 	})
 
-	t.Run("refresh deletes explicit external port", func(t *testing.T) {
+	t.Run("refresh reuses explicit external port", func(t *testing.T) {
 		client := &fakeUPnPClient{}
 		n := newTestUPnP(t, client)
 		port, err := n.AddMapping("tcp", 30304, 30303, "test", time.Minute)
@@ -249,8 +249,8 @@ func TestUPNPAddMapping(t *testing.T) {
 		if port != 30304 {
 			t.Errorf("wrong mapped port: got %d, want 30304", port)
 		}
-		if len(client.deletePorts) != 1 || client.deletePorts[0] != 30304 {
-			t.Errorf("wrong delete calls: %v", client.deletePorts)
+		if len(client.deletePorts) != 0 {
+			t.Errorf("unexpected delete calls: %v", client.deletePorts)
 		}
 		if len(client.addPorts) != 1 || client.addPorts[0] != 30304 || client.intPorts[0] != 30303 {
 			t.Errorf("wrong add calls: external %v, internal %v", client.addPorts, client.intPorts)
@@ -273,25 +273,25 @@ func TestUPNPAddMappingFallback(t *testing.T) {
 
 	t.Run("random port retries succeed", func(t *testing.T) {
 		portInUse := errors.New("port in use")
-		client := &fakeUPnPClient{addErrors: []error{portInUse, portInUse}}
+		client := &fakeUPnPClient{addErrors: []error{portInUse, portInUse, portInUse, portInUse}}
 		n := newTestUPnP(t, client)
 		port, err := n.AddMapping("tcp", 0, 30303, "test", time.Minute)
 		if err != nil {
 			t.Fatalf("AddMapping failed: %v", err)
 		}
-		if len(client.addPorts) != 3 {
-			t.Fatalf("wrong number of attempts: got %d, want 3", len(client.addPorts))
+		if len(client.addPorts) != 5 {
+			t.Fatalf("wrong number of attempts: got %d, want 5", len(client.addPorts))
 		}
-		if client.addPorts[0] != 30303 {
-			t.Errorf("first attempt used port %d, want 30303", client.addPorts[0])
-		}
-		for _, p := range client.addPorts[1:] {
-			if p < 10000 {
-				t.Errorf("retry used non-random port %d", p)
+		for _, p := range client.addPorts[:4] {
+			if p != 30303 {
+				t.Errorf("preferred-port attempt used port %d, want 30303", p)
 			}
 		}
-		if port != client.addPorts[2] {
-			t.Errorf("returned port %d, want fallback port %d", port, client.addPorts[2])
+		if p := client.addPorts[4]; p < 10000 {
+			t.Errorf("retry used non-random port %d", p)
+		}
+		if port != client.addPorts[4] {
+			t.Errorf("returned port %d, want fallback port %d", port, client.addPorts[4])
 		}
 		if len(client.deletePorts) != 0 {
 			t.Errorf("unexpected delete calls: %v", client.deletePorts)
@@ -300,22 +300,28 @@ func TestUPNPAddMappingFallback(t *testing.T) {
 
 	t.Run("exhausted retries return error", func(t *testing.T) {
 		portInUse := errors.New("port in use")
-		client := &fakeUPnPClient{addErrors: []error{portInUse, portInUse, portInUse, portInUse}}
+		addErrors := make([]error, 7)
+		for i := range addErrors {
+			addErrors[i] = portInUse
+		}
+		client := &fakeUPnPClient{addErrors: addErrors}
 		n := newTestUPnP(t, client)
 		port, err := n.AddMapping("tcp", 0, 30303, "test", time.Minute)
 		if !errors.Is(err, portInUse) {
 			t.Fatalf("wrong error: got %v, want %v", err, portInUse)
 		}
-		if port != 30303 {
-			t.Errorf("returned port %d, want requested port 30303", port)
+		if port != 0 {
+			t.Errorf("returned port %d, want 0", port)
 		}
-		if len(client.addPorts) != 4 {
-			t.Errorf("wrong number of attempts: got %d, want 4", len(client.addPorts))
+		if len(client.addPorts) != 7 {
+			t.Fatalf("wrong number of attempts: got %d, want 7", len(client.addPorts))
 		}
-		if client.addPorts[0] != 30303 {
-			t.Errorf("first attempt used port %d, want 30303", client.addPorts[0])
+		for _, p := range client.addPorts[:4] {
+			if p != 30303 {
+				t.Errorf("preferred-port attempt used port %d, want 30303", p)
+			}
 		}
-		for _, p := range client.addPorts[1:] {
+		for _, p := range client.addPorts[4:] {
 			if p < 10000 {
 				t.Errorf("retry used non-random port %d", p)
 			}
