@@ -1261,10 +1261,7 @@ func (x *XDPoS_v2) verifyQC(blockChainReader consensus.ChainReader, quorumCert *
 			case <-ctx.Done():
 				return ctx.Err()
 			default:
-				verified, _, err := x.verifyMsgSignature(types.VoteSigHash(&types.VoteForSign{
-					ProposedBlockInfo: quorumCert.ProposedBlockInfo,
-					GapNumber:         quorumCert.GapNumber,
-				}), sig, epochInfo.Masternodes)
+				verified, _, err := x.verifyMsgSignature(signedVoteObj, sig, epochInfo.Masternodes)
 				if err != nil {
 					log.Error("[verifyQC] Error while verfying QC message signatures", "Error", err)
 					return errors.New("error while verfying QC message signatures")

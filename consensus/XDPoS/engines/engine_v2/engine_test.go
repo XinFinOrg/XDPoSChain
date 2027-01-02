@@ -1,6 +1,7 @@
 package engine_v2
 
 import (
+	"crypto/ecdsa"
 	"math/big"
 	"os"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/core/vm"
+	"github.com/XinFinOrg/XDPoSChain/crypto"
 	"github.com/XinFinOrg/XDPoSChain/params"
 	"github.com/stretchr/testify/assert"
 )
@@ -267,5 +269,83 @@ func TestVerifyBlockInfoNilInputs(t *testing.T) {
 			err := x.VerifyBlockInfo(chain, tc.blockInfo, tc.header)
 			assert.Error(t, err)
 		})
+	}
+}
+
+func BenchmarkVerifyQC(b *testing.B) {
+	const numValidators = 73
+	masternodes := make([]common.Address, numValidators)
+	keys := make([]*ecdsa.PrivateKey, numValidators)
+	for i := range numValidators {
+		k, err := crypto.GenerateKey()
+		if err != nil {
+			b.Fatal(err)
+		}
+		keys[i] = k
+		masternodes[i] = addrOf(k)
+	}
+
+	parentInfo := &types.BlockInfo{
+		Hash:   common.HexToHash("0x1799"),
+		Number: big.NewInt(1799),
+		Round:  types.Round(899),
+	}
+	extra, err := (&types.ExtraFields_v2{
+		Round:      types.Round(900),
+		QuorumCert: &types.QuorumCert{ProposedBlockInfo: parentInfo},
+	}).EncodeToBytes()
+	if err != nil {
+		b.Fatal(err)
+	}
+	header := &types.Header{
+		Number: big.NewInt(1800),
+		Extra:  extra,
+	}
+	blockInfo := &types.BlockInfo{
+		Hash:   header.Hash(),
+		Number: header.Number,
+		Round:  types.Round(900),
+	}
+	const gapNum = uint64(1350)
+	voteHash := types.VoteSigHash(&types.VoteForSign{
+		ProposedBlockInfo: blockInfo,
+		GapNumber:         gapNum,
+	})
+	sigs := make([]types.Signature, numValidators)
+	for i, k := range keys {
+		sig, err := crypto.Sign(voteHash.Bytes(), k)
+		if err != nil {
+			b.Fatal(err)
+		}
+		sigs[i] = sig
+	}
+	qc := &types.QuorumCert{
+		ProposedBlockInfo: blockInfo,
+		Signatures:        sigs,
+		GapNumber:         gapNum,
+	}
+
+	cfg := params.TestXDPoSMockChainConfig.XDPoS.Clone()
+	x := &XDPoS_v2{
+		config:        cfg,
+		epochSwitches: lru.NewCache[common.Hash, *types.EpochSwitchInfo](int(utils.InMemoryEpochs)),
+	}
+	x.epochSwitches.Add(header.Hash(), &types.EpochSwitchInfo{
+		Masternodes:    masternodes,
+		MasternodesLen: len(masternodes),
+		EpochSwitchBlockInfo: &types.BlockInfo{
+			Hash:   header.Hash(),
+			Number: header.Number,
+			Round:  types.Round(900),
+		},
+	})
+
+	chain := &numberChain{headers: map[uint64]*types.Header{1800: header}}
+	parents := []*types.Header{header}
+
+	for b.Loop() {
+		if err := x.verifyQC(chain, qc, parents); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
