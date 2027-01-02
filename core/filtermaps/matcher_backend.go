@@ -286,6 +286,14 @@ func (fm *FilterMapsMatcherBackend) SyncLogIndex(ctx context.Context) (SyncRange
 		return SyncRange{}, errMatcherClosed
 	default:
 	}
+	// A disabled log index never provides coverage; report that without waiting
+	// for the indexer loop to start and signal disabledCh.
+	if fm.f.disabled {
+		if err := ctx.Err(); err != nil {
+			return SyncRange{}, err
+		}
+		return SyncRange{}, nil
+	}
 	req := &matcherSyncRequest{
 		fm:      fm,
 		ctx:     ctx,

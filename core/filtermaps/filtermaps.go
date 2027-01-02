@@ -296,8 +296,7 @@ func (f *FilterMaps) Start() {
 			log.Error("Could not load head filter map snapshot", "error", err)
 		}
 	}
-	f.closeWg.Add(2)
-	go f.removeBloomBits()
+	f.closeWg.Add(1)
 	go f.indexerLoop()
 }
 
@@ -432,12 +431,6 @@ func (f *FilterMaps) init() error {
 	}
 	f.setRange(batch, f.targetView, fmr, false)
 	return batch.Write()
-}
-
-// removeBloomBits removes old bloom bits data from the database.
-func (f *FilterMaps) removeBloomBits() {
-	f.safeDeleteWithLogs(rawdb.DeleteBloomBitsDb, "Removing old bloom bits database", f.isShuttingDown)
-	f.closeWg.Done()
 }
 
 // safeDeleteWithLogs is a wrapper for a function that performs a safe range

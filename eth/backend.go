@@ -39,6 +39,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/contracts"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/bloombits"
+	"github.com/XinFinOrg/XDPoSChain/core/filtermaps"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool/legacypool"
@@ -93,6 +94,9 @@ type Ethereum struct {
 
 	bloomRequests chan chan *bloombits.Retrieval // Channel receiving bloom data retrieval requests
 	bloomIndexer  *core.ChainIndexer             // Bloom indexer operating during block imports
+
+	filterMaps        *filtermaps.FilterMaps
+	filterMapsStarted atomic.Bool
 
 	APIBackend *EthAPIBackend
 
@@ -324,6 +328,24 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 	}
 
 	eth.bloomIndexer.Start(eth.blockchain)
+
+	head := eth.blockchain.CurrentBlock()
+	var initView *filtermaps.ChainView
+	if head != nil {
+		initView = filtermaps.NewChainView(eth.blockchain, head.Number.Uint64(), head.Hash())
+	}
+	eth.filterMaps, err = filtermaps.NewFilterMaps(chainDb, initView, 0, 0, filtermaps.DefaultParams, filtermaps.Config{
+		Disabled:   true,
+		HashScheme: true,
+	})
+	if err != nil {
+		eth.bloomIndexer.Close()
+		eth.blockchain.Stop()
+		if cerr := eth.engine.Close(); cerr != nil {
+			log.Error("Ethereum consensus engine stop failed", "err", cerr)
+		}
+		return nil, err
+	}
 
 	// TxPool
 	if config.TxPool.Journal != "" {
@@ -639,7 +661,7 @@ func (e *Ethereum) APIs() []rpc.API {
 			Service:   downloader.NewDownloaderAPI(e.handler.downloader, e.eventMux),
 		}, {
 			Namespace: "eth",
-			Service:   filters.NewFilterAPI(filters.NewFilterSystem(e.APIBackend, filterSystemConfig(e.config)), false),
+			Service:   filters.NewFilterAPI(filters.NewFilterSystem(e.APIBackend, filterSystemConfig(e.config))),
 		}, {
 			Namespace: "admin",
 			Service:   NewAdminAPI(e),
@@ -779,6 +801,11 @@ func (e *Ethereum) Start() error {
 		}
 		maxPeers -= e.config.LightPeers
 	}
+	if e.filterMaps != nil {
+		e.filterMaps.Start()
+		e.filterMapsStarted.Store(true)
+	}
+
 	// Start the networking layer and the light server if requested
 	e.handler.Start(maxPeers)
 	return nil
@@ -790,6 +817,10 @@ func (e *Ethereum) Stop() error {
 	log.Info("Stopping Ethereum bloomIndexer start")
 	e.bloomIndexer.Close()
 	log.Info("Ethereum bloomIndexer stopped")
+
+	if e.filterMaps != nil && e.filterMapsStarted.CompareAndSwap(true, false) {
+		e.filterMaps.Stop()
+	}
 
 	log.Info("Stopping Ethereum blockchain start")
 	e.blockchain.Stop()

@@ -122,7 +122,16 @@ func (cv *ChainView) SharedRange(cv2 *ChainView) common.Range[uint64] {
 		return common.Range[uint64]{}
 	}
 	sharedLen := min(cv.headNumber, cv2.headNumber) + 1
-	for sharedLen > 0 && cv.BlockId(sharedLen-1) != cv2.BlockId(sharedLen-1) {
+	for sharedLen > 0 {
+		id1, id2 := cv.BlockId(sharedLen-1), cv2.BlockId(sharedLen-1)
+		if id1 == (common.Hash{}) || id2 == (common.Hash{}) {
+			// Unresolvable ancestry cannot be verified further back; treat the
+			// shared range as empty so callers discard uncertain results.
+			return common.Range[uint64]{}
+		}
+		if id1 == id2 {
+			break
+		}
 		sharedLen--
 	}
 	return common.NewRange(0, sharedLen)

@@ -228,3 +228,43 @@ func TestChainViewBlockHashInterrupt(t *testing.T) {
 		t.Fatalf("resumed BlockHash(2) = %x, want %x", got, testBlockHash(0xa, 2))
 	}
 }
+
+func TestChainViewSharedRangeUnresolvableStops(t *testing.T) {
+	const head = uint64(20)
+	chain := &reorgTestChain{
+		canonical: make(map[uint64]common.Hash),
+		headers:   make(map[common.Hash]*types.Header),
+	}
+	hashes := make(map[uint64]common.Hash)
+	for n := uint64(0); n <= head; n++ {
+		hash := testBlockHash(0xa, n)
+		var parent common.Hash
+		if n > 0 {
+			parent = testBlockHash(0xa, n-1)
+		}
+		chain.headers[hash] = &types.Header{ParentHash: parent}
+		hashes[n] = hash
+		chain.canonical[n] = hash
+	}
+	saved := NewChainView(chain, head, hashes[head])
+	if saved == nil {
+		t.Fatal("failed to create saved view")
+	}
+	if got, want := saved.SharedRange(saved), common.NewRange[uint64](0, head+1); got != want {
+		t.Fatalf("SharedRange(self) = %v, want %v", got, want)
+	}
+	// Simulate debug_setHead(head-1), which drops the saved head header and canonical hash.
+	delete(chain.headers, hashes[head])
+	delete(chain.canonical, head)
+	fresh := NewChainView(chain, head-1, hashes[head-1])
+	if fresh == nil {
+		t.Fatal("failed to create fresh view")
+	}
+	chain.canonicalCalls = 0
+	if got := fresh.SharedRange(saved); !got.IsEmpty() {
+		t.Fatalf("SharedRange with unresolvable view = %v, want empty", got)
+	}
+	if chain.canonicalCalls > 10 {
+		t.Fatalf("SharedRange walked %d canonical hashes, want bounded lookup", chain.canonicalCalls)
+	}
+}
