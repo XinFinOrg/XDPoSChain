@@ -1679,3 +1679,42 @@ func TestTraceTransactionSkipNonceTransactions(t *testing.T) {
 		})
 	}
 }
+
+// TestTraceBlockTracerPanic checks that a panicking tracer fails the trace
+// instead of terminating the process. The tracer registered as evaluating JS
+// takes the worker goroutines of traceBlockParallel.
+func TestTraceBlockTracerPanic(t *testing.T) {
+	newPanicTracer := func(*Context, json.RawMessage, *params.ChainConfig) (*Tracer, error) {
+		return &Tracer{
+			Hooks:     &tracing.Hooks{OnTxStart: func(*tracing.VMContext, *types.Transaction, common.Address) { panic("boom") }},
+			GetResult: func() (json.RawMessage, error) { return json.RawMessage("{}"), nil },
+			Stop:      func(error) {},
+		}, nil
+	}
+	const want = "tracing panicked: boom"
+
+	backend, _, _ := newSkipNonceBackend(t, nil, 1)
+	defer backend.teardown()
+	api := NewAPI(backend)
+
+	parallel := "parallelPanicTracer"
+	DefaultDirectory.Register(parallel, newPanicTracer, true)
+	res, err := api.TraceBlockByNumber(context.Background(), rpc.BlockNumber(1), &TraceConfig{Tracer: &parallel})
+	if err != nil {
+		t.Fatalf("parallel: %v", err)
+	}
+	if len(res) != 2 {
+		t.Fatalf("parallel: trace result length = %d, want 2", len(res))
+	}
+	for i, traced := range res {
+		if traced == nil || traced.Error != want {
+			t.Errorf("parallel: transaction %d: have %+v, want error %q", i, traced, want)
+		}
+	}
+
+	sequential := "sequentialPanicTracer"
+	DefaultDirectory.Register(sequential, newPanicTracer, false)
+	if _, err := api.TraceBlockByNumber(context.Background(), rpc.BlockNumber(1), &TraceConfig{Tracer: &sequential}); err == nil || err.Error() != want {
+		t.Errorf("sequential: have error %v, want %q", err, want)
+	}
+}

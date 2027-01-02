@@ -25,6 +25,7 @@ import (
 	"math/big"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -955,8 +956,15 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 // traceTx configures a new tracer according to the provided configuration, and
 // executes the given message in the provided environment. The return value will
 // be tracer dependent.
-func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *core.Message, txctx *Context, vmctx vm.BlockContext, statedb *state.StateDB, config *TraceConfig) (interface{}, error) {
-	var err error
+func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *core.Message, txctx *Context, vmctx vm.BlockContext, statedb *state.StateDB, config *TraceConfig) (result interface{}, err error) {
+	// Block and chain tracing call this from worker goroutines, where a panic in
+	// a tracer would terminate the node.
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("Transaction tracing panicked", "hash", txctx.TxHash, "err", r, "stack", string(debug.Stack()))
+			result, err = nil, fmt.Errorf("tracing panicked: %v", r)
+		}
+	}()
 	statedb, err = api.attachStateChainConfig(statedb)
 	if err != nil {
 		return nil, err
