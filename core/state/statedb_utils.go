@@ -109,11 +109,10 @@ func (s *StateDB) GetCandidates() []common.Address {
 
 func (s *StateDB) GetCandidateOwner(candidate common.Address) common.Address {
 	slot := slotValidatorMapping["validatorsState"]
-	// validatorsState[_candidate].owner;
+	// validatorsState[_candidate].owner is at struct offset 0.
 	locValidatorsState := GetLocMappingAtKey(candidate.Hash(), slot)
-	locCandidateOwner := locValidatorsState.Add(locValidatorsState, new(big.Int).SetUint64(uint64(0)))
-	ret := s.GetState(common.MasternodeVotingSMCBinary, common.BigToHash(locCandidateOwner))
-	return common.HexToAddress(ret.Hex())
+	ret := s.GetState(common.MasternodeVotingSMCBinary, common.BigToHash(locValidatorsState))
+	return common.BytesToAddress(ret.Bytes())
 }
 
 func (s *StateDB) GetCandidateCap(candidate common.Address) *big.Int {

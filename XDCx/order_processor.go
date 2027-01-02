@@ -560,7 +560,7 @@ func DoSettleBalance(coinbase common.Address, takerOrder, makerOrder *tradingsta
 		return err
 	}
 
-	masternodeOwner := statedb.GetOwner(coinbase)
+	masternodeOwner := statedb.GetCandidateOwner(coinbase)
 	statedb.AddBalance(masternodeOwner, matchingFee, tracing.BalanceChangeUnspecified)
 
 	err = tradingstate.SetTokenBalance(takerOrder.UserAddress, newTakerInTotal, settleBalance.Taker.InToken, statedb)
@@ -648,7 +648,7 @@ func (XDCx *XDCX) ProcessCancelOrder(header *types.Header, tradingStateDB *tradi
 	if err != nil {
 		log.Warn("ProcessCancelOrder SubRelayerFee", "err", err, "originOrder.ExchangeAddress", originOrder.ExchangeAddress, "common.RelayerCancelFee", *common.RelayerCancelFee)
 	}
-	masternodeOwner := statedb.GetOwner(coinbase)
+	masternodeOwner := statedb.GetCandidateOwner(coinbase)
 	// relayers pay XDC for masternode
 	statedb.AddBalance(masternodeOwner, common.RelayerCancelFee, tracing.BalanceChangeUnspecified)
 
