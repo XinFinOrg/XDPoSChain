@@ -18,6 +18,7 @@ package rawdb
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/ethdb"
@@ -517,4 +518,199 @@ func testTableDeleteRangeNamespace(t *testing.T, db ethdb.Database) {
 	}
 	check("empty end batch", p, all)
 	checkRaw("empty end batch")
+}
+
+type recordingCompactDB struct {
+	ethdb.Database
+	calls int
+	start []byte
+	limit []byte
+	err   error
+}
+
+func (db *recordingCompactDB) Compact(start, limit []byte) error {
+	db.calls++
+	db.start = start
+	db.limit = limit
+	return db.err
+}
+
+func TestTableCompactBounds(t *testing.T) {
+	tests := []struct {
+		name      string
+		prefix    string
+		start     []byte
+		limit     []byte
+		wantStart []byte
+		wantLimit []byte
+	}{
+		{
+			name:      "ascii_unbounded",
+			prefix:    "p",
+			wantStart: []byte("p"),
+			wantLimit: []byte("q"),
+		},
+		{
+			name:      "ascii_bounded",
+			prefix:    "p",
+			start:     []byte("a"),
+			limit:     []byte("z"),
+			wantStart: []byte("pa"),
+			wantLimit: []byte("pz"),
+		},
+		{
+			name:      "ascii_start_only",
+			prefix:    "p",
+			start:     []byte("a"),
+			wantStart: []byte("pa"),
+			wantLimit: []byte("q"),
+		},
+		{
+			name:      "ascii_limit_only",
+			prefix:    "p",
+			limit:     []byte("z"),
+			wantStart: []byte("p"),
+			wantLimit: []byte("pz"),
+		},
+		{
+			name:      "ascii_empty_slices",
+			prefix:    "p",
+			start:     []byte{},
+			limit:     []byte{},
+			wantStart: []byte("p"),
+			wantLimit: []byte("p"),
+		},
+		{
+			name:      "trailing_ff_truncates_carry",
+			prefix:    "\x01\xff",
+			wantStart: []byte{0x01, 0xff},
+			wantLimit: []byte{0x02},
+		},
+		{
+			name:      "multi_trailing_ff_truncates_carry",
+			prefix:    "\x01\xff\xff",
+			wantStart: []byte{0x01, 0xff, 0xff},
+			wantLimit: []byte{0x02},
+		},
+		{
+			name:      "single_ff_unbounded_limit",
+			prefix:    "\xff",
+			wantStart: []byte{0xff},
+			wantLimit: nil,
+		},
+		{
+			name:      "all_ff_unbounded_limit",
+			prefix:    "\xff\xff",
+			wantStart: []byte{0xff, 0xff},
+			wantLimit: nil,
+		},
+		{
+			name:      "all_ff_explicit_bounds",
+			prefix:    "\xff\xff",
+			start:     []byte{0x01},
+			limit:     []byte{0x02},
+			wantStart: []byte{0xff, 0xff, 0x01},
+			wantLimit: []byte{0xff, 0xff, 0x02},
+		},
+		{
+			name:      "empty_prefix_unbounded",
+			prefix:    "",
+			wantStart: nil,
+			wantLimit: nil,
+		},
+		{
+			name:      "empty_prefix_explicit_empty_start_stays_non_nil",
+			prefix:    "",
+			start:     []byte{},
+			wantStart: []byte{},
+			wantLimit: nil,
+		},
+		{
+			name:      "empty_prefix_explicit_empty_limit_stays_non_nil",
+			prefix:    "",
+			limit:     []byte{},
+			wantStart: nil,
+			wantLimit: []byte{},
+		},
+		{
+			name:      "empty_prefix_bounded",
+			prefix:    "",
+			start:     []byte("a"),
+			limit:     []byte("z"),
+			wantStart: []byte("a"),
+			wantLimit: []byte("z"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := &recordingCompactDB{Database: NewMemoryDatabase()}
+			tbl := NewTable(rec, tt.prefix)
+			if err := tbl.Compact(tt.start, tt.limit); err != nil {
+				t.Fatalf("Compact returned unexpected error: %v", err)
+			}
+			if rec.calls != 1 {
+				t.Fatalf("Compact calls = %d, want 1", rec.calls)
+			}
+			if (rec.start == nil) != (tt.wantStart == nil) || !bytes.Equal(rec.start, tt.wantStart) {
+				t.Fatalf("start = %#v, want %#v", rec.start, tt.wantStart)
+			}
+			if (rec.limit == nil) != (tt.wantLimit == nil) || !bytes.Equal(rec.limit, tt.wantLimit) {
+				t.Fatalf("limit = %#v, want %#v", rec.limit, tt.wantLimit)
+			}
+		})
+	}
+
+	t.Run("nested_tables", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			inner     string
+			outer     string
+			start     []byte
+			limit     []byte
+			wantStart []byte
+			wantLimit []byte
+		}{
+			{
+				name:      "outer_ff_unbounded_inherits_inner_bound",
+				inner:     "a",
+				outer:     "\xff",
+				wantStart: []byte("a\xff"),
+				wantLimit: []byte("b"),
+			},
+			{
+				name:      "outer_empty_explicit_empty_limit_stays_empty",
+				inner:     "a",
+				outer:     "",
+				limit:     []byte{},
+				wantStart: []byte("a"),
+				wantLimit: []byte("a"),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := &recordingCompactDB{Database: NewMemoryDatabase()}
+				tbl := NewTable(NewTable(rec, tc.inner), tc.outer)
+				if err := tbl.Compact(tc.start, tc.limit); err != nil {
+					t.Fatalf("Compact returned unexpected error: %v", err)
+				}
+				if rec.calls != 1 {
+					t.Fatalf("Compact calls = %d, want 1", rec.calls)
+				}
+				if (rec.start == nil) != (tc.wantStart == nil) || !bytes.Equal(rec.start, tc.wantStart) {
+					t.Fatalf("start = %#v, want %#v", rec.start, tc.wantStart)
+				}
+				if (rec.limit == nil) != (tc.wantLimit == nil) || !bytes.Equal(rec.limit, tc.wantLimit) {
+					t.Fatalf("limit = %#v, want %#v", rec.limit, tc.wantLimit)
+				}
+			})
+		}
+	})
+
+	t.Run("propagates_error", func(t *testing.T) {
+		wantErr := errors.New("compact failed")
+		rec := &recordingCompactDB{Database: NewMemoryDatabase(), err: wantErr}
+		if err := NewTable(rec, "p").Compact(nil, nil); !errors.Is(err, wantErr) {
+			t.Fatalf("Compact error = %v, want %v", err, wantErr)
+		}
+	})
 }
