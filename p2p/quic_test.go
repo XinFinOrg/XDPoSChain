@@ -235,7 +235,8 @@ func TestQUICListenerCloseReleasesSlot(t *testing.T) {
 
 			ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel2()
-			secondDial := make(chan error, 1)
+			secondDial := make(chan *quic.Conn, 1)
+			secondDialErr := make(chan error, 1)
 			go func() {
 				deadline := time.Now().Add(3 * time.Second)
 				var (
@@ -248,13 +249,12 @@ func TestQUICListenerCloseReleasesSlot(t *testing.T) {
 						break
 					}
 					if time.Now().After(deadline) {
-						secondDial <- err
+						secondDialErr <- err
 						return
 					}
 					time.Sleep(10 * time.Millisecond)
 				}
-				conn.CloseWithError(0, "")
-				secondDial <- nil
+				secondDial <- conn
 			}()
 			acceptCh := make(chan net.Conn, 1)
 			acceptErr := make(chan error, 1)
@@ -274,11 +274,18 @@ func TestQUICListenerCloseReleasesSlot(t *testing.T) {
 				if _, err := conn.Write([]byte{0}); err != nil {
 					t.Fatal(err)
 				}
-				if err := <-secondDial; err != nil {
+				select {
+				case clientConn := <-secondDial:
+					clientConn.CloseWithError(0, "")
+				case err := <-secondDialErr:
 					t.Fatal(err)
+				case <-ctx2.Done():
+					t.Fatal("timeout waiting for second dialer")
 				}
 				conn.(*quic.Conn).CloseWithError(0, "")
 			case err := <-acceptErr:
+				t.Fatal(err)
+			case err := <-secondDialErr:
 				t.Fatal(err)
 			case <-ctx2.Done():
 				t.Fatal("listener slot not released after closing the QUIC connection")
