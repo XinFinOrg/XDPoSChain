@@ -322,8 +322,8 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 					- Use the above public key to find out the xdc address
 					- Use the above xdc address to check against the master node list from step 1(For the received TC epoch)
 	*/
-	if timeoutCert == nil || timeoutCert.Signatures == nil {
-		log.Warn("[verifyTC] TC or TC signatures is Nil")
+	if timeoutCert == nil {
+		log.Debug("[verifyTC] TC is nil")
 		return utils.ErrInvalidTC
 	}
 	// Bound the peer-controlled gap before the snapshot lookup reads a header for it
@@ -335,6 +335,10 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 	if !x.tcRoundInWindow(chain, timeoutCert.Round) {
 		log.Debug("[verifyTC] Disqualified TC, round is too far behind current round", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber)
 		return errTCRoundOutOfWindow
+	}
+	if len(timeoutCert.Signatures) == 0 {
+		log.Debug("[verifyTC] Invalid TC Signature is less or empty", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", 0)
+		return utils.ErrInvalidTCSignatures
 	}
 
 	snap, err := x.getSnapshot(chain, timeoutCert.GapNumber, true)
@@ -357,10 +361,6 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 		return err
 	}
 
-	if len(duplicates) != 0 {
-		log.Warn("[verifyTC] duplicated signatures in TC", "count", len(duplicates), "tcRound", timeoutCert.Round)
-	}
-
 	epochInfo, err := x.getTCEpochInfo(chain, timeoutCert.Round)
 	if err != nil {
 		return err
@@ -368,7 +368,7 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 
 	certThreshold := x.config.V2.Config(uint64(timeoutCert.Round)).CertThreshold
 	if float64(len(signatures)) < float64(epochInfo.MasternodesLen)*certThreshold {
-		log.Warn("[verifyTC] Invalid TC Signature is less or empty", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(timeoutCert.Signatures), "certThreshold", float64(epochInfo.MasternodesLen)*certThreshold)
+		log.Debug("[verifyTC] Invalid TC Signature is less or empty", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(timeoutCert.Signatures), "certThreshold", float64(epochInfo.MasternodesLen)*certThreshold)
 		return utils.ErrInvalidTCSignatures
 	}
 
@@ -396,6 +396,9 @@ func (x *XDPoS_v2) verifyTC(chain consensus.ChainReader, timeoutCert *types.Time
 	if err := eg.Wait(); err != nil {
 		utils.SigFaultLog(err, log.Warn)("[verifyTC] TC signature verification failed", "tcRound", timeoutCert.Round, "tcGapNumber", timeoutCert.GapNumber, "tcSignLen", len(signatures), "error", err)
 		return err
+	}
+	if len(duplicates) != 0 {
+		log.Warn("[verifyTC] duplicated signatures in TC", "count", len(duplicates), "tcRound", timeoutCert.Round)
 	}
 	return nil
 }

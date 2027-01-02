@@ -41,14 +41,16 @@ func CheckSignatureFormat(sig []byte) error {
 }
 
 // SigFaultLog picks the level for a signature verification error: Debug when
-// a signature the peer chose caused it (malformed, unrecoverable, high S, or
-// not a masternode), since any peer can produce those with every message it
-// sends, and fallback for this node's own failures, such as a missing
-// snapshot.
+// peer-supplied signatures caused it (malformed, unrecoverable, high S, not a
+// masternode, or below the certificate threshold), since any peer can produce
+// those with every message it sends, and fallback for this node's own failures,
+// such as a missing snapshot.
 func SigFaultLog(err error, fallback func(msg string, ctx ...interface{})) func(msg string, ctx ...interface{}) {
 	if errors.Is(err, ErrUnrecoverableSignature) ||
 		errors.Is(err, ErrInvalidSignature) ||
-		errors.Is(err, ErrSignerNotMasternode) {
+		errors.Is(err, ErrSignerNotMasternode) ||
+		errors.Is(err, ErrInvalidQCSignatures) ||
+		errors.Is(err, ErrInvalidTCSignatures) {
 		return log.Debug
 	}
 	return fallback

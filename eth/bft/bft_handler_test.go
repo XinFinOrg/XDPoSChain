@@ -2,13 +2,16 @@ package bft
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"log/slog"
 	"math/big"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/engines/engine_v2"
@@ -801,5 +804,74 @@ func TestStopWaitsForBroadcasts(t *testing.T) {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Stop did not return after the broadcast finished")
+	}
+}
+
+type levelLogCapture struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (c *levelLogCapture) Enabled(context.Context, slog.Level) bool { return true }
+
+func (c *levelLogCapture) Handle(_ context.Context, r slog.Record) error {
+	c.mu.Lock()
+	c.records = append(c.records, r.Clone())
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *levelLogCapture) WithAttrs([]slog.Attr) slog.Handler { return c }
+func (c *levelLogCapture) WithGroup(string) slog.Handler      { return c }
+
+func (c *levelLogCapture) levelFor(msg string) (slog.Level, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, r := range c.records {
+		if r.Message == msg {
+			return r.Level, true
+		}
+	}
+	return 0, false
+}
+
+func TestSyncInfoUnderThresholdLogsDebug(t *testing.T) {
+	prev := log.Root()
+	t.Cleanup(func() { log.SetDefault(prev) })
+
+	for _, tt := range []struct {
+		name      string
+		verifyErr error
+		wantLevel slog.Level
+	}{
+		{name: "under-threshold QC", verifyErr: utils.ErrInvalidQCSignatures, wantLevel: slog.LevelDebug},
+		{name: "under-threshold TC", verifyErr: utils.ErrInvalidTCSignatures, wantLevel: slog.LevelDebug},
+		{name: "local failure keeps Error", verifyErr: errors.New("snapshot not found"), wantLevel: slog.LevelError},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tester := newTester()
+			defer tester.bfter.Stop()
+			tester.bfter.consensus.verifySyncInfo = func(consensus.ChainReader, *types.SyncInfo) (bool, error) {
+				return false, tt.verifyErr
+			}
+
+			capture := &levelLogCapture{}
+			log.SetDefault(log.NewLogger(capture))
+
+			si := &types.SyncInfo{
+				HighestQuorumCert: &types.QuorumCert{
+					ProposedBlockInfo: &types.BlockInfo{
+						Hash:   common.HexToHash("0x1"),
+						Round:  types.Round(2),
+						Number: big.NewInt(1350),
+					},
+				},
+			}
+			err := tester.bfter.SyncInfo(peerID, si)
+			assert.ErrorIs(t, err, tt.verifyErr)
+			gotLevel, found := capture.levelFor("[SyncInfo] Verify BFT SyncInfo")
+			assert.True(t, found, "expected [SyncInfo] Verify BFT SyncInfo log record")
+			assert.Equal(t, tt.wantLevel, gotLevel)
+		})
 	}
 }

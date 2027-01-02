@@ -108,7 +108,7 @@ func (x *XDPoS_v2) verifyHeader(chain consensus.ChainReader, header *types.Heade
 
 	err = x.verifyQC(chain, quorumCert, parents)
 	if err != nil {
-		log.Warn("[verifyHeader] fail to verify QC", "QCNumber", quorumCert.ProposedBlockInfo.Number, "QCsigLength", len(quorumCert.Signatures))
+		log.Warn("[verifyHeader] fail to verify QC", "QCNumber", quorumCert.ProposedBlockInfo.Number, "QCsigLength", len(quorumCert.Signatures), "err", err)
 		return err
 	}
 	// Nonces must be 0x00..0 or 0xff..f, zeroes enforced on checkpoints
