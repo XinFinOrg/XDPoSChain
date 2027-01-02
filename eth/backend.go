@@ -288,13 +288,10 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 		return nil, err
 	}
 
-	// Attach consensus v1/v2 hooks before SetHead rollback or engine.Initial()
-	// (which runs RepairGapSnapshots), so subnet gap snapshots always have
-	// HookPenalty available and never persist empty penalties.
-	if chainConfig.XDPoS != nil {
-		c := eth.engine.(*XDPoS.XDPoS)
-		hooks.AttachConsensusV1Hooks(c, eth.blockchain, chainConfig)
-		hooks.AttachConsensusV2Hooks(c, eth.blockchain, chainConfig)
+	// SetHead and engine.Initial below can derive a subnet gap snapshot, which
+	// needs the penalty hook. Other networks attach their hooks further down.
+	if chainConfig.IsSubnet() {
+		hooks.AttachConsensusV2Hooks(eth.engine.(*XDPoS.XDPoS), eth.blockchain, chainConfig)
 	}
 
 	// Rollback according to SetHeadFlag
@@ -462,6 +459,14 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 
 		eth.handler.blockFetcher.SetSignHook(signHook)
 		eth.handler.blockFetcher.SetAppendM2HeaderHook(appendM2HeaderHook)
+
+		/*
+			XDPoS1.0 Specific hooks
+		*/
+		hooks.AttachConsensusV1Hooks(c, eth.blockchain, chainConfig)
+		if !chainConfig.IsSubnet() {
+			hooks.AttachConsensusV2Hooks(c, eth.blockchain, chainConfig)
+		}
 
 		// Let the consensus engine know when the node is downloading the chain,
 		// so it can downgrade otherwise-noisy "missing snapshot" logs to Debug
