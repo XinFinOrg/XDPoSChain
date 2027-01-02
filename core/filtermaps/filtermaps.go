@@ -436,8 +436,19 @@ func (f *FilterMaps) init() error {
 
 // removeBloomBits removes old bloom bits data from the database.
 func (f *FilterMaps) removeBloomBits() {
-	f.safeDeleteWithLogs(rawdb.DeleteBloomBitsDb, "Removing old bloom bits database", f.isShuttingDown)
-	f.closeWg.Done()
+	defer f.closeWg.Done()
+	if cleaned, err := rawdb.HasBloomBitsCleaned(f.db); err != nil {
+		// Intentionally fall through to the cleanup sweep if the marker cannot be read.
+		log.Error("Failed to check legacy bloom bits cleanup marker", "error", err)
+	} else if cleaned {
+		return
+	}
+	if err := f.safeDeleteWithLogs(rawdb.DeleteBloomBitsDb, "Removing old bloom bits database", f.isShuttingDown); err != nil {
+		return
+	}
+	if err := rawdb.WriteBloomBitsCleaned(f.db); err != nil {
+		log.Error("Failed to write legacy bloom bits cleanup marker", "error", err)
+	}
 }
 
 // safeDeleteWithLogs is a wrapper for a function that performs a safe range
