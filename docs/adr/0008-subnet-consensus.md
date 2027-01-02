@@ -36,16 +36,19 @@ and the epoch switch info. A separate engine package would have duplicated
 some 5000 lines that change upstream every week. Mainnet code paths are
 unchanged when the flag is off, which the existing engine tests check.
 
-**Masternode rules align with Nethermind and XDPoS v2.** Where legacy
-XDC-Subnet and Nethermind's subnet engine disagree:
+**The masternode rules are the XDPoS ones, with the validator order enforced
+from genesis.** Where the other subnet clients differ:
 
 - the epoch switch `validators` are compared with the computed masternodes in
   exact order (`slices.Equal`): `checkSubnetConfig` requires
   `TIPValidatorOrderBlock` to be 0 and `validatorsMatch` enforces exact order
-  on subnets from genesis. This matches Nethermind's `XdcSubnetSealValidator`
-  (`SequenceEqual`) and prevents a proposer (or a non-leader placing itself at
-  the current leader index) from choosing the next epoch's leader schedule or
-  splitting a mixed Go/Nethermind subnet;
+  on subnets from genesis. This keeps a proposer (or a non-leader placing
+  itself at the current leader index) from choosing the next epoch's leader
+  schedule. Nethermind applies the same rule up to release 2.3.0; its later
+  versions compare the lists as sets unless the chainspec schedules
+  `TipValidatorOrder` (NethermindEth/nethermind#16733, #17271). XDC-Subnet
+  always compares them as sets. Honest producers of all three write the
+  candidate order, so only a reordered list is judged differently;
 - the masternode cap is the v2 config's `maxMasternodes`, as on mainnet and in
   Nethermind (XDC-Subnet hardcodes 108, which is what the generator's genesis
   should set).

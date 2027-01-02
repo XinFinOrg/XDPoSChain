@@ -375,6 +375,28 @@ func TestBuildSnapshotFromStateRejectsNilChainConfig(t *testing.T) {
 	}
 }
 
+func TestSubnetSnapshotRejectsNilChainConfig(t *testing.T) {
+	x := &XDPoS_v2{
+		config: &params.XDPoSConfig{Epoch: testRepairEpoch, Gap: testRepairGap, IsSubnet: true, V2: &params.V2{SwitchBlock: big.NewInt(0)}},
+		HookPenalty: func(consensus.ChainReader, *big.Int, common.Hash, []common.Address) ([]common.Address, error) {
+			return nil, nil
+		},
+	}
+	header := &types.Header{Number: big.NewInt(int64(testRepairEpoch - testRepairGap))}
+	unconfigured, err := state.New(types.EmptyRootHash, state.NewDatabase(rawdb.NewMemoryDatabase()))
+	if err != nil {
+		t.Fatalf("create state: %v", err)
+	}
+	for name, statedb := range map[string]*state.StateDB{"nil state": nil, "nil chain config": unconfigured} {
+		if _, err := BuildSubnetSnapshotFromState(statedb, header.Number.Uint64(), header.Hash(), nil); !errors.Is(err, ErrMissingChainConfig) {
+			t.Errorf("%s: BuildSubnetSnapshotFromState err = %v, want %v", name, err, ErrMissingChainConfig)
+		}
+		if _, err := x.BuildGapSnapshot(nil, statedb, header); !errors.Is(err, ErrMissingChainConfig) {
+			t.Errorf("%s: BuildGapSnapshot err = %v, want %v", name, err, ErrMissingChainConfig)
+		}
+	}
+}
+
 // failingReadDB fails every read once armed, simulating a database whose trie
 // nodes are unreadable (partially pruned or corrupt voting contract storage).
 type failingReadDB struct {

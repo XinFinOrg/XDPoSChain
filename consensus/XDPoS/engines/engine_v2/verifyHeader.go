@@ -20,15 +20,14 @@ import (
 )
 
 // validatorsMatch reports whether an epoch-switch header's validator list
-// matches the list this node derives. From TIPValidatorOrderBlock on (and
-// always on subnets, whose config check also requires TIPValidatorOrderBlock
-// to be 0), the order has to match too: it is the next epoch's leader schedule,
-// so a permutation of the right set would let the proposer choose who leads
-// which round and would diverge from Nethermind's XdcSubnetSealValidator. Below
-// the fork on non-subnet chains the lists are compared as sets, the rule those
-// headers were accepted under, so a full sync replays them unchanged.
+// matches the list this node derives. On a subnet, and from
+// TIPValidatorOrderBlock on elsewhere, the order has to match too: it is the
+// next epoch's leader schedule, so a permutation of the right set would let the
+// proposer choose who leads which round. Below the fork the lists are compared
+// as sets, the rule those headers were accepted under, so a full sync replays
+// them unchanged.
 func (x *XDPoS_v2) validatorsMatch(config *params.ChainConfig, number *big.Int, expected, actual []common.Address) bool {
-	if (x != nil && x.config != nil && x.config.IsSubnet) || (config != nil && (config.IsTIPValidatorOrder(number) || config.IsSubnet())) {
+	if x.config.IsSubnet || config.IsTIPValidatorOrder(number) {
 		return slices.Equal(expected, actual)
 	}
 	return utils.CompareSignersLists(expected, actual)

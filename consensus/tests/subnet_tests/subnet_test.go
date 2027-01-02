@@ -185,8 +185,7 @@ func TestSubnetHeaderVerification(t *testing.T) {
 		t.Fatalf("gap+1 with reordered candidates: %v", err)
 	}
 
-	// Epoch switch masternodes must match the computed candidate order exactly
-	// (TIPValidatorOrderBlock = 0), matching Nethermind's XdcSubnetSealValidator.
+	// Epoch switch masternodes must match the computed candidate order exactly.
 	// Any permutation is rejected on both full and reduced verification, including
 	// when a non-leader places itself at leaderIndex and seals the header.
 	h.extend(testEpoch-1, nil)

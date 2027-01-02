@@ -36,8 +36,7 @@ package engine_v2
 //   - The epoch switch block carries only the masternodes of the new epoch in
 //     Validators: the snapshot candidates minus its penalties, in candidate
 //     order, capped at MaxMasternodes. They are compared with the local
-//     computation in exact order (TIPValidatorOrderBlock = 0), matching
-//     Nethermind's XdcSubnetSealValidator.
+//     computation in exact order.
 //   - Headers use the subnet RLP layout (see core/types/block_subnet.go).
 
 import (

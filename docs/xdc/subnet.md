@@ -43,9 +43,8 @@ With `E = epoch` and `G = gap`:
 - **Epoch switch** `n % E == 0`. `validators` holds the masternodes of the new
   epoch: the snapshot candidates of gap block `n - G` without its penalties, in
   candidate order, capped at `maxMasternodes`. Peers compare the list with
-  their own in exact order (`tipValidatorOrderBlock` is 0), matching
-  Nethermind's subnet engine, and that order decides the leader of each round
-  of the epoch.
+  their own in exact order (`tipValidatorOrderBlock` is 0), and that order
+  decides the leader of each round of the epoch.
 
 **Penalties.** At gap block `g`, the node walks back from `g - 1` to the
 previous gap block (block 1 for the first epochs), counting the blocks each
@@ -240,10 +239,13 @@ masternode account unlocked as for any XDPoS network.
 - **Equal stakes.** Equal-stake candidates are ordered by the XDPoS sort, the
   frozen pre-1.19 `sort.Slice`, which XDC-Subnet and Nethermind (`XdcSort`) use
   too, so every client derives the same masternode order.
-- **Validator order check.** Both this client (with `tipValidatorOrderBlock: 0`)
-  and Nethermind's subnet engine require the epoch switch `validators` in
-  exactly the computed candidate order, so a proposer cannot permute the next
-  epoch's leader schedule or split a mixed Go/Nethermind subnet.
+- **Validator order check.** This client requires the epoch switch `validators`
+  in exactly the computed candidate order. Nethermind up to 2.3.0 does too;
+  later versions only do so when the chainspec sets the engine parameter
+  `TipValidatorOrder`, so set it to 0 on a mixed subnet: without it, a
+  reordered list is accepted by Nethermind and rejected here, which splits the
+  subnet. XDC-Subnet always compares the lists as sets and has no such setting.
+  Blocks from honest producers pass every client.
 - **Masternode cap.** Set `maxMasternodes` to 108 to match XDC-Subnet, which
   ignores the config and always caps at 108.
 - **Nodes and threshold.** A quorum certificate needs
