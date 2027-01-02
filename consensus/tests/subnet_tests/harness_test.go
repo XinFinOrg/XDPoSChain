@@ -209,7 +209,7 @@ func (h *subnetHarness) start() {
 	if err != nil {
 		t.Fatalf("engine: %v", err)
 	}
-	// Cleanups run last-in first-out: the chain stops before the drainers.
+	// Cleanups run last-in first-out: the chain stops before the engine.
 	t.Cleanup(drainEngine(engine))
 	bc, err := core.NewBlockChain(h.db, nil, h.genesis, engine, vm.Config{})
 	if err != nil {
@@ -224,10 +224,9 @@ func (h *subnetHarness) start() {
 }
 
 // drainEngine receives from the channels the engine sends to, so its senders
-// never block, until the returned stop function is called; stop waits for the
-// receivers to return. Call stop after the chain that drives the engine has
-// stopped. A countdown timeout that fires later, in a test that authorized a
-// signer, is sent from its own goroutine and only leaves that goroutine blocked.
+// never block, until the returned stop function is called. Call stop after the
+// chain that drives the engine has stopped. It closes the engine while the
+// receivers still run, so no engine goroutine is left blocked on a send.
 func drainEngine(engine *XDPoS.XDPoS) (stop func()) {
 	var (
 		done = make(chan struct{})
@@ -237,6 +236,7 @@ func drainEngine(engine *XDPoS.XDPoS) (stop func()) {
 	drainChannel(&wg, done, engine.MinePeriodCh)
 	drainChannel(&wg, done, engine.NewRoundCh)
 	return func() {
+		engine.Close()
 		close(done)
 		wg.Wait()
 	}

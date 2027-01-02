@@ -109,7 +109,7 @@ func newDiskSubnetFixture(t *testing.T) (string, *subnetHarness, common.Hash, *e
 
 	// Every resource is released by a defer registered as it is acquired, so a
 	// failure anywhere below releases the database and the datadir lock too.
-	// The defers run in reverse: the chain stops before the engine drainers,
+	// The defers run in reverse: the chain stops before the engine,
 	// the database and the stack.
 	stack, err := node.New(&node.Config{
 		Name:    "XDC",
