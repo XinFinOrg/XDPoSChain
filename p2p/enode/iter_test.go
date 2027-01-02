@@ -17,8 +17,10 @@
 package enode
 
 import (
+	"context"
 	"encoding/binary"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -67,6 +69,125 @@ func TestFilterNodes(t *testing.T) {
 	}
 	if it.Next() {
 		t.Fatal("Next returned true after underlying iterator has ended")
+	}
+}
+
+func TestAsyncFilterEnd(t *testing.T) {
+	nodes := []*Node{testNode(1, 1), testNode(2, 2)}
+	it := AsyncFilter(IterNodes(nodes), func(ctx context.Context, n *Node) *Node {
+		return n
+	}, 2)
+	defer it.Close()
+
+	seen := make(map[ID]bool)
+	for range nodes {
+		done := make(chan bool, 1)
+		go func() { done <- it.Next() }()
+		select {
+		case ok := <-done:
+			if !ok {
+				t.Fatal("Next returned false before iterator ended")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Next blocked")
+		}
+		seen[it.Node().ID()] = true
+	}
+	for _, n := range nodes {
+		if !seen[n.ID()] {
+			t.Fatalf("missing node %v", n)
+		}
+	}
+	done := make(chan bool, 1)
+	go func() { done <- it.Next() }()
+	select {
+	case ok := <-done:
+		if ok {
+			t.Fatal("Next returned true after upstream iterator ended")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Next blocked after upstream iterator ended")
+	}
+}
+
+func TestAsyncFilterNonPositiveWorkers(t *testing.T) {
+	for _, workers := range []int{0, -1, -2} {
+		nodes := []*Node{testNode(1, 1), testNode(2, 2)}
+		it := AsyncFilter(IterNodes(nodes), func(ctx context.Context, n *Node) *Node {
+			return n
+		}, workers)
+
+		got := make(chan [3]bool, 1)
+		go func() {
+			var results [3]bool
+			for i := range nodes {
+				results[i] = it.Next()
+			}
+			results[len(nodes)] = it.Next()
+			got <- results
+		}()
+		select {
+		case results := <-got:
+			if results != [3]bool{true, true, false} {
+				it.Close()
+				t.Fatalf("AsyncFilter with workers=%d returned Next results %v, want [true true false]", workers, results)
+			}
+		case <-time.After(5 * time.Second):
+			it.Close()
+			t.Fatalf("AsyncFilter with workers=%d blocked", workers)
+		}
+		it.Close()
+	}
+}
+
+func TestAsyncFilterCloseRace(t *testing.T) {
+	nodes := []*Node{testNode(1, 1), testNode(2, 2)}
+	for i := 0; i < 200; i++ {
+		var sawNil atomic.Bool
+		it := AsyncFilter(CycleNodes(nodes), func(ctx context.Context, n *Node) *Node {
+			if n == nil {
+				sawNil.Store(true)
+				return nil
+			}
+			return n
+		}, 4)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for it.Next() {
+			}
+		}()
+		it.Close()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("AsyncFilter Next did not end after Close")
+		}
+		if sawNil.Load() {
+			t.Fatal("AsyncFilter invoked check with nil node")
+		}
+	}
+}
+
+func TestBufferIterCloseRace(t *testing.T) {
+	nodes := []*Node{testNode(1, 1), testNode(2, 2)}
+	for i := 0; i < 200; i++ {
+		it := NewBufferIter(CycleNodes(nodes), 2)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for it.Next() {
+				if it.Node() == nil {
+					panic("BufferIter returned nil node")
+				}
+			}
+		}()
+		it.Close()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("BufferIter Next did not end after Close")
+		}
 	}
 }
 
@@ -221,6 +342,55 @@ func TestFairMixRemoveSource(t *testing.T) {
 	}
 	if n != wantNode {
 		t.Fatalf("mixer returned wrong node")
+	}
+}
+
+// This checks that FairMix correctly returns the name of the source that produced the node.
+func TestFairMixSourceName(t *testing.T) {
+	nodes := make([]*Node, 6)
+	for i := range nodes {
+		nodes[i] = testNode(uint64(i), uint64(i))
+	}
+	mix := NewFairMix(-1)
+	defer mix.Close()
+	mix.AddSource(WithSourceName("s1", IterNodes(nodes[0:2])))
+	mix.AddSource(WithSourceName("s2", IterNodes(nodes[2:4])))
+	mix.AddSource(WithSourceName("s3", IterNodes(nodes[4:6])))
+
+	var names []string
+	for range nodes {
+		mix.Next()
+		names = append(names, mix.NodeSource())
+	}
+	want := []string{"s2", "s3", "s1", "s2", "s3", "s1"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("wrong names: %v", names)
+	}
+}
+
+// This checks that FairMix returns the name of the source that produced the node,
+// even when FairMix instances are nested.
+func TestFairMixNestedSourceName(t *testing.T) {
+	nodes := make([]*Node, 6)
+	for i := range nodes {
+		nodes[i] = testNode(uint64(i), uint64(i))
+	}
+	mix := NewFairMix(-1)
+	defer mix.Close()
+	mix.AddSource(WithSourceName("s1", IterNodes(nodes[0:2])))
+	submix := NewFairMix(-1)
+	submix.AddSource(WithSourceName("s2", IterNodes(nodes[2:4])))
+	submix.AddSource(WithSourceName("s3", IterNodes(nodes[4:6])))
+	mix.AddSource(submix)
+
+	var names []string
+	for range nodes {
+		mix.Next()
+		names = append(names, mix.NodeSource())
+	}
+	want := []string{"s3", "s1", "s2", "s1", "s3", "s2"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("wrong names: %v", names)
 	}
 }
 

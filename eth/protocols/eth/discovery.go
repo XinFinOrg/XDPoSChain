@@ -20,6 +20,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/forkid"
 	"github.com/XinFinOrg/XDPoSChain/p2p/enode"
+	"github.com/XinFinOrg/XDPoSChain/p2p/enr"
 	"github.com/XinFinOrg/XDPoSChain/rlp"
 )
 
@@ -68,5 +69,21 @@ func StartENRUpdater(chain *core.BlockChain, ln *enode.LocalNode) {
 func currentENREntry(chain *core.BlockChain) *enrEntry {
 	return &enrEntry{
 		ForkID: forkid.NewID(chain.Config(), chain.Genesis(), chain.CurrentHeader().Number.Uint64()),
+	}
+}
+
+// NewNodeFilter returns a filtering function that returns whether the provided
+// enode advertises a forkid compatible with the current chain. Nodes without an
+// eth ENR entry are accepted so legacy peers remain reachable; the handshake
+// still rejects incompatible peers.
+func NewNodeFilter(chain *core.BlockChain) func(*enode.Node) bool {
+	filter := forkid.NewFilter(chain)
+	return func(n *enode.Node) bool {
+		var entry enrEntry
+		if err := n.Load(&entry); err != nil {
+			// No "eth" entry: legacy node, the fork check happens in the handshake.
+			return enr.IsNotFound(err)
+		}
+		return filter(entry.ForkID) == nil
 	}
 }
