@@ -2730,6 +2730,25 @@ func (bc *BlockChain) prunedSegmentCanTakeHead(tip *types.Header, td, headTd *bi
 	return td.Cmp(headTd) >= 0 || bc.committedBranchBeatsHead(tip, head)
 }
 
+// prunedSegmentTd returns the total difficulty insertChain weighs a segment of stored ancestors
+// by: that of parent, its last block, or nil when it is not stored.
+//
+// On a subnet, a batch on top of parent that fails with probeErr for want of a gap snapshot
+// counts too, as it does in insertSideChain. A subnet fork can hold both a gap block and the
+// epoch switch that reads its snapshot, and the ancestors alone would never outweigh the head
+// while the gap block of a heavier fork sits below it.
+func (bc *BlockChain) prunedSegmentTd(parent *types.Header, batch types.Blocks, probeErr error) *big.Int {
+	td := bc.GetTd(parent.Hash(), parent.Number.Uint64())
+	if td == nil || !bc.chainConfig.IsSubnet() || !errors.Is(probeErr, consensus.ErrGapSnapshotUnavailable) {
+		return td
+	}
+	td = new(big.Int).Set(td)
+	for _, block := range batch {
+		td.Add(td, block.Difficulty())
+	}
+	return td
+}
+
 // committedAncestryKey keys on hashes only, so a cached answer never goes stale: a new commit
 // is asked under a new key.
 type committedAncestryKey struct {
@@ -3726,18 +3745,7 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 				// Ancestors that could not take the head are left alone: rebuilt, they would only
 				// be a side chain, and the batch goes on to the verification below, which reports
 				// what it fails on.
-				segmentTd := bc.GetTd(parent.Hash(), parent.Number.Uint64())
-				if segmentTd != nil && bc.chainConfig.IsSubnet() && errors.Is(probeErr, consensus.ErrGapSnapshotUnavailable) {
-					// A subnet fork can hold both a gap block and the epoch switch that reads
-					// its snapshot. Weighing the stored ancestors alone would never execute the
-					// gap block of a heavier fork while that block sits below the head, so the
-					// batch counts too, as it does in insertSideChain.
-					segmentTd = new(big.Int).Set(segmentTd)
-					for _, block := range chain {
-						segmentTd.Add(segmentTd, block.Difficulty())
-					}
-				}
-				if bc.prunedSegmentCanTakeHead(parent, segmentTd, headTd, before) {
+				if bc.prunedSegmentCanTakeHead(parent, bc.prunedSegmentTd(parent, chain, probeErr), headTd, before) {
 					rebuiltEvents, rebuiltLogs, rebuildErr := bc.reimportPrunedAncestors(parent)
 					// The rebuild imports the ancestors through the normal path, so it can move the
 					// head before this batch is verified. Its head event is left to the deferred
