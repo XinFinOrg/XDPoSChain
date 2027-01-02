@@ -269,21 +269,26 @@ type BlockChain struct {
 	triedb     *trie.Database                   // The database handler for maintaining trie nodes.
 	stateCache state.Database                   // State database to reuse between imports (contains state cache)
 
-	hc            *HeaderChain
-	rmLogsFeed    event.Feed
-	chainFeed     event.Feed
-	chainSideFeed event.Feed
-	chainHeadFeed event.Feed
-	logsFeed      event.Feed
-	scope         event.SubscriptionScope
-	genesisBlock  *types.Block
+	hc             *HeaderChain
+	rmLogsFeed     event.Feed
+	chainFeed      event.Feed
+	chainSideFeed  event.Feed
+	chainHeadFeed  event.Feed
+	logsFeed       event.Feed
+	blockProcMu    sync.Mutex
+	blockProcCount int
+	blockProcSubs  map[chan<- struct{}]int
+	scope          event.SubscriptionScope
+	genesisBlock   *types.Block
 
 	// This mutex synchronizes chain write operations.
 	// Readers don't need to take it, they can just read the database.
 	chainmu *syncx.ClosableMutex
 
-	currentBlock     atomic.Pointer[types.Header] // Current head of the chain
-	currentSnapBlock atomic.Pointer[types.Header] // Current head of snap-sync
+	currentBlock     atomic.Pointer[types.Header]     // Current head of the chain
+	currentSnapBlock atomic.Pointer[types.Header]     // Current head of snap-sync
+	fastSyncPivot    atomic.Pointer[types.Header]     // Head committed by FastSyncCommitHead
+	repairedHead     atomic.Pointer[repairedHeadInfo] // Head lowered by startup repair and the marker left above it
 
 	bodyCache     *lru.Cache[common.Hash, *types.Body]         // Cache for the most recent block bodies
 	bodyRLPCache  *lru.Cache[common.Hash, rlp.RawValue]        // Cache for the most recent block bodies in RLP encoded format
@@ -1028,6 +1033,9 @@ func (bc *BlockChain) loadLastState() error {
 		if err := bc.repair(&headBlock); err != nil {
 			return err
 		}
+		if headBlock.Hash() != head {
+			bc.repairedHead.Store(&repairedHeadInfo{head: headBlock.Header(), marker: head})
+		}
 	}
 	// Everything seems to be fine, set as the head block
 	bc.currentBlock.Store(headBlock.Header())
@@ -1268,6 +1276,7 @@ func (bc *BlockChain) FastSyncCommitHead(hash common.Hash) error {
 	if !bc.chainmu.TryLock() {
 		return ErrChainStopped
 	}
+	bc.fastSyncPivot.Store(block.Header())
 	bc.currentBlock.Store(block.Header())
 	headBlockGauge.Update(int64(block.NumberU64()))
 	bc.chainmu.Unlock()
@@ -1461,6 +1470,28 @@ func (bc *BlockChain) checkFastSyncPenaltyBodies(header *types.Header) error {
 	return nil
 }
 
+// FastSyncPivot returns the head committed by FastSyncCommitHead, or nil if no
+// pivot was committed since startup.
+func (bc *BlockChain) FastSyncPivot() *types.Header {
+	return bc.fastSyncPivot.Load()
+}
+
+type repairedHeadInfo struct {
+	head   *types.Header
+	marker common.Hash
+}
+
+// RepairedHead returns the executed head a startup repair lowered the chain to
+// together with the head block marker it left above it, or nil and the zero
+// hash when no repair lowered the head.
+func (bc *BlockChain) RepairedHead() (*types.Header, common.Hash) {
+	info := bc.repairedHead.Load()
+	if info == nil {
+		return nil, common.Hash{}
+	}
+	return info.head, info.marker
+}
+
 // OrderStateAt returns a new mutable state based on a particular point in time.
 func (bc *BlockChain) OrderStateAt(block *types.Block) (*tradingstate.TradingStateDB, error) {
 	engine, ok := bc.Engine().(*XDPoS.XDPoS)
@@ -1523,6 +1554,13 @@ func (bc *BlockChain) ResetWithGenesisBlock(genesis *types.Block) error {
 	}
 	defer bc.chainmu.Unlock()
 
+	// A canonical hash snapshot reads several heights from one chain state.
+	// Hold the lookup lock across the purge and the genesis publication, so a
+	// snapshot cannot combine hashes from before and after the reset. Every
+	// writer takes chainmu first, so the order stays chainmu then lookup lock.
+	bc.txLookupLock.Lock()
+	defer bc.txLookupLock.Unlock()
+
 	// The rewind only visits assignments through their header keys, so one at a
 	// height whose header is gone survives it. Genesis is the only one to keep.
 	if err := rawdb.PurgeCanonicalHashesAbove(bc.db, 0); err != nil {
@@ -1534,11 +1572,15 @@ func (bc *BlockChain) ResetWithGenesisBlock(genesis *types.Block) error {
 		return err
 	}
 	bc.hc.clearSweptBound()
+	if hook := testHookDuringReset.Load(); hook != nil {
+		(*hook)()
+	}
 
 	// Prepare the genesis block and reinitialise the chain
 	batch := bc.db.NewBatch()
 	rawdb.WriteTd(batch, genesis.Hash(), genesis.NumberU64(), genesis.Difficulty())
 	rawdb.WriteBlock(batch, genesis)
+	rawdb.WriteReceipts(batch, genesis.Hash(), genesis.NumberU64(), nil)
 	if err := batch.Write(); err != nil {
 		log.Crit("Failed to write genesis block", "err", err)
 	}
@@ -2858,6 +2900,11 @@ func (bc *BlockChain) cacheSigningTxs(block *types.Block) {
 // reading it.
 var testHookAfterReorg atomic.Pointer[func()]
 
+// testHookDuringReset runs while ResetWithGenesisBlock holds the lookup lock,
+// after the canonical hashes are purged and before the genesis is published.
+// Tests use it to observe the reset window; it is nil in production.
+var testHookDuringReset atomic.Pointer[func()]
+
 // testHookBeforeReceiptBatch runs before a receipt batch and the transaction lookups it
 // carries are committed. Tests use it to drive a canonical import into the window between
 // the batch being built and its write; it is nil in production.
@@ -3629,6 +3676,35 @@ func (bc *BlockChain) InsertChain(chain types.Blocks) (int, error) {
 	return n, err
 }
 
+// beginBlockProcessing marks a block execution as active and returns a
+// completion callback. A single wakeup is delivered when the first overlapping
+// execution starts and another when the last one finishes.
+func (bc *BlockChain) beginBlockProcessing() func() {
+	bc.blockProcMu.Lock()
+	bc.blockProcCount++
+	if bc.blockProcCount == 1 {
+		bc.notifyBlockProcessingLocked()
+	}
+	bc.blockProcMu.Unlock()
+	return sync.OnceFunc(func() {
+		bc.blockProcMu.Lock()
+		bc.blockProcCount--
+		if bc.blockProcCount == 0 {
+			bc.notifyBlockProcessingLocked()
+		}
+		bc.blockProcMu.Unlock()
+	})
+}
+
+func (bc *BlockChain) notifyBlockProcessingLocked() {
+	for ch := range bc.blockProcSubs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // insertChain is the internal implementation of InsertChain, which assumes that
 // 1) chains are contiguous, and 2) The chain mutex is held.
 //
@@ -3644,6 +3720,9 @@ func (bc *BlockChain) insertChain(chain types.Blocks, verifySeals bool) (n int, 
 		// downloader recognises this sentinel and does not blame the peer.
 		return 0, nil, nil, ErrInsertionInterrupted
 	}
+
+	done := bc.beginBlockProcessing()
+	defer done()
 
 	// Start a parallel signature recovery (signer will fluke on fork transition, minimal perf loss)
 	SenderCacher().RecoverFromBlocks(types.MakeSigner(bc.chainConfig, chain[0].Number()), chain)
@@ -4641,7 +4720,10 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header) (events []inte
 }
 
 func (bc *BlockChain) InsertBlock(block *types.Block) error {
+	done := bc.beginBlockProcessing()
+	defer done()
 	events, logs, err := bc.insertBlock(block)
+	done()
 	bc.PostChainEvents(events, logs)
 	return err
 }
@@ -4669,7 +4751,10 @@ func (bc *BlockChain) PrepareBlock(block *types.Block) (err error) {
 	// block of it fails, and a caller that only returned the error would leave subscribers
 	// following the head on a head the chain has already left. Same contract as the insertion
 	// paths, and empty for every other path, the rebuild being the only source of them.
+	done := bc.beginBlockProcessing()
+	defer done()
 	_, prepareEvents, prepareLogs, err := bc.getResultBlock(block, false, true)
+	done()
 	bc.PostChainEvents(prepareEvents, prepareLogs)
 	switch err {
 	case nil:

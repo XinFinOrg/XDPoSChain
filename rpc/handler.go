@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/XinFinOrg/XDPoSChain/log"
@@ -48,7 +49,7 @@ const teardownResponseGrace = 3 * time.Second
 // teardownDrainGrace bounds how long a teardown waits for its call goroutines
 // after their contexts were cancelled. A call that observes its context returns
 // right away, and the wait covers the response it may still be writing through
-// the codec, which is closed after the teardown returned. A call that ignores
+// the codec, which is closed when the teardown releases the connection. A call that ignores
 // the cancellation does not return on its own: waiting for it would keep the
 // codec of the connection open forever, so ServeCodec would never return and
 // its deferred untrackCodec would never drop the codec from Server.codecs, and
@@ -58,7 +59,7 @@ const teardownResponseGrace = 3 * time.Second
 // respect cancellation, which #2640 tracks. A subscription a call registers
 // after this point is failed by addSubscriptions instead of being left behind,
 // and a write it performs after this point fails silently, because the codec of
-// the connection is closed once the teardown returned.
+// the connection is closed when the teardown releases the connection.
 const teardownDrainGrace = 500 * time.Millisecond
 
 // handler handles JSON-RPC messages. There is one handler per connection. Note that
@@ -96,8 +97,15 @@ type handler struct {
 	batchRequestLimit    int
 	batchResponseMaxSize int
 
+	// inactiveNotifyBytes is the encoded notification bytes buffered by all
+	// notifiers of this connection that are still waiting for activation.
+	inactiveNotifyBytes atomic.Int64
+
 	subLock    sync.Mutex
 	serverSubs map[ID]*Subscription
+	// pendingSubs holds notifiers whose confirmation has not been written yet,
+	// so teardown can cancel them without exposing them to unsubscribe.
+	pendingSubs map[*Notifier]struct{}
 
 	// subsClosed and subsErr record that cancelServerSubscriptions ran. A call
 	// that outlives the teardown of its connection can still reach
@@ -124,6 +132,7 @@ func newHandler(connCtx context.Context, conn jsonWriter, idgen func() ID, reg *
 		cancelRoot:           cancelRoot,
 		allowSubscribe:       true,
 		serverSubs:           make(map[ID]*Subscription),
+		pendingSubs:          make(map[*Notifier]struct{}),
 		log:                  log.Root(),
 		batchRequestLimit:    batchRequestLimit,
 		batchResponseMaxSize: batchResponseMaxSize,
@@ -135,14 +144,35 @@ func newHandler(connCtx context.Context, conn jsonWriter, idgen func() ID, reg *
 	return h
 }
 
+// reserveInactiveBytes accounts size bytes against the connection-wide budget
+// for notifications buffered before activation, reporting whether they fit.
+func (h *handler) reserveInactiveBytes(size int) bool {
+	if h.inactiveNotifyBytes.Add(int64(size)) > maxInactiveNotificationBytes {
+		h.inactiveNotifyBytes.Add(-int64(size))
+		return false
+	}
+	return true
+}
+
+func (h *handler) releaseInactiveBytes(size int) {
+	h.inactiveNotifyBytes.Add(-int64(size))
+}
+
 // batchCallBuffer manages in progress call messages and their responses during a batch
 // call. Calls need to be synchronized between the processing and timeout-triggering
 // goroutines.
+type batchResponse struct {
+	msg       *jsonrpcMessage
+	notifiers []*Notifier
+}
+
 type batchCallBuffer struct {
-	mutex sync.Mutex
-	calls []*jsonrpcMessage
-	resp  []*jsonrpcMessage
-	wrote bool
+	h         *handler
+	mutex     sync.Mutex
+	calls     []*jsonrpcMessage
+	resp      []batchResponse
+	wrote     bool
+	confirmed map[*Notifier]struct{}
 }
 
 // nextCall returns the next unprocessed message.
@@ -160,48 +190,83 @@ func (b *batchCallBuffer) nextCall() *jsonrpcMessage {
 }
 
 // pushResponse adds the response to last call returned by nextCall.
-func (b *batchCallBuffer) pushResponse(answer *jsonrpcMessage) {
+func (b *batchCallBuffer) pushResponse(answer *jsonrpcMessage, notifiers ...*Notifier) {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 
 	if answer != nil {
-		b.resp = append(b.resp, answer)
+		b.resp = append(b.resp, batchResponse{msg: answer, notifiers: notifiers})
 	}
 	b.calls = b.calls[1:]
 }
 
-// write sends the responses.
-func (b *batchCallBuffer) write(ctx context.Context, conn jsonWriter) {
+// write sends the responses. It reports whether this call wrote them and the
+// write error, if any.
+func (b *batchCallBuffer) write(ctx context.Context, conn jsonWriter) (bool, error) {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 
-	b.doWrite(ctx, conn, false)
+	return b.doWrite(ctx, conn, false)
 }
 
 // respondWithError sends the responses added so far. For the remaining unanswered call
 // messages, it responds with the given error.
-func (b *batchCallBuffer) respondWithError(ctx context.Context, conn jsonWriter, err error) {
+func (b *batchCallBuffer) respondWithError(ctx context.Context, conn jsonWriter, err error) (bool, error) {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 
 	for _, msg := range b.calls {
 		if !msg.isNotification() {
-			b.resp = append(b.resp, msg.errorResponse(err))
+			b.resp = append(b.resp, batchResponse{msg: msg.errorResponse(err)})
 		}
 	}
-	b.doWrite(ctx, conn, true)
+	return b.doWrite(ctx, conn, true)
 }
 
 // doWrite actually writes the response.
 // This assumes b.mutex is held.
-func (b *batchCallBuffer) doWrite(ctx context.Context, conn jsonWriter, isErrorResponse bool) {
+func (b *batchCallBuffer) doWrite(ctx context.Context, conn jsonWriter, isErrorResponse bool) (bool, error) {
 	if b.wrote {
-		return
+		return false, nil
 	}
 	b.wrote = true // can only write once
-	if len(b.resp) > 0 {
-		conn.writeJSON(ctx, b.resp, isErrorResponse)
+	if len(b.resp) == 0 {
+		return true, nil
 	}
+	var (
+		msgs      = make([]*jsonrpcMessage, len(b.resp))
+		confirmed []*Notifier
+	)
+	for i, entry := range b.resp {
+		msgs[i] = entry.msg
+		if entry.msg.Error == nil {
+			confirmed = append(confirmed, entry.notifiers...)
+		}
+	}
+	b.h.addSubscriptions(confirmed)
+	if err := conn.writeJSON(ctx, msgs, isErrorResponse); err != nil {
+		b.h.cancelSubscriptions(confirmed)
+		return true, err
+	}
+	b.confirmed = make(map[*Notifier]struct{}, len(confirmed))
+	for _, n := range confirmed {
+		b.confirmed[n] = struct{}{}
+	}
+	b.h.activateSubscriptions(confirmed)
+	return true, nil
+}
+
+func (b *batchCallBuffer) unconfirmed(nn []*Notifier) []*Notifier {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+
+	var pending []*Notifier
+	for _, n := range nn {
+		if _, ok := b.confirmed[n]; !ok {
+			pending = append(pending, n)
+		}
+	}
+	return pending
 }
 
 // handleBatch executes all messages in a batch and returns the responses.
@@ -237,7 +302,7 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 		var (
 			timer      *time.Timer
 			cancel     context.CancelFunc
-			callBuffer = &batchCallBuffer{calls: calls, resp: make([]*jsonrpcMessage, 0, len(calls))}
+			callBuffer = &batchCallBuffer{h: h, calls: calls}
 		)
 
 		cp.ctx, cancel = context.WithCancel(cp.ctx)
@@ -250,7 +315,9 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 			timer = time.AfterFunc(timeout, func() {
 				cancel()
 				err := &internalServerError{errcodeTimeout, errMsgTimeout}
-				callBuffer.respondWithError(cp.ctx, h.conn, err)
+				if _, writeErr := callBuffer.respondWithError(cp.ctx, h.conn, err); writeErr != nil {
+					h.conn.close()
+				}
 			})
 		}
 
@@ -264,13 +331,16 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 			if msg == nil {
 				break
 			}
+			before := len(cp.notifiers)
 			resp := h.handleCallMsg(cp, msg)
-			callBuffer.pushResponse(resp)
+			callBuffer.pushResponse(resp, cp.notifiers[before:]...)
 			if resp != nil && h.batchResponseMaxSize != 0 {
 				responseBytes += len(resp.Result)
 				if responseBytes > h.batchResponseMaxSize {
 					err := &internalServerError{errcodeResponseTooLarge, errMsgResponseTooLarge}
-					callBuffer.respondWithError(cp.ctx, h.conn, err)
+					if _, writeErr := callBuffer.respondWithError(cp.ctx, h.conn, err); writeErr != nil {
+						h.conn.close()
+					}
 					break
 				}
 			}
@@ -279,11 +349,10 @@ func (h *handler) handleBatch(msgs []*jsonrpcMessage) {
 			timer.Stop()
 		}
 
-		h.addSubscriptions(cp.notifiers)
-		callBuffer.write(cp.ctx, h.conn)
-		for _, n := range cp.notifiers {
-			n.activate()
+		if _, err := callBuffer.write(cp.ctx, h.conn); err != nil {
+			h.conn.close()
 		}
+		h.cancelSubscriptions(callBuffer.unconfirmed(cp.notifiers))
 	})
 }
 
@@ -328,7 +397,9 @@ func (h *handler) handleNonBatchCall(cp *callProc, msg *jsonrpcMessage) {
 			cancel()
 			responded.Do(func() {
 				resp := msg.errorResponse(&internalServerError{errcodeTimeout, errMsgTimeout})
-				h.conn.writeJSON(cp.ctx, resp, true)
+				if err := h.conn.writeJSON(cp.ctx, resp, true); err != nil {
+					h.conn.close()
+				}
 			})
 		})
 	}
@@ -338,13 +409,20 @@ func (h *handler) handleNonBatchCall(cp *callProc, msg *jsonrpcMessage) {
 		timer.Stop()
 	}
 	h.addSubscriptions(cp.notifiers)
+	confirmed := false
 	if answer != nil {
 		responded.Do(func() {
-			h.conn.writeJSON(cp.ctx, answer, false)
+			if err := h.conn.writeJSON(cp.ctx, answer, false); err != nil {
+				h.conn.close()
+				return
+			}
+			confirmed = answer.Error == nil
 		})
 	}
-	for _, n := range cp.notifiers {
-		n.activate()
+	if confirmed {
+		h.activateSubscriptions(cp.notifiers)
+	} else {
+		h.cancelSubscriptions(cp.notifiers)
 	}
 }
 
@@ -386,7 +464,9 @@ func (h *handler) close(err error, inflightReq *requestOp) {
 // Both waits are bounded, so the teardown of the connection always returns and
 // the codec is always released. The wait after the contexts were cancelled is
 // bounded by teardownDrainGrace: a call that ignores the cancellation keeps
-// running past it, but it cannot hold the connection anymore.
+// running past it, but it cannot hold the connection anymore. The connection is
+// closed before server subscriptions are cancelled, so a notification write
+// blocked in activation cannot keep the teardown waiting on a notifier lock.
 func (h *handler) closeAbort(err error, inflightReq *requestOp, grace time.Duration, abort, clientAbort <-chan struct{}) {
 	h.cancelAllRequests(err, inflightReq)
 
@@ -409,9 +489,10 @@ func (h *handler) closeAbort(err error, inflightReq *requestOp, grace time.Durat
 		case <-h.conn.closed():
 			// The connection was closed locally, a response written from now on
 			// would not reach the peer anymore. For a connection this node
-			// dialed the codec is closed only after closeAbort returned, so the
-			// abort signal ends the wait instead of this case; Server.Stop
-			// closes the codec of a connection it serves directly.
+			// dialed the codec stays open during the grace and is closed by this
+			// function afterwards, so the abort signal ends the wait instead of
+			// this case; Server.Stop closes the codec of a connection it serves
+			// directly.
 		case <-abort:
 			// This node replaces the connection (a reconnect), so no response is
 			// wanted anymore and the calls are cancelled right away.
@@ -423,8 +504,8 @@ func (h *handler) closeAbort(err error, inflightReq *requestOp, grace time.Durat
 	}
 	h.cancelRoot()
 	// The contexts are cancelled, so a call that observes them returns now and
-	// the response it still writes reaches the peer through the codec, which is
-	// closed once this function returned. Only a call that ignores the
+	// the response it still writes reaches the peer through the codec, which
+	// stays open until the drain ends. Only a call that ignores the
 	// cancellation can outlast the drain, and it must not keep the connection.
 	drain := time.NewTimer(teardownDrainGrace)
 	defer drain.Stop()
@@ -433,6 +514,9 @@ func (h *handler) closeAbort(err error, inflightReq *requestOp, grace time.Durat
 	case <-drain.C:
 		h.log.Warn("RPC call did not return after its context was cancelled, releasing the connection", "drain", teardownDrainGrace)
 	}
+	// Close the transport, then cancel server subscriptions without waiting
+	// for a notification write that it could not interrupt.
+	h.conn.close()
 	h.cancelServerSubscriptions(err)
 }
 
@@ -498,23 +582,56 @@ func (h *handler) addSubscriptions(nn []*Notifier) {
 	for _, n := range nn {
 		sub := n.takeSubscription()
 		if sub == nil {
+			delete(h.pendingSubs, n)
 			continue
 		}
 		if h.subsClosed {
+			delete(h.pendingSubs, n)
 			// The teardown of the connection already cancelled its
 			// subscriptions, so this one would never be closed again, and the
 			// client it belongs to is gone. Fail it right away.
-			sub.err <- h.subsErr
-			close(sub.err)
+			n.cancel(h.subsErr)
 			continue
 		}
 		h.serverSubs[sub.ID] = sub
 	}
 }
 
-// cancelServerSubscriptions removes all subscriptions and closes their error
-// channels. The error is remembered so a subscription registered after this
-// call (see addSubscriptions) is failed the same way instead of being kept.
+// activateSubscriptions flushes buffered notifications after the confirmation
+// response was written. Notifiers stay in pendingSubs until activation finishes
+// so teardown can still cancel them and release their buffers.
+func (h *handler) activateSubscriptions(nn []*Notifier) {
+	for _, n := range nn {
+		n.activate()
+		h.subLock.Lock()
+		delete(h.pendingSubs, n)
+		h.subLock.Unlock()
+	}
+}
+
+// cancelSubscriptions unregisters and cancels subscriptions whose confirmation
+// could not be written.
+func (h *handler) cancelSubscriptions(nn []*Notifier) {
+	h.subLock.Lock()
+	defer h.subLock.Unlock()
+
+	for _, n := range nn {
+		n.mu.Lock()
+		sub := n.sub
+		n.mu.Unlock()
+		delete(h.pendingSubs, n)
+		if sub != nil && h.serverSubs[sub.ID] == sub {
+			delete(h.serverSubs, sub.ID)
+		}
+		n.fail(nil)
+	}
+}
+
+// cancelServerSubscriptions cancels all subscriptions and closes their error
+// channels without waiting for a blocked notification write. Active notifiers
+// are canceled too so a Notify still encoding cannot write after teardown. The
+// error is remembered so a subscription registered after this call (see
+// addSubscriptions) is failed the same way instead of being kept.
 func (h *handler) cancelServerSubscriptions(err error) {
 	h.subLock.Lock()
 	defer h.subLock.Unlock()
@@ -522,10 +639,17 @@ func (h *handler) cancelServerSubscriptions(err error) {
 	h.subsClosed = true
 	h.subsErr = err
 	for id, s := range h.serverSubs {
-		s.err <- err
-		close(s.err)
+		if s.notifier != nil {
+			s.notifier.cancel(err)
+		} else {
+			s.close(err)
+		}
 		delete(h.serverSubs, id)
 	}
+	for n := range h.pendingSubs {
+		n.cancel(err)
+	}
+	clear(h.pendingSubs)
 }
 
 // startCallProc runs fn in a new goroutine and starts tracking it in the h.calls wait group.
@@ -684,6 +808,9 @@ func (h *handler) handleCall(cp *callProc, msg *jsonrpcMessage) *jsonrpcMessage 
 
 // handleSubscribe processes *_subscribe method calls.
 func (h *handler) handleSubscribe(cp *callProc, msg *jsonrpcMessage) *jsonrpcMessage {
+	if msg.isNotification() {
+		return nil
+	}
 	if !h.allowSubscribe {
 		return msg.errorResponse(ErrNotificationsUnsupported)
 	}
@@ -714,10 +841,31 @@ func (h *handler) handleSubscribe(cp *callProc, msg *jsonrpcMessage) *jsonrpcMes
 
 	// Install notifier in context so the subscription handler can find it.
 	n := &Notifier{h: h, namespace: namespace}
+	h.subLock.Lock()
+	if h.subsClosed {
+		err := h.subsErr
+		h.subLock.Unlock()
+		if err == nil {
+			err = errors.New("connection closed")
+		}
+		return msg.errorResponse(err)
+	}
+	if h.pendingSubs == nil {
+		h.pendingSubs = make(map[*Notifier]struct{})
+	}
+	h.pendingSubs[n] = struct{}{}
+	h.subLock.Unlock()
 	cp.notifiers = append(cp.notifiers, n)
 	ctx := context.WithValue(cp.ctx, notifierKey{}, n)
 
-	return h.runMethod(ctx, msg, callb, args)
+	answer := h.runMethod(ctx, msg, callb, args)
+	if answer != nil && answer.Error != nil {
+		h.subLock.Lock()
+		delete(h.pendingSubs, n)
+		h.subLock.Unlock()
+		n.fail(nil)
+	}
+	return answer
 }
 
 // runMethod runs the Go callback for an RPC method.
@@ -732,14 +880,21 @@ func (h *handler) runMethod(ctx context.Context, msg *jsonrpcMessage, callb *cal
 // unsubscribe is the callback function for all *_unsubscribe calls.
 func (h *handler) unsubscribe(ctx context.Context, id ID) (bool, error) {
 	h.subLock.Lock()
-	defer h.subLock.Unlock()
-
 	s := h.serverSubs[id]
 	if s == nil {
+		h.subLock.Unlock()
 		return false, ErrSubscriptionNotFound
 	}
-	close(s.err)
 	delete(h.serverSubs, id)
+	h.subLock.Unlock()
+
+	// Cancelling through the notifier waits for any in-flight notification write,
+	// so a notification is either sent before this call returns or dropped.
+	if s.notifier != nil {
+		s.notifier.fail(nil)
+	} else {
+		s.close(nil)
+	}
 	return true, nil
 }
 

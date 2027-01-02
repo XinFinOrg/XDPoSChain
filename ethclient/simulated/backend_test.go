@@ -153,6 +153,24 @@ func TestSimulatedBackend(t *testing.T) {
 	}
 }
 
+func TestSimulatedMatcherBackendReportsEmptyCoverage(t *testing.T) {
+	sim := simTestBackend(testAddr)
+	defer sim.Close()
+	fb := &filterBackend{sim.database, sim.blockchain, sim}
+	mb, err := fb.NewMatcherBackendWithContext(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mb.Close()
+	syncRange, err := mb.SyncLogIndex(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !syncRange.IndexedBlocks.IsEmpty() || !syncRange.ValidBlocks.IsEmpty() || syncRange.IndexedView != nil {
+		t.Fatalf("simulated matcher reported indexed coverage: %+v", syncRange)
+	}
+}
+
 // TestNewSimulatedBackend tests new simulated backend.
 func TestNewSimulatedBackend(t *testing.T) {
 	t.Parallel()

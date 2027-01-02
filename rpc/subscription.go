@@ -28,6 +28,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -45,7 +46,12 @@ var (
 
 	// ErrSubscriptionNotFound is returned when the notification for the given id is not found
 	ErrSubscriptionNotFound = errors.New("subscription not found")
+
+	errNotificationBufferOverflow = errors.New("notification buffer overflow")
+	errSubscriptionCanceled       = errors.New("subscription canceled")
 )
+
+const maxInactiveNotificationBytes = 1 << 20
 
 var globalGen = randomIDGenerator()
 
@@ -103,11 +109,19 @@ type Notifier struct {
 	h         *handler
 	namespace string
 
-	mu           sync.Mutex
-	sub          *Subscription
-	buffer       []any
-	callReturned bool
-	activated    bool
+	notifyMu        sync.Mutex // serializes Notify while JSON encoding runs outside mu
+	writeMu         sync.Mutex // serializes notification writes without holding mu
+	mu              sync.Mutex
+	sub             *Subscription
+	buffer          [][]byte
+	bufferBytes     int
+	overflowed      bool
+	canceled        bool
+	cancelErr       error
+	cancelRequested atomic.Bool
+	callReturned    bool
+	activated       bool
+	ready           chan struct{} // closed when the notifier is activated or canceled
 }
 
 // CreateSubscription returns a new subscription that is coupled to the
@@ -123,26 +137,123 @@ func (n *Notifier) CreateSubscription() *Subscription {
 	} else if n.callReturned {
 		panic("can't create subscription after subscribe call has returned")
 	}
-	n.sub = &Subscription{ID: n.h.idgen(), namespace: n.namespace, err: make(chan error, 1)}
+	n.sub = &Subscription{ID: n.h.idgen(), namespace: n.namespace, notifier: n, err: make(chan error, 1)}
+	if n.canceled {
+		n.sub.close(n.cancelErr)
+	}
 	return n.sub
 }
 
-// Notify sends a notification to the client with the given data as payload.
-// If an error occurs the RPC connection is closed and the error is returned.
-func (n *Notifier) Notify(id ID, data any) error {
+// WaitActivation blocks until the notifier is activated or canceled, returning
+// errSubscriptionCanceled if it was canceled. Callers whose payload can arrive
+// before the subscription response is written can wait before calling Notify so
+// the payload is sent directly instead of being buffered.
+func (n *Notifier) WaitActivation() error {
+	n.mu.Lock()
+	if n.activated {
+		canceled := n.canceled || n.cancelRequested.Load()
+		n.mu.Unlock()
+		if canceled {
+			return errSubscriptionCanceled
+		}
+		return nil
+	}
+	if n.ready == nil {
+		n.ready = make(chan struct{})
+	}
+	ready := n.ready
+	n.mu.Unlock()
+
+	<-ready
+
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.canceled || n.cancelRequested.Load() {
+		return errSubscriptionCanceled
+	}
+	return nil
+}
 
+// setActivated marks the notifier active and wakes WaitActivation callers.
+// n.mu must be held.
+func (n *Notifier) setActivated() {
+	n.activated = true
+	if n.ready != nil {
+		close(n.ready)
+		n.ready = nil
+	}
+}
+
+// Notify sends a notification to the client with the given data as payload.
+// Errors encoding the payload are returned without closing the RPC connection.
+// If the notification is sent after activation and writing it fails, the RPC
+// connection is closed and the error is returned. Notifications sent before
+// activation are buffered and written only when activate is called, up to
+// maxInactiveNotificationBytes per notifier and across the connection.
+// Exceeding either limit drops the buffer and closes the connection without
+// sending the buffered notifications.
+func (n *Notifier) Notify(id ID, data any) error {
+	n.notifyMu.Lock()
+	defer n.notifyMu.Unlock()
+
+	n.mu.Lock()
 	if n.sub == nil {
+		n.mu.Unlock()
 		panic("can't Notify before subscription is created")
 	} else if n.sub.ID != id {
+		n.mu.Unlock()
 		panic("Notify with wrong ID")
 	}
-	if n.activated {
-		return n.send(n.sub, data)
+	if n.canceled || n.cancelRequested.Load() {
+		n.mu.Unlock()
+		return errSubscriptionCanceled
 	}
-	n.buffer = append(n.buffer, data)
+	if n.overflowed {
+		n.mu.Unlock()
+		return errNotificationBufferOverflow
+	}
+	notification := n.newNotification(n.sub, data)
+	n.mu.Unlock()
+
+	encoded, err := json.Marshal(notification)
+	if err != nil {
+		return err
+	}
+
+	n.writeMu.Lock()
+	defer n.writeMu.Unlock()
+	n.mu.Lock()
+	if n.canceled || n.cancelRequested.Load() {
+		n.mu.Unlock()
+		return errSubscriptionCanceled
+	}
+	if n.overflowed {
+		n.mu.Unlock()
+		return errNotificationBufferOverflow
+	}
+	if n.activated {
+		n.mu.Unlock()
+		return n.sendEncodedNotification(encoded)
+	}
+	if n.bufferBytes+len(encoded) > maxInactiveNotificationBytes || !n.h.reserveInactiveBytes(len(encoded)) {
+		n.overflowed = true
+		n.discardBuffer()
+		n.mu.Unlock()
+		n.h.conn.close()
+		return errNotificationBufferOverflow
+	}
+	n.buffer = append(n.buffer, encoded)
+	n.bufferBytes += len(encoded)
+	n.mu.Unlock()
 	return nil
+}
+
+func (n *Notifier) newNotification(sub *Subscription, data any) *jsonrpcNotification {
+	return &jsonrpcNotification{
+		Version: vsn,
+		Method:  n.namespace + notificationMethodSuffix,
+		Params:  &subscriptionResultEnc{ID: string(sub.ID), Result: data},
+	}
 }
 
 // takeSubscription returns the subscription (if one has been created). No subscription can
@@ -151,35 +262,105 @@ func (n *Notifier) takeSubscription() *Subscription {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.callReturned = true
+	if n.canceled {
+		return nil
+	}
 	return n.sub
+}
+
+// fail cancels the notifier and waits for an in-flight notification write, so
+// a notification is either sent before it returns or dropped.
+func (n *Notifier) fail(err error) {
+	n.cancel(err)
+	n.writeMu.Lock()
+	n.writeMu.Unlock()
+}
+
+// cancel cancels the notifier and releases its buffered notifications without
+// waiting for an in-flight notification write.
+func (n *Notifier) cancel(err error) {
+	n.cancelRequested.Store(true)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.canceled {
+		n.canceled = true
+		n.cancelErr = err
+	}
+	n.discardBuffer()
+	n.setActivated()
+	if n.sub != nil {
+		n.sub.close(n.cancelErr)
+	}
 }
 
 // activate is called after the subscription ID was sent to client. Notifications are
 // buffered before activation. This prevents notifications being sent to the client before
 // the subscription ID is sent to the client.
 func (n *Notifier) activate() error {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.writeMu.Lock()
+	defer n.writeMu.Unlock()
 
-	for _, data := range n.buffer {
-		if err := n.send(n.sub, data); err != nil {
+	for {
+		n.mu.Lock()
+		if n.overflowed {
+			n.cancelRequested.Store(true)
+			n.discardBuffer()
+			n.setActivated()
+			n.mu.Unlock()
+			return errNotificationBufferOverflow
+		}
+		if n.canceled || n.cancelRequested.Load() {
+			n.discardBuffer()
+			n.setActivated()
+			n.mu.Unlock()
+			return errSubscriptionCanceled
+		}
+		if len(n.buffer) == 0 {
+			n.setActivated()
+			n.mu.Unlock()
+			return nil
+		}
+		encoded := n.buffer[0]
+		n.buffer[0] = nil
+		n.buffer = n.buffer[1:]
+		if len(n.buffer) == 0 {
+			n.buffer = nil
+		}
+		n.bufferBytes -= len(encoded)
+		n.mu.Unlock()
+
+		err := n.sendEncodedNotification(encoded)
+		n.mu.Lock()
+		n.h.releaseInactiveBytes(len(encoded))
+		if err != nil {
+			n.cancelRequested.Store(true)
+			n.discardBuffer()
+			n.setActivated()
+			n.mu.Unlock()
 			return err
 		}
+		n.mu.Unlock()
 	}
-	n.activated = true
-	return nil
 }
 
-func (n *Notifier) send(sub *Subscription, data any) error {
-	msg := jsonrpcSubscriptionNotification{
-		Version: vsn,
-		Method:  n.namespace + notificationMethodSuffix,
-		Params: subscriptionResultEnc{
-			ID:     string(sub.ID),
-			Result: data,
-		},
+func (n *Notifier) discardBuffer() {
+	n.h.releaseInactiveBytes(n.bufferBytes)
+	n.buffer, n.bufferBytes = nil, 0
+}
+
+func (n *Notifier) sendEncodedNotification(data []byte) error {
+	if writer, ok := n.h.conn.(rawJSONWriter); ok {
+		if err := writer.writeJSONRaw(context.Background(), data); err != nil {
+			n.h.conn.close()
+			return err
+		}
+		return nil
 	}
-	return n.h.conn.writeJSON(context.Background(), &msg, false)
+	if err := n.h.conn.writeJSON(context.Background(), json.RawMessage(data), false); err != nil {
+		n.h.conn.close()
+		return err
+	}
+	return nil
 }
 
 // A Subscription is created by a notifier and tied to that notifier. The client can use
@@ -187,7 +368,18 @@ func (n *Notifier) send(sub *Subscription, data any) error {
 type Subscription struct {
 	ID        ID
 	namespace string
+	notifier  *Notifier
 	err       chan error // closed on unsubscribe
+	closeOnce sync.Once
+}
+
+func (s *Subscription) close(err error) {
+	s.closeOnce.Do(func() {
+		if err != nil {
+			s.err <- err
+		}
+		close(s.err)
+	})
 }
 
 // Err returns a channel that is closed when the client send an unsubscribe request.

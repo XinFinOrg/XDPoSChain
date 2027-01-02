@@ -38,7 +38,7 @@ import (
 	"github.com/XinFinOrg/XDPoSChain/consensus/ethash"
 	"github.com/XinFinOrg/XDPoSChain/contracts"
 	"github.com/XinFinOrg/XDPoSChain/core"
-	"github.com/XinFinOrg/XDPoSChain/core/bloombits"
+	"github.com/XinFinOrg/XDPoSChain/core/filtermaps"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool"
 	"github.com/XinFinOrg/XDPoSChain/core/txpool/legacypool"
@@ -91,8 +91,11 @@ type Ethereum struct {
 	engine         consensus.Engine
 	accountManager *accounts.Manager
 
-	bloomRequests chan chan *bloombits.Retrieval // Channel receiving bloom data retrieval requests
-	bloomIndexer  *core.ChainIndexer             // Bloom indexer operating during block imports
+	filterMaps         *filtermaps.FilterMaps
+	filterMapsStarted  atomic.Bool
+	filterMapsIndexing bool
+	closeFilterMaps    chan chan struct{}
+	filterMapsQuit     chan struct{}
 
 	APIBackend *EthAPIBackend
 
@@ -124,6 +127,9 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 	}
 	if !config.SyncMode.IsValid() {
 		return nil, fmt.Errorf("invalid sync mode %d", config.SyncMode)
+	}
+	if config.LogQueryLimit < 0 {
+		return nil, fmt.Errorf("invalid LogQueryLimit %d: use 0 for unlimited", config.LogQueryLimit)
 	}
 	if config.Miner.GasCeil == 0 {
 		log.Warn("Sanitizing invalid miner gas limit", "provided", config.Miner.GasCeil, "updated", ethconfig.Defaults.Miner.GasCeil)
@@ -173,8 +179,6 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 		networkId:      networkID,
 		gasPrice:       config.Miner.GasPrice,
 		etherbase:      config.Miner.Etherbase,
-		bloomRequests:  make(chan chan *bloombits.Retrieval),
-		bloomIndexer:   NewBloomIndexer(chainDb, params.BloomBitsBlocks, params.BloomConfirms),
 		p2pServer:      stack.Server(),
 	}
 	// Inject XDCX Service into main Eth Service.
@@ -323,7 +327,43 @@ func New(stack *node.Node, config *ethconfig.Config, XDCXServ *XDCx.XDCX, lendin
 		}
 	}
 
-	eth.bloomIndexer.Start(eth.blockchain)
+	eth.filterMapsIndexing = eth.filterMapsIndexingEnabled()
+	fmConfig := filtermaps.Config{
+		History:        config.LogHistory,
+		Disabled:       !eth.filterMapsIndexing,
+		ExportFileName: config.LogExportCheckpoints,
+		// This fork always stores state in the hash scheme, so legacy index
+		// cleanup has to skip trie nodes.
+		HashScheme: true,
+	}
+	failLogIndexInit := func(err error) (*Ethereum, error) {
+		eth.blockchain.Stop()
+		if cerr := eth.engine.Close(); cerr != nil {
+			log.Error("Ethereum consensus engine stop failed", "err", cerr)
+		}
+		return nil, err
+	}
+	var (
+		initView       *filtermaps.ChainView
+		finalizedBlock uint64
+	)
+	if !fmConfig.Disabled {
+		head := eth.blockchain.CurrentBlock()
+		if head == nil {
+			return failLogIndexInit(errors.New("cannot initialize log index without a current block"))
+		}
+		initView = eth.newChainView(head, nil)
+		if initView == nil {
+			return failLogIndexInit(fmt.Errorf("failed to create log index chain view at head #%d (%s)", head.Number, head.Hash()))
+		}
+		finalizedBlock, _ = eth.filterMapsFinalizedBlock(initView, nil)
+	}
+	eth.filterMaps, err = filtermaps.NewFilterMaps(chainDb, initView, 0, finalizedBlock, filtermaps.DefaultParams, fmConfig)
+	if err != nil {
+		return failLogIndexInit(err)
+	}
+	eth.closeFilterMaps = make(chan chan struct{})
+	eth.filterMapsQuit = make(chan struct{})
 
 	// TxPool
 	if config.TxPool.Journal != "" {
@@ -639,7 +679,7 @@ func (e *Ethereum) APIs() []rpc.API {
 			Service:   downloader.NewDownloaderAPI(e.handler.downloader, e.eventMux),
 		}, {
 			Namespace: "eth",
-			Service:   filters.NewFilterAPI(filters.NewFilterSystem(e.APIBackend, filterSystemConfig(e.config)), false),
+			Service:   filters.NewFilterAPI(filters.NewFilterSystem(e.APIBackend, filterSystemConfig(e.config))),
 		}, {
 			Namespace: "admin",
 			Service:   NewAdminAPI(e),
@@ -754,7 +794,6 @@ func (e *Ethereum) IsListening() bool                  { return true } // Always
 func (e *Ethereum) EthVersion() int                    { return int(ethproto.ProtocolVersions[0]) }
 func (e *Ethereum) NetVersion() uint64                 { return e.networkId }
 func (e *Ethereum) Downloader() *downloader.Downloader { return e.handler.downloader }
-func (e *Ethereum) BloomIndexer() *core.ChainIndexer   { return e.bloomIndexer }
 
 // Protocols returns all the currently configured
 func (e *Ethereum) Protocols() []p2p.Protocol {
@@ -768,9 +807,6 @@ func (e *Ethereum) Protocols() []p2p.Protocol {
 func (e *Ethereum) Start() error {
 	ethproto.StartENRUpdater(e.blockchain, e.p2pServer.LocalNode())
 
-	// Start the bloom bits servicing goroutines
-	e.startBloomHandlers(params.BloomBitsBlocks)
-
 	// Figure out a max peers count based on the server limits
 	maxPeers := e.p2pServer.MaxPeers
 	if e.config.LightServ > 0 {
@@ -781,15 +817,208 @@ func (e *Ethereum) Start() error {
 	}
 	// Start the networking layer and the light server if requested
 	e.handler.Start(maxPeers)
+
+	e.filterMapsStarted.Store(true)
+	e.filterMaps.Start()
+	if e.filterMapsIndexing {
+		go e.updateFilterMapsHeads()
+	}
 	return nil
+}
+
+// filterMapsIndexingEnabled reports whether the log index is maintained instead
+// of only running its startup cleanup.
+func (e *Ethereum) filterMapsIndexingEnabled() bool {
+	return !e.config.LogNoHistory && e.config.LogHistory != 0
+}
+
+// newChainView returns a chain view anchored at the given head, or nil when the
+// head ancestry cannot be resolved or stop interrupted the walk.
+func (e *Ethereum) newChainView(head *types.Header, stop func() bool) *filtermaps.ChainView {
+	if head == nil {
+		return nil
+	}
+	view, _ := filtermaps.NewChainViewWithStop(e.blockchain, head.Number.Uint64(), head.Hash(), stop)
+	return view
+}
+
+// filterMapsFinalizedBlock returns the highest finalized block number and hash
+// known to the consensus engine, but only when the given chain view contains
+// that block. Only XDPoS v2 exposes a committed block; older engines and PoW
+// setups have no finality, so zero is reported and checkpoint export stays
+// disabled. A commit on another fork is also reported as zero until this node
+// adopts that fork.
+func (e *Ethereum) filterMapsFinalizedBlock(view *filtermaps.ChainView, stop func() bool) (uint64, common.Hash) {
+	if view == nil {
+		return 0, common.Hash{}
+	}
+	config := e.blockchain.Config()
+	if config == nil || config.XDPoS == nil {
+		return 0, common.Hash{}
+	}
+	if config.XDPoS.BlockConsensusVersion(new(big.Int).SetUint64(view.HeadNumber())) != params.ConsensusEngineVersion2 {
+		return 0, common.Hash{}
+	}
+	xdcs, ok := e.engine.(*XDPoS.XDPoS)
+	if !ok || xdcs.EngineV2 == nil {
+		return 0, common.Hash{}
+	}
+	info := xdcs.EngineV2.GetLatestCommittedBlockInfo()
+	number := committedBlockInView(view, info, stop)
+	if number == 0 {
+		return 0, common.Hash{}
+	}
+	return number, info.Hash
+}
+
+// committedBlockInView returns the committed block number when the view
+// contains that block, or zero otherwise.
+func committedBlockInView(view *filtermaps.ChainView, info *types.BlockInfo, stop func() bool) uint64 {
+	if view == nil || info == nil || info.Number == nil {
+		return 0
+	}
+	number := info.Number.Uint64()
+	if view.HeadNumber() < number {
+		return 0
+	}
+	if stop != nil && stop() {
+		return 0
+	}
+	if snapshot, ok := view.CanonicalHashSnapshot([]uint64{view.HeadNumber(), number}); ok {
+		if len(snapshot) != 2 || snapshot[0] != view.HeadId() || snapshot[1] != info.Hash {
+			return 0
+		}
+		if stop != nil && stop() {
+			return 0
+		}
+		return number
+	}
+	id, ok := view.BlockIdWhile(number, stop)
+	if !ok || id != info.Hash {
+		return 0
+	}
+	return number
+}
+
+// filterMapsHeadTracker tracks the target head and finalized block last passed
+// to the filter maps so either change refreshes the target.
+type filterMapsHeadTracker struct {
+	head          *types.Header
+	view          *filtermaps.ChainView
+	finalized     uint64
+	finalizedHash common.Hash
+}
+
+// update refreshes the target when the head or finalized block changes.
+func (t *filterMapsHeadTracker) update(newHead *types.Header, makeView func(*types.Header) *filtermaps.ChainView, finalizedFn func(*filtermaps.ChainView) (uint64, common.Hash), setTarget func(*filtermaps.ChainView, uint64, common.Hash)) {
+	if newHead == nil {
+		return
+	}
+	if t.head != nil && newHead.Hash() == t.head.Hash() {
+		finalized, finalizedHash := finalizedFn(t.view)
+		if finalized == t.finalized && finalizedHash == t.finalizedHash {
+			return
+		}
+		setTarget(t.view, finalized, finalizedHash)
+		t.finalized = finalized
+		t.finalizedHash = finalizedHash
+		return
+	}
+	view := makeView(newHead)
+	if view == nil {
+		// The head was removed before its view was created, which can happen
+		// when a rewind races with head event delivery. Skip the stale view and
+		// retry on the next event or tick.
+		return
+	}
+	finalized, finalizedHash := finalizedFn(view)
+	t.head = newHead
+	t.view = view
+	t.finalized = finalized
+	t.finalizedHash = finalizedHash
+	setTarget(view, finalized, finalizedHash)
+}
+
+// updateFilterMapsHeads keeps the log indexer in sync with the chain head and
+// finalized block.
+func (e *Ethereum) updateFilterMapsHeads() {
+	headEventCh := make(chan core.ChainHeadEvent, 10)
+	sub := e.blockchain.SubscribeChainHeadEvent(headEventCh)
+	blockProcCh := make(chan struct{}, 1)
+	blockProcSub := e.blockchain.SubscribeBlockProcessingEvent(blockProcCh)
+	defer func() {
+		sub.Unsubscribe()
+		blockProcSub.Unsubscribe()
+		for {
+			select {
+			case <-headEventCh:
+			case <-blockProcCh:
+			default:
+				return
+			}
+		}
+	}()
+
+	stopped := func() bool {
+		select {
+		case <-e.filterMapsQuit:
+			return true
+		default:
+			return false
+		}
+	}
+	makeView := func(head *types.Header) *filtermaps.ChainView {
+		return e.newChainView(head, stopped)
+	}
+	finalizedFn := func(view *filtermaps.ChainView) (uint64, common.Hash) {
+		return e.filterMapsFinalizedBlock(view, stopped)
+	}
+	var tracker filterMapsHeadTracker
+	setHead := func(newHead *types.Header) {
+		if stopped() {
+			return
+		}
+		tracker.update(newHead, makeView, finalizedFn, func(view *filtermaps.ChainView, finalized uint64, finalizedHash common.Hash) {
+			e.filterMaps.SetTarget(view, 0, finalized, finalizedHash)
+		})
+	}
+	setHead(e.blockchain.CurrentBlock())
+	setBlockProcessing := func() {
+		e.filterMaps.SetBlockProcessing(e.blockchain.IsBlockProcessing())
+	}
+	setBlockProcessing()
+
+	ticker := time.NewTicker(time.Second * 10)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-headEventCh:
+			setHead(e.blockchain.CurrentBlock())
+		case <-blockProcCh:
+			setBlockProcessing()
+		case <-ticker.C:
+			setHead(e.blockchain.CurrentBlock())
+		case ch := <-e.closeFilterMaps:
+			close(ch)
+			return
+		}
+	}
 }
 
 // Stop implements node.Lifecycle, terminating all internal goroutines used by the
 // Ethereum protocol.
 func (e *Ethereum) Stop() error {
-	log.Info("Stopping Ethereum bloomIndexer start")
-	e.bloomIndexer.Close()
-	log.Info("Ethereum bloomIndexer stopped")
+	if e.filterMaps != nil {
+		if e.filterMapsStarted.CompareAndSwap(true, false) {
+			if e.filterMapsIndexing {
+				close(e.filterMapsQuit)
+				ch := make(chan struct{})
+				e.closeFilterMaps <- ch
+				<-ch
+			}
+		}
+		e.filterMaps.Stop()
+	}
 
 	log.Info("Stopping Ethereum blockchain start")
 	e.blockchain.Stop()

@@ -299,8 +299,12 @@ func newWebsocketCodec(conn *websocket.Conn, host string, req http.Header, readL
 	encode := func(v interface{}, isErrorResponse bool) error {
 		return conn.WriteJSON(v)
 	}
+	codec := NewFuncCodec(conn, encode, conn.ReadJSON).(*jsonCodec)
+	codec.rawWrite = func(data []byte) error {
+		return conn.WriteMessage(websocket.TextMessage, data)
+	}
 	wc := &websocketCodec{
-		jsonCodec:    NewFuncCodec(conn, encode, conn.ReadJSON).(*jsonCodec),
+		jsonCodec:    codec,
 		conn:         conn,
 		pingReset:    make(chan struct{}, 1),
 		pongReceived: make(chan struct{}),
@@ -337,13 +341,25 @@ func (wc *websocketCodec) peerInfo() PeerInfo {
 func (wc *websocketCodec) writeJSON(ctx context.Context, v interface{}, isError bool) error {
 	err := wc.jsonCodec.writeJSON(ctx, v, isError)
 	if err == nil {
-		// Notify pingLoop to delay the next idle ping.
-		select {
-		case wc.pingReset <- struct{}{}:
-		default:
-		}
+		wc.resetPing()
 	}
 	return err
+}
+
+func (wc *websocketCodec) writeJSONRaw(ctx context.Context, data []byte) error {
+	err := wc.jsonCodec.writeJSONRaw(ctx, data)
+	if err == nil {
+		wc.resetPing()
+	}
+	return err
+}
+
+func (wc *websocketCodec) resetPing() {
+	// Notify pingLoop to delay the next idle ping.
+	select {
+	case wc.pingReset <- struct{}{}:
+	default:
+	}
 }
 
 // pingLoop sends periodic ping frames when the connection is idle.

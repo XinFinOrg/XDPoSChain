@@ -19,11 +19,13 @@ package rawdb
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/crypto"
 )
 
@@ -131,6 +133,72 @@ func TestInspectDatabaseIteratorError(t *testing.T) {
 // The fixtures failingIterator, failingIterStore and writeOrphanHeaders that
 // this test uses live in accessors_chain_test.go, next to the other tests that
 // need them.
+
+func TestInspectDatabaseCountsBloomCleanupMarker(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	if err := db.Put(bloomBitsCleanupDoneKey, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	report := captureStdout(t, func() { err = InspectDatabase(db, nil, nil) })
+	if err != nil {
+		t.Fatalf("InspectDatabase error: %v", err)
+	}
+	for _, line := range strings.Split(report, "\n") {
+		if !strings.Contains(line, "Singleton metadata") {
+			continue
+		}
+		fields := strings.Split(line, "|")
+		if len(fields) < 4 {
+			t.Fatalf("unexpected metadata row: %q", line)
+		}
+		if size := strings.TrimSpace(fields[3]); size == "" || size == "0.00 B" {
+			t.Fatalf("bloom cleanup marker was not counted as singleton metadata: %q", line)
+		}
+		return
+	}
+	t.Fatalf("report has no singleton metadata row:\n%s", report)
+}
+
+func TestInspectDatabaseCountsFilterMapKeys(t *testing.T) {
+	for _, key := range [][]byte{
+		filterMapsRangeKey,
+		filterMapRowKey(1, false),
+		filterMapRowKey(1, true),
+		filterMapLastBlockKey(1),
+		filterMapBlockLVKey(1),
+	} {
+		t.Run(fmt.Sprintf("%x", key), func(t *testing.T) {
+			db := NewMemoryDatabase()
+			defer db.Close()
+			value := []byte{1}
+			if err := db.Put(key, value); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			report := captureStdout(t, func() { err = InspectDatabase(db, nil, nil) })
+			if err != nil {
+				t.Fatalf("InspectDatabase error: %v", err)
+			}
+			want := common.StorageSize(len(key) + len(value)).String()
+			for _, line := range strings.Split(report, "\n") {
+				if !strings.Contains(line, "Filter maps") {
+					continue
+				}
+				fields := strings.Split(line, "|")
+				if len(fields) < 4 {
+					t.Fatalf("unexpected filter maps row: %q", line)
+				}
+				if size := strings.TrimSpace(fields[3]); size != want {
+					t.Fatalf("filter map key %x counted as %q, want %q", key, size, want)
+				}
+				return
+			}
+			t.Fatalf("report has no filter maps row:\n%s", report)
+		})
+	}
+}
 
 func TestSafeDeleteRangeHashMode(t *testing.T) {
 	t.Run("trie node survives", func(t *testing.T) {

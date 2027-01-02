@@ -18,6 +18,7 @@ package core
 
 import (
 	"math/big"
+	"sync"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus"
@@ -271,6 +272,22 @@ func (bc *BlockChain) GetCanonicalHash(number uint64) common.Hash {
 	return bc.hc.GetCanonicalHash(number)
 }
 
+// CanonicalHashSnapshot returns the canonical hashes of the given block numbers
+// read from one chain state, or nil while a reorg or a chain reset is rewriting
+// the canonical mappings so the result cannot mix two branches.
+func (bc *BlockChain) CanonicalHashSnapshot(numbers []uint64) []common.Hash {
+	if !bc.txLookupLock.TryRLock() {
+		return nil
+	}
+	defer bc.txLookupLock.RUnlock()
+
+	hashes := make([]common.Hash, len(numbers))
+	for i, number := range numbers {
+		hashes[i] = bc.GetCanonicalHash(number)
+	}
+	return hashes
+}
+
 // GetTd retrieves a block's total difficulty in the canonical chain from the
 // database by hash and number, caching it if found.
 func (bc *BlockChain) GetTd(hash common.Hash, number uint64) *big.Int {
@@ -398,4 +415,49 @@ func (bc *BlockChain) SubscribeChainSideEvent(ch chan<- ChainSideEvent) event.Su
 // SubscribeLogsEvent registers a subscription of []*types.Log.
 func (bc *BlockChain) SubscribeLogsEvent(ch chan<- []*types.Log) event.Subscription {
 	return bc.scope.Track(bc.logsFeed.Subscribe(ch))
+}
+
+type blockProcessingSub struct {
+	err  chan error
+	stop func()
+}
+
+func (s *blockProcessingSub) Err() <-chan error { return s.err }
+
+func (s *blockProcessingSub) Unsubscribe() { s.stop() }
+
+// SubscribeBlockProcessingEvent registers ch to receive a wakeup when block
+// processing starts or stops. Wakeups are coalesced and dropped when ch is
+// full, so callers must read IsBlockProcessing on startup and after a wakeup.
+func (bc *BlockChain) SubscribeBlockProcessingEvent(ch chan<- struct{}) event.Subscription {
+	err := make(chan error)
+	sub := &blockProcessingSub{err: err}
+	sub.stop = sync.OnceFunc(func() {
+		bc.blockProcMu.Lock()
+		if bc.blockProcSubs[ch] > 1 {
+			bc.blockProcSubs[ch]--
+		} else {
+			delete(bc.blockProcSubs, ch)
+		}
+		bc.blockProcMu.Unlock()
+		close(err)
+	})
+	bc.blockProcMu.Lock()
+	if bc.blockProcSubs == nil {
+		bc.blockProcSubs = make(map[chan<- struct{}]int)
+	}
+	bc.blockProcSubs[ch]++
+	bc.blockProcMu.Unlock()
+	tracked := bc.scope.Track(sub)
+	if tracked == nil {
+		sub.Unsubscribe()
+	}
+	return tracked
+}
+
+// IsBlockProcessing reports whether any block execution is currently running.
+func (bc *BlockChain) IsBlockProcessing() bool {
+	bc.blockProcMu.Lock()
+	defer bc.blockProcMu.Unlock()
+	return bc.blockProcCount > 0
 }

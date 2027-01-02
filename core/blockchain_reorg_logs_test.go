@@ -546,6 +546,101 @@ func TestReorgTxLookupLockBlocksReads(t *testing.T) {
 	}
 }
 
+// TestCanonicalHashSnapshotSkipsWhileLocked checks that a reorg holding the lookup lock
+// does not block a canonical hash snapshot, so callers can fall back to an ancestry walk.
+func TestCanonicalHashSnapshotSkipsWhileLocked(t *testing.T) {
+	_, _, bc, _, _ := newReorgLogChains(t, 1, 1)
+	defer bc.Stop()
+
+	done := make(chan []common.Hash, 1)
+	func() {
+		bc.txLookupLock.Lock()
+		defer bc.txLookupLock.Unlock()
+		go func() {
+			done <- bc.CanonicalHashSnapshot([]uint64{0})
+		}()
+		select {
+		case hashes := <-done:
+			if hashes != nil {
+				t.Fatalf("CanonicalHashSnapshot returned %v while the reorg held the lookup lock", hashes)
+			}
+		case <-time.After(100 * time.Millisecond):
+			t.Fatal("CanonicalHashSnapshot blocked while the reorg held the lookup lock")
+		}
+	}()
+	if hashes := bc.CanonicalHashSnapshot([]uint64{0}); len(hashes) != 1 {
+		t.Fatalf("CanonicalHashSnapshot returned %v after the lock was released", hashes)
+	}
+}
+
+// TestCanonicalHashSnapshotSkipsWhileResetting checks that a chain reset holds
+// the lookup lock across the canonical purge and the genesis publication, so a
+// snapshot cannot combine hashes from before and after the reset.
+func TestCanonicalHashSnapshotSkipsWhileResetting(t *testing.T) {
+	_, _, bc, _, _ := newReorgLogChains(t, 1, 1)
+	defer bc.Stop()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	released := false
+	releaseReset := func() {
+		if !released {
+			released = true
+			close(release)
+		}
+	}
+	hook := func() {
+		close(entered)
+		<-release
+	}
+	testHookDuringReset.Store(&hook)
+	defer testHookDuringReset.Store(nil)
+
+	var resetErr error
+	resetDone := make(chan struct{})
+	go func() {
+		resetErr = bc.ResetWithGenesisBlock(bc.Genesis())
+		close(resetDone)
+	}()
+	defer func() {
+		releaseReset()
+		select {
+		case <-resetDone:
+		case <-time.After(5 * time.Second):
+		}
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reset did not reach the canonical purge")
+	}
+	snapshotDone := make(chan []common.Hash, 1)
+	go func() {
+		snapshotDone <- bc.CanonicalHashSnapshot([]uint64{0})
+	}()
+	select {
+	case hashes := <-snapshotDone:
+		if hashes != nil {
+			t.Fatalf("CanonicalHashSnapshot returned %v while the reset was rewriting the canonical hashes", hashes)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("CanonicalHashSnapshot blocked while the reset was rewriting the canonical hashes")
+	}
+	releaseReset()
+	select {
+	case <-resetDone:
+		if resetErr != nil {
+			t.Fatalf("reset failed: %v", resetErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reset did not finish")
+	}
+	if hashes := bc.CanonicalHashSnapshot([]uint64{0}); len(hashes) != 1 {
+		t.Fatalf("CanonicalHashSnapshot returned %v after the reset", hashes)
+	}
+}
+
 // TestFlushReorgLogsBatchCapacity pins that a batch keeps no spare capacity over the next
 // one: a subscriber that appends to Logs must not overwrite the first log of the following
 // batch.

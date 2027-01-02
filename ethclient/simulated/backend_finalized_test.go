@@ -114,3 +114,37 @@ func TestFilterBackendHeaderByNumberWhenEngineIsNotXDPoS(t *testing.T) {
 		t.Fatalf("HeaderByNumber on the finalized tag: have (%v, %v), want (nil, %v)", header, err, errEngineNotXDPoS)
 	}
 }
+
+// The latest tag must resolve to the executed head so log queries do not try
+// to load receipts for a header-only block imported ahead of it.
+func TestFilterBackendHeaderByNumberLatestUsesExecutedHead(t *testing.T) {
+	gspec := &core.Genesis{
+		BaseFee: big.NewInt(params.InitialBaseFee),
+		Config:  params.AllEthashProtocolChanges,
+	}
+	db := rawdb.NewMemoryDatabase()
+	chain, err := core.NewBlockChain(db, nil, gspec, ethash.NewFaker(), vm.Config{})
+	if err != nil {
+		t.Fatalf("failed to create blockchain: %v", err)
+	}
+	t.Cleanup(chain.Stop)
+
+	parent := chain.GetBlockByNumber(0)
+	blocks, _ := core.GenerateChain(chain.Config(), parent, chain.Engine(), db, 1, nil)
+	if _, err := chain.InsertHeaderChain([]*types.Header{blocks[0].Header()}, 0); err != nil {
+		t.Fatalf("InsertHeaderChain error: %v", err)
+	}
+	if chain.CurrentHeader().Number.Uint64() != 1 || chain.CurrentBlock().Number.Uint64() != 0 {
+		t.Fatalf("header-only import left head header %d and block %d, want 1 and 0",
+			chain.CurrentHeader().Number.Uint64(), chain.CurrentBlock().Number.Uint64())
+	}
+
+	fb := &filterBackend{bc: chain}
+	header, hash, err := fb.HeaderByNumberWithHash(context.Background(), rpc.LatestBlockNumber)
+	if err != nil {
+		t.Fatalf("HeaderByNumberWithHash error: %v", err)
+	}
+	if header == nil || header.Number.Uint64() != 0 || hash != header.Hash() {
+		t.Fatalf("HeaderByNumberWithHash returned (%v, %v), want executed head 0", header, hash)
+	}
+}

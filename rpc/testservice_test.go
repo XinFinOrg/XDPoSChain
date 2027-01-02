@@ -190,6 +190,7 @@ func (s *notificationTestService) SomeSubscription(ctx context.Context, n, val i
 	// events might be send before the response for the *_subscribe method.
 	subscription := notifier.CreateSubscription()
 	go func() {
+		waitNotifierActivated(notifier)
 		for i := 0; i < n; i++ {
 			if err := notifier.Notify(subscription.ID, val+i); err != nil {
 				return
@@ -201,6 +202,48 @@ func (s *notificationTestService) SomeSubscription(ctx context.Context, n, val i
 		}
 	}()
 	return subscription, nil
+}
+
+func (s *notificationTestService) BufferedSubscription(ctx context.Context, n, val int) (*Subscription, error) {
+	notifier, supported := NotifierFromContext(ctx)
+	if !supported {
+		return nil, ErrNotificationsUnsupported
+	}
+	subscription := notifier.CreateSubscription()
+	for i := 0; i < n; i++ {
+		if err := notifier.Notify(subscription.ID, val+i); err != nil {
+			return nil, err
+		}
+	}
+	return subscription, nil
+}
+
+func (s *notificationTestService) FailingSubscription(ctx context.Context) (*Subscription, error) {
+	notifier, supported := NotifierFromContext(ctx)
+	if !supported {
+		return nil, ErrNotificationsUnsupported
+	}
+	subscription := notifier.CreateSubscription()
+	if err := notifier.Notify(subscription.ID, "buffered"); err != nil {
+		return nil, err
+	}
+	return nil, notifier.Notify(subscription.ID, make(chan int))
+}
+
+// waitNotifierActivated blocks until the handler activates the notifier. The
+// subscription service starts notifying from its own goroutine, and sending
+// before activation would fill the bounded pre-activation buffer instead of
+// the subscription channel.
+func waitNotifierActivated(n *Notifier) {
+	for {
+		n.mu.Lock()
+		activated := n.activated
+		n.mu.Unlock()
+		if activated {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // HangSubscription blocks on s.unblockHangSubscription before sending anything.

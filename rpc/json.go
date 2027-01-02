@@ -52,10 +52,10 @@ type subscriptionResultEnc struct {
 	Result any    `json:"result"`
 }
 
-type jsonrpcSubscriptionNotification struct {
-	Version string                `json:"jsonrpc"`
-	Method  string                `json:"method"`
-	Params  subscriptionResultEnc `json:"params"`
+type jsonrpcNotification struct {
+	Version string                 `json:"jsonrpc"`
+	Method  string                 `json:"method"`
+	Params  *subscriptionResultEnc `json:"params"`
 }
 
 // A value of this type can a JSON-RPC request, notification, successful response or
@@ -179,13 +179,14 @@ type ConnRemoteAddr interface {
 // jsonCodec reads and writes JSON-RPC messages to the underlying connection. It also has
 // support for parsing arguments and serializing (result) objects.
 type jsonCodec struct {
-	remote  string
-	closer  sync.Once        // close closed channel once
-	closeCh chan interface{} // closed on Close
-	decode  decodeFunc       // decoder to allow multiple transports
-	encMu   sync.Mutex       // guards the encoder
-	encode  encodeFunc       // encoder to allow multiple transports
-	conn    deadlineCloser
+	remote   string
+	closer   sync.Once        // close closed channel once
+	closeCh  chan interface{} // closed on Close
+	decode   decodeFunc       // decoder to allow multiple transports
+	encMu    sync.Mutex       // guards the encoder
+	encode   encodeFunc       // encoder to allow multiple transports
+	rawWrite func([]byte) error
+	conn     deadlineCloser
 }
 
 type encodeFunc = func(v interface{}, isErrorResponse bool) error
@@ -218,7 +219,13 @@ func NewCodec(conn Conn) ServerCodec {
 	encode := func(v interface{}, isErrorResponse bool) error {
 		return enc.Encode(v)
 	}
-	return NewFuncCodec(conn, encode, dec.Decode)
+	codec := NewFuncCodec(conn, encode, dec.Decode).(*jsonCodec)
+	codec.rawWrite = func(data []byte) error {
+		data = append(data, '\n')
+		_, err := conn.Write(data)
+		return err
+	}
+	return codec
 }
 
 func (c *jsonCodec) peerInfo() PeerInfo {
@@ -248,16 +255,34 @@ func (c *jsonCodec) readBatch() (messages []*jsonrpcMessage, batch bool, err err
 	return messages, batch, nil
 }
 
-func (c *jsonCodec) writeJSON(ctx context.Context, v interface{}, isErrorResponse bool) error {
-	c.encMu.Lock()
-	defer c.encMu.Unlock()
-
+func (c *jsonCodec) writeLocked(ctx context.Context, write func() error) error {
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		deadline = time.Now().Add(defaultWriteTimeout)
 	}
 	c.conn.SetWriteDeadline(deadline)
-	return c.encode(v, isErrorResponse)
+	return write()
+}
+
+func (c *jsonCodec) writeJSON(ctx context.Context, v interface{}, isErrorResponse bool) error {
+	c.encMu.Lock()
+	defer c.encMu.Unlock()
+
+	return c.writeLocked(ctx, func() error {
+		return c.encode(v, isErrorResponse)
+	})
+}
+
+func (c *jsonCodec) writeJSONRaw(ctx context.Context, data []byte) error {
+	if c.rawWrite == nil {
+		return c.writeJSON(ctx, json.RawMessage(data), false)
+	}
+	c.encMu.Lock()
+	defer c.encMu.Unlock()
+
+	return c.writeLocked(ctx, func() error {
+		return c.rawWrite(data)
+	})
 }
 
 func (c *jsonCodec) close() {

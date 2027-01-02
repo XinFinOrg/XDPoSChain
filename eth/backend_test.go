@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/XDCx"
@@ -55,16 +56,33 @@ func TestRewardInflationUsesChainConfigTIPNoHalvingMNReward(t *testing.T) {
 	}
 }
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func TestLogXDPoSConfigSkipsOnCompatError(t *testing.T) {
-	var logBuf bytes.Buffer
+	// Background goroutines from earlier tests may still log through the
+	// global logger while this test reads the buffer.
+	var logBuf syncBuffer
 	prevLog := log.Root()
-	glog := log.NewGlogHandler(log.NewTerminalHandlerWithLevel(&logBuf, log.LevelTrace, false))
-	glog.Verbosity(log.LevelTrace)
-	log.SetDefault(log.NewLogger(glog))
+	log.SetDefault(log.NewLogger(log.NewTerminalHandlerWithLevel(&logBuf, log.LevelTrace, false)))
 	defer log.SetDefault(prevLog)
 
 	logXDPoSConfig(params.TestnetChainConfig, &params.ConfigCompatError{What: "XDPoS.V2"})
-	if got := logBuf.String(); got != "" {
+	if got := logBuf.String(); strings.Contains(got, "Load xdc config") || strings.Contains(got, "config.V2") {
 		t.Fatalf("expected no XDPoS config log on compat error, got %q", got)
 	}
 

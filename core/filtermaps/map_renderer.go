@@ -81,7 +81,7 @@ func (r *renderedMap) firstBlock() uint64 {
 // otherwise it is checked that the rendered range is consistent with both
 // views.
 func (f *FilterMaps) renderMapsBefore(renderBefore uint32, stop func() bool) (*mapRenderer, error) {
-	nextMap, startBlock, startLvPtr, err := f.lastCanonicalMapBoundaryBefore(renderBefore, stop)
+	nextMap, startBlock, startLvPtr, startBlockId, err := f.lastCanonicalMapBoundaryBefore(renderBefore, stop)
 	if err != nil {
 		return nil, err
 	}
@@ -90,19 +90,19 @@ func (f *FilterMaps) renderMapsBefore(renderBefore uint32, stop func() bool) (*m
 		return nil, err
 	}
 	if snapshot != nil {
-		return f.renderMapsFromSnapshot(snapshot)
+		return f.renderMapsFromSnapshot(snapshot, stop)
 	}
 	if nextMap >= renderBefore {
 		return nil, nil
 	}
-	return f.renderMapsFromMapBoundary(nextMap, renderBefore, startBlock, startLvPtr)
+	return f.renderMapsFromMapBoundary(nextMap, renderBefore, startBlock, startLvPtr, startBlockId, stop)
 }
 
 // renderMapsFromSnapshot creates a mapRenderer that starts rendering from a
 // snapshot made at a block boundary.
-func (f *FilterMaps) renderMapsFromSnapshot(cp *renderedMap) (*mapRenderer, error) {
+func (f *FilterMaps) renderMapsFromSnapshot(cp *renderedMap, stop func() bool) (*mapRenderer, error) {
 	f.testSnapshotUsed = true
-	iter, err := f.newLogIteratorFromBlockDelimiter(cp.lastBlock, cp.headDelimiter)
+	iter, err := f.newLogIteratorFromBlockDelimiter(cp.lastBlock, cp.headDelimiter, cp.lastBlockId, stop)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create log iterator from block delimiter %d: %v", cp.lastBlock, err)
 	}
@@ -112,6 +112,7 @@ func (f *FilterMaps) renderMapsFromSnapshot(cp *renderedMap) (*mapRenderer, erro
 			filterMap:   cp.filterMap.fullCopy(),
 			mapIndex:    cp.mapIndex,
 			lastBlock:   cp.lastBlock,
+			lastBlockId: cp.lastBlockId,
 			blockLvPtrs: slices.Clone(cp.blockLvPtrs),
 		},
 		finishedMaps: make(map[uint32]*renderedMap),
@@ -123,17 +124,24 @@ func (f *FilterMaps) renderMapsFromSnapshot(cp *renderedMap) (*mapRenderer, erro
 
 // renderMapsFromMapBoundary creates a mapRenderer that starts rendering at a
 // map boundary.
-func (f *FilterMaps) renderMapsFromMapBoundary(firstMap, renderBefore uint32, startBlock, startLvPtr uint64) (*mapRenderer, error) {
-	iter, err := f.newLogIteratorFromMapBoundary(firstMap, startBlock, startLvPtr)
+func (f *FilterMaps) renderMapsFromMapBoundary(firstMap, renderBefore uint32, startBlock, startLvPtr uint64, startBlockId common.Hash, stop func() bool) (*mapRenderer, error) {
+	iter, err := f.newLogIteratorFromMapBoundary(firstMap, startBlock, startLvPtr, startBlockId, stop)
 	if err != nil {
+		if errors.Is(err, errChainUpdate) {
+			return nil, errChainUpdate
+		}
+		if errors.Is(err, errIndexerStopped) {
+			return nil, errIndexerStopped
+		}
 		return nil, fmt.Errorf("failed to create log iterator from map boundary %d: %v", firstMap, err)
 	}
 	return &mapRenderer{
 		f: f,
 		currentMap: &renderedMap{
-			filterMap: f.emptyFilterMap(),
-			mapIndex:  firstMap,
-			lastBlock: iter.blockNumber,
+			filterMap:   f.emptyFilterMap(),
+			mapIndex:    firstMap,
+			lastBlock:   iter.blockNumber,
+			lastBlockId: iter.blockHash,
 		},
 		finishedMaps: make(map[uint32]*renderedMap),
 		finished:     common.NewRange(firstMap, 0),
@@ -148,7 +156,7 @@ func (f *FilterMaps) lastCanonicalSnapshotOfMap(mapIndex uint32, stop func() boo
 	var best *renderedMap
 	for _, blockNumber := range f.renderSnapshots.Keys() {
 		cp, _ := f.renderSnapshots.Get(blockNumber)
-		if cp == nil || blockNumber >= f.indexedRange.blocks.AfterLast() ||
+		if cp == nil || !f.indexedRange.blocks.Includes(blockNumber) ||
 			blockNumber > f.indexedView.HeadNumber() || blockNumber > f.targetView.HeadNumber() {
 			continue
 		}
@@ -177,28 +185,28 @@ func (f *FilterMaps) lastCanonicalSnapshotOfMap(mapIndex uint32, stop func() boo
 // or the boundary of a currently rendered map.
 // Along with the next map index where the rendering can be started, the number
 // and starting log value pointer of the last block is also returned.
-func (f *FilterMaps) lastCanonicalMapBoundaryBefore(renderBefore uint32, stop func() bool) (nextMap uint32, startBlock, startLvPtr uint64, err error) {
+func (f *FilterMaps) lastCanonicalMapBoundaryBefore(renderBefore uint32, stop func() bool) (nextMap uint32, startBlock, startLvPtr uint64, startBlockId common.Hash, err error) {
 	if !f.indexedRange.initialized {
-		return 0, 0, 0, nil
+		return 0, 0, 0, common.Hash{}, nil
 	}
 	searchBefore := renderBefore
 	var lastMap uint32
 	hasLast := false
 	for {
 		if stop != nil && stop() {
-			return 0, 0, 0, errIndexerStopped
+			return 0, 0, 0, common.Hash{}, errIndexerStopped
 		}
 		mapIndex, ok := f.lastMapBoundaryBefore(searchBefore)
 		if !ok {
-			return 0, 0, 0, nil
+			return 0, 0, 0, common.Hash{}, nil
 		}
 		if hasLast && mapIndex >= lastMap {
-			return 0, 0, 0, fmt.Errorf("map boundary search did not make progress at map %d", mapIndex)
+			return 0, 0, 0, common.Hash{}, fmt.Errorf("map boundary search did not make progress at map %d", mapIndex)
 		}
 		lastMap, hasLast = mapIndex, true
 		lastBlock, lastBlockId, err := f.getLastBlockOfMap(mapIndex)
 		if err != nil {
-			return 0, 0, 0, fmt.Errorf("failed to retrieve last block of reverse iterated map %d: %v", mapIndex, err)
+			return 0, 0, 0, common.Hash{}, fmt.Errorf("failed to retrieve last block of reverse iterated map %d: %v", mapIndex, err)
 		}
 		if (f.indexedRange.headIndexed && mapIndex >= f.indexedRange.maps.Last()) ||
 			lastBlock >= f.targetView.HeadNumber() {
@@ -207,7 +215,7 @@ func (f *FilterMaps) lastCanonicalMapBoundaryBefore(renderBefore uint32, stop fu
 		}
 		blockId, ok := f.targetView.blockHashWhile(lastBlock, stop)
 		if !ok {
-			return 0, 0, 0, errIndexerStopped
+			return 0, 0, 0, common.Hash{}, errIndexerStopped
 		}
 		if lastBlockId != blockId {
 			searchBefore = mapIndex + 1
@@ -215,9 +223,9 @@ func (f *FilterMaps) lastCanonicalMapBoundaryBefore(renderBefore uint32, stop fu
 		}
 		lvPtr, err := f.getBlockLvPointer(lastBlock)
 		if err != nil {
-			return 0, 0, 0, fmt.Errorf("failed to retrieve log value pointer of last canonical boundary block %d: %v", lastBlock, err)
+			return 0, 0, 0, common.Hash{}, fmt.Errorf("failed to retrieve log value pointer of last canonical boundary block %d: %v", lastBlock, err)
 		}
-		return mapIndex + 1, lastBlock, lvPtr, nil
+		return mapIndex + 1, lastBlock, lvPtr, lastBlockId, nil
 	}
 }
 
@@ -259,9 +267,12 @@ func (f *FilterMaps) emptyFilterMap() filterMap {
 func (f *FilterMaps) loadHeadSnapshot() error {
 	fm, err := f.getFilterMap(f.indexedRange.maps.Last())
 	if err != nil {
-		return fmt.Errorf("failed to load head snapshot map %d: %v", f.indexedRange.maps.Last(), err)
+		if errors.Is(err, errIndexerStopped) {
+			return errIndexerStopped
+		}
+		return fmt.Errorf("failed to load head snapshot map %d: %w", f.indexedRange.maps.Last(), err)
 	}
-	lastBlock, _, err := f.getLastBlockOfMap(f.indexedRange.maps.Last())
+	lastBlock, lastBlockId, err := f.getLastBlockOfMap(f.indexedRange.maps.Last())
 	if err != nil {
 		return fmt.Errorf("failed to retrieve last block of head snapshot map %d: %v", f.indexedRange.maps.Last(), err)
 	}
@@ -278,16 +289,22 @@ func (f *FilterMaps) loadHeadSnapshot() error {
 	}
 	lvPtrs := make([]uint64, lastBlock+1-firstBlock)
 	for i := range lvPtrs {
+		if f.isShuttingDown() {
+			return errIndexerStopped
+		}
 		lvPtrs[i], err = f.getBlockLvPointer(firstBlock + uint64(i))
 		if err != nil {
 			return fmt.Errorf("failed to retrieve log value pointer of head snapshot block %d: %v", firstBlock+uint64(i), err)
 		}
 	}
-	f.renderSnapshots.Add(f.indexedRange.blocks.Last(), &renderedMap{
+	if f.isShuttingDown() {
+		return errIndexerStopped
+	}
+	f.renderSnapshots.Add(lastBlock, &renderedMap{
 		filterMap:     fm.fullCopy(),
 		mapIndex:      f.indexedRange.maps.Last(),
-		lastBlock:     f.indexedRange.blocks.Last(),
-		lastBlockId:   f.indexedView.BlockId(f.indexedRange.blocks.Last()),
+		lastBlock:     lastBlock,
+		lastBlockId:   lastBlockId,
 		blockLvPtrs:   lvPtrs,
 		finished:      true,
 		headDelimiter: f.indexedRange.headDelimiter,
@@ -304,7 +321,7 @@ func (r *mapRenderer) makeSnapshot() {
 		filterMap:     r.currentMap.filterMap.fastCopy(),
 		mapIndex:      r.currentMap.mapIndex,
 		lastBlock:     r.currentMap.lastBlock,
-		lastBlockId:   r.iterator.chainView.BlockId(r.currentMap.lastBlock),
+		lastBlockId:   r.currentMap.lastBlockId,
 		blockLvPtrs:   r.currentMap.blockLvPtrs,
 		finished:      true,
 		headDelimiter: r.iterator.lvIndex,
@@ -350,8 +367,8 @@ func (r *mapRenderer) renderCurrentMap(stopCb func() bool) (bool, error) {
 		logValuesProcessed, blocksProcessed int64
 	)
 	start := time.Now()
-	if !r.iterator.updateChainView(r.f.targetView) {
-		return false, errChainUpdate
+	if err := r.iterator.updateChainView(r.f.targetView, r.f.isShuttingDown); err != nil {
+		return false, err
 	}
 	var waitCnt int
 
@@ -370,8 +387,8 @@ func (r *mapRenderer) renderCurrentMap(stopCb func() bool) (bool, error) {
 				return false, nil
 			}
 			start = time.Now()
-			if !r.iterator.updateChainView(r.f.targetView) {
-				return false, errChainUpdate
+			if err := r.iterator.updateChainView(r.f.targetView, r.f.isShuttingDown); err != nil {
+				return false, err
 			}
 			waitCnt = 0
 		}
@@ -391,11 +408,18 @@ func (r *mapRenderer) renderCurrentMap(stopCb func() bool) (bool, error) {
 			}
 		}
 		if err := r.iterator.next(); err != nil {
+			if errors.Is(err, errChainUpdate) {
+				return false, errChainUpdate
+			}
+			if errors.Is(err, errIndexerStopped) {
+				return false, errIndexerStopped
+			}
 			return false, fmt.Errorf("failed to advance log iterator at %d while rendering map %d: %v", r.iterator.lvIndex, r.currentMap.mapIndex, err)
 		}
 		if !r.iterator.skipToBoundary {
 			logValuesProcessed++
 			r.currentMap.lastBlock = r.iterator.blockNumber
+			r.currentMap.lastBlockId = r.iterator.blockHash
 			if r.iterator.blockStart {
 				blocksProcessed++
 				r.currentMap.blockLvPtrs = append(r.currentMap.blockLvPtrs, r.iterator.lvIndex)
@@ -410,7 +434,6 @@ func (r *mapRenderer) renderCurrentMap(stopCb func() bool) (bool, error) {
 		r.currentMap.finished = true
 		r.currentMap.headDelimiter = r.iterator.lvIndex
 	}
-	r.currentMap.lastBlockId = r.f.targetView.BlockId(r.currentMap.lastBlock)
 	totalTime += time.Since(start)
 	mapRenderTimer.Update(totalTime)
 	mapLogValueMeter.Mark(logValuesProcessed)
@@ -436,7 +459,7 @@ func (r *mapRenderer) writeFinishedMaps(pauseCb func() bool) error {
 	}
 	newRange, err := r.getUpdatedRange()
 	if err != nil {
-		return fmt.Errorf("failed to get updated rendered range: %v", err)
+		return fmt.Errorf("failed to get updated rendered range: %w", err)
 	}
 	renderedView := r.f.targetView // pauseCb callback might still change targetView while writing finished maps
 
@@ -585,9 +608,9 @@ func (r *mapRenderer) getTempRange() (filterMapsRange, error) {
 			if err != nil {
 				return filterMapsRange{}, fmt.Errorf("failed to retrieve last block of map %d at the end of temporary range: %v", tempRange.maps.Last(), err)
 			}
-			tempRange.blocks.SetAfterLast(lastBlock) // lastBlock is probably partially rendered
+			tempRange.setBlocksAfterLast(lastBlock) // lastBlock is probably partially rendered
 		} else {
-			tempRange.blocks.SetAfterLast(0)
+			tempRange.setBlocksAfterLast(0)
 		}
 		tempRange.headIndexed = false
 		tempRange.headDelimiter = 0
@@ -620,13 +643,13 @@ func (r *mapRenderer) getUpdatedRange() (filterMapsRange, error) {
 		lm := r.finishedMaps[r.finished.Last()]
 		newRange.headIndexed = lm.finished
 		if lm.finished {
-			newRange.blocks.SetLast(r.f.targetView.HeadNumber())
+			newRange.setBlocksLast(r.f.targetView.HeadNumber())
 			if lm.lastBlock != r.f.targetView.HeadNumber() {
 				panic("map rendering finished but last block != head block")
 			}
 			newRange.headDelimiter = lm.headDelimiter
 		} else {
-			newRange.blocks.SetAfterLast(lm.lastBlock) // lastBlock is probably partially rendered
+			newRange.setBlocksAfterLast(lm.lastBlock) // lastBlock is probably partially rendered
 			newRange.headDelimiter = 0
 		}
 	} else {
@@ -707,18 +730,50 @@ type logIterator struct {
 	params                                          *Params
 	chainView                                       *ChainView
 	blockNumber                                     uint64
+	blockHash                                       common.Hash
 	receipts                                        types.Receipts
 	blockStart, delimiter, skipToBoundary, finished bool
 	txIndex, logIndex, topicIndex                   int
 	lvIndex                                         uint64
+	stop                                            func() bool
 }
 
 var errUnindexedRange = errors.New("unindexed range")
 
+// lookupAnchoredBlockHash retries a busy canonical snapshot while rendering,
+// preserving finished maps and honoring the stop callback.
+func lookupAnchoredBlockHash(cv *ChainView, number uint64, stop func() bool) (common.Hash, bool, error) {
+	for {
+		hash, ok, err := cv.anchoredBlockHashWhile(number, stop)
+		if !errors.Is(err, errSnapshotBusy) {
+			return hash, ok, err
+		}
+		if stop != nil && stop() {
+			return common.Hash{}, false, nil
+		}
+		time.Sleep(snapshotRetryDelay)
+	}
+}
+
+// lookupRawReceipts retries a busy canonical snapshot while rendering,
+// preserving finished maps and honoring the stop callback.
+func lookupRawReceipts(cv *ChainView, number uint64, stop func() bool) (types.Receipts, common.Hash, bool, error) {
+	for {
+		receipts, hash, ok, err := cv.RawReceipts(number, stop)
+		if !errors.Is(err, errSnapshotBusy) {
+			return receipts, hash, ok, err
+		}
+		if stop != nil && stop() {
+			return nil, common.Hash{}, false, nil
+		}
+		time.Sleep(snapshotRetryDelay)
+	}
+}
+
 // newLogIteratorFromBlockDelimiter creates a logIterator starting at the
 // given block's first log value entry (the block delimiter), according to the
 // current targetView.
-func (f *FilterMaps) newLogIteratorFromBlockDelimiter(blockNumber, lvIndex uint64) (*logIterator, error) {
+func (f *FilterMaps) newLogIteratorFromBlockDelimiter(blockNumber, lvIndex uint64, blockHash common.Hash, stop func() bool) (*logIterator, error) {
 	if blockNumber > f.targetView.HeadNumber() {
 		return nil, fmt.Errorf("iterator entry point %d after target chain head block %d", blockNumber, f.targetView.HeadNumber())
 	}
@@ -730,9 +785,11 @@ func (f *FilterMaps) newLogIteratorFromBlockDelimiter(blockNumber, lvIndex uint6
 		chainView:   f.targetView,
 		params:      &f.Params,
 		blockNumber: blockNumber,
+		blockHash:   blockHash,
 		finished:    finished,
 		delimiter:   !finished,
 		lvIndex:     lvIndex,
+		stop:        stop,
 	}
 	l.enforceValidState()
 	return l, nil
@@ -740,13 +797,32 @@ func (f *FilterMaps) newLogIteratorFromBlockDelimiter(blockNumber, lvIndex uint6
 
 // newLogIteratorFromMapBoundary creates a logIterator starting at the given
 // map boundary, according to the current targetView.
-func (f *FilterMaps) newLogIteratorFromMapBoundary(mapIndex uint32, startBlock, startLvPtr uint64) (*logIterator, error) {
+func (f *FilterMaps) newLogIteratorFromMapBoundary(mapIndex uint32, startBlock, startLvPtr uint64, startBlockId common.Hash, stop func() bool) (*logIterator, error) {
 	if startBlock > f.targetView.HeadNumber() {
 		return nil, fmt.Errorf("iterator entry point %d after target chain head block %d", startBlock, f.targetView.HeadNumber())
 	}
 	// get block receipts
-	receipts := f.targetView.RawReceipts(startBlock)
-	if receipts == nil {
+	receipts, blockHash, ok, err := lookupRawReceipts(f.targetView, startBlock, stop)
+	if !ok {
+		return nil, errIndexerStopped
+	}
+	if errors.Is(err, errUnprovenAncestry) {
+		return nil, errChainUpdate
+	}
+	if err != nil {
+		return nil, err
+	}
+	if startBlockId != (common.Hash{}) && blockHash != startBlockId {
+		return nil, errChainUpdate
+	}
+	if receipts == nil || blockHash == (common.Hash{}) {
+		stale, ok := f.targetView.staleAt(startBlock, stop)
+		if !ok {
+			return nil, errIndexerStopped
+		}
+		if stale {
+			return nil, errChainUpdate
+		}
 		return nil, fmt.Errorf("receipts not found for start block %d", startBlock)
 	}
 	// initialize iterator at block start
@@ -754,9 +830,11 @@ func (f *FilterMaps) newLogIteratorFromMapBoundary(mapIndex uint32, startBlock, 
 		chainView:   f.targetView,
 		params:      &f.Params,
 		blockNumber: startBlock,
+		blockHash:   blockHash,
 		receipts:    receipts,
 		blockStart:  true,
 		lvIndex:     startLvPtr,
+		stop:        stop,
 	}
 	l.enforceValidState()
 	targetIndex := uint64(mapIndex) << f.logValuesPerMap
@@ -769,6 +847,12 @@ func (f *FilterMaps) newLogIteratorFromMapBoundary(mapIndex uint32, startBlock, 
 			return nil, fmt.Errorf("iterator already finished at %d before map boundary target %d", l.lvIndex, targetIndex)
 		}
 		if err := l.next(); err != nil {
+			if errors.Is(err, errChainUpdate) {
+				return nil, errChainUpdate
+			}
+			if errors.Is(err, errIndexerStopped) {
+				return nil, errIndexerStopped
+			}
 			return nil, fmt.Errorf("failed to advance log iterator at %d before map boundary target %d: %v", l.lvIndex, targetIndex, err)
 		}
 	}
@@ -776,23 +860,34 @@ func (f *FilterMaps) newLogIteratorFromMapBoundary(mapIndex uint32, startBlock, 
 }
 
 // updateChainView updates the iterator's chain view if it still matches the
-// previous view at the current position. Returns true if successful.
-func (l *logIterator) updateChainView(cv *ChainView) bool {
-	if !matchViews(cv, l.chainView, l.blockNumber) {
-		return false
+// previous view at the current position. It returns errChainUpdate when the
+// view no longer matches or its ancestry cannot be proven, and
+// errIndexerStopped when the lookup was interrupted by stop.
+func (l *logIterator) updateChainView(cv *ChainView, stop func() bool) error {
+	if cv == nil || l.blockNumber > cv.HeadNumber() || l.blockHash == (common.Hash{}) {
+		return errChainUpdate
+	}
+	hash, ok, err := lookupAnchoredBlockHash(cv, l.blockNumber, stop)
+	if !ok {
+		return errIndexerStopped
+	}
+	if err != nil {
+		return errChainUpdate
+	}
+	if hash != l.blockHash {
+		return errChainUpdate
 	}
 	// The delimiter flag was derived from the previous view's head number by
 	// enforceValidState and means that next() will step onto blockNumber+1.
-	// matchViews also accepts a view whose head is exactly blockNumber, so a
-	// reorg that shortens the chain down to the current block would leave the
-	// iterator expecting a block past the new head, making next() ask the view
-	// for a block number it does not have. Report a chain update instead so
-	// that the renderer restarts from a consistent snapshot.
+	// A view whose head is exactly blockNumber would leave the iterator
+	// expecting a block past the new head, making next() ask the view for a
+	// block number it does not have. Report a chain update instead so that the
+	// renderer restarts from a consistent snapshot.
 	if l.delimiter && l.blockNumber >= cv.HeadNumber() {
-		return false
+		return errChainUpdate
 	}
 	l.chainView = cv
-	return true
+	return nil
 }
 
 // getValueHash returns the log value hash at the current position.
@@ -805,6 +900,65 @@ func (l *logIterator) getValueHash() common.Hash {
 		return addressValue(log.Address)
 	}
 	return topicValue(log.Topics[l.topicIndex-1])
+}
+
+// readReceipts loads the raw receipts of blockNumber and verifies that the
+// block extends parentHash on the iterator's chain view. It returns
+// errChainUpdate when the view resolves the block to a different branch so the
+// renderer restarts from a consistent chain view.
+func (l *logIterator) readReceipts(blockNumber uint64, parentHash common.Hash) error {
+	receipts, blockHash, ok, err := lookupRawReceipts(l.chainView, blockNumber, l.stop)
+	if !ok {
+		return errIndexerStopped
+	}
+	if errors.Is(err, errUnprovenAncestry) {
+		return errChainUpdate
+	}
+	if err != nil {
+		return err
+	}
+	if blockHash == (common.Hash{}) {
+		stale, ok := l.chainView.staleAt(blockNumber, l.stop)
+		if !ok {
+			return errIndexerStopped
+		}
+		if stale {
+			return errChainUpdate
+		}
+		return fmt.Errorf("receipts not found for block %d", blockNumber)
+	}
+	if blockNumber > 0 {
+		if parentHash == (common.Hash{}) {
+			return errChainUpdate
+		}
+		header := l.chainView.chain.GetHeader(blockHash, blockNumber)
+		if header == nil {
+			stale, ok := l.chainView.staleAt(blockNumber, l.stop)
+			if !ok {
+				return errIndexerStopped
+			}
+			if stale {
+				return errChainUpdate
+			}
+			return fmt.Errorf("header not found for block %d", blockNumber)
+		}
+		if header.ParentHash != parentHash {
+			return errChainUpdate
+		}
+	}
+	if receipts == nil {
+		stale, ok := l.chainView.staleAt(blockNumber, l.stop)
+		if !ok {
+			return errIndexerStopped
+		}
+		if stale {
+			return errChainUpdate
+		}
+		return fmt.Errorf("receipts not found for block %d", blockNumber)
+	}
+	l.blockHash = blockHash
+	l.receipts = receipts
+	return nil
 }
 
 // next moves the iterator to the next log value index.
@@ -822,9 +976,8 @@ func (l *logIterator) next() error {
 	if l.delimiter {
 		l.delimiter = false
 		l.blockNumber++
-		l.receipts = l.chainView.RawReceipts(l.blockNumber)
-		if l.receipts == nil {
-			return fmt.Errorf("receipts not found for block %d", l.blockNumber)
+		if err := l.readReceipts(l.blockNumber, l.blockHash); err != nil {
+			return err
 		}
 		l.txIndex, l.logIndex, l.topicIndex, l.blockStart = 0, 0, 0, true
 	} else {

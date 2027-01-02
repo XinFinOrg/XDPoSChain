@@ -51,6 +51,18 @@ type MatcherBackend interface {
 	Close()
 }
 
+// batchLogMatcherBackend is optionally implemented by MatcherBackend
+// implementations that can resolve multiple log value indices in one batch.
+type batchLogMatcherBackend interface {
+	GetLogsByLvIndices(ctx context.Context, lvIndices []uint64) ([]*types.Log, error)
+}
+
+// orderedBatchLogMatcherBackend is optionally implemented by batched backends
+// that carry their receipt scan cursor across non-decreasing candidate calls.
+type orderedBatchLogMatcherBackend interface {
+	getLogsByLvIndices(ctx context.Context, lvIndices []uint64, cursor *batchLogCursor) ([]*types.Log, *batchLogCursor, error)
+}
+
 // SyncRange is returned by MatcherBackend.SyncLogIndex. It contains the chain
 // view the returned ranges are consistent with, the indexed range that is
 // currently consistent with the chain and the valid range that has not been
@@ -162,19 +174,61 @@ type matcherEnv struct {
 	matcher               matcher
 	firstIndex, lastIndex uint64
 	firstMap, lastMap     uint32
+	batchCursor           *batchLogCursor
 }
 
+// maxMapsPerTask bounds the number of maps whose candidate lists one worker
+// task retains while waiting for ordered receipt lookup.
+const maxMapsPerTask = 64
+
 func (m *matcherEnv) process() ([]*types.Log, error) {
+	type mapGroup struct{ firstMap, lastMap uint32 }
 	type task struct {
-		epochIndex uint32
-		logs       []*types.Log
-		err        error
-		done       chan struct{}
+		firstMap, lastMap uint32
+		matches           []potentialMatches
+		matchTime         time.Duration
+		err               error
+		done              chan struct{}
+	}
+
+	firstEpoch, lastEpoch := uint64(m.firstMap>>m.params.logMapsPerEpoch), uint64(m.lastMap>>m.params.logMapsPerEpoch)
+	epoch := firstEpoch
+	var (
+		groupFirst   uint64
+		groupLast    uint64
+		groupLoaded  bool
+		noMoreGroups bool
+	)
+	nextGroup := func() (mapGroup, bool, error) {
+		if !groupLoaded {
+			if epoch > lastEpoch {
+				return mapGroup{}, false, nil
+			}
+			fm, lm, err := m.epochMapRange(uint32(epoch))
+			if err != nil {
+				return mapGroup{}, false, err
+			}
+			groupFirst, groupLast, groupLoaded = uint64(fm), uint64(lm), true
+		}
+		group := mapGroup{
+			firstMap: uint32(groupFirst),
+			lastMap:  uint32(min(groupFirst+maxMapsPerTask-1, groupLast)),
+		}
+		groupFirst = uint64(group.lastMap) + 1
+		if groupFirst > groupLast {
+			groupLoaded = false
+			epoch++
+		}
+		return group, true, nil
 	}
 
 	taskCh := make(chan *task)
+	workerCtx, cancel := context.WithCancel(m.ctx)
+	workerEnv := *m
+	workerEnv.ctx = workerCtx
 	var wg sync.WaitGroup
 	defer func() {
+		cancel()
 		close(taskCh)
 		wg.Wait()
 	}()
@@ -184,7 +238,9 @@ func (m *matcherEnv) process() ([]*types.Log, error) {
 			if task == nil {
 				break
 			}
-			task.logs, task.err = m.processEpoch(task.epochIndex)
+			matchStart := time.Now()
+			task.matches, task.err = workerEnv.processMapRange(task.firstMap, task.lastMap)
+			task.matchTime = time.Since(matchStart)
 			close(task.done)
 		}
 		wg.Done()
@@ -195,51 +251,81 @@ func (m *matcherEnv) process() ([]*types.Log, error) {
 		go worker()
 	}
 
-	firstEpoch, lastEpoch := m.firstMap>>m.params.logMapsPerEpoch, m.lastMap>>m.params.logMapsPerEpoch
 	var logs []*types.Log
-	// startEpoch is the next task to send whenever a worker can accept it.
-	// waitEpoch is the next task we are waiting for to finish in order to append
-	// results in the correct order.
-	startEpoch, waitEpoch := firstEpoch, firstEpoch
-	tasks := make(map[uint32]*task)
-	tasks[startEpoch] = &task{epochIndex: startEpoch, done: make(chan struct{})}
-	for waitEpoch <= lastEpoch {
+	// startTask is the next task to send whenever a worker can accept it.
+	// waitTask is the next task we are waiting for to finish in order to
+	// resolve and append results in the correct order.
+	const maxOutstandingTasks = 8
+	startTask, waitTask := 0, 0
+	tasks := make(map[int]*task)
+	for !noMoreGroups || waitTask < startTask {
+		if err := m.ctx.Err(); err != nil {
+			return nil, err
+		}
+		var (
+			sendCh   chan<- *task
+			nextTask *task
+		)
+		if !noMoreGroups && startTask < waitTask+maxOutstandingTasks {
+			if tasks[startTask] == nil {
+				group, ok, err := nextGroup()
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					noMoreGroups = true
+				} else {
+					tasks[startTask] = &task{
+						firstMap: group.firstMap,
+						lastMap:  group.lastMap,
+						done:     make(chan struct{}),
+					}
+				}
+			}
+			if !noMoreGroups {
+				sendCh, nextTask = taskCh, tasks[startTask]
+			}
+		}
+		var waitDone <-chan struct{}
+		if waitTask < startTask {
+			waitDone = tasks[waitTask].done
+		}
+		if sendCh == nil && waitDone == nil {
+			break
+		}
 		select {
-		case taskCh <- tasks[startEpoch]:
-			startEpoch++
-			if startEpoch <= lastEpoch {
-				if tasks[startEpoch] == nil {
-					tasks[startEpoch] = &task{epochIndex: startEpoch, done: make(chan struct{})}
-				}
-			}
-		case <-tasks[waitEpoch].done:
-			logs = append(logs, tasks[waitEpoch].logs...)
-			if err := tasks[waitEpoch].err; err != nil {
-				if err == ErrMatchAll {
+		case sendCh <- nextTask:
+			startTask++
+		case <-waitDone:
+			task := tasks[waitTask]
+			delete(tasks, waitTask)
+			if task.err != nil {
+				if task.err == ErrMatchAll {
 					matchAllMeter.Mark(1)
-					return logs, err
+					return nil, task.err
 				}
-				return logs, fmt.Errorf("failed to process log index epoch %d: %w", waitEpoch, err)
+				return nil, fmt.Errorf("failed to process log index maps %d-%d: %w", task.firstMap, task.lastMap, task.err)
 			}
-			delete(tasks, waitEpoch)
-			waitEpoch++
-			if waitEpoch <= lastEpoch {
-				if tasks[waitEpoch] == nil {
-					tasks[waitEpoch] = &task{epochIndex: waitEpoch, done: make(chan struct{})}
-				}
+			lookupStart := time.Now()
+			var st int
+			m.getLogStats.setState(&st, stGetLog)
+			epochLogs, err := m.getLogsFromMatches(task.matches)
+			m.getLogStats.setState(&st, stNone)
+			if err != nil {
+				return nil, err
 			}
+			m.getLogStats.addAmount(stGetLog, int64(len(epochLogs)))
+			matchTaskTimer.Update(task.matchTime + time.Since(lookupStart))
+			logs = append(logs, epochLogs...)
+			waitTask++
 		case <-m.ctx.Done():
-			return logs, m.ctx.Err()
+			return nil, m.ctx.Err()
 		}
 	}
 	return logs, nil
 }
 
-// processEpoch returns the potentially matching logs from the given epoch.
-func (m *matcherEnv) processEpoch(epochIndex uint32) ([]*types.Log, error) {
-	start := time.Now()
-	var logs []*types.Log
-	// create a list of map indices to process
+func (m *matcherEnv) epochMapRange(epochIndex uint32) (uint32, uint32, error) {
 	fm, lm := epochIndex<<m.params.logMapsPerEpoch, (epochIndex+1)<<m.params.logMapsPerEpoch-1
 	if fm < m.firstMap {
 		fm = m.firstMap
@@ -248,54 +334,92 @@ func (m *matcherEnv) processEpoch(epochIndex uint32) ([]*types.Log, error) {
 		lm = m.lastMap
 	}
 	if fm > lm {
-		return nil, fmt.Errorf("inverted map range %d > %d in epoch %d", fm, lm, epochIndex)
+		return 0, 0, fmt.Errorf("inverted map range %d > %d in epoch %d", fm, lm, epochIndex)
 	}
-	//
-	mapIndices := make([]uint32, lm+1-fm)
+	return fm, lm, nil
+}
+
+func (m *matcherEnv) processMapRange(firstMap, lastMap uint32) ([]potentialMatches, error) {
+	mapIndices := make([]uint32, lastMap+1-firstMap)
 	for i := range mapIndices {
-		mapIndices[i] = fm + uint32(i)
+		mapIndices[i] = firstMap + uint32(i)
 	}
-	// find potential matches
 	matches, err := m.getAllMatches(mapIndices)
 	if err != nil {
-		return logs, err
+		return nil, err
 	}
-	// get the actual logs located at the matching log value indices
-	var st int
-	m.getLogStats.setState(&st, stGetLog)
-	defer m.getLogStats.setState(&st, stNone)
 	for _, match := range matches {
 		if match == nil {
 			return nil, ErrMatchAll
 		}
-		mlogs, err := m.getLogsFromMatches(match)
-		if err != nil {
-			return logs, err
-		}
-		logs = append(logs, mlogs...)
 	}
-	m.getLogStats.addAmount(st, int64(len(logs)))
-	matchEpochTimer.Update(time.Since(start))
-	return logs, nil
+	return matches, nil
 }
 
-// getLogsFromMatches returns the list of potentially matching logs located at
-// the given list of matching log indices. Matches outside the firstIndex to
-// lastIndex range are not returned.
-func (m *matcherEnv) getLogsFromMatches(matches potentialMatches) ([]*types.Log, error) {
-	var logs []*types.Log
-	for _, match := range matches {
-		if match < m.firstIndex || match > m.lastIndex {
-			continue
+// getLogsFromMatches returns the logs located at the in-range log value indices
+// of the given per-map potential matches, in input order. Batched backends
+// receive candidates in chunks of at most candidateBatchSize.
+func (m *matcherEnv) getLogsFromMatches(matches []potentialMatches) ([]*types.Log, error) {
+	batchBackend, batched := m.backend.(batchLogMatcherBackend)
+	orderedBackend, ordered := m.backend.(orderedBatchLogMatcherBackend)
+	var (
+		logs  []*types.Log
+		batch []uint64
+	)
+	flush := func() error {
+		var (
+			batchLogs []*types.Log
+			err       error
+		)
+		if ordered {
+			batchLogs, m.batchCursor, err = orderedBackend.getLogsByLvIndices(m.ctx, batch, m.batchCursor)
+		} else {
+			batchLogs, err = batchBackend.GetLogsByLvIndices(m.ctx, batch)
 		}
-		log, err := m.backend.GetLogByLvIndex(m.ctx, match)
 		if err != nil {
-			return logs, fmt.Errorf("failed to retrieve log at index %d: %w", match, err)
+			return err
 		}
-		if log != nil {
-			logs = append(logs, log)
+		matchLogLookup.Mark(int64(len(batch)))
+		logs = append(logs, batchLogs...)
+		// The ordered backend consumes lvIndices before returning; other backends get a fresh slice per chunk.
+		if ordered {
+			batch = batch[:0]
+		} else {
+			batch = nil
 		}
-		matchLogLookup.Mark(1)
+		return nil
+	}
+	for _, match := range matches {
+		for _, lvIndex := range match {
+			if err := m.ctx.Err(); err != nil {
+				return nil, err
+			}
+			if lvIndex < m.firstIndex || lvIndex > m.lastIndex {
+				continue
+			}
+			if !batched {
+				log, err := m.backend.GetLogByLvIndex(m.ctx, lvIndex)
+				if err != nil {
+					return logs, fmt.Errorf("failed to retrieve log at index %d: %w", lvIndex, err)
+				}
+				if log != nil {
+					logs = append(logs, log)
+				}
+				matchLogLookup.Mark(1)
+				continue
+			}
+			batch = append(batch, lvIndex)
+			if len(batch) == candidateBatchSize {
+				if err := flush(); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if len(batch) > 0 {
+		if err := flush(); err != nil {
+			return nil, err
+		}
 	}
 	return logs, nil
 }

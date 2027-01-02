@@ -56,6 +56,7 @@ var Defaults = Config{
 	GPO:                       FullNodeGPO,
 	RPCTxFeeCap:               50, // 50 ether(XDC)
 	RangeLimit:                5000,
+	LogNoHistory:              false,
 	ChainConfigMismatchPolicy: core.DefaultChainConfigMismatchPolicy.String(),
 }
 
@@ -130,5 +131,13 @@ type Config struct {
 	RPCTxFeeCap float64
 
 	// RangeLimit restricts the maximum range (end - start) for range queries.
-	RangeLimit uint64 `toml:",omitempty"`
+	RangeLimit uint64
+
+	// LogHistory is the number of recent blocks for which a log search index
+	// is maintained. Zero disables indexing.
+	LogHistory uint64 `toml:",omitempty"`
+	// LogNoHistory disables the log search index entirely.
+	LogNoHistory bool `toml:",omitempty"`
+	// LogExportCheckpoints is a file the log indexer writes checkpoints to.
+	LogExportCheckpoints string `toml:",omitempty"`
 }

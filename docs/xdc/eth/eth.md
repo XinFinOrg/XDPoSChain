@@ -690,10 +690,10 @@ Parameters:
 - crit: ojbect FilterCriteria, a filter object containing the following:
 
 - address: optional, contract address (20 bytes) or a list of addresses from which logs should originate.
-- fromBlock: optional, default is "latest", a hexadecimal block number, or one of the string tags latest, earliest, pending, safe, or finalized. See the default block parameter.
-- toBlock: optional, default is "latest", a hexadecimal block number, or one of the string tags latest, earliest, pending, safe, or finalized. See the default block parameter.
+- fromBlock: optional, default is "latest", a hexadecimal block number, or one of the string tags latest, earliest, or finalized (committed is accepted as an alias for finalized; finalized and committed resolve only when XDPoS v2 has a committed block). The pending tag is not supported and returns -32602; safe is not supported. See the default block parameter.
+- toBlock: optional, default is "latest", a hexadecimal block number, or one of the string tags latest, earliest, or finalized (committed is accepted as an alias for finalized; finalized and committed resolve only when XDPoS v2 has a committed block). The pending tag is not supported and returns -32602; safe is not supported. A hexadecimal toBlock above the node's executed head is rejected with -32602, even if the header has already been downloaded, so cap the end at the executed head or use latest. See the default block parameter.
 - topics: optional, array of 32 bytes DATA topics. Topics are order-dependent.
-- blockhash: optional, restricts the logs returned to the single block referenced in the 32-byte hash blockHash. Using blockHash is equivalent to setting fromBlock and toBlock to the block number referenced in the blockHash. If blockHash is present in the filter criteria, then neither fromBlock nor toBlock are allowed.
+- blockhash: optional, restricts the logs returned to the single block referenced in the 32-byte hash blockHash. A blockHash lookup returns logs for that stored block hash even when it is noncanonical and does not apply the numeric toBlock executed-head cap. If blockHash is present in the filter criteria, then neither fromBlock nor toBlock are allowed.
 
 Returns:
 
@@ -1863,7 +1863,7 @@ Response:
 
 ## Method eth_getFilterChanges
 
-The `getFilterChanges` method polling method for a filter, which returns an array of logs which occurred since the last poll. Filter must be created by calling either `eth_newFilter` or `eth_newBlockFilter`.
+The `getFilterChanges` method polls a filter, which returns an array of items which occurred since the last poll. Filter must be created by calling either `eth_newFilter`, `eth_newBlockFilter`, or `eth_newPendingTransactionFilter`. The array elements depend on the filter type: logs for a log filter, block hashes for a block filter, and full transaction objects when a pending transaction filter was created with `fullTx` set to `true` and transaction hashes otherwise.
 
 Parameters:
 
@@ -1871,7 +1871,7 @@ Parameters:
 
 Returns:
 
-result: object
+result: array, whose elements are Log objects for a log filter, block hashes for a block filter, or full transaction objects (when created with `fullTx` set to `true`) or transaction hashes for a pending transaction filter.
 
 Example:
 
@@ -1972,8 +1972,8 @@ Parameters:
 - crit: ojbect FilterCriteria, a filter object with the following keys and their values:
 
 - address: optional, a contract address or a list of addresses from which logs should originate.
-- fromBlock: optional, default is latest, a hexadecimal block number, or one of the string tags latest, earliest, pending, safe, or finalized. See the default block parameter.
-- toBlock: optional, default is latest, a hexadecimal block number, or one of the string tags latest, earliest, pending, safe, or finalized. See the default block parameter.
+- fromBlock: optional, default is latest. Supported values are latest only when toBlock is also latest, or a non-negative block number (earliest or a hexadecimal number) when toBlock is latest or a non-negative block number at least as high. The safe, finalized, committed, and pending tags are not supported and return -32602. See the default block parameter.
+- toBlock: optional, default is latest. Supported values are latest, or a non-negative block number (earliest or a hexadecimal number) at least as high as fromBlock. The safe, finalized, committed, and pending tags are not supported and return -32602. See the default block parameter.
 - topics: aoptional, an array of 32 bytes DATA topics. Topics are order-dependent.
 
 Returns:
@@ -2008,11 +2008,11 @@ Response:
 
 ## Method eth_newPendingTransactionFilter
 
-The `newPendingTransactionFilter` method creates a filter in the node, to notify when new pending transactions arrive. To check if the state has changed, call `eth_getFilterChanges`.
+The `newPendingTransactionFilter` method creates a filter in the node, to notify when new pending transactions arrive. It returns the filter ID; pass it to `eth_getFilterChanges` to poll the transactions. `eth_getFilterChanges` returns full transaction objects when the filter was created with `fullTx` set to `true`, and transaction hashes when `fullTx` is omitted or `false`.
 
 Parameters:
 
-None
+- fullTx: bool, optional, if true `eth_getFilterChanges` returns full transaction objects, if false or omitted it returns only the hashes of the transactions
 
 Returns:
 

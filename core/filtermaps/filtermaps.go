@@ -18,6 +18,7 @@ package filtermaps
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -45,8 +46,8 @@ var (
 	mapBlockMeter           = metrics.NewRegisteredMeter("filtermaps/maps/blocks", nil)         // number of block delimiters processed
 	mapRenderTimer          = metrics.NewRegisteredTimer("filtermaps/maps/rendertime", nil)     // time elapsed while rendering a single map
 	mapWriteTimer           = metrics.NewRegisteredTimer("filtermaps/maps/writetime", nil)      // time elapsed while writing a batch of finished maps to db
-	matchRequestTimer       = metrics.NewRegisteredTimer("filtermaps/match/requesttime", nil)   // processing time a matching request in a single epoch
-	matchEpochTimer         = metrics.NewRegisteredTimer("filtermaps/match/epochtime", nil)     // total processing time a matching request
+	matchRequestTimer       = metrics.NewRegisteredTimer("filtermaps/match/requesttime", nil)   // total processing time of a matching request
+	matchTaskTimer          = metrics.NewRegisteredTimer("filtermaps/match/tasktime", nil)      // processing time of a matching task
 	matchBaseRowAccessMeter = metrics.NewRegisteredMeter("filtermaps/match/baserowaccess", nil) // number of accessed rows on layer 0
 	matchBaseRowSizeMeter   = metrics.NewRegisteredMeter("filtermaps/match/baserowsize", nil)   // size of accessed rows on layer 0
 	matchExtRowAccessMeter  = metrics.NewRegisteredMeter("filtermaps/match/extrowaccess", nil)  // number of accessed rows on higher layers
@@ -76,9 +77,10 @@ type FilterMaps struct {
 	// We chose to implement disabling this way because it requires less special
 	// case logic in eth/filters.
 	disabled   bool
-	disabledCh chan struct{} // closed by indexer if disabled
+	disabledCh chan struct{} // closed when indexing is disabled so searches can fall back
 
 	closeCh        chan struct{}
+	closeOnce      sync.Once
 	closeWg        sync.WaitGroup
 	history        uint64
 	hashScheme     bool // use hashdb-safe delete range method
@@ -94,6 +96,11 @@ type FilterMaps struct {
 	indexedRange filterMapsRange
 	indexedView  *ChainView // always consistent with the log index
 	hasTempRange bool
+
+	// pendingRange and pendingView hold the persisted index loaded by
+	// NewFilterMaps until the indexer validates it in its own goroutine.
+	pendingRange *filterMapsRange
+	pendingView  *ChainView
 
 	// cleanedEpochsBefore indicates that all unindexed data before this point
 	// has been cleaned.
@@ -128,7 +135,12 @@ type FilterMaps struct {
 	targetView            *ChainView
 	historyCutoff         uint64
 	finalBlock, lastFinal uint64
+	finalHash             common.Hash
+	lastFinalHash         common.Hash
 	lastFinalEpoch        uint32
+	lastExportedBlock     uint64
+	lastExportedHash      common.Hash
+	lastExported          bool
 	targetMetadataChanged bool
 	tailMaintenance       bool
 	stop                  bool
@@ -213,6 +225,26 @@ func (fmr *filterMapsRange) hasIndexedBlocks() bool {
 	return fmr.initialized && !fmr.blocks.IsEmpty() && !fmr.maps.IsEmpty()
 }
 
+// setBlocksAfterLast updates the end of the covered block range without moving
+// its first block backward when the end falls before the current first block.
+func (fmr *filterMapsRange) setBlocksAfterLast(afterLast uint64) {
+	first := fmr.blocks.First()
+	fmr.blocks.SetAfterLast(afterLast)
+	if fmr.blocks.First() != first {
+		fmr.blocks.SetFirst(first)
+	}
+}
+
+// setBlocksLast updates the last covered block without moving the first block
+// backward when the new last block falls before the current first block.
+func (fmr *filterMapsRange) setBlocksLast(last uint64) {
+	first := fmr.blocks.First()
+	fmr.blocks.SetLast(last)
+	if fmr.blocks.First() != first {
+		fmr.blocks.SetFirst(first)
+	}
+}
+
 // lastBlockOfMap is used for caching the (number, id) pairs belonging to the
 // last block of each map.
 type lastBlockOfMap struct {
@@ -236,10 +268,23 @@ type Config struct {
 
 // NewFilterMaps creates a new FilterMaps. Call Start to start the indexer.
 func NewFilterMaps(db ethdb.KeyValueStore, initView *ChainView, historyCutoff, finalBlock uint64, params Params, config Config) (*FilterMaps, error) {
-	rs, initialized, err := rawdb.ReadFilterMapsRange(db)
-	if err != nil || (initialized && rs.Version != databaseVersion) {
-		rs, initialized = rawdb.FilterMapsRange{}, false
-		log.Warn("Invalid log index database version; resetting log index")
+	if !config.Disabled && initView == nil {
+		return nil, errors.New("filter maps requires a chain view")
+	}
+	var (
+		rs          rawdb.FilterMapsRange
+		initialized bool
+		err         error
+	)
+	if !config.Disabled {
+		rs, initialized, err = rawdb.ReadFilterMapsRange(db)
+		if err != nil || (initialized && rs.Version != databaseVersion) {
+			rs, initialized = rawdb.FilterMapsRange{}, false
+			log.Warn("Invalid log index database version; resetting log index")
+		} else if initialized && (rs.BlocksAfterLast < rs.BlocksFirst || rs.MapsAfterLast < rs.MapsFirst) {
+			rs, initialized = rawdb.FilterMapsRange{}, false
+			log.Warn("Invalid log index database range; resetting log index")
+		}
 	}
 	if err := params.sanitize(); err != nil {
 		return nil, err
@@ -257,19 +302,11 @@ func NewFilterMaps(db ethdb.KeyValueStore, initView *ChainView, historyCutoff, f
 		exportFileName:    config.ExportFileName,
 		Params:            params,
 		targetView:        initView,
-		indexedView:       initView,
-		indexedRange: filterMapsRange{
-			initialized:      initialized,
-			headIndexed:      rs.HeadIndexed,
-			headDelimiter:    rs.HeadDelimiter,
-			blocks:           common.NewRange(rs.BlocksFirst, rs.BlocksAfterLast-rs.BlocksFirst),
-			maps:             common.NewRange(rs.MapsFirst, rs.MapsAfterLast-rs.MapsFirst),
-			tailPartialEpoch: rs.TailPartialEpoch,
-		},
 		// deleting last unindexed epoch might have been interrupted by shutdown
 		cleanedEpochsBefore: max(rs.MapsFirst>>params.logMapsPerEpoch, 1) - 1,
 		historyCutoff:       historyCutoff,
 		finalBlock:          finalBlock,
+		finalHash:           finalizedHash(initView, finalBlock),
 		matcherSyncCh:       make(chan *matcherSyncRequest),
 		matchers:            make(map[*FilterMapsMatcherBackend]struct{}),
 		filterMapCache:      lru.NewCache[uint32, filterMap](cachedFilterMaps),
@@ -277,25 +314,25 @@ func NewFilterMaps(db ethdb.KeyValueStore, initView *ChainView, historyCutoff, f
 		lvPointerCache:      lru.NewCache[uint64, uint64](cachedLvPointers),
 		renderSnapshots:     lru.NewCache[uint64, *renderedMap](cachedRenderSnapshots),
 	}
-	f.checkRevertRange() // revert maps that are inconsistent with the current chain view
-
-	if f.indexedRange.hasIndexedBlocks() {
-		log.Info("Initialized log indexer",
-			"firstblock", f.indexedRange.blocks.First(), "lastblock", f.indexedRange.blocks.Last(),
-			"firstmap", f.indexedRange.maps.First(), "lastmap", f.indexedRange.maps.Last(),
-			"headindexed", f.indexedRange.headIndexed)
+	if initialized {
+		saved := filterMapsRange{
+			initialized:      true,
+			headIndexed:      rs.HeadIndexed,
+			headDelimiter:    rs.HeadDelimiter,
+			blocks:           common.NewRange(rs.BlocksFirst, rs.BlocksAfterLast-rs.BlocksFirst),
+			maps:             common.NewRange(rs.MapsFirst, rs.MapsAfterLast-rs.MapsFirst),
+			tailPartialEpoch: rs.TailPartialEpoch,
+		}
+		f.pendingRange = &saved
+		f.pendingView = initView
+	} else {
+		f.indexedView = initView
 	}
 	return f, nil
 }
 
 // Start starts the indexer.
 func (f *FilterMaps) Start() {
-	if !f.testDisableSnapshots && f.indexedRange.hasIndexedBlocks() && f.indexedRange.headIndexed {
-		// previous target head rendered; load last map as snapshot
-		if err := f.loadHeadSnapshot(); err != nil {
-			log.Error("Could not load head filter map snapshot", "error", err)
-		}
-	}
 	f.closeWg.Add(2)
 	go f.removeBloomBits()
 	go f.indexerLoop()
@@ -303,44 +340,88 @@ func (f *FilterMaps) Start() {
 
 // Stop ensures that the indexer is fully stopped before returning.
 func (f *FilterMaps) Stop() {
-	close(f.closeCh)
+	f.closeOnce.Do(func() { close(f.closeCh) })
 	f.closeWg.Wait()
 }
 
-// checkRevertRange checks whether the existing index is consistent with the
-// current indexed view and reverts inconsistent maps if necessary.
-func (f *FilterMaps) checkRevertRange() {
-	if f.indexedRange.maps.Count() == 0 {
-		return
+// checkRevertRange checks whether the given saved index range is consistent
+// with view and publishes it, reverting inconsistent maps if necessary. It
+// runs on the indexer goroutine so resetting the saved index honors Stop. It
+// returns false without publishing anything when view cannot resolve or prove
+// the block hash or stopping was requested.
+func (f *FilterMaps) checkRevertRange(saved filterMapsRange, view *ChainView) bool {
+	if view == nil {
+		return false
 	}
-	lastMap := f.indexedRange.maps.Last()
+	if saved.maps.Count() == 0 {
+		f.publishRange(saved, view, false)
+		return true
+	}
+	lastMap := saved.maps.Last()
 	lastBlockNumber, lastBlockId, err := f.getLastBlockOfMap(lastMap)
 	if err != nil {
 		log.Error("Error initializing log index database; resetting log index", "error", err)
 		f.reset()
-		return
+		return true
 	}
-	for lastBlockNumber > f.indexedView.HeadNumber() || f.indexedView.BlockId(lastBlockNumber) != lastBlockId {
+	newRange := saved
+	trimmed := false
+	for {
+		if f.isShuttingDown() {
+			return false
+		}
+		if lastBlockNumber <= view.HeadNumber() {
+			blockId, ok, err := view.anchoredBlockHashWhile(lastBlockNumber, f.isShuttingDown)
+			if err != nil || !ok {
+				return false
+			}
+			if blockId == (common.Hash{}) {
+				if view.chain.GetCanonicalHash(view.headNumber) == view.headId {
+					log.Error("Error initializing log index database; missing block hash for saved boundary", "block", lastBlockNumber)
+					f.reset()
+					return true
+				}
+				return false
+			}
+			if blockId == lastBlockId {
+				break
+			}
+		}
 		// revert last map
-		if f.indexedRange.maps.Count() == 1 {
+		if newRange.maps.Count() == 1 {
 			f.reset() // reset database if no rendered maps remained
-			return
+			return true
 		}
 		lastMap--
-		newRange := f.indexedRange
 		newRange.maps.SetLast(lastMap)
 		lastBlockNumber, lastBlockId, err = f.getLastBlockOfMap(lastMap)
 		if err != nil {
 			log.Error("Error initializing log index database; resetting log index", "error", err)
 			f.reset()
-			return
+			return true
 		}
-		newRange.blocks.SetAfterLast(lastBlockNumber) // lastBlockNumber is probably partially indexed
+		newRange.setBlocksAfterLast(lastBlockNumber) // lastBlockNumber is probably partially indexed
 		newRange.headIndexed = false
 		newRange.headDelimiter = 0
 		// only shorten range and leave map data; next head render will overwrite it
-		f.setRange(f.db, f.indexedView, newRange, false)
+		trimmed = true
 	}
+	f.publishRange(newRange, view, trimmed)
+	return true
+}
+
+// publishRange makes the given index range and view visible to queries. If
+// persist is set, the range is also written to the database.
+func (f *FilterMaps) publishRange(newRange filterMapsRange, view *ChainView, persist bool) {
+	f.indexLock.Lock()
+	defer f.indexLock.Unlock()
+	if persist {
+		f.setRange(f.db, view, newRange, false)
+		return
+	}
+	f.indexedView = view
+	f.indexedRange = newRange
+	f.updateMatchersValidRange()
 }
 
 // reset un-initializes the FilterMaps structure and removes all related data from
@@ -361,7 +442,10 @@ func (f *FilterMaps) reset() {
 	f.indexLock.Unlock()
 	// deleting the range first ensures that resetDb will be called again at next
 	// startup and any leftover data will be removed even if it cannot finish now.
-	rawdb.DeleteFilterMapsRange(f.db)
+	if err := rawdb.DeleteFilterMapsRange(f.db); err != nil {
+		log.Error("Failed to delete filter maps range; keeping index data for next startup", "error", err)
+		return
+	}
 	f.safeDeleteWithLogs(rawdb.DeleteFilterMapsDb, "Resetting log index database", f.isShuttingDown)
 }
 
@@ -495,7 +579,9 @@ func (f *FilterMaps) setRange(batch ethdb.KeyValueWriter, newView *ChainView, ne
 			mapCountGauge.Update(int64(newRange.maps.Count() + newRange.tailPartialEpoch))
 		}
 	} else {
-		rawdb.DeleteFilterMapsRange(batch)
+		if err := rawdb.DeleteFilterMapsRange(batch); err != nil {
+			log.Error("Failed to delete filter maps range", "error", err)
+		}
 		mapCountGauge.Update(0)
 	}
 }
@@ -514,7 +600,11 @@ func (f *FilterMaps) getLogByLvIndex(lvIndex uint64) (*types.Log, error) {
 	if !ok || err != nil {
 		return nil, err
 	}
-	return f.getLogInBlock(f.indexedView, blockNumber, lvPointer, lvIndex)
+	boundaryNumber, boundaryHash, err := f.getLastBlockOfMap(uint32(lvIndex >> f.logValuesPerMap))
+	if err != nil {
+		return nil, err
+	}
+	return f.getLogInBlock(context.Background(), f.indexedView, blockNumber, lvPointer, lvIndex, boundaryNumber, boundaryHash)
 }
 
 // getLogBlock returns the number of the block containing the given log value
@@ -571,14 +661,29 @@ func (f *FilterMaps) getLogBlock(lvIndex uint64) (uint64, uint64, bool, error) {
 //
 // Note that this function does not access the log index, therefore it does not
 // require the indexer read lock.
-func (f *FilterMaps) getLogInBlock(view *ChainView, blockNumber, lvPointer, lvIndex uint64) (*types.Log, error) {
-	receipts := view.Receipts(blockNumber)
+func (f *FilterMaps) getLogInBlock(ctx context.Context, view *ChainView, blockNumber, lvPointer, lvIndex, boundaryNumber uint64, boundaryHash common.Hash) (*types.Log, error) {
+	receipts, ok, err := view.PinnedReceiptsWhile(blockNumber, boundaryNumber, boundaryHash, func() bool { return ctx.Err() != nil })
+	if err != nil {
+		return nil, fmt.Errorf("failed to retrieve receipts for block %d containing searched log value index %d: %w", blockNumber, lvIndex, err)
+	}
+	if !ok {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, errors.New("receipt lookup interrupted")
+	}
 	if receipts == nil {
 		return nil, fmt.Errorf("failed to retrieve receipts for block %d containing searched log value index %d", blockNumber, lvIndex)
 	}
 	// iterate through receipts to find the exact log starting at lvIndex
 	for _, receipt := range receipts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		for _, log := range receipt.Logs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			l := uint64(len(log.Topics) + 1)
 			r := f.valuesPerMap - lvPointer%f.valuesPerMap
 			if l > r {
@@ -606,9 +711,12 @@ func (f *FilterMaps) getFilterMap(mapIndex uint32) (filterMap, error) {
 	}
 	fm := make(filterMap, f.mapHeight)
 	for rowIndex := range fm {
+		if f.isShuttingDown() {
+			return nil, errIndexerStopped
+		}
 		rows, err := f.getFilterMapRows([]uint32{mapIndex}, uint32(rowIndex), false)
 		if err != nil {
-			return nil, fmt.Errorf("failed to load filter map %d from database: %v", mapIndex, err)
+			return nil, fmt.Errorf("failed to load filter map %d from database: %w", mapIndex, err)
 		}
 		fm[rowIndex] = rows[0]
 	}
@@ -885,12 +993,45 @@ func (f *FilterMaps) deleteTailEpoch(epoch uint32) (bool, error) {
 	}
 }
 
+// exportPending reports whether a checkpoint export can be attempted now.
+// It stays false while tryExportCheckpoints would defer for pending tail
+// backfill, so waitForNewHead does not wake for an export that cannot run yet.
+func (f *FilterMaps) exportPending() bool {
+	if !f.exportDue() {
+		return false
+	}
+	return f.exportFileName == "" || !f.tailBackfillPending()
+}
+
+// exportDue reports whether the finalized block target has not been exported
+// yet and is covered by the target chain view.
+func (f *FilterMaps) exportDue() bool {
+	if f.finalBlock == 0 {
+		return false
+	}
+	if f.targetView == nil || f.targetView.HeadNumber() < f.finalBlock {
+		return false
+	}
+	return f.finalBlock != f.lastFinal || f.finalHash != f.lastFinalHash
+}
+
+// tailBackfillPending reports whether tryIndexTail still has a tail epoch to
+// render.
+func (f *FilterMaps) tailBackfillPending() bool {
+	firstEpoch := f.mapEpoch(f.indexedRange.maps.First())
+	return firstEpoch > 0 && f.needTailEpoch(firstEpoch-1)
+}
+
 // tryExportCheckpoints attempts a checkpoint export for the current finalized block.
 func (f *FilterMaps) tryExportCheckpoints() {
-	if f.finalBlock == f.lastFinal {
+	if !f.exportPending() {
+		if f.exportDue() && f.exportFileName != "" && f.tailBackfillPending() {
+			log.Debug("Checkpoint export deferred until tail indexing completes", "finalBlock", f.finalBlock, "firstIndexedBlock", f.indexedRange.blocks.First())
+		}
 		return
 	}
 	f.lastFinal = f.finalBlock
+	f.lastFinalHash = f.finalHash
 	if f.exportFileName != "" {
 		f.exportCheckpoints()
 	}
@@ -901,33 +1042,90 @@ func (f *FilterMaps) tryExportCheckpoints() {
 // Note: acquiring the indexLock read lock is unnecessary here, as this function
 // is always called within the indexLoop.
 func (f *FilterMaps) exportCheckpoints() {
-	finalLvPtr, err := f.getBlockLvPointer(f.finalBlock + 1)
-	if err != nil {
-		log.Error("Error fetching log value pointer of finalized block", "block", f.finalBlock, "error", err)
-		return
+	type checkpoint struct {
+		blockNumber uint64
+		blockID     common.Hash
+		lvPtr       uint64
 	}
-	epochCount := uint32(finalLvPtr >> (f.logValuesPerMap + f.logMapsPerEpoch))
-	if epochCount == f.lastFinalEpoch {
+	var (
+		checkpoints  []checkpoint
+		completeMaps = !f.indexedRange.maps.IsEmpty()
+		lastMap      uint32
+	)
+	if completeMaps {
+		lastMap = f.indexedRange.maps.Last()
+		// The last map may be partial while the head is indexed, so it cannot
+		// close an epoch yet. A head delimiter at the map end means the map is full.
+		if f.indexedRange.headIndexed && f.indexedRange.headDelimiter < uint64(lastMap+1)<<f.logValuesPerMap {
+			if lastMap == 0 {
+				completeMaps = false
+			} else {
+				lastMap--
+			}
+		}
+	}
+	if completeMaps {
+		maxEpoch := f.mapEpoch(lastMap)
+		// Check the boundaries around the last exported epoch before loading the
+		// whole checkpoint list, so finalized updates inside the next epoch stay
+		// cheap. Boundary block numbers never decrease with the epoch (the map
+		// renderer rejects non-continuous block numbers), so unchanged exported
+		// boundary hash and block number plus these two boundaries decide whether
+		// the checkpoint list can have changed. Anything unproven or unreadable
+		// falls through to the full walk.
+		if f.lastFinalEpoch > 0 {
+			prevBoundary := f.lastEpochMap(f.lastFinalEpoch - 1)
+			if prevBoundary <= lastMap {
+				if lastBlock, lastBlockID, err := f.getLastBlockOfMap(prevBoundary); err == nil &&
+					lastBlock == f.lastExportedBlock && lastBlockID == f.lastExportedHash && lastBlock <= f.finalBlock {
+					nextBoundary := f.lastEpochMap(f.lastFinalEpoch)
+					if nextBoundary > lastMap {
+						return
+					}
+					if nextBlock, _, err := f.getLastBlockOfMap(nextBoundary); err == nil && nextBlock > f.finalBlock {
+						return
+					}
+				}
+			}
+		}
+		// Epoch boundary markers and their log value pointers are retained even
+		// after tail pruning, unlike arbitrary block pointers below the retained
+		// history. Walk those boundaries to find the epochs fully covered by the
+		// finalized block.
+		for epoch := uint32(0); epoch <= maxEpoch; epoch++ {
+			mapIndex := f.lastEpochMap(epoch)
+			if mapIndex > lastMap {
+				break
+			}
+			lastBlock, lastBlockID, err := f.getLastBlockOfMap(mapIndex)
+			if err != nil {
+				log.Error("Error fetching last block of epoch", "epoch", epoch, "error", err)
+				return
+			}
+			if lastBlock > f.finalBlock {
+				break
+			}
+			lvPtr, err := f.getBlockLvPointer(lastBlock)
+			if err != nil {
+				log.Error("Error fetching log value pointer of last block", "block", lastBlock, "error", err)
+				return
+			}
+			checkpoints = append(checkpoints, checkpoint{blockNumber: lastBlock, blockID: lastBlockID, lvPtr: lvPtr})
+		}
+	}
+	epochCount := uint32(len(checkpoints))
+	if f.lastExported && epochCount == f.lastFinalEpoch && (epochCount == 0 ||
+		(checkpoints[epochCount-1].blockNumber == f.lastExportedBlock && checkpoints[epochCount-1].blockID == f.lastExportedHash)) {
 		return
 	}
 	var buf bytes.Buffer
 	buf.WriteString("[\n")
 	comma := ","
-	for epoch := uint32(0); epoch < epochCount; epoch++ {
-		lastBlock, lastBlockId, err := f.getLastBlockOfMap(f.lastEpochMap(epoch))
-		if err != nil {
-			log.Error("Error fetching last block of epoch", "epoch", epoch, "error", err)
-			return
-		}
-		lvPtr, err := f.getBlockLvPointer(lastBlock)
-		if err != nil {
-			log.Error("Error fetching log value pointer of last block", "block", lastBlock, "error", err)
-			return
-		}
-		if epoch == epochCount-1 {
+	for i, cp := range checkpoints {
+		if i == len(checkpoints)-1 {
 			comma = ""
 		}
-		fmt.Fprintf(&buf, "{\"blockNumber\": %d, \"blockId\": \"0x%064x\", \"firstIndex\": %d}%s\n", lastBlock, lastBlockId, lvPtr, comma)
+		fmt.Fprintf(&buf, "{\"blockNumber\": %d, \"blockId\": \"0x%064x\", \"firstIndex\": %d}%s\n", cp.blockNumber, cp.blockID, cp.lvPtr, comma)
 	}
 	buf.WriteString("]\n")
 
@@ -937,6 +1135,12 @@ func (f *FilterMaps) exportCheckpoints() {
 		return
 	}
 	f.lastFinalEpoch = epochCount
+	f.lastExported = true
+	if epochCount > 0 {
+		last := checkpoints[epochCount-1]
+		f.lastExportedBlock = last.blockNumber
+		f.lastExportedHash = last.blockID
+	}
 }
 
 // resolvePath returns the file path refers to after following symlinks,

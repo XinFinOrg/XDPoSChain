@@ -126,6 +126,7 @@ func InspectDatabase(db ethdb.Database, keyPrefix, keyStart []byte) error {
 		txlookupSize    common.StorageSize
 		preimageSize    common.StorageSize
 		bloomBitsSize   common.StorageSize
+		filterMapSize   common.StorageSize
 		cliqueSnapsSize common.StorageSize
 
 		// Ancient store statistics
@@ -173,6 +174,8 @@ func InspectDatabase(db ethdb.Database, keyPrefix, keyStart []byte) error {
 			preimageSize += size
 		case bytes.HasPrefix(key, bloomBitsPrefix) && len(key) == (len(bloomBitsPrefix)+10+common.HashLength):
 			bloomBitsSize += size
+		case isFilterMapKey(key):
+			filterMapSize += size
 		case bytes.HasPrefix(key, []byte("clique-")) && len(key) == 7+common.HashLength:
 			cliqueSnapsSize += size
 		case bytes.HasPrefix(key, []byte("cht-")) && len(key) == 4+common.HashLength:
@@ -185,7 +188,7 @@ func InspectDatabase(db ethdb.Database, keyPrefix, keyStart []byte) error {
 			trieSize += size
 		default:
 			var accounted bool
-			for _, meta := range [][]byte{databaseVersionKey, headHeaderKey, headBlockKey, headFastBlockKey, fastTrieProgressKey, uncleanShutdownKey, badBlockKey, xdposV2HighestVotedRoundKey} {
+			for _, meta := range [][]byte{databaseVersionKey, headHeaderKey, headBlockKey, headFastBlockKey, fastTrieProgressKey, uncleanShutdownKey, badBlockKey, bloomBitsCleanupDoneKey, xdposV2HighestVotedRoundKey} {
 				if bytes.Equal(key, meta) {
 					metadata += size
 					accounted = true
@@ -223,6 +226,7 @@ func InspectDatabase(db ethdb.Database, keyPrefix, keyStart []byte) error {
 		{"Key-Value store", "Block hash->number", hashNumPairing.String()},
 		{"Key-Value store", "Transaction index", txlookupSize.String()},
 		{"Key-Value store", "Bloombit index", bloomBitsSize.String()},
+		{"Key-Value store", "Filter maps", filterMapSize.String()},
 		{"Key-Value store", "Contract codes", codeSize.String()},
 		{"Key-Value store", "Trie nodes", trieSize.String()},
 		{"Key-Value store", "Trie preimages", preimageSize.String()},
@@ -282,23 +286,27 @@ func SafeDeleteRange(db ethdb.KeyValueStore, start, end []byte, hashScheme bool,
 		}
 	}
 
-	var (
-		count, deleted, skipped int
-		startTime               = time.Now()
-	)
+	startTime := time.Now()
+	deleted, skipped, err := deleteRangeIterator(db, start, end, func(key, value []byte) bool {
+		// Prevent deletion for trie nodes in hash mode.
+		return len(key) != 32 || crypto.Keccak256Hash(value) != common.BytesToHash(key)
+	}, stopCallback)
+	log.Debug("SafeDeleteRange finished", "deleted", deleted, "skipped", skipped, "elapsed", common.PrettyDuration(time.Since(startTime)))
+	return err
+}
 
+// deleteRangeIterator deletes keys in [start, end) accepted by match, batching
+// writes and calling stopCallback every 10,000 visited keys.
+func deleteRangeIterator(db ethdb.KeyValueStore, start, end []byte, match func(key, value []byte) bool, stopCallback func(bool) bool) (deleted, skipped int, err error) {
 	batch := db.NewBatch()
 	it := db.NewIterator(nil, start)
-	defer func() {
-		it.Release() // it might be replaced during the process
-		log.Debug("SafeDeleteRange finished", "deleted", deleted, "skipped", skipped, "elapsed", common.PrettyDuration(time.Since(startTime)))
-	}()
-
+	defer func() { it.Release() }()
+	var count int
 	for it.Next() && (end == nil || bytes.Compare(end, it.Key()) > 0) {
-		// Prevent deletion for trie nodes in hash mode
-		if len(it.Key()) != 32 || crypto.Keccak256Hash(it.Value()) != common.BytesToHash(it.Key()) {
-			if err := batch.Delete(it.Key()); err != nil {
-				return err
+		key := it.Key()
+		if match(key, it.Value()) {
+			if err := batch.Delete(key); err != nil {
+				return deleted, skipped, err
 			}
 			deleted++
 		} else {
@@ -307,12 +315,12 @@ func SafeDeleteRange(db ethdb.KeyValueStore, start, end []byte, hashScheme bool,
 		count++
 		if count > 10000 { // should not block for more than a second
 			if err := batch.Write(); err != nil {
-				return err
+				return deleted, skipped, err
 			}
-			if stopCallback(deleted != 0) {
-				return ErrDeleteRangeInterrupted
+			if stopCallback != nil && stopCallback(deleted != 0) {
+				return deleted, skipped, ErrDeleteRangeInterrupted
 			}
-			start = append(bytes.Clone(it.Key()), 0) // appending a zero gives us the next possible key
+			start = append(bytes.Clone(key), 0) // appending a zero gives us the next possible key
 			it.Release()
 			batch = db.NewBatch()
 			it = db.NewIterator(nil, start)
@@ -320,7 +328,8 @@ func SafeDeleteRange(db ethdb.KeyValueStore, start, end []byte, hashScheme bool,
 		}
 	}
 	if err := it.Error(); err != nil {
-		return err
+		return deleted, skipped, err
 	}
-	return batch.Write()
+	err = batch.Write()
+	return deleted, skipped, err
 }

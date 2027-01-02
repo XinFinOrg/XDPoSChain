@@ -153,10 +153,11 @@ func (c *Client) newClientConn(conn ServerCodec) *clientConn {
 }
 
 // close tears down the connection: the in-flight calls are aborted first and
-// the codec is closed last. A response that is still on its way out has to
-// reach the peer before that, so the codec stays open until closeAbort
-// returned: the socket is released once the calls finished, or at the latest
-// after teardownDrainGrace when a call ignores the cancellation.
+// the codec is closed once they were given their chance. A response that is
+// still on its way out has to reach the peer before that, so the codec stays
+// open until handler.closeAbort releases the connection: the socket is closed
+// once the calls finished, or at the latest after teardownDrainGrace when a
+// call ignores the cancellation.
 //
 // grace is handed to handler.closeAbort: it is zero when this node tears the
 // connection down (Client.Close, a reconnect) and teardownResponseGrace when
@@ -165,7 +166,6 @@ func (c *Client) newClientConn(conn ServerCodec) *clientConn {
 // away through abort, and closing the client ends it through clientAbort.
 func (cc *clientConn) close(err error, inflightReq *requestOp, grace time.Duration) {
 	cc.handler.closeAbort(err, inflightReq, grace, cc.abort, cc.clientAbort)
-	cc.codec.close()
 }
 
 type readOp struct {
