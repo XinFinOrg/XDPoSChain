@@ -111,6 +111,13 @@ func main() {
 	ln := enode.NewLocalNode(db, nodeKey)
 
 	listenerAddr := conn.LocalAddr().(*net.UDPAddr)
+	if f, ok := natm.(interface{ SetListenerBinding(net.IP, bool) }); ok {
+		src, usable := nat.STUNSourceBinding([]net.IP{listenerAddr.IP})
+		if !usable && !listenerAddr.IP.IsLoopback() {
+			log.Warn("STUN discovery disabled: listener address cannot be advertised")
+		}
+		f.SetListenerBinding(src, usable)
+	}
 	if natm != nil && !listenerAddr.IP.IsLoopback() {
 		natAddr := doPortMapping(natm, ln, listenerAddr)
 		if natAddr != nil {

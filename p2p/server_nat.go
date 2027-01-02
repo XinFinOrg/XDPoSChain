@@ -64,6 +64,13 @@ func (srv *Server) setupPortMapping() {
 	// progress.
 	srv.portMappingRegister = make(chan *portMapping, 3)
 
+	if f, ok := srv.NAT.(interface{ SetListenerBinding(net.IP, bool) }); ok {
+		src, usable := srv.natSTUNBinding()
+		if !usable {
+			log.Warn("STUN discovery disabled: P2P listeners bound to addresses no single endpoint can serve")
+		}
+		f.SetListenerBinding(src, usable)
+	}
 	switch srv.NAT.(type) {
 	case nil:
 		// No NAT interface configured.
@@ -83,6 +90,29 @@ func (srv *Server) setupPortMapping() {
 	}
 }
 
+// natSTUNBinding returns the UDP source address STUN lookups should use for
+// the enabled P2P listeners, and whether one advertised address can serve all
+// of them.
+func (srv *Server) natSTUNBinding() (net.IP, bool) {
+	var ips []net.IP
+	if srv.ListenAddr != "" {
+		if tcp, err := net.ResolveTCPAddr("tcp", srv.ListenAddr); err == nil {
+			ips = append(ips, tcp.IP)
+		}
+	}
+	if srv.ListenQUICAddr != "" {
+		if udp, err := net.ResolveUDPAddr("udp", srv.ListenQUICAddr); err == nil {
+			ips = append(ips, udp.IP)
+		}
+	}
+	if !srv.NoDiscovery && srv.DiscAddr != "" {
+		if udp, err := net.ResolveUDPAddr("udp", srv.DiscAddr); err == nil {
+			ips = append(ips, udp.IP)
+		}
+	}
+	return nat.STUNSourceBinding(ips)
+}
+
 func (srv *Server) consumePortMappingRequests() {
 	defer srv.loopWG.Done()
 	for {
@@ -100,6 +130,11 @@ func (srv *Server) portMappingLoop() {
 
 	newLogger := func(p string, e int, i int) log.Logger {
 		return log.New("proto", p, "extport", e, "intport", i, "interface", srv.NAT)
+	}
+
+	supportsMapping := true
+	if m, ok := srv.NAT.(interface{ SupportsMapping() bool }); ok {
+		supportsMapping = m.SupportsMapping()
 	}
 
 	var (
@@ -152,6 +187,9 @@ func (srv *Server) portMappingLoop() {
 		case m := <-srv.portMappingRegister:
 			if m.protocol != "TCP" && m.protocol != "UDP" {
 				panic("unknown NAT protocol name: " + m.protocol)
+			}
+			if !supportsMapping {
+				continue
 			}
 			// Key by service kind and port so multiple UDP mappings (discovery
 			// and QUIC) can coexist.

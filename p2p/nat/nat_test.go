@@ -20,6 +20,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 )
 
 // This test checks that autodisc doesn't hang and returns
@@ -80,4 +82,41 @@ func TestExtIPAddMappingDefaultPort(t *testing.T) {
 			t.Fatalf("got port %d, want 30304", port)
 		}
 	}
+}
+
+// stun should work well
+func TestParseStun(t *testing.T) {
+	testcases := []struct {
+		natStr string
+		want   *stun
+	}{
+		{"stun", &stun{serverList: parseSTUNServers(stunDefaultServers)}},
+		{"stun:203.0.113.1", &stun{serverList: []string{"203.0.113.1"}}},
+		{"stun:2001:db8::1", &stun{serverList: []string{"2001:db8::1"}}},
+		{"stun:1.2.3.4:1234", &stun{serverList: []string{"1.2.3.4:1234"}}},
+		{"stun:[2001:db8::1]:3478", &stun{serverList: []string{"[2001:db8::1]:3478"}}},
+	}
+
+	for _, tc := range testcases {
+		nat, err := Parse(tc.natStr)
+		if err != nil {
+			t.Fatalf("should no err, but get %v", err)
+		}
+		stun := nat.(*stun)
+		assert.Equal(t, tc.want.serverList, stun.serverList)
+	}
+}
+
+func TestParseInvalidSTUN(t *testing.T) {
+	for _, spec := range []string{"stun:", "stun::3478", "stun:1.2.3.4:0", "stun:1.2.3.4:abc"} {
+		if _, err := Parse(spec); err == nil {
+			t.Errorf("Parse(%q) succeeded, want error", spec)
+		}
+	}
+}
+
+func TestParseSTUNServers(t *testing.T) {
+	input := "\n1.2.3.4:3478\n  \n\t\n[2001:db8::1]:3478\n"
+	want := []string{"1.2.3.4:3478", "[2001:db8::1]:3478"}
+	assert.Equal(t, want, parseSTUNServers(input))
 }
