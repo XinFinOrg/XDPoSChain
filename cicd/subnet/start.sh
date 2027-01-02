@@ -8,7 +8,7 @@
 #   BOOTNODES              comma separated enode URLs
 #   PORT, RPCPORT, WSPORT  p2p, HTTP-RPC and WS-RPC ports (30303, 8545, 8555)
 #   ENABLE_RPC, ENABLE_WS  opt-in HTTP/WS RPC ("true" to enable; disabled by default)
-#   RPC_ADDR, WS_ADDR      HTTP/WS listen interface when enabled (default 0.0.0.0)
+#   RPC_ADDR, WS_ADDR      HTTP/WS listen interface when enabled (default 127.0.0.1)
 #   ALLOWED_ORIGINS        HTTP CORS domain and WS origins when enabled (default localhost)
 #   RPC_VHOSTS             HTTP virtual hosts when enabled (default localhost)
 #   RPC_API                HTTP and WS API modules (default db,eth,net,txpool,web3,XDPoS)
@@ -53,6 +53,18 @@ normalize_wallet() {
   printf '%s' "$raw"
 }
 
+keystore_wallets() {
+  "$XDC_BIN" account list --datadir "$DATA_DIR" | awk -F '[{}]' 'NF >= 2 {w=tolower($2); sub(/^(xdc|0x)/, "", w); print w}'
+}
+
+# The list is captured first: piping it into grep -q can kill the writer with
+# SIGPIPE, and pipefail would then report a match as a failure.
+has_wallet() {
+  local wallets
+  wallets=$(keystore_wallets) || return 1
+  grep -Fxq "$wallet" <<< "$wallets"
+}
+
 wallet=""
 if [ -f "$WALLET_FILE" ]; then
   wallet=$(normalize_wallet "$(cat "$WALLET_FILE")")
@@ -60,7 +72,7 @@ if [ -f "$WALLET_FILE" ]; then
     echo "Invalid saved validator wallet in $WALLET_FILE" >&2
     exit 1
   fi
-  if ! "$XDC_BIN" account list --datadir "$DATA_DIR" | awk -F '[{}]' 'NF >= 2 {w=tolower($2); sub(/^(xdc|0x)/, "", w); print w}' | grep -Fxq "$wallet"; then
+  if ! has_wallet; then
     echo "Saved validator wallet $wallet not found in keystore under $DATA_DIR" >&2
     exit 1
   fi
@@ -95,14 +107,14 @@ elif [ -n "${PRIVATE_KEY:-}" ]; then
     exit 1
   fi
   if [ "$import_rc" -ne 0 ]; then
-    if ! "$XDC_BIN" account list --datadir "$DATA_DIR" | awk -F '[{}]' 'NF >= 2 {w=tolower($2); sub(/^(xdc|0x)/, "", w); print w}' | grep -Fxq "$wallet"; then
+    if ! has_wallet; then
       echo "Validator wallet $wallet already-exists error did not match keystore under $DATA_DIR" >&2
       exit 1
     fi
   fi
   (umask 077 && printf '%s\n' "$wallet" > "$WALLET_FILE")
 else
-  accounts=$("$XDC_BIN" account list --datadir "$DATA_DIR" | awk -F '[{}]' 'NF >= 2 {w=tolower($2); sub(/^(xdc|0x)/, "", w); print w}')
+  accounts=$(keystore_wallets)
   account_count=$(printf '%s\n' "$accounts" | awk 'NF {c++} END {print c+0}')
   if [ "$account_count" -ne 1 ]; then
     echo "PRIVATE_KEY is unset and $WALLET_FILE is missing (found $account_count keystore accounts)." >&2
@@ -133,7 +145,7 @@ args=(
 if [ "${ENABLE_RPC:-false}" = "true" ]; then
   args+=(
     --http
-    --http-addr "${RPC_ADDR:-0.0.0.0}"
+    --http-addr "${RPC_ADDR:-127.0.0.1}"
     --http-port "${RPCPORT:-8545}"
     --http-corsdomain "${ALLOWED_ORIGINS:-localhost}"
     --http-vhosts "${RPC_VHOSTS:-localhost}"
@@ -146,7 +158,7 @@ fi
 if [ "${ENABLE_WS:-false}" = "true" ]; then
   args+=(
     --ws
-    --ws-addr "${WS_ADDR:-0.0.0.0}"
+    --ws-addr "${WS_ADDR:-127.0.0.1}"
     --ws-port "${WSPORT:-8555}"
     --ws-origins "${ALLOWED_ORIGINS:-localhost}"
     --ws-api "${RPC_API:-db,eth,net,txpool,web3,XDPoS}"

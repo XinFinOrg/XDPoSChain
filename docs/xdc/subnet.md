@@ -50,6 +50,10 @@ Localnet defaults):
 - `TIPNoHalvingMNRewardBlock` must be `0`; `TIPFixedRewardBlock`,
   `TIPProportionalRewardBlock`, and `TIPEpochHalvingBlock` must be unset.
 - Every `XDPoS.v2.allConfigs[round].maxMasternodes` must be positive.
+- As on every XDPoS chain, the config must also set `XDPoS.maxMasternodesV2`,
+  `tipTRC21FeeBlock`, `gas50xBlock`, the four system contract addresses, and the
+  Ethereum forks from Homestead to Shanghai. Use block `0` for the forks. The genesis the subnet generator writes lacks several of these, and its
+  Homestead to Byzantium blocks are not `0`, so edit it by hand.
 - Optional metadata fields `XDPoS.networkName` and `XDPoS.denom` are exposed by
   `XDPoS_networkInformation` and omitted when empty.
 
@@ -61,7 +65,10 @@ Mounting a subnet genesis at `/work/genesis.json` with `NETWORK` unset (or
 - **RPC security defaults (matching mainnet):** HTTP-RPC and WS-RPC are
   **disabled by default** (`--http=false`, `--ws=false`). Set
   `ENABLE_RPC=true` and/or `ENABLE_WS=true` to opt in, with
-  `ALLOWED_ORIGINS` / `RPC_VHOSTS` defaulting to `localhost`.
+  `ALLOWED_ORIGINS` / `RPC_VHOSTS` defaulting to `localhost` and the listeners
+  bound to `127.0.0.1` inside the container. Set `RPC_ADDR` / `WS_ADDR` to serve
+  other hosts. The validator account is unlocked, so never let untrusted
+  networks reach these ports.
 - **Key & restart safety:** `PRIVATE_KEY` is imported via a `0600` temp file
   cleaned up by an `EXIT` trap; the normalized validator address is persisted
   in `$DATA_DIR/.validator-wallet` and verified against the keystore on
@@ -124,7 +131,8 @@ unified mainnet headers must apply the following contract:
   `"tipSigningBlock": 0` and `"tipValidatorOrderBlock": 0` in `config`, with modern EVM fork blocks (`eip1559Block`, `tipBaseFeeBurnBlock`, `cancunBlock`,
   `pragueBlock`, `osakaBlock`, `amsterdamBlock`) set to `0` (or desired
   heights), and pass `ENABLE_RPC=true` / `ENABLE_WS=true` explicitly in Docker
-  Compose templates for nodes that serve RPC.
+  Compose templates for nodes that serve RPC, with `RPC_ADDR` / `WS_ADDR` set to
+  the interface to serve.
 - **`subnet-stats-service`:** parse `validators` and `penalties` from block
   headers as packed hex strings (`"0x..."`, 20 bytes per address) rather than
   JSON address arrays, and stop relying on `nextValidators`.
