@@ -300,9 +300,8 @@ func BuildSnapshotFromState(statedb *state.StateDB, number uint64, hash common.H
 
 // BuildSubnetSnapshotFromState derives the snapshot of a subnet gap block from
 // the state committed at that block and the penalties that the next block, the
-// one after the gap block, published. It serves the paths that cannot compute
-// the penalties themselves, which takes the bodies of the epoch before the gap
-// block; see XDPoS_v2.BuildGapSnapshot for the one that can.
+// one after the gap block, published. The caller vouches for that block;
+// XDPoS_v2.BuildGapSnapshot computes the penalties instead.
 func BuildSubnetSnapshotFromState(statedb *state.StateDB, number uint64, hash common.Hash, penalties []common.Address) (*SnapshotV2, error) {
 	if err := checkSubnetPenalties(number, hash, penalties); err != nil {
 		return nil, err

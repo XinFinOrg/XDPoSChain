@@ -109,7 +109,7 @@ func TestSubnetForkAcrossGapAndEpochSwitch(t *testing.T) {
 // TestSubnetMissingGapSnapshotNotCachedAndPropagatesError verifies that when a
 // subnet gap snapshot cannot be read:
 //  1. GetPenalties returns an error instead of an empty list.
-//  2. The incomplete EpochSwitchInfo is NOT cached in epochSwitches.
+//  2. Masternode lookups still succeed and are cached.
 //  3. Once the gap snapshot is restored, GetPenalties immediately returns the
 //     real penalties without needing cache eviction.
 func TestSubnetMissingGapSnapshotNotCachedAndPropagatesError(t *testing.T) {
@@ -140,13 +140,17 @@ func TestSubnetMissingGapSnapshotNotCachedAndPropagatesError(t *testing.T) {
 	if mns := freshEngine.EngineV2.GetMasternodes(noStateReader, epoch2Header); len(mns) != 4 {
 		t.Fatalf("GetMasternodes without snapshot = %d, want 4", len(mns))
 	}
+	// It needs no penalties, so it is cached and walks no ancestors again.
+	if mns := freshEngine.EngineV2.GetMasternodes(noHeaderReader{h.bc}, epoch2Header); len(mns) != 4 {
+		t.Fatalf("repeated GetMasternodes without snapshot = %d, want 4 from the cache", len(mns))
+	}
 	// Penalty lookup must fail closed instead of returning an empty slice.
 	if pens, err := freshEngine.EngineV2.GetPenalties(noStateReader, epoch2Header); err == nil {
 		t.Fatalf("expected error from GetPenalties when gap snapshot unavailable, got penalties=%v", pens)
 	}
 
-	// Restore the gap snapshot on disk: because the incomplete entry was never
-	// cached, GetPenalties must now succeed immediately.
+	// Restore the gap snapshot on disk: GetPenalties must now succeed
+	// immediately, although the masternodes of the epoch are cached.
 	if err := rawdb.WriteXdposV2Snapshot(h.db, gapHeader.Hash(), savedBlob); err != nil {
 		t.Fatalf("restore gap snapshot: %v", err)
 	}
@@ -195,6 +199,14 @@ func TestSubnetMissingLocalAncestorReturnsGapSnapshotUnavailable(t *testing.T) {
 type headerOnlyReader struct {
 	consensus.ChainReader
 }
+
+type noHeaderReader struct {
+	consensus.ChainReader
+}
+
+func (noHeaderReader) GetHeader(common.Hash, uint64) *types.Header { return nil }
+func (noHeaderReader) GetHeaderByHash(common.Hash) *types.Header   { return nil }
+func (noHeaderReader) GetHeaderByNumber(uint64) *types.Header      { return nil }
 
 type omitHeaderChain struct {
 	consensus.ChainReader
@@ -348,6 +360,63 @@ func TestSubnetHeavierForkUnblocksSplitSegments(t *testing.T) {
 	// Segment 40..45: the heavier fork tip.
 	if _, err := canon.bc.InsertChain(segment(switchNum, forkTip)); err != nil {
 		t.Fatalf("fork segment 40..45 failed: %v", err)
+	}
+	if canon.head().Hash() != fork.head().Hash() {
+		t.Fatalf("canon head = %d (%s), want heavier fork head %d (%s)",
+			canon.head().NumberU64(), canon.head().Hash().Hex(),
+			fork.head().NumberU64(), fork.head().Hash().Hex())
+	}
+}
+
+// TestSubnetRebuildAcrossGapBlockAndEpochSwitch stores a fork without state from
+// before gap block 30 to past epoch switch 40. The switch is checked against the
+// snapshot of that gap block, which only exists once the block is executed, so
+// the rebuild has to execute up to the gap block before it checks the switch.
+func TestSubnetRebuildAcrossGapBlockAndEpochSwitch(t *testing.T) {
+	gapNum := uint64(2*testEpoch - testGap) // 30
+	sideTip := uint64(2*testEpoch + 1)      // 41
+	forkTip := uint64(2*testEpoch + 8)      // 48
+	canon := newSubnetHarness(t, 4, []int64{50_000, 40_000, 30_000, 20_000, 10_000}, 4)
+	canon.extend(testEpoch+5, nil)
+
+	fork := canon.replica()
+	fork.offline = make(map[common.Address]bool)
+	for n := uint64(1); n <= testEpoch+5; n++ {
+		fork.insert(canon.bc.GetBlockByNumber(n))
+	}
+	canon.offline[canon.nodes[1].addr] = true
+	canon.extend(sideTip+1, nil)
+
+	fork.offline[fork.nodes[2].addr] = true
+	fork.extend(forkTip, func(n uint64) blockOpts {
+		if n != testEpoch+6 {
+			return blockOpts{}
+		}
+		target := fork.head()
+		return blockOpts{txs: func(*types.Header) []*types.Transaction {
+			sender := fork.nodes[0]
+			return []*types.Transaction{fork.signingTx(sender, fork.stateAtHead().GetNonce(sender.addr), target.NumberU64(), target.Hash())}
+		}}
+	})
+	if canon.bc.HasState(fork.bc.GetHeaderByNumber(gapNum).Root) {
+		t.Fatalf("expected fork gap block %d to have a state root unknown to canon", gapNum)
+	}
+	batch := canon.db.NewBatch()
+	for n := uint64(testEpoch + 6); n <= sideTip; n++ {
+		blk := fork.bc.GetBlockByNumber(n)
+		rawdb.WriteBlock(batch, blk)
+		rawdb.WriteTd(batch, blk.Hash(), n, new(big.Int).SetUint64(n+1))
+	}
+	if err := batch.Write(); err != nil {
+		t.Fatalf("write stateless sidechain segment: %v", err)
+	}
+
+	var blocks types.Blocks
+	for n := sideTip + 1; n <= forkTip; n++ {
+		blocks = append(blocks, fork.bc.GetBlockByNumber(n))
+	}
+	if _, err := canon.bc.InsertChain(blocks); err != nil {
+		t.Fatalf("import fork blocks %d..%d: %v", sideTip+1, forkTip, err)
 	}
 	if canon.head().Hash() != fork.head().Hash() {
 		t.Fatalf("canon head = %d (%s), want heavier fork head %d (%s)",

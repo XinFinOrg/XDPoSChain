@@ -116,6 +116,25 @@ func (x *XDPoS_v2) subnetGapSnapshotForEpochSwitch(chain consensus.ChainReader, 
 	return x.getSnapshotByHash(chain, curHash, derive)
 }
 
+// subnetEpochSnapshot returns the gap block snapshot behind the epoch that info
+// describes, which is where a subnet keeps the penalties of that epoch: its
+// epoch switch header carries none. header may be the epoch switch block itself
+// when the chain does not store it, and is nil otherwise. The genesis epoch has
+// no gap block, so its snapshot is empty.
+func (x *XDPoS_v2) subnetEpochSnapshot(chain consensus.ChainReader, info *types.EpochSwitchInfo, header *types.Header) (*SnapshotV2, error) {
+	number, hash := info.EpochSwitchBlockInfo.Number.Uint64(), info.EpochSwitchBlockInfo.Hash
+	if number == 0 {
+		return &SnapshotV2{NextEpochPenalties: []common.Address{}}, nil
+	}
+	if header == nil || header.Hash() != hash {
+		header = chain.GetHeader(hash, number)
+	}
+	if header == nil {
+		return nil, fmt.Errorf("%w: missing epoch switch header %d (%s)", consensus.ErrUnknownAncestor, number, hash.Hex())
+	}
+	return x.subnetGapSnapshotForEpochSwitch(chain, number, header.ParentHash, nil, true)
+}
+
 // calcSubnetMasternodes returns the masternodes of the epoch that starts at
 // blockNum and the penalties applied to them: the candidates of the gap block
 // snapshot along parentHash's ancestry minus its penalties, keeping the

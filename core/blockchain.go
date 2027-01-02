@@ -1319,6 +1319,9 @@ func (bc *BlockChain) TrustFastSyncPivot(header *types.Header) error {
 // block. A branch that diverges above the gap block shares the canonical
 // snapshot and is checked against it. Finality keeps an honest reorg from
 // reaching the gap block.
+//
+// On a subnet the engine finds the snapshot by hash along the switch's own
+// parents, so that check does not apply.
 func (bc *BlockChain) guardUnanchoredEpochSwitches(blocks types.Blocks) error {
 	engine, ok := bc.engine.(*XDPoS.XDPoS)
 	if !ok || engine.EngineV2 == nil || bc.chainConfig.XDPoS == nil || bc.chainConfig.XDPoS.V2 == nil || bc.chainConfig.XDPoS.V2.SwitchBlock == nil {
@@ -4663,16 +4666,10 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header) (events []inte
 		// memory here.
 		if len(blocks) >= prunedAncestorsImportChunk || memory > 64*1024*1024 {
 			log.Info("Importing heavy sidechain segment", "blocks", len(blocks), "start", blocks[0].NumberU64(), "end", block.NumberU64())
-			// The seal check stays off: VerifyHeaders runs before this batch
-			// executes the gap block that stores the snapshot. Epoch switches
-			// whose validator list cannot be checked are refused first.
-			if err := bc.guardUnanchoredEpochSwitches(blocks); err != nil {
-				return nil, nil, err
-			}
 			// insertChain also reports a block that fails verification or body
 			// validation in the middle of the segment: abort the sidechain import
 			// instead of continuing with a state that can only be rebuilt partially.
-			if _, _, _, err := bc.insertChain(blocks, false); err != nil {
+			if _, _, err := bc.insertPrunedSegment(blocks); err != nil {
 				return nil, nil, err
 			}
 			blocks, memory = blocks[:0], 0
@@ -4690,18 +4687,43 @@ func (bc *BlockChain) reimportPrunedAncestors(from *types.Header) (events []inte
 		return nil, nil, nil
 	}
 	log.Info("Importing sidechain segment", "start", blocks[0].NumberU64(), "end", blocks[len(blocks)-1].NumberU64())
-	// See the heavy-segment import above: the validator list is checked before
-	// the seal-free execution.
-	if err := bc.guardUnanchoredEpochSwitches(blocks); err != nil {
-		return nil, nil, err
-	}
 	// The error of a partially imported segment is propagated as well, see the comment on the
 	// heavy segment import above. Unlike those chunks, the last segment keeps its events and
 	// logs: it is the end of this rebuild, not a chunk dropped to stay within the memory
 	// allowance.
-	_, events, logs, err = bc.insertChain(blocks, false)
+	events, logs, err = bc.insertPrunedSegment(blocks)
 	if err != nil {
 		return nil, nil, err
+	}
+	return events, logs, nil
+}
+
+// insertPrunedSegment executes stored blocks that carry no state. Their seals
+// stay unchecked, because VerifyHeaders would run before the segment executes
+// the gap block that stores the snapshot, so epoch switches whose validator list
+// cannot be checked are refused first. The caller holds chainmu. Events and logs
+// of the blocks imported before a failure are returned with the error.
+//
+// A subnet derives the snapshot of a gap block off the canonical chain from that
+// block's state, so there the segment is cut after every gap block: an epoch
+// switch in the same segment could not be checked before its gap block ran.
+func (bc *BlockChain) insertPrunedSegment(blocks types.Blocks) (events []interface{}, logs []*types.Log, err error) {
+	for len(blocks) > 0 {
+		end := len(blocks)
+		if bc.chainConfig.IsSubnet() {
+			if i := slices.IndexFunc(blocks, bc.isGapBlock); i >= 0 {
+				end = i + 1
+			}
+		}
+		if err := bc.guardUnanchoredEpochSwitches(blocks[:end]); err != nil {
+			return events, logs, err
+		}
+		_, partEvents, partLogs, err := bc.insertChain(blocks[:end], false)
+		events, logs = append(events, partEvents...), append(logs, partLogs...)
+		if err != nil {
+			return events, logs, err
+		}
+		blocks = blocks[end:]
 	}
 	return events, logs, nil
 }
@@ -4926,26 +4948,19 @@ func (bc *BlockChain) getResultBlockWithTracing(block *types.Block, verifiedM2 b
 		// the segment is executed and the head it produces is adopted - so it takes the same
 		// mutex the import entry points take: neither caller of getResultBlock holds it yet,
 		// PrepareBlock never taking it and insertBlock taking it only afterwards.
-		// Seals stay unverified for the same reason as the pruned-ancestor rebuild: the
-		// gap snapshot is written by executing this batch. The validator list is checked first.
-		// insertChain reports blocks failing in the middle of the segment as well, and
+		// insertPrunedSegment reports blocks failing in the middle of the segment as well, and
 		// the block cannot be calculated on a torn state, so the error is propagated.
 		// It is returned unwrapped so that the callers see the original sentinel.
 		// Its events and logs are kept out of the local scope on purpose: the segment can
 		// move the head, and the caller has to be able to post them whether or not this
 		// call gets past the error below.
-		// The guard runs under the same mutex as the insert, as in
-		// reimportPrunedAncestors: it reads the canonical chain and the gap snapshots,
-		// and a concurrent import could reorg them between the check and the
-		// seal-free execution it authorises.
+		// The mutex also covers the epoch-switch guard in there: it reads the canonical
+		// chain and the gap snapshots, and a concurrent import could reorg them between
+		// the check and the seal-free execution it authorises.
 		if !bc.chainmu.TryLock() {
 			return nil, nil, nil, false, ErrChainStopped
 		}
-		if err := bc.guardUnanchoredEpochSwitches(winner); err != nil {
-			bc.chainmu.Unlock()
-			return nil, nil, nil, false, err
-		}
-		_, nestedEvents, nestedLogs, err = bc.insertChain(winner, false)
+		nestedEvents, nestedLogs, err = bc.insertPrunedSegment(winner)
 		bc.chainmu.Unlock()
 		if err != nil {
 			return nil, nestedEvents, nestedLogs, false, err
