@@ -22,12 +22,14 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/XinFinOrg/XDPoSChain/common"
 	"github.com/XinFinOrg/XDPoSChain/consensus/XDPoS/engines/engine_v2"
 	"github.com/XinFinOrg/XDPoSChain/core"
 	"github.com/XinFinOrg/XDPoSChain/core/rawdb"
+	"github.com/XinFinOrg/XDPoSChain/core/state"
 	"github.com/XinFinOrg/XDPoSChain/core/types"
 	"github.com/XinFinOrg/XDPoSChain/params"
 )
@@ -448,5 +450,61 @@ func TestFastSyncResumesWithStoredGapSnapshots(t *testing.T) {
 			assertOwnChain(t, tester, chainLen)
 			assertSnapshots()
 		})
+	}
+}
+
+type nilConfigChain struct {
+	BlockChain
+}
+
+func (nilConfigChain) Config() *params.ChainConfig { return nil }
+
+func TestStoreGapSnapshotAttachesChainConfig(t *testing.T) {
+	t.Parallel()
+
+	tester := newTester()
+	tester.configOverride = params.TestXDPoSMockChainConfig
+	defer tester.terminate()
+
+	statedb, err := state.NewWithChainConfig(types.EmptyRootHash, state.NewDatabase(tester.downloader.stateDB), params.TestXDPoSMockChainConfig)
+	if err != nil {
+		t.Fatalf("create state: %v", err)
+	}
+	slotHash := common.BigToHash(new(big.Int).SetUint64(8))
+	statedb.SetState(common.MasternodeVotingSMCBinary, slotHash, common.BigToHash(big.NewInt(int64(len(testMasternodes)))))
+	for i, candidate := range testMasternodes {
+		statedb.SetState(common.MasternodeVotingSMCBinary, state.GetLocDynamicArrAtElement(slotHash, uint64(i), 1), candidate.Hash())
+		locCap := new(big.Int).Add(state.GetLocMappingAtKey(candidate.Hash(), 1), big.NewInt(1))
+		statedb.SetState(common.MasternodeVotingSMCBinary, common.BigToHash(locCap), common.BigToHash(big.NewInt(int64(len(testMasternodes)-i))))
+	}
+	root, err := statedb.Commit(0, false)
+	if err != nil {
+		t.Fatalf("commit state: %v", err)
+	}
+	if err := statedb.Database().TrieDB().Commit(root, false); err != nil {
+		t.Fatalf("persist state: %v", err)
+	}
+
+	gapHash := common.HexToHash("0x4500")
+	unconfigured, err := state.New(root, state.NewDatabase(tester.downloader.stateDB))
+	if err != nil {
+		t.Fatalf("reopen unconfigured state: %v", err)
+	}
+	if _, err := tester.downloader.generateSnapshot(unconfigured, 450, gapHash); !errors.Is(err, engine_v2.ErrMissingChainConfig) {
+		t.Fatalf("generateSnapshot without chain config = %v, want %v", err, engine_v2.ErrMissingChainConfig)
+	}
+
+	if err := tester.downloader.storeGapSnapshot(450, gapHash, root); err != nil {
+		t.Fatalf("storeGapSnapshot with chain config failed: %v", err)
+	}
+	assertGapSnapshot(t, tester, 450, gapHash)
+
+	otherHash := common.HexToHash("0x4501")
+	tester.downloader.blockchain = nilConfigChain{BlockChain: tester.downloader.blockchain}
+	if err := tester.downloader.storeGapSnapshot(450, otherHash, root); err == nil || !strings.Contains(err.Error(), "missing chain config") {
+		t.Fatalf("storeGapSnapshot with nil chain config = %v, want missing chain config error", err)
+	}
+	if has, err := rawdb.HasXdposV2Snapshot(tester.downloader.stateDB, otherHash); err != nil || has {
+		t.Fatalf("snapshot for nil chain config: has=%v err=%v, want not stored", has, err)
 	}
 }
